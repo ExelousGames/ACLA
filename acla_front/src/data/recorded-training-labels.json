@@ -1,7 +1,5 @@
 [
   "Warmup",
-  "Shift down",
-  "Shift up",
   "Overtake",
   "Defend",
   "Traffic",
@@ -13,6 +11,7 @@
   "Pit exit",
   "Switch lane left",
   "Switch lane right",
+  "Straight",
   "Hairpin",
   "Chicane",
   "Esses",

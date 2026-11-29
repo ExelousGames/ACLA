@@ -9,7 +9,7 @@ const { DESKTOP_GAME_SET } = require('./recording/recording-protocol');
 const CHUNK_BYTES = 512 * 1024;
 const MAX_TRAINING_RANGES = 2000;
 const MAX_SIDECAR_BYTES = 256 * 1024;
-const TRAINING_LABELS = new Set(trainingLabels);
+const TRAINING_LABELS = new Map(trainingLabels.map((label) => [label.trim().toLowerCase(), label]));
 const TRAINING_MEDIA_SCHEME = 'acla-training-media';
 const RANGE_SUFFIX = '.training-ranges.json';
 const VIDEO_TYPES = {
@@ -24,7 +24,8 @@ const inferredTelemetry = (video) => video.replace(/\.jsonl\.video-\d+-[a-f0-9-]
 
 function trainingLabel(label) {
   if (label !== undefined && typeof label !== 'string') throw new Error('Training range labels must be text.');
-  return label?.trim();
+  // A retired label leaves the clip intact and unlabeled.
+  return TRAINING_LABELS.get(label?.trim().toLowerCase());
 }
 
 function trainingSelection(document) {
@@ -77,29 +78,9 @@ async function readTrainingSelection(filePath, discoverRenamed = false) {
   } finally { await file.close(); }
 }
 
-function validateTrainingLabels({ ranges, fullRecordingLabel }, previous) {
-  const error = 'Choose a training label from the list.';
-  if (fullRecordingLabel && fullRecordingLabel !== previous?.fullRecordingLabel && !TRAINING_LABELS.has(fullRecordingLabel)) {
-    throw new Error(error);
-  }
-  // Editing the time bounds keeps a legacy label on the same clip. Count old
-  // occurrences because the ranges have no stable ID to compare across edits.
-  const legacyLabels = new Map();
-  for (const { label } of previous?.ranges ?? []) {
-    if (label && !TRAINING_LABELS.has(label)) legacyLabels.set(label, (legacyLabels.get(label) ?? 0) + 1);
-  }
-  for (const { label } of ranges ?? []) {
-    if (!label || TRAINING_LABELS.has(label)) continue;
-    const remaining = legacyLabels.get(label) ?? 0;
-    if (!remaining) throw new Error(error);
-    legacyLabels.set(label, remaining - 1);
-  }
-}
-
-async function writeTrainingSelection(filePath, selection, previous) {
+async function writeTrainingSelection(filePath, selection) {
   const contents = `${JSON.stringify(selection, null, 2)}\n`;
   if (Buffer.byteLength(contents) > MAX_SIDECAR_BYTES) throw new Error('Training annotation is too large.');
-  validateTrainingLabels(selection, previous);
   const temporary = `${filePath}.${crypto.randomUUID()}.tmp`;
   const file = await fs.open(temporary, 'wx');
   try {
@@ -288,7 +269,7 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     const { selection, video, telemetry } = await readAnnotation(source.filePath);
     const { ranges, fullRecordingLabel, game = selection.game, offsetSeconds = selection.offsetSeconds } = draft ?? {};
     const updated = trainingSelection({ ...selection, ranges, fullRecordingLabel, game: game ?? undefined, offsetSeconds });
-    await writeTrainingSelection(source.filePath, updated, selection);
+    await writeTrainingSelection(source.filePath, updated);
     return describeAnnotation(event, source.filePath, updated, video, telemetry);
   });
   ipcMain.handle('session-video-training-write', async (event, filePath, telemetryPath, draft) => {
@@ -311,7 +292,7 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
       offsetSeconds = samePair ? previous.offsetSeconds : undefined } = draft ?? {};
     const selection = trainingSelection({ version: 2, videoFileName, telemetryFileName, ranges, fullRecordingLabel, game: game ?? undefined,
       offsetSeconds });
-    await writeTrainingSelection(sidecar, selection, sameVideo ? previous : undefined);
+    await writeTrainingSelection(sidecar, selection);
     return describeAnnotation(event, sidecar, selection, video, telemetry);
   });
   ipcMain.handle('session-video-create', async (event, telemetryPath) => {

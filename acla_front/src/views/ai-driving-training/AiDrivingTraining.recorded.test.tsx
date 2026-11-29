@@ -147,7 +147,7 @@ it('locks source and model changes during replay and cancels before fitting', as
     expect(progress).toHaveAttribute('value', '1');
     expect(progress).toHaveAttribute('aria-valuetext', 'Recording 1 of 1 · 3 / 3 frames processed');
     expect(screen.getByLabelText('AI observation input source')).toBeDisabled();
-    expect(aiDriver.getByRole('spinbutton', { name: 'Shift down (%)' })).toBeDisabled();
+    expect(aiDriver.getByRole('spinbutton', { name: 'Warmup (%)' })).toBeDisabled();
     expect(aiDriver.getByRole('spinbutton', { name: 'Recorded batch size' })).toBeDisabled();
     expect(aiDriver.getByRole('spinbutton', { name: 'Recorded batch count' })).toBeDisabled();
     expect(aiDriver.getByText('Model file')).toBeInTheDocument();
@@ -261,7 +261,7 @@ it('saves a fixed sampling mix, trains on tagged origins, and evaluates every al
     })).join('\n'), 'acc');
     mockFrames = session.rows.map((row, index) => ({ session, videoSeconds: row.timeSeconds, telemetrySeconds: row.timeSeconds,
         camera, startsRange: [0, 5, 8, 10].includes(index),
-        clipLabel: index < 5 ? 'Shift down' : index < 8 ? 'Recover off track' : index < 10 ? 'Hairpin' : 'Shift up' }));
+        clipLabel: index < 5 ? 'Warmup' : index < 8 ? 'Recover off track' : index < 10 ? 'Hairpin' : 'Shift up' }));
     await loadRecording();
     const weights = within(screen.getByRole('group', { name: 'Fixed sampling weights' }));
     const categories = [...trainingLabels, 'Unlabeled'];
@@ -270,20 +270,18 @@ it('saves a fixed sampling mix, trains on tagged origins, and evaluates every al
     expect(weights.queryByRole('spinbutton', { name: 'Race pace (%)' })).not.toBeInTheDocument();
     expect(weights.queryByRole('spinbutton', { name: 'Shifting (%)' })).not.toBeInTheDocument();
     expect(weights.queryByRole('spinbutton', { name: 'Cornering (%)' })).not.toBeInTheDocument();
-    const shiftDown = weights.getByRole('spinbutton', { name: 'Shift down (%)' });
-    const shiftUp = weights.getByRole('spinbutton', { name: 'Shift up (%)' });
+    expect(weights.queryByRole('spinbutton', { name: 'Shift up (%)' })).not.toBeInTheDocument();
+    const warmup = weights.getByRole('spinbutton', { name: 'Warmup (%)' });
     const hairpin = weights.getByRole('spinbutton', { name: 'Hairpin (%)' });
     const unlabeled = weights.getByRole('spinbutton', { name: 'Unlabeled (%)' });
     const saveWeights = weights.getByRole('button', { name: 'Save sampling weights' });
-    expect(shiftDown).toHaveValue(7.5);
-    expect(shiftUp).toHaveValue(7.5);
+    expect(warmup).toHaveValue(4);
     expect(hairpin).toHaveValue(0);
-    expect(unlabeled).toHaveValue(45);
+    expect(unlabeled).toHaveValue(60);
     fireEvent.change(hairpin, { target: { value: '25' } });
-    fireEvent.change(shiftDown, { target: { value: '12' } });
-    fireEvent.change(shiftUp, { target: { value: '15' } });
+    fireEvent.change(warmup, { target: { value: '15' } });
     expect(saveWeights).toBeDisabled();
-    fireEvent.change(unlabeled, { target: { value: '8' } });
+    fireEvent.change(unlabeled, { target: { value: '24' } });
     expect(saveWeights).toBeEnabled();
     jest.mocked(window.drivingModelFiles!.write).mockRejectedValueOnce(new Error('Test save failure'));
     fireEvent.click(saveWeights); await flush();
@@ -291,18 +289,18 @@ it('saves a fixed sampling mix, trains on tagged origins, and evaluates every al
     expect(saveWeights).toBeEnabled();
     fireEvent.click(saveWeights); await flush();
     expect(JSON.parse(savedJson).configuration.recordedSamplingWeights).toEqual({
-        ...DEFAULT_DRIVING_CONFIG.recordedSamplingWeights, 'Shift down': 12, 'Shift up': 15, Hairpin: 25, Unlabeled: 8,
+        ...DEFAULT_DRIVING_CONFIG.recordedSamplingWeights, Warmup: 15, Hairpin: 25, Unlabeled: 24,
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'Train from annotations' })); await flush();
-    expect(screen.getByText(/Completed\. Learning from recording.*8 samples.*Shift down 2 \(4\).*Shift up 2 \(1\).*Recover off track 1 \(2\).*Hairpin 3 \(1\)/)).toBeInTheDocument();
+    expect(screen.getByText(/Completed\. Learning from recording.*8 samples.*Warmup 2 \(4\).*Recover off track 1 \(2\).*Hairpin 3 \(1\).*Unlabeled 2 \(1\)/)).toBeInTheDocument();
     expect(JSON.parse(savedJson).model.steps).toBe(8);
-    fireEvent.change(shiftDown, { target: { value: '13' } });
+    fireEvent.change(warmup, { target: { value: '16' } });
     fireEvent.click(screen.getByRole('button', { name: 'Evaluate annotations' })); await flush();
     expect(screen.getByText(/Completed\. Evaluating recording.*8 samples/)).toBeInTheDocument();
     expect(JSON.parse(savedJson).model.steps).toBe(8);
-    expect(shiftDown).toHaveValue(13);
-    expect(JSON.parse(savedJson).configuration.recordedSamplingWeights['Shift down']).toBe(12);
+    expect(warmup).toHaveValue(16);
+    expect(JSON.parse(savedJson).configuration.recordedSamplingWeights.Warmup).toBe(15);
 });
 
 it('requires a valid whole recorded batch size and keeps the last saved value on save failure', async () => {

@@ -24,6 +24,12 @@ const recording: RecordedDrivingSession = { id: 'local-1', game: 'acc',
 const result = (peak: number) => ({ layers: [{ index: 0, width: 2, height: 1, channels: 2,
     values: new Float32Array([peak, 0, peak / 2, -0.1]) }] });
 const originalFetch = window.fetch;
+const configuredLabels = [...trainingLabels];
+function enableShiftLabels() {
+    for (const name of ['Shift up', 'Shift down']) {
+        if (!trainingLabels.includes(name)) trainingLabels.push(name);
+    }
+}
 
 beforeEach(() => {
     parse.mockReset().mockResolvedValue(recording);
@@ -38,7 +44,12 @@ beforeEach(() => {
         } as unknown as CanvasRenderingContext2D;
     } as any);
 });
-afterEach(() => { delete window.recordedTrainingRanges; window.fetch = originalFetch; jest.restoreAllMocks(); });
+afterEach(() => {
+    delete window.recordedTrainingRanges;
+    window.fetch = originalFetch;
+    trainingLabels.splice(0, trainingLabels.length, ...configuredLabels);
+    jest.restoreAllMocks();
+});
 
 function mockVideo(video: HTMLVideoElement, duration: number) {
     let time = 0;
@@ -319,7 +330,7 @@ it.each([[108, 88, 0], [1092, 1112, 599.999]])('keeps a fine adjustment from %s 
 });
 
 it('previews, saves and replays an edited offset for a legacy annotation and supports resetting to zero', async () => {
-    const ranges = [{ start: 0.1, end: 0.3, label: 'Qualifying' }];
+    const ranges = [{ start: 0.1, end: 0.3, label: 'Warmup' }];
     const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', undefined, ranges);
     mockAnnotationPicker([annotation]);
     const update = jest.mocked(window.recordedTrainingRanges!.update).mockImplementation(async (_, draft) => ({
@@ -553,19 +564,13 @@ it('marks, edits and removes saved ranges on the timeline, and restores each vid
     const start = () => screen.getByLabelText('Range start (seconds)');
     const end = () => screen.getByLabelText('Range end (seconds)');
     const label = () => screen.getByRole('combobox', { name: 'Clip label (optional)' });
-    expect(within(label()).getAllByRole<HTMLOptionElement>('option').map((option) => option.value)).toEqual(['', ...trainingLabels]);
     const fullLabel = screen.getByRole('combobox', { name: 'Full recording label (optional)' });
     for (const select of [label(), fullLabel]) {
-        expect(within(select).queryByRole('option', { name: 'Qualifying' })).not.toBeInTheDocument();
-        expect(within(select).queryByRole('option', { name: 'Recovery' })).not.toBeInTheDocument();
-        expect(within(select).queryByRole('option', { name: 'Race pace' })).not.toBeInTheDocument();
-        expect(within(select).queryByRole('option', { name: 'Shifting' })).not.toBeInTheDocument();
-        expect(within(select).queryByRole('option', { name: 'Cornering' })).not.toBeInTheDocument();
-        expect(within(select).getByRole('option', { name: 'Recover off track' })).toBeInTheDocument();
-        expect(within(select).getByRole('option', { name: 'Shift down' })).toBeEnabled();
-        expect(within(select).getByRole('option', { name: 'Shift up' })).toBeEnabled();
-        expect(within(select).getByRole('option', { name: 'Switch lane left' })).toBeEnabled();
-        expect(within(select).getByRole('option', { name: 'Switch lane right' })).toBeEnabled();
+        expect(within(select).getAllByRole<HTMLOptionElement>('option').map((option) => option.value)).toEqual(['', ...trainingLabels]);
+    }
+    for (const direction of ['up', 'down']) {
+        expect(Boolean(screen.queryByRole('button', { name: `Add shift ${direction}` })))
+            .toBe(trainingLabels.some((name) => name.trim().toLowerCase() === `shift ${direction}`));
     }
     fireEvent.click(screen.getByRole('button', { name: 'Mark start here' }));
     await act(async () => { video.currentTime = 0.4; });
@@ -623,6 +628,7 @@ it.each([
     { direction: 'up', opposite: 'down' },
     { direction: 'down', opposite: 'up' },
 ])('adds shift $direction history and nearby matches only in unmarked footage', async ({ direction, opposite }) => {
+    enableShiftLabels();
     const hairpin = { start: 0.5, end: 1.75, label: 'Hairpin' };
     const annotation = { ...savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', undefined, [hairpin]), videoTelemetryStartSeconds: 99.5 };
     mockAnnotationPicker([annotation]);
@@ -672,6 +678,7 @@ it.each([
 });
 
 it('quick shift labels stop at saved shift clips and manual ranges can still overlap', async () => {
+    enableShiftLabels();
     const savedShift = { start: 1, end: 1.5, label: 'Shift down' };
     const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', 0, [savedShift]);
     mockAnnotationPicker([annotation]);
@@ -707,6 +714,8 @@ it('quick shift labels stop at saved shift clips and manual ranges can still ove
 });
 
 it('replays the new gear when the shift is at the end of the aligned recording', async () => {
+    const otherLabels = configuredLabels.filter((name) => !/^shift (up|down)$/i.test(name.trim()));
+    trainingLabels.splice(0, trainingLabels.length, ...otherLabels, 'SHIFT UP');
     const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', 0, []);
     mockAnnotationPicker([annotation]);
     jest.mocked(window.recordedTrainingRanges!.update).mockImplementation(async (_, draft) => ({
@@ -722,6 +731,7 @@ it('replays the new gear when the shift is at the end of the aligned recording',
     render(<RecordedFrameViewer ref={ref} configuration={configuration} policy={null} disabled={false} onFrame={jest.fn()} />);
     pickAnnotations(annotation.name);
     await loadAnnotationPreview(2.5);
+    expect(screen.queryByRole('button', { name: 'Add shift down' })).not.toBeInTheDocument();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Add shift up' })); });
     fireEvent.click(screen.getByRole('button', { name: 'Save training annotation' }));
     await screen.findByText('Saved drive.json beside the video.');
@@ -730,7 +740,7 @@ it('replays the new gear when the shift is at the end of the aligned recording',
     const frames: RecordedReplayFrame[] = [];
     await act(async () => ref.current!.measure(async (frame) => { frames.push(frame); }, new AbortController().signal));
     expect(frames).toHaveLength(10);
-    expect(frames[0]).toMatchObject({ startsRange: true, clipLabel: 'Shift up' });
+    expect(frames[0]).toMatchObject({ startsRange: true, clipLabel: 'SHIFT UP' });
     expect(frames[0].videoSeconds).toBeCloseTo(0.04);
     expect(frames.slice(-2).map(({ session, telemetrySeconds }) =>
         findRecordedTelemetry(session, telemetrySeconds)?.sample.Physics_gear)).toEqual([3, 4]);
@@ -740,7 +750,7 @@ it('groups clips by label while keeping identical ranges independently selectabl
     const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', 0, [
         { start: 0.1, end: 0.3, label: 'Hairpin' },
         { start: 0.1, end: 0.3, label: 'Hairpin' },
-        { start: 0.4, end: 0.6, label: 'Shift down' },
+        { start: 0.4, end: 0.6, label: 'Straight' },
         { start: 1.1, end: 1.4, label: 'Hairpin' },
     ]);
     mockAnnotationPicker([annotation]);
@@ -751,13 +761,13 @@ it('groups clips by label while keeping identical ranges independently selectabl
     const firstCorner = timeline.getByRole('button', { name: /^Range 1: Hairpin/ });
     const duplicate = timeline.getByRole('button', { name: /^Range 2: Hairpin/ });
     const laterCorner = timeline.getByRole('button', { name: /^Range 4: Hairpin/ });
-    const shift = timeline.getByRole('button', { name: /^Range 3: Shift down/ });
+    const straight = timeline.getByRole('button', { name: /^Range 3: Straight/ });
 
     const ruler = within(timeline.getByRole('group', { name: 'Elapsed video time' }));
     expect(ruler.getByText('0:02.50')).toBeVisible();
     expect(firstCorner.parentElement).toBe(duplicate.parentElement);
     expect(firstCorner.parentElement).toBe(laterCorner.parentElement);
-    expect(firstCorner.parentElement).not.toBe(shift.parentElement);
+    expect(firstCorner.parentElement).not.toBe(straight.parentElement);
     expect(firstCorner.style.getPropertyValue('--clip-row')).toBe('0');
     expect(duplicate.style.getPropertyValue('--clip-row')).toBe('1');
     expect(laterCorner.style.getPropertyValue('--clip-row')).toBe('0');
@@ -777,20 +787,20 @@ it('groups clips by label while keeping identical ranges independently selectabl
 
 it('drag-selects clips across label lanes and removes them as one annotation change', async () => {
     const hairpin = { start: 0.5, end: 1, label: 'Hairpin' };
-    const shiftUp = { start: 0.7, end: 1.1, label: 'Shift up' };
-    const shiftDown = { start: 0.8, end: 1.2, label: 'Shift down' };
-    const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', 0, [hairpin, shiftUp, shiftDown]);
+    const straight = { start: 0.7, end: 1.1, label: 'Straight' };
+    const chicane = { start: 0.8, end: 1.2, label: 'Chicane' };
+    const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', 0, [hairpin, straight, chicane]);
     mockAnnotationPicker([annotation]);
     const update = jest.mocked(window.recordedTrainingRanges!.update).mockResolvedValue({
-        ...annotation, selection: { ...annotation.selection, ranges: [shiftDown] },
+        ...annotation, selection: { ...annotation.selection, ranges: [chicane] },
     });
     render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
     pickAnnotations(annotation.name);
     const video = await loadAnnotationPreview(2.5);
     const timeline = within(screen.getByRole('region', { name: 'Label timeline' }));
     const first = timeline.getByRole('button', { name: /^Range 1: Hairpin/ });
-    const second = timeline.getByRole('button', { name: /^Range 2: Shift up/ });
-    const third = timeline.getByRole('button', { name: /^Range 3: Shift down/ });
+    const second = timeline.getByRole('button', { name: /^Range 2: Straight/ });
+    const third = timeline.getByRole('button', { name: /^Range 3: Chicane/ });
     // The layout surfaces and visual marquee have no accessible identities of their own.
     /* eslint-disable testing-library/no-node-access */
     const lane = first.parentElement!;
@@ -808,7 +818,7 @@ it('drag-selects clips across label lanes and removes them as one annotation cha
     mockBounds(third, 242, 108, 302, 131);
 
     fireEvent.click(third);
-    await waitFor(() => expect(video.currentTime).toBe(shiftDown.start));
+    await waitFor(() => expect(video.currentTime).toBe(chicane.start));
     const selectedClips = () => timeline.getAllByRole('button', { name: /^Range \d+:/, pressed: true });
     for (const [target, clientX, button, buttons] of [[first, 255, 0, 1], [lane, 285, 2, 2]] as const) {
         pointer(target, 'pointerdown', clientX, 'mouse', { clientY: 50, button, buttons });
@@ -831,19 +841,19 @@ it('drag-selects clips across label lanes and removes them as one annotation cha
     expect(first).toHaveAttribute('aria-pressed', 'true');
     expect(second).toHaveAttribute('aria-pressed', 'true');
     expect(third).toHaveAttribute('aria-pressed', 'false');
-    expect(video.currentTime).toBe(shiftDown.start);
+    expect(video.currentTime).toBe(chicane.start);
     expect(timeline.getByText('2 clips selected')).toBeVisible();
     expect(timeline.queryByRole('button', { name: /^Edit range/ })).not.toBeInTheDocument();
 
     fireEvent.click(timeline.getByRole('button', { name: 'Remove 2 selected ranges' }));
-    expect(timeline.queryByRole('button', { name: /^Range \d+: (Hairpin|Shift up)/ })).not.toBeInTheDocument();
-    expect(timeline.getByRole('button', { name: /^Range 1: Shift down/ })).toHaveAttribute('aria-pressed', 'false');
+    expect(timeline.queryByRole('button', { name: /^Range \d+: (Hairpin|Straight)/ })).not.toBeInTheDocument();
+    expect(timeline.getByRole('button', { name: /^Range 1: Chicane/ })).toHaveAttribute('aria-pressed', 'false');
     expect(update).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: 'Save training annotation' }));
     await screen.findByText('Saved drive.json beside the video.');
     expect(update).toHaveBeenCalledTimes(1);
-    expect(update).toHaveBeenCalledWith(annotation.id, { ranges: [shiftDown] });
+    expect(update).toHaveBeenCalledWith(annotation.id, { ranges: [chicane] });
 });
 
 it('zooms and fits the clip timeline without changing clip times', async () => {
@@ -899,10 +909,10 @@ it('zooms and fits the clip timeline without changing clip times', async () => {
 it('updates a clip label in a saved annotation and preserves its training checkbox', async () => {
     const first = savedAnnotation('first.json', 'first.mp4', 'first.jsonl', 0, null);
     const prior = savedAnnotation('second.json', 'second.mp4', 'second.jsonl', 0.1,
-        [{ start: 0.2, end: 0.4, label: 'Cornering' }]);
+        [{ start: 0.2, end: 0.4 }]);
     const second: TrainingAnnotation = { ...prior, selection: { ...prior.selection, game: 'iracing' } };
-    const resized = { ...second, selection: { ...second.selection, ranges: [{ start: 0.2, end: 0.5, label: 'Cornering' }] } };
-    const edited = { ...second, selection: { ...second.selection, ranges: [{ start: 0.2, end: 0.5, label: 'Shift down' }] } };
+    const resized = { ...second, selection: { ...second.selection, ranges: [{ start: 0.2, end: 0.5 }] } };
+    const edited = { ...second, selection: { ...second.selection, ranges: [{ start: 0.2, end: 0.5, label: 'Switch lane left' }] } };
     mockAnnotationPicker([first, second]);
     const update = jest.mocked(window.recordedTrainingRanges!.update).mockResolvedValueOnce(resized).mockResolvedValueOnce(edited);
     render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
@@ -916,14 +926,12 @@ it('updates a clip label in a saved annotation and preserves its training checkb
     const label = () => screen.getByRole('combobox', { name: 'Clip label (optional)' });
     const timeline = within(screen.getByRole('region', { name: 'Label timeline' }));
     const editRange = async () => {
-        const legacyClip = timeline.getByRole('button', { name: /^Range 1: Cornering/ });
-        await act(async () => { fireEvent.click(legacyClip); });
+        const unlabeled = timeline.getByRole('button', { name: /^Range 1: Unlabeled/ });
+        await act(async () => { fireEvent.click(unlabeled); });
         fireEvent.click(screen.getByRole('button', { name: 'Edit range 1' }));
     };
-    expect(within(label()).queryByRole('option', { name: 'Cornering (legacy)' })).not.toBeInTheDocument();
     await editRange();
-    expect(label()).toHaveValue('Cornering');
-    expect(within(label()).getByRole('option', { name: 'Cornering (legacy)' })).toBeDisabled();
+    expect(label()).toHaveValue('');
     fireEvent.change(screen.getByLabelText('Range end (seconds)'), { target: { value: '0.5' } });
     fireEvent.click(screen.getByRole('button', { name: 'Update range' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save training annotation' }));
@@ -931,12 +939,12 @@ it('updates a clip label in a saved annotation and preserves its training checkb
     expect(update).toHaveBeenLastCalledWith(second.id, { ranges: resized.selection.ranges, game: 'iracing' });
 
     await editRange();
-    fireEvent.change(label(), { target: { value: 'Shift down' } });
+    fireEvent.change(label(), { target: { value: 'Switch lane left' } });
     fireEvent.click(screen.getByRole('button', { name: 'Update range' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save training annotation' }));
     await screen.findByText('Saved second.json beside the video.');
     expect(update).toHaveBeenLastCalledWith(second.id, { ranges: edited.selection.ranges, game: 'iracing' });
-    expect(timeline.getByRole('button', { name: 'Range 1: Shift down, 0:00.20 – 0:00.50' })).toBeVisible();
+    expect(timeline.getByRole('button', { name: 'Range 1: Switch lane left, 0:00.20 – 0:00.50' })).toBeVisible();
     expect(window.recordedTrainingRanges!.write).not.toHaveBeenCalled();
     expect(secondCheckbox).not.toBeChecked();
     expect(screen.getByRole('button', { name: 'Save training annotation' })).toBeDisabled();
@@ -944,7 +952,7 @@ it('updates a clip label in a saved annotation and preserves its training checkb
 
 it('selects and clears a fixed label for the full recording', async () => {
     const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', 0, null);
-    const labeled = { ...annotation, selection: { ...annotation.selection, fullRecordingLabel: 'Shift up' } };
+    const labeled = { ...annotation, selection: { ...annotation.selection, fullRecordingLabel: 'Warmup' } };
     mockAnnotationPicker([annotation]);
     const update = jest.mocked(window.recordedTrainingRanges!.update).mockResolvedValueOnce(labeled).mockResolvedValueOnce(annotation);
     render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
@@ -954,11 +962,12 @@ it('selects and clears a fixed label for the full recording', async () => {
     const save = screen.getByRole('button', { name: 'Save training annotation' });
     const timeline = within(screen.getByRole('region', { name: 'Label timeline' }));
     expect(label).toHaveValue('');
-    fireEvent.change(label, { target: { value: 'Shift up' } });
+    expect(timeline.getByRole('img', { name: 'Full aligned recording: Unlabeled, 0:00.00 – 0:00.30' })).toBeVisible();
+    fireEvent.change(label, { target: { value: 'Warmup' } });
     fireEvent.click(save);
     await screen.findByText('Saved drive.json beside the video.');
-    expect(update).toHaveBeenLastCalledWith(annotation.id, { ranges: null, fullRecordingLabel: 'Shift up' });
-    expect(timeline.getByRole('img', { name: 'Full aligned recording: Shift up, 0:00.00 – 0:00.30' })).toBeVisible();
+    expect(update).toHaveBeenLastCalledWith(annotation.id, { ranges: null, fullRecordingLabel: 'Warmup' });
+    expect(timeline.getByRole('img', { name: 'Full aligned recording: Warmup, 0:00.00 – 0:00.30' })).toBeVisible();
     expect(timeline.queryByRole('button', { name: /^Range / })).not.toBeInTheDocument();
 
     fireEvent.change(label, { target: { value: '' } });
@@ -1016,7 +1025,7 @@ it('counts and replays every clip from the checked annotation files, including o
         [{ start: 0.6, end: 0.7, label: 'Overtake' }]);
     const open = mockAnnotationPicker([
         savedAnnotation('first.json', 'first-camera.mp4', firstTelemetry, 0.1,
-            [{ start: 0, end: 0.3, label: 'Practice' }, { start: 0.2, end: 0.4, label: 'Hairpin' }, { start: 0.4, end: 0.5 }]),
+            [{ start: 0, end: 0.3, label: 'Traffic' }, { start: 0.2, end: 0.4, label: 'Hairpin' }, { start: 0.4, end: 0.5 }]),
         { ...secondAnnotation, selection: { ...secondAnnotation.selection, game: 'ac' } },
         savedAnnotation('extra.json', 'extra.mp4', 'extra.jsonl', 0, null),
         savedAnnotation('empty.json', 'empty.mp4', 'empty.jsonl', 0, []),
@@ -1085,7 +1094,7 @@ it('counts and replays every clip from the checked annotation files, including o
             Number(frame.telemetrySeconds.toFixed(3)), frame.startsRange]);
     }, new AbortController().signal, onProgress, 100));
     expect(frames).toEqual([
-        ['first.json', 'Practice', 0.1, 100, true], ['first.json', 'Practice', 0.2, 100.1, false], ['first.json', 'Practice', 0.3, 100.2, false],
+        ['first.json', 'Traffic', 0.1, 100, true], ['first.json', 'Traffic', 0.2, 100.1, false], ['first.json', 'Traffic', 0.3, 100.2, false],
         ['first.json', 'Hairpin', 0.2, 100.1, true], ['first.json', 'Hairpin', 0.3, 100.2, false], ['first.json', 'Hairpin', 0.4, 100.3, false],
         ['first.json', undefined, 0.4, 100.3, true], ['first.json', undefined, 0.5, 100.4, false],
         ['second.json', 'Overtake', 0.6, 100.3, true], ['second.json', 'Overtake', 0.7, 100.4, false],

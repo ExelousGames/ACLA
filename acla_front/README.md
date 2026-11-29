@@ -502,6 +502,8 @@ weight. The weights guide the remaining draws. Set the batch size to at least th
 number of those labels.
 Use **Count training clips** to count the saved ranges in the selected annotations.
 An annotation set to use the full recording counts as one clip.
+The label list comes from [`recorded-training-labels.json`](src/data/recorded-training-labels.json).
+Labels removed from that list are treated as **Unlabeled** without dropping their clips.
 The progress bar switches from recording progress to completed batches once updates begin.
 
 ### Self-contained model JSON

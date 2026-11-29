@@ -63,7 +63,7 @@ it.each([false, true])('loads older model files with default sampling weights (t
     expect(previous.configuration).not.toHaveProperty('recordedSamplingWeights');
     expect(restored.model).toEqual(document.model);
 
-    const weights = { ...emptyRecordedSamplingWeights(), 'Recover off track': 62.5, 'Shift down': 12.5, 'Shift up': 25 };
+    const weights = { ...emptyRecordedSamplingWeights(), 'Recover off track': 62.5, Warmup: 12.5, Traffic: 25 };
     restored.configuration.recordedSamplingWeights = weights;
     expect(readTrainingDocument(restored).configuration.recordedSamplingWeights).toEqual(weights);
 
@@ -71,7 +71,7 @@ it.each([false, true])('loads older model files with default sampling weights (t
         'Save fuel': 5, Unlabeled: 2.5 };
     const migrated = readTrainingDocument({ ...restored, configuration: { ...restored.configuration, recordedSamplingWeights: retiredWeights } });
     expect(migrated.configuration.recordedSamplingWeights).toEqual({ ...emptyRecordedSamplingWeights(),
-        'Recover off track': 45, 'Shift down': 12.5, Unlabeled: 42.5 });
+        'Recover off track': 45, Unlabeled: 55 });
     expect(migrated.model).toEqual(document.model);
 });
 
@@ -135,7 +135,7 @@ it('defines defaults for exactly the annotation labels and Unlabeled', () => {
     expect(Object.keys(defaultSamplingWeights)).toEqual(categories);
     expect(defaultSamplingWeights).not.toHaveProperty('Cornering');
     expect(defaultSamplingWeights.Hairpin).toBe(0);
-    expect(defaultSamplingWeights.Unlabeled).toBe(45);
+    expect(defaultSamplingWeights.Unlabeled).toBe(60);
     expect(Object.values(defaultSamplingWeights).reduce((sum, value) => sum + value, 0)).toBe(100);
 });
 
@@ -152,7 +152,7 @@ it('migrates a custom grouped mix to independent annotation percentages', () => 
     const document = emptyTrainingDocument();
     const restored = readTrainingDocument({ ...document, configuration: { ...document.configuration, recordedSamplingWeights: legacy } });
     const weights = restored.configuration.recordedSamplingWeights;
-    expect(weights).toMatchObject({ Warmup: 3.7, 'Recover off track': 3.7, Unlabeled: 63, 'Shift down': 0, 'Shift up': 0 });
+    expect(weights).toMatchObject({ Warmup: 3.7, 'Recover off track': 3.7, Unlabeled: 63 });
     expect(weights).not.toHaveProperty('Cornering');
     const formerGeneral = RECORDED_SAMPLING_CATEGORIES.filter((label) => label !== 'Shift down' && label !== 'Shift up');
     expect(formerGeneral.reduce((sum, label) => sum + weights[label], 0) - legacy.shifting - legacy.cornering).toBeCloseTo(legacy.general);

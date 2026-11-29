@@ -155,9 +155,9 @@ it('counts a re-observed timestamp once per clip without merging separate clips'
 });
 
 it('fills each optimizer batch from preset category percentages and reuses rare examples', async () => {
-    const { policy, batch, training, features } = setup({ ...emptyRecordedSamplingWeights(), Traffic: 50, Hairpin: 25, 'Shift up': 25 }, 8, 2);
+    const { policy, batch, training, features } = setup({ ...emptyRecordedSamplingWeights(), Traffic: 50, Hairpin: 25, Overtake: 25 }, 8, 2);
     for (let i = 0; i < 16; i++) {
-        const category = i === 15 ? 'Shift up' : i === 14 ? 'Hairpin' : 'Traffic';
+        const category = i === 15 ? 'Overtake' : i === 14 ? 'Hairpin' : 'Traffic';
         const action = { pedal: 0.5, steering: i === 14 ? 0.4 : 0, gear: i === 15 ? 4 : 3 };
         training.record(policy, features, { action }, 1000 + i * 100, category);
     }
@@ -169,7 +169,7 @@ it('fills each optimizer batch from preset category percentages and reuses rare 
         expect(immediate.filter(({ steering }) => steering === 0.4)).toHaveLength(2);
         expect(immediate.filter(({ gear }) => gear === 4)).toHaveLength(2);
     }
-    expect(training.sampled).toEqual({ ...emptyRecordedSamplingWeights(), Traffic: 8, Hairpin: 4, 'Shift up': 4 });
+    expect(training.sampled).toEqual({ ...emptyRecordedSamplingWeights(), Traffic: 8, Hairpin: 4, Overtake: 4 });
 });
 
 it('rotates clips and uses different starting frames on later visits while preserving category quotas', async () => {
@@ -279,11 +279,11 @@ it('keeps late changes in target gear alongside steady targets and preserves cat
 });
 
 it('waits for late categories and retains a cross-section of earlier origins for their fixed mix', async () => {
-    const weights = { ...emptyRecordedSamplingWeights(), Traffic: 60, Hairpin: 25, 'Shift down': 15 };
+    const weights = { ...emptyRecordedSamplingWeights(), Traffic: 60, Hairpin: 25, Defend: 15 };
     const { policy, batch, training, features } = setup(weights, 8, 50, () => 0.99);
     for (let i = 0; i < 400; i++) {
         const input = { ...features, features: [i, ...features.features.slice(1)] };
-        const category = i === 399 ? 'Shift down' : i === 398 ? 'Hairpin' : 'Traffic';
+        const category = i === 399 ? 'Defend' : i === 398 ? 'Hairpin' : 'Traffic';
         training.record(policy, input, steadyTarget, 1000 + i * 100, category);
     }
     expect(batch).not.toHaveBeenCalled();
@@ -293,7 +293,7 @@ it('waits for late categories and retains a cross-section of earlier origins for
     expect(batch).not.toHaveBeenCalled();
     await training.finishAsync(policy);
     expect(batch).toHaveBeenCalledTimes(50);
-    expect(training.sampled).toEqual({ ...emptyRecordedSamplingWeights(), Traffic: 240, Hairpin: 100, 'Shift down': 60 });
+    expect(training.sampled).toEqual({ ...emptyRecordedSamplingWeights(), Traffic: 240, Hairpin: 100, Defend: 60 });
     expect(batch.mock.calls.flatMap(([plans]) => plans).some(({ input }) => input.features[0] === 0)).toBe(true);
     for (const [plans] of batch.mock.calls) {
         expect(plans.filter(({ input }) => input.features[0] === 398)).toHaveLength(2);
@@ -302,7 +302,7 @@ it('waits for late categories and retains a cross-section of earlier origins for
 });
 
 it('redistributes weights for categories without examples across categories with examples', async () => {
-    const { policy, batch, training, features } = setup({ ...emptyRecordedSamplingWeights(), Traffic: 60, Hairpin: 25, 'Shift down': 15 }, 8);
+    const { policy, batch, training, features } = setup({ ...emptyRecordedSamplingWeights(), Traffic: 60, Hairpin: 25, Defend: 15 }, 8);
     for (let i = 0; i < 8; i++) {
         training.record(policy, features, steadyTarget, 1000 + i * 100, i < 7 ? 'Traffic' : 'Hairpin');
     }
@@ -327,11 +327,11 @@ it('rejects a batch too small for its eligible labels before any optimizer updat
 });
 
 it.each([2, 8])('reuses a tiny-weight label in every size-%i batch and excludes zero-weight and absent labels', async (size) => {
-    const weights = { ...emptyRecordedSamplingWeights(), Traffic: 69.9, Hairpin: 0.1, 'Shift up': 30 };
+    const weights = { ...emptyRecordedSamplingWeights(), Traffic: 69.9, Hairpin: 0.1, Overtake: 30 };
     const { policy, batch, training, features } = setup(weights, size, 4);
     const examples = [
         { category: 'Traffic', marker: 1 },
-        { category: 'Shift down', marker: 2 },
+        { category: 'Defend', marker: 2 },
         { category: 'Hairpin', marker: 3 },
     ] as const;
     for (const { category, marker } of examples) {

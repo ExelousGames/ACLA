@@ -207,10 +207,9 @@ function LabelTimeline({ ranges, fullLabel, overlap, duration, time, disabled, s
     </>;
 }
 
-function TrainingLabelOptions({ value }: { value?: string }) {
+function TrainingLabelOptions() {
     return <>
         <option value="">Unlabeled</option>
-        {value && !trainingLabels.includes(value) && <option value={value} disabled>{value} (legacy)</option>}
         {trainingLabels.map((label) => <option key={label} value={label}>{label}</option>)}
     </>;
 }
@@ -247,6 +246,10 @@ export default function RecordedTrainingRanges({ selection, duration, time, step
     const [offsetInput, setOffsetInput] = useState<string>();
     const offsetHelpId = useId();
     const savedOffsetMs = selection.offsetSeconds === undefined ? '' : selection.offsetSeconds * 1000;
+    const quickShifts = (['up', 'down'] as const).flatMap((direction) => {
+        const label = trainingLabels.find((name) => name.trim().toLowerCase() === `shift ${direction}`);
+        return label === undefined ? [] : [{ direction, label }];
+    });
     const reset = () => { setStart(''); setEnd(''); setLabel(''); setEditing(null); setError(''); };
     const removeSelection = () => {
         change({ ranges: ranges.filter((_, index) => !selectedIndices.has(index)) });
@@ -277,7 +280,7 @@ export default function RecordedTrainingRanges({ selection, duration, time, step
         commitRange(range);
         reset();
     };
-    const addShift = (direction: RecordedGearShift['direction']) => {
+    const addShift = (direction: RecordedGearShift['direction'], shiftLabel: string) => {
         if (!overlap || overlap.end - overlap.start < step - 1e-7) {
             setError(`Adding a shift label needs at least ${step} s of aligned video and telemetry.`);
             return;
@@ -325,7 +328,7 @@ export default function RecordedTrainingRanges({ selection, duration, time, step
                 start = Math.max(gapStart, end - length);
             }
             if (end < lastShiftTime - 1e-7 || end - start < step - 1e-7) continue;
-            const range = { start, end, label: direction === 'up' ? 'Shift up' : 'Shift down' };
+            const range = { start, end, label: shiftLabel };
             nearest = { at: after, range };
         }
         if (!nearest) {
@@ -376,7 +379,7 @@ export default function RecordedTrainingRanges({ selection, duration, time, step
         {selection.ranges === null && <label className="recorded-setting">Full recording label (optional)
             <select value={selection.fullRecordingLabel ?? ''} disabled={disabled}
                 onChange={(event) => change({ ranges: null, fullRecordingLabel: event.target.value })}>
-                <TrainingLabelOptions value={selection.fullRecordingLabel} />
+                <TrainingLabelOptions />
             </select>
         </label>}
         <div className="recorded-settings">
@@ -385,7 +388,7 @@ export default function RecordedTrainingRanges({ selection, duration, time, step
             <label>Range end (seconds)<input type="number" min="0" max={duration} step="0.01" value={end}
                 disabled={disabled} onChange={(event) => { setEnd(event.target.value); setError(''); }} /></label>
             <label>Clip label (optional)<select value={label} disabled={disabled} onChange={(event) => setLabel(event.target.value)}>
-                <TrainingLabelOptions value={label} />
+                <TrainingLabelOptions />
             </select></label>
         </div>
         <div className="driving-buttons">
@@ -394,13 +397,15 @@ export default function RecordedTrainingRanges({ selection, duration, time, step
             <button disabled={disabled || !start || !end} onClick={commit}>{editing === null ? 'Add range' : 'Update range'}</button>
             {editing !== null && <button disabled={disabled} onClick={reset}>Cancel edit</button>}
         </div>
-        <div className="driving-buttons" role="group" aria-label="Quick shift labels">
-            <button type="button" disabled={disabled || editing !== null} onClick={() => addShift('up')}>Add shift up</button>
-            <button type="button" disabled={disabled || editing !== null} onClick={() => addShift('down')}>Add shift down</button>
-        </div>
-        <p className="driving-note">Each button finds the nearest gear change outside existing shift clips, adds up to 1,000 ms of history,
-            and looks ahead 1,000 ms for shifts in the same direction.
-            {selection.ranges === null && ' Adding a range switches training from the full recording to selected ranges.'}</p>
+        {quickShifts.length > 0 && <>
+            <div className="driving-buttons" role="group" aria-label="Quick shift labels">
+                {quickShifts.map(({ direction, label }) => <button type="button" key={direction}
+                    disabled={disabled || editing !== null} onClick={() => addShift(direction, label)}>Add shift {direction}</button>)}
+            </div>
+            <p className="driving-note">Each button finds the nearest gear change outside existing shift clips, adds up to 1,000 ms of history,
+                and looks ahead 1,000 ms for shifts in the same direction.</p>
+        </>}
+        {selection.ranges === null && <p className="driving-note">Adding a range switches training from the full recording to selected ranges.</p>}
         {error && <p className="driving-error" role="alert">{error}</p>}
         <div className="driving-buttons">
             {selection.ranges !== null && <button disabled={disabled} onClick={() => { change({ ranges: null }); setSelectedIndices(new Set()); reset(); }}>Use full recording</button>}
