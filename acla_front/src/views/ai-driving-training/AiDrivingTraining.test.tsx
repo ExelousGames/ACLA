@@ -2,7 +2,8 @@ import { mockDrivingGpu } from './driving-gpu-test-model';
 import React from 'react';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import AiDrivingTraining from './AiDrivingTraining';
-import type { ObservationResult } from './driving-observation';
+import { readDrivingTelemetry, type ObservationResult } from './driving-observation';
+import { DrivingDynamicsModel } from './driving-mpc';
 import { circuitMapFixture, referenceLapFixture, trainingFixture } from './training-fixtures';
 import { DrivingPolicy, emptyTrainingDocument, type PolicyCheckpoint } from './driving-policy';
 import { DrivingGpuModel } from './driving-gpu-model';
@@ -285,51 +286,95 @@ it.each([20, 80])('shows a brief %s km/h impact from live telemetry between slow
 });
 
 it.each([
-    { motion: 'forward/backward rebounds', blocking: 'Forward/backward',
-        forward: -1, forwardRebound: 1, lateralRebound: 0, steering: 0, gear: 3, pedal: 0.8 },
+    { motion: 'wrong G-force while gaining forward speed', blocking: null,
+        forward: 12, longitudinalGForce: 0.8, longitudinalAcceleration: 3, steering: 0.3, gear: 3, pedal: 0.8,
+        yawRate: 0.2, sampleCount: 6 },
+    { motion: 'wrong G-force while gaining reverse speed', blocking: null,
+        forward: -12, longitudinalGForce: -0.8, longitudinalAcceleration: -3, gear: -1, pedal: 0.8 },
+    { motion: 'steady speed without longitudinal G-force', blocking: null,
+        forward: 12, gear: 3, pedal: 0.8 },
+    { motion: 'repeated wall bumps at 90% throttle', blocking: 'Forward/backward',
+        forward: 0, longitudinalVelocityCycle: [0, 0.1, 0.4, 0.8, 1.1, 0.65, 0.3, 0.05],
+        longitudinalForceCycle: [-1.15, -0.45, 0.3, 0.32, 0.34, 0.36, 0.34, 0.3],
+        sampleIntervalMs: 30, sampleCount: 36, gear: 1, pedal: 0.9 },
+    { motion: 'weak repeated wall bumps while crawling at high throttle', blocking: 'Forward/backward',
+        forward: 0.1, longitudinalForceCycle: [-0.07, -0.052, 0.018, 0.028, 0.031, 0.025, 0.02],
+        sampleIntervalMs: 30, sampleCount: 36, gear: 1, pedal: 0.95 },
+    { motion: 'sustained throttle just above zero speed without longitudinal G-force', blocking: 'Forward/backward',
+        forward: 0.02, gear: 1, pedal: 0.4 },
+    { motion: 'sustained throttle at a standstill without longitudinal G-force', blocking: 'Forward/backward',
+        forward: 0, gear: 1, pedal: 0.4 },
+    { motion: 'wrong G-force at a standstill in forward gear', blocking: 'Forward/backward',
+        forward: 0, longitudinalGForce: 0.8, gear: 3, pedal: 0.8 },
+    { motion: 'held throttle at a standstill in neutral', blocking: 'Forward/backward',
+        forward: 0, gear: 0, pedal: 0.95 },
+    { motion: 'neutral without throttle', blocking: null,
+        forward: 0, gear: 0, pedal: 0 },
     { motion: 'sideways rebounds', blocking: 'Horizontal',
-        forward: 20, forwardRebound: 20, lateralRebound: 1.2, steering: 0.3, gear: 3, pedal: 0.8 },
-    { motion: 'stationary throttle in neutral', blocking: 'Forward/backward',
-        forward: 0, forwardRebound: 0, lateralRebound: 0, steering: 0, gear: 0, pedal: 0.8 },
-    { motion: 'stationary braking', blocking: 'Forward/backward',
-        forward: 0, forwardRebound: 0, lateralRebound: 0, steering: 0, gear: 1, pedal: -0.8 },
-])('shows only the $blocking blocking penalty for $motion', async ({ blocking, forward, forwardRebound, lateralRebound, steering, gear, pedal }) => {
-    const fixture = trainingFixture(Date.now());
+        forward: 20, lateralRebound: 1.2, steering: 0.3, gear: 3, pedal: 0 },
+    { motion: 'correct G-force for less than 500 ms at a standstill', blocking: 'Forward/backward',
+        forward: 0, longitudinalGForce: -0.8, gear: 3, pedal: 0.8, sampleCount: 6 },
+    { motion: 'sustained correct G-force at a standstill in forward gear', blocking: 'Forward/backward',
+        forward: 0, longitudinalGForce: -0.8, gear: 3, pedal: 0.8 },
+    { motion: 'sustained correct G-force at a standstill in reverse gear', blocking: 'Forward/backward',
+        forward: 0, longitudinalGForce: 0.8, gear: -1, pedal: 0.8 },
+    { motion: 'sustained force under brake only', blocking: null,
+        forward: 0, longitudinalGForce: -0.8, gear: 3, pedal: -0.8 },
+])('scores the expected blocking penalties for $motion', async ({
+    blocking, forward, longitudinalGForce = 0, longitudinalAcceleration = 0, lateralRebound = 0, steering = 0, gear, pedal, yawRate = 0,
+    longitudinalForceCycle, longitudinalVelocityCycle, sampleIntervalMs = 50, sampleCount = 28,
+}) => {
+    const startedAt = Date.now();
+    const fixture = trainingFixture(startedAt);
     act(() => liveTelemetryStore.resetSession());
     const throttle = Math.max(0, pedal);
     const brake = Math.max(0, -pedal);
+    let longitudinal = forward;
+    let force = longitudinalGForce;
     let sequence = 0;
-    const publish = (lateral = 0, longitudinal = forward) => {
+    const publish = (lateral = 0) => {
         sequence++;
         liveTelemetryStore.publishFrame({ type: 'frame', game: 'acc', sequence,
             committedSequence: sequence, committedCount: sequence, sample: { ...fixture.live.currentTelemetry,
-                Physics_local_velocity_x: lateral, Physics_local_velocity_y: longitudinal,
+                Physics_local_velocity_x: lateral, Physics_local_velocity_y: longitudinal, Physics_g_force_y: force,
                 Physics_speed_kmh: Math.hypot(lateral, longitudinal) * 3.6,
-                Physics_local_angular_vel_z: 0, Physics_steer_angle: steering, Physics_gas: throttle, Physics_brake: brake,
+                Physics_local_angular_vel_z: yawRate, Physics_steer_angle: steering, Physics_gas: throttle, Physics_brake: brake,
                 Physics_gear: gear + 1 } });
     };
     act(() => publish());
     const live = liveTelemetryStore.getSnapshot();
     const initial = { ...fixture.observation, speed: Math.abs(forward) * 3.6, localVelocity: [0, forward, 0] as [number, number, number],
-        yawRate: 0, gear, controls: { throttle, brake, steering },
+        gForce: [0, longitudinalGForce, 1] as [number, number, number],
+        yawRate, gear, controls: { throttle, brake, steering },
         session: JSON.stringify([live.sessionGeneration, live.streamGeneration, 'acc', 'GT3', 'monza']) };
     mockInput = { observation: initial };
     await renderTraining();
-    for (const direction of ['Forward/backward', 'Horizontal']) {
-        expect(getDefinition(`${direction} blocking penalty`)).toHaveTextContent('0');
-    }
+    expect(getDefinition('Forward/backward blocking penalty')).toHaveTextContent('—');
+    expect(getDefinition('Horizontal blocking penalty')).toHaveTextContent('0');
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
-    for (let i = 0; i < 28; i++) {
-        const rebounding = i % 8 >= 4;
-        act(() => {
-            jest.advanceTimersByTime(50);
-            publish(rebounding ? lateralRebound : 0, rebounding ? forwardRebound : forward);
-        });
+    const sampleMotion = (index: number) => {
+        jest.advanceTimersByTime(sampleIntervalMs);
+        if (longitudinalForceCycle) force = longitudinalForceCycle[index % longitudinalForceCycle.length];
+        if (longitudinalVelocityCycle) longitudinal = longitudinalVelocityCycle[index % longitudinalVelocityCycle.length];
+        else longitudinal += longitudinalAcceleration * sampleIntervalMs / 1000;
+        publish(index % 8 >= 4 ? lateralRebound : 0);
+    };
+    const scoreObservation = async () => {
+        mockInput = { observation: { ...initial, capturedAt: Date.now(), measuredAt: Date.now(),
+            localVelocity: [0, longitudinal, 0], speed: Math.abs(longitudinal) * 3.6, gForce: [0, force, 1] } };
+        act(() => { jest.advanceTimersByTime(20); }); await flush();
+    };
+    for (let i = 0; i < sampleCount; i++) {
+        act(() => sampleMotion(i));
         await flush();
     }
-    mockInput = { observation: { ...initial, capturedAt: Date.now(), measuredAt: Date.now() } };
-    act(() => { jest.advanceTimersByTime(20); }); await flush();
+    await scoreObservation();
+    const episodeReward = () => Number(screen.getByText('Episode reward').previousElementSibling?.textContent);
+    const previousTotal = episodeReward();
+    act(() => sampleMotion(sampleCount));
+    await flush();
+    await scoreObservation();
     for (const direction of ['Forward/backward', 'Horizontal']) {
         const penalty = Number(getDefinition(`${direction} blocking penalty`).textContent);
         if (direction === blocking) expect(penalty).toBeLessThan(0);
@@ -337,7 +382,105 @@ it.each([
     }
     const rewardBreakdown = within(screen.getByRole('region', { name: 'Reward signal' })).getAllByRole('definition')
         .reduce((total, entry) => total + Number(entry.textContent), 0);
-    expect(screen.getByText((text) => Math.abs(Number(text) - rewardBreakdown) < 1e-9, { selector: 'strong' })).toBeInTheDocument();
+    const { totalLimit } = cloneConfig().reward;
+    const total = Math.max(-totalLimit, Math.min(totalLimit, rewardBreakdown));
+    expect(episodeReward() - previousTotal).toBeCloseTo(total, 9);
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
+});
+
+it('keeps the longitudinal blocking penalty through live and scored rebound motion', async () => {
+    const fixture = trainingFixture(Date.now());
+    act(() => liveTelemetryStore.resetSession());
+    let sequence = 0;
+    const publishMotion = (forward: number, freshCamera = true) => {
+        sequence++;
+        liveTelemetryStore.publishFrame({ type: 'frame', game: 'acc', sequence,
+            committedSequence: sequence, committedCount: sequence, sample: { ...fixture.live.currentTelemetry,
+                Physics_local_velocity_x: 0, Physics_local_velocity_y: forward, Physics_g_force_y: 0,
+                Physics_speed_kmh: forward * 3.6 } });
+        const telemetry = readDrivingTelemetry(liveTelemetryStore.getSnapshot())!;
+        const observation = freshCamera
+            ? { ...fixture.observation, ...telemetry, capturedAt: Date.now() }
+            : mockInput.observation!;
+        mockInput = { observation, telemetry };
+    };
+    const advance = async (ms: number) => {
+        act(() => { jest.advanceTimersByTime(ms); }); await flush();
+    };
+    const episodeReward = () => Number(screen.getByText('Episode reward').previousElementSibling?.textContent);
+    const blockingPenalty = () => Number(getDefinition('Forward/backward blocking penalty').textContent);
+
+    act(() => publishMotion(0));
+    await renderTraining();
+    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    for (let i = 0; i < 4; i++) {
+        await advance(100);
+        act(() => publishMotion(0));
+    }
+    await advance(50);
+    const stationaryPenalty = blockingPenalty();
+    expect(stationaryPenalty).toBeLessThan(0);
+    const stationaryReward = episodeReward();
+
+    // The live feed reports movement before a new camera frame can be scored.
+    act(() => publishMotion(1.5, false));
+    await advance(150);
+    expect(getDefinition('Speed')).toHaveTextContent('0.0 km/h');
+    expect(blockingPenalty()).toBe(stationaryPenalty);
+    expect(episodeReward()).toBe(stationaryReward);
+
+    act(() => publishMotion(2));
+    await advance(50);
+    expect(blockingPenalty()).toBeLessThan(0);
+    const rewardBreakdown = within(screen.getByRole('region', { name: 'Reward signal' })).getAllByRole('definition')
+        .reduce((total, entry) => total + Number(entry.textContent), 0);
+    const { totalLimit } = cloneConfig().reward;
+    const total = Math.max(-totalLimit, Math.min(totalLimit, rewardBreakdown));
+    expect(episodeReward()).not.toBe(stationaryReward);
+    expect(episodeReward() - stationaryReward).toBeCloseTo(total, 9);
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
+});
+
+it.each([
+    { maneuver: 'forward to reverse through neutral', direction: 1, throughNeutral: true },
+    { maneuver: 'reverse to forward', direction: -1, throughNeutral: false },
+])('does not score longitudinal blocking when changing from $maneuver', async ({ direction, throughNeutral }) => {
+    const fixture = trainingFixture(Date.now());
+    act(() => liveTelemetryStore.resetSession());
+    let sequence = 0;
+    const publishMotion = (velocity: number, gear: number, throttle: number) => {
+        sequence++;
+        liveTelemetryStore.publishFrame({ type: 'frame', game: 'acc', sequence, committedSequence: sequence, committedCount: 1,
+            sample: { ...fixture.live.currentTelemetry, Physics_gas: throttle, Physics_gear: gear + 1,
+                Physics_local_velocity_x: 0, Physics_local_velocity_y: velocity, Physics_g_force_y: -0.35 * gear,
+                Physics_speed_kmh: Math.abs(velocity) * 3.6 } });
+        const telemetry = readDrivingTelemetry(liveTelemetryStore.getSnapshot())!;
+        mockInput = { observation: { ...fixture.observation, ...telemetry, capturedAt: Date.now() }, telemetry };
+    };
+    const advance = async () => {
+        act(() => { jest.advanceTimersByTime(80); });
+        await flush();
+    };
+    const episodeReward = () => Number(screen.getByText('Episode reward').previousElementSibling?.textContent);
+    const scoreMotion = async (velocity: number, gear: number, throttle: number) => {
+        const previousTotal = episodeReward();
+        act(() => publishMotion(velocity, gear, throttle));
+        await advance();
+        expect(episodeReward()).not.toBe(previousTotal);
+    };
+
+    act(() => publishMotion(3 * direction, direction, 0.3));
+    await renderTraining();
+    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    await advance();
+    await scoreMotion(2 * direction, direction, 0.3);
+    if (throughNeutral) await scoreMotion(1.6 * direction, 0, 0);
+    for (const velocity of [0.85, 0.25, 0, -0.3, -0.65]) {
+        await scoreMotion(velocity * direction, -direction, 0.7);
+        expect(getDefinition('Forward/backward blocking penalty')).toHaveTextContent(/^0$/);
+    }
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
 });
 
@@ -696,7 +839,7 @@ it('omits the AI driver overview while keeping the recorded-session guidance', a
     fireEvent.change(screen.getByLabelText('AI observation input source'), { target: { value: 'recorded' } });
     await flush();
     expect(aiDriver.queryByText(overview)).not.toBeInTheDocument();
-    expect(aiDriver.getByText(/Recorded training learns signed pedal intent/)).toBeInTheDocument();
+    expect(aiDriver.getByText(/Annotation training learns signed pedal intent/)).toBeInTheDocument();
 });
 
 it('shows motion inputs with axes and units, and clears them when observations are unavailable', async () => {
@@ -1193,44 +1336,35 @@ it('saves exploration with an untrained model, restores it on remount and resets
     const view = await renderTraining();
     const panel = () => within(screen.getByRole('group', { name: 'Training exploration' }));
     let settings = panel();
+    const mode = () => settings.getByRole('combobox', { name: 'Exploration mode' });
+    expect(mode()).toHaveValue('mpc');
+    expect(settings.queryByRole('button', { name: 'Random exploration' })).not.toBeInTheDocument();
+    fireEvent.change(mode(), { target: { value: 'random' } });
     const labels = ['Throttle/brake exploration', 'Steering exploration'];
     const sliders = labels.map((name) => settings.getByLabelText(name));
     const gearSlider = () => settings.getByLabelText('Gear exploration');
     const gears = gearSlider();
     const speedLimit = () => settings.getByLabelText('Throttle exploration speed limit');
     const maxGear = () => settings.getByLabelText('Maximum gear to explore');
-    const rangeLimit = (name: string) => settings.getByLabelText(`${name} (%)`);
-    const sampleCount = (name: string) => settings.getByLabelText(`${name} samples`);
-    const setRangeLimit = (name: string, value: string) => {
-        const input = rangeLimit(name);
-        fireEvent.change(input, { target: { value } });
-        fireEvent.blur(input);
-    };
     const durations = explorationDurationLabels.map((name) => settings.getByLabelText(name));
     const defaultDurations = [0.5, 0.5, 0.1];
     const planInterval = () => settings.getByLabelText('New plan interval (s)');
     const randomToggle = () => settings.getByRole('button', { name: 'Random exploration' });
-    const directedToggle = () => settings.getByRole('button', { name: 'Directed exploration' });
+    const reverseGroup = () => settings.getByRole('group', { name: 'Reverse exploration' });
+    const reverseToggle = () => within(reverseGroup()).getByRole('button', { name: 'Reverse exploration' });
+    const reverseDuration = () => within(reverseGroup()).getByLabelText('Reverse duration (s)');
+    const reverseSteering = () => within(reverseGroup()).getByLabelText('Reverse steering exploration');
     expect(randomToggle()).toHaveAttribute('aria-pressed', 'true');
-    expect(directedToggle()).toHaveAttribute('aria-pressed', 'true');
+    expect(reverseToggle()).toHaveAttribute('aria-pressed', 'false');
+    expect(reverseDuration()).toBeDisabled();
+    expect(reverseSteering()).toBeDisabled();
+    expect(settings.queryByRole('button', { name: 'Maneuver exploration' })).not.toBeInTheDocument();
     expect(planInterval()).toHaveValue(2);
     durations.forEach((input, i) => expect(input).toHaveValue(defaultDurations[i]));
     sliders.forEach((slider) => expect(slider).toHaveValue('0.05'));
     expect(gears).toHaveValue('0.25');
     expect(speedLimit()).toHaveValue('400');
     expect(maxGear()).toHaveDisplayValue('Unlimited');
-    ['Steering', 'Throttle/brake'].forEach((control) => {
-        expect(rangeLimit(`${control} minimum`)).toHaveValue(-100);
-        expect(rangeLimit(`${control} maximum`)).toHaveValue(100);
-        expect(sampleCount(control)).toHaveValue('9');
-    });
-    setRangeLimit('Steering maximum', '40');
-    setRangeLimit('Steering minimum', '75');
-    expect(rangeLimit('Steering minimum')).toHaveValue(40);
-    setRangeLimit('Throttle/brake minimum', '-65.5');
-    setRangeLimit('Throttle/brake maximum', '25');
-    fireEvent.change(sampleCount('Steering'), { target: { value: '5' } });
-    fireEvent.change(sampleCount('Throttle/brake'), { target: { value: '15' } });
     fireEvent.change(maxGear(), { target: { value: '4' } });
     fireEvent.change(speedLimit(), { target: { value: '120' } });
     expect(speedLimit()).toHaveAttribute('aria-valuetext', '120 km/h');
@@ -1248,67 +1382,80 @@ it('saves exploration with an untrained model, restores it on remount and resets
     fireEvent.click(randomToggle());
     expect(randomToggle()).toHaveAttribute('aria-pressed', 'false');
     expect(randomToggle()).toBeEnabled();
-    expect(directedToggle()).toHaveAttribute('aria-pressed', 'true');
     expect(gears).toBeDisabled();
-    expect(rangeLimit('Steering minimum')).toBeEnabled();
-    fireEvent.click(directedToggle());
-    expect(directedToggle()).toBeEnabled();
-    expect(directedToggle()).toHaveAttribute('aria-pressed', 'false');
-    expect(rangeLimit('Steering minimum')).toBeDisabled();
     expect(planInterval()).toBeEnabled();
+    fireEvent.click(reverseToggle());
+    expect(reverseToggle()).toHaveAttribute('aria-pressed', 'true');
+    expect(reverseDuration()).toBeEnabled();
+    expect(reverseSteering()).toBeEnabled();
+    setSeconds(reverseDuration(), 2.4);
+    fireEvent.change(reverseSteering(), { target: { value: '0.7' } });
+    expect(sliders[1]).toHaveValue('0.35');
     fireEvent.click(randomToggle());
     expect(randomToggle()).toHaveAttribute('aria-pressed', 'true');
     expect(gears).toBeEnabled();
     expect(gears).toHaveValue('0.6');
-    expect(directedToggle()).toHaveAttribute('aria-pressed', 'false');
     fireEvent.click(randomToggle());
+    expect(gearSlider()).toBeDisabled();
+    expect(reverseToggle()).toHaveAttribute('aria-pressed', 'true');
+    expect(reverseDuration()).toHaveValue(2.4);
+    expect(reverseSteering()).toHaveValue('0.7');
+    fireEvent.click(reverseToggle());
+    expect(reverseDuration()).toBeDisabled();
+    expect(reverseSteering()).toBeDisabled();
+    fireEvent.click(reverseToggle());
+    expect(reverseDuration()).toBeEnabled();
+    expect(reverseSteering()).toBeEnabled();
+    setSeconds(reverseDuration(), 3.2);
+    fireEvent.change(reverseSteering(), { target: { value: '0.45' } });
+    expect(gearSlider()).toBeDisabled();
+    expect(planInterval()).toBeEnabled();
+    expect(speedLimit()).toBeEnabled();
+    expect(maxGear()).toBeEnabled();
     await flush();
     expect(JSON.parse(files.get(MODEL_PATH)!)).toMatchObject({ model: null,
-        configuration: { learning: { randomExplorationEnabled: false, directedExplorationEnabled: false, explorationPlanIntervalSeconds: 0.75,
+        configuration: { learning: { explorationMode: 'random', randomExplorationEnabled: false, explorationPlanIntervalSeconds: 0.75,
             pedalExplorationSigma: 0.15, throttleExplorationSpeedLimitKmh: 120,
             steeringExplorationSigma: 0.35, shiftTemperature: 0.6, maxExplorationGear: 4, pedalExplorationUpdateHz: 2.5,
-            steeringExplorationUpdateHz: 0.5, gearExplorationUpdateHz: 5, directedSteeringMin: 0.4, directedSteeringMax: 0.4,
-            directedSteeringSamples: 5, directedPedalMin: -0.655, directedPedalMax: 0.25, directedPedalSamples: 15 } } });
+            steeringExplorationUpdateHz: 0.5, gearExplorationUpdateHz: 5,
+            reverseExplorationEnabled: true, reverseExplorationDurationSeconds: 3.2, reverseSteeringExploration: 0.45 } } });
     view.unmount();
     await renderTraining();
     settings = panel();
+    expect(mode()).toHaveValue('random');
     expect(randomToggle()).toHaveAttribute('aria-pressed', 'false');
-    expect(directedToggle()).toHaveAttribute('aria-pressed', 'false');
+    expect(reverseToggle()).toHaveAttribute('aria-pressed', 'true');
+    expect(reverseDuration()).toHaveValue(3.2);
+    expect(reverseSteering()).toHaveValue('0.45');
     expect(planInterval()).toHaveValue(0.75);
     labels.forEach((name, i) => expect(settings.getByLabelText(name)).toHaveValue(['0.15', '0.35'][i]));
     expect(gearSlider()).toHaveValue('0.6');
     expect(speedLimit()).toHaveValue('120');
     expect(maxGear()).toHaveValue('4');
-    expect(rangeLimit('Steering minimum')).toHaveValue(40);
-    expect(rangeLimit('Steering maximum')).toHaveValue(40);
-    expect(rangeLimit('Throttle/brake minimum')).toHaveValue(-65.5);
-    expect(rangeLimit('Throttle/brake maximum')).toHaveValue(25);
-    expect(sampleCount('Steering')).toHaveValue('5');
-    expect(sampleCount('Throttle/brake')).toHaveValue('15');
     explorationDurationLabels.forEach((name, i) => expect(settings.getByLabelText(name)).toHaveValue(durationValues[i]));
+    fireEvent.change(mode(), { target: { value: 'mpc' } });
+    await flush();
+    expect(settings.queryByRole('button', { name: 'Random exploration' })).not.toBeInTheDocument();
+    expect(JSON.parse(files.get(MODEL_PATH)!).configuration.learning).toMatchObject({ explorationMode: 'mpc', randomExplorationEnabled: false });
+    fireEvent.change(mode(), { target: { value: 'random' } });
+    expect(randomToggle()).toHaveAttribute('aria-pressed', 'false');
     fireEvent.click(settings.getByRole('button', { name: 'Reset exploration' })); await flush();
-    expect(randomToggle()).toHaveAttribute('aria-pressed', 'true');
-    expect(directedToggle()).toHaveAttribute('aria-pressed', 'true');
+    expect(mode()).toHaveValue('mpc');
+    expect(settings.queryByRole('button', { name: 'Random exploration' })).not.toBeInTheDocument();
+    expect(reverseToggle()).toHaveAttribute('aria-pressed', 'false');
+    expect(reverseDuration()).toHaveValue(1.5);
+    expect(reverseSteering()).toHaveValue('0.5');
     expect(planInterval()).toHaveValue(2);
-    labels.forEach((name) => expect(settings.getByLabelText(name)).toHaveValue('0.05'));
-    expect(gearSlider()).toHaveValue('0.25');
     expect(speedLimit()).toHaveValue('400');
     expect(maxGear()).toHaveDisplayValue('Unlimited');
-    ['Steering', 'Throttle/brake'].forEach((control) => {
-        expect(rangeLimit(`${control} minimum`)).toHaveValue(-100);
-        expect(rangeLimit(`${control} maximum`)).toHaveValue(100);
-        expect(sampleCount(control)).toHaveValue('9');
-    });
-    explorationDurationLabels.forEach((name, i) => expect(settings.getByLabelText(name)).toHaveValue(defaultDurations[i]));
     expect(JSON.parse(files.get(MODEL_PATH)!).configuration.learning).toMatchObject({ pedalExplorationSigma: 0.05, throttleExplorationSpeedLimitKmh: 400,
-        randomExplorationEnabled: true, directedExplorationEnabled: true, explorationPlanIntervalSeconds: 2,
+        explorationMode: 'mpc', randomExplorationEnabled: true, explorationPlanIntervalSeconds: 2,
         steeringExplorationSigma: 0.05, shiftTemperature: 0.25, maxExplorationGear: 0,
-        pedalExplorationUpdateHz: 2, steeringExplorationUpdateHz: 2, gearExplorationUpdateHz: 10,
-        directedSteeringMin: -1, directedSteeringMax: 1, directedSteeringSamples: 9,
-        directedPedalMin: -1, directedPedalMax: 1, directedPedalSamples: 9 });
+        pedalExplorationUpdateHz: 2, steeringExplorationUpdateHz: 2, gearExplorationUpdateHz: 10 });
     fireEvent.change(screen.getByLabelText('AI observation input source'), { target: { value: 'recorded' } });
     await flush();
     expect(screen.queryByRole('group', { name: 'Training exploration' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: 'Model predictive control (MPC)' })).not.toBeInTheDocument();
 });
 
 it.each([true, false])('loads exploration into the GPU and locks it for the run without changing weights (training=%s)', async (train) => {
@@ -1316,6 +1463,7 @@ it.each([true, false])('loads exploration into the GPU and locks it for the run 
     config.network.hiddenUnits = 2;
     config.network.cameraProjectionUnits = 2;
     config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
+    config.learning.explorationMode = 'random';
     config.learning.pedalExplorationSigma = 0.12;
     config.learning.steeringExplorationSigma = 0.14;
     config.learning.shiftTemperature = 0.4;
@@ -1332,11 +1480,10 @@ it.each([true, false])('loads exploration into the GPU and locks it for the run 
         .map((name) => screen.getByRole('slider', { name }));
     const gears = screen.getByRole('slider', { name: 'Gear exploration' });
     const maxGear = screen.getByRole('combobox', { name: 'Maximum gear to explore' });
-    const steeringMin = screen.getByRole('spinbutton', { name: 'Steering minimum (%)' });
-    const pedalSamples = screen.getByRole('combobox', { name: 'Throttle/brake samples' });
+    const mode = screen.getByRole('combobox', { name: 'Exploration mode' });
     const durations = explorationDurationLabels.map((name) => screen.getByRole('spinbutton', { name }));
     const planInterval = screen.getByRole('spinbutton', { name: 'New plan interval (s)' });
-    const toggles = ['Random exploration', 'Directed exploration'].map((name) => screen.getByRole('button', { name }));
+    const randomToggle = screen.getByRole('button', { name: 'Random exploration' });
     durations.forEach((input, i) => expect(input).toHaveValue([1, 0.5, 0.333333][i]));
     sliders.forEach((slider, i) => expect(slider).toHaveValue(['0.12', '0.14'][i]));
     expect(gears).toHaveValue('0.4');
@@ -1352,33 +1499,36 @@ it.each([true, false])('loads exploration into the GPU and locks it for the run 
     sliders.forEach((slider) => expect(slider).toBeDisabled());
     expect(gears).toBeDisabled();
     expect(maxGear).toBeDisabled();
-    expect(steeringMin).toBeDisabled();
-    expect(pedalSamples).toBeDisabled();
-    [...durations, ...toggles, planInterval].forEach((control) => expect(control).toBeDisabled());
+    expect(mode).toBeDisabled();
+    [...durations, randomToggle, planInterval].forEach((control) => expect(control).toBeDisabled());
     await flush();
     expect(DrivingGpuModel.create).toHaveBeenLastCalledWith(expect.objectContaining({
-        learning: expect.objectContaining({ pedalExplorationSigma: 0.2,
+        learning: expect.objectContaining({ explorationMode: 'random', pedalExplorationSigma: 0.2,
             steeringExplorationSigma: 0.4, shiftTemperature: 0.7, pedalExplorationUpdateHz: 4,
             steeringExplorationUpdateHz: 2.5, gearExplorationUpdateHz: 2, explorationPlanIntervalSeconds: 0.8 }),
     }), checkpoint.model);
-    expect(decide).toHaveBeenCalledWith(expect.anything(), train, { max: train ? observation.gear : DRIVING_MAX_GEAR });
+    expect(decide).toHaveBeenCalledWith(expect.anything(), train, { max: train ? observation.gear : DRIVING_MAX_GEAR },
+        { throttleLimited: false, currentGear: observation.gear });
     sliders.forEach((slider) => expect(slider).toBeDisabled());
     expect(gears).toBeDisabled();
-    [...durations, ...toggles, planInterval].forEach((control) => expect(control).toBeDisabled());
+    [...durations, randomToggle, planInterval].forEach((control) => expect(control).toBeDisabled());
     expect(screen.getByRole('button', { name: 'Reset exploration' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
     sliders.forEach((slider) => expect(slider).toBeEnabled());
     expect(gears).toBeEnabled();
     expect(maxGear).toBeEnabled();
-    expect(steeringMin).toBeEnabled();
-    expect(pedalSamples).toBeEnabled();
-    [...durations, ...toggles, planInterval].forEach((control) => expect(control).toBeEnabled());
+    [...durations, randomToggle, planInterval].forEach((control) => expect(control).toBeEnabled());
     setSeconds(durations[2], 2);
-    fireEvent.change(sliders[0], { target: { value: '0.08' } }); await flush();
+    fireEvent.change(sliders[0], { target: { value: '0.08' } });
+    fireEvent.click(randomToggle);
+    fireEvent.change(mode, { target: { value: 'mpc' } }); await flush();
     fireEvent.click(screen.getByRole('button', { name: startLabel })); await flush();
+    expect(mode).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Random exploration' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Reverse exploration' })).toBeDisabled();
     expect(DrivingGpuModel.create).toHaveBeenCalledTimes(2);
     expect(DrivingGpuModel.create).toHaveBeenLastCalledWith(expect.objectContaining({
-        learning: expect.objectContaining({ pedalExplorationSigma: 0.08,
+        learning: expect.objectContaining({ explorationMode: 'mpc', randomExplorationEnabled: false, pedalExplorationSigma: 0.08,
             steeringExplorationSigma: 0.4, shiftTemperature: 0.7, pedalExplorationUpdateHz: 4,
             steeringExplorationUpdateHz: 2.5, gearExplorationUpdateHz: 0.5, explorationPlanIntervalSeconds: 0.8 }),
     }), checkpoint.model);
@@ -1388,15 +1538,45 @@ it.each([true, false])('loads exploration into the GPU and locks it for the run 
 it('keeps exploration disabled until a model file is selected', async () => {
     selectedFile = null;
     await renderTraining();
-    ['Throttle/brake exploration', 'Steering exploration'].forEach((name) =>
-        expect(screen.getByRole('slider', { name })).toBeDisabled());
-    expect(screen.getByRole('slider', { name: 'Gear exploration' })).toBeDisabled();
-    [...explorationDurationLabels, 'New plan interval (s)'].forEach((name) =>
-        expect(screen.getByRole('spinbutton', { name })).toBeDisabled());
-    ['Random exploration', 'Directed exploration'].forEach((name) =>
-        expect(screen.getByRole('button', { name })).toBeDisabled());
+    expect(screen.getByRole('combobox', { name: 'Exploration mode' })).toBeDisabled();
+    expect(screen.getByRole('spinbutton', { name: 'New plan interval (s)' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Reverse exploration' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Reset exploration' })).toBeDisabled();
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
+});
+
+it('plays later MPC training steps before the selected new-plan interval', async () => {
+    const { observation } = trainingFixture(Date.now());
+    const config = cloneConfig();
+    config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
+    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    files.set(MODEL_PATH, JSON.stringify(checkpoint));
+    mockInput = { observation };
+    jest.spyOn(DrivingDynamicsModel.prototype, 'ready', 'get').mockReturnValue(true);
+    const plan = jest.spyOn(DrivingDynamicsModel.prototype, 'planTrainingAsync').mockImplementation(async (_input, steps) =>
+        steps.map(({ action }, index) => ({ ...action, steering: Math.min(index * 0.2, 1), gear: observation.gear })));
+
+    await renderTraining();
+    fireEvent.change(screen.getByRole('combobox', { name: 'Exploration mode' }), { target: { value: 'mpc' } });
+    setSeconds(screen.getByRole('spinbutton', { name: 'New plan interval (s)' }), 0.3); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    expect(plan).toHaveBeenCalledTimes(1);
+
+    const advance = async () => {
+        const next = Date.now() + 100;
+        mockInput = { observation: { ...observation, capturedAt: next, measuredAt: next } };
+        act(() => { jest.advanceTimersByTime(100); }); await flush();
+    };
+    await advance();
+    expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ steering: 0.2 }));
+    await advance();
+    expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ steering: 0.4 }));
+    expect(plan).toHaveBeenCalledTimes(1);
+    await advance();
+    expect(plan).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
 });
 
 it('saves the plan difference tolerance and uses it when running the trained model', async () => {
@@ -1425,7 +1605,7 @@ it('saves the plan difference tolerance and uses it when running the trained mod
     fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(start).toHaveBeenCalledWith(expect.objectContaining({ configuration: expect.objectContaining({
         runtime: expect.objectContaining({ inferencePlanTolerance: 0.25 }),
-    }) }), false);
+    }) }), false, undefined);
     expect(tolerance()).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
     expect(tolerance()).toBeEnabled();
@@ -1772,6 +1952,38 @@ it.each([0, 49])('automatically saves when a completed consequence window reache
     expect(window.drivingModelFiles!.write).toHaveBeenCalledWith(MODEL_PATH, expect.any(String));
     expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled();
     expect(localStorage.getItem('acla.self-driving.model')).toBeNull();
+});
+
+it('autosaves live dynamics-only training with the SAC checkpoint frozen', async () => {
+    const { observation } = trainingFixture(Date.now());
+    const config = cloneConfig();
+    config.network.hiddenUnits = 3;
+    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
+    config.network.cameraProjectionUnits = 2;
+    config.runtime.saveEverySteps = 1;
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    checkpoint.model.steps = 7;
+    files.set(MODEL_PATH, JSON.stringify(checkpoint));
+    mockInput = { observation };
+    await renderTraining();
+    const mpc = within(screen.getByRole('group', { name: 'Model predictive control (MPC)' }));
+    expect(mpc.getByLabelText('MPC readiness')).toHaveTextContent('Warmup · 0 of 64 samples');
+    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
+    fireEvent.click(mpc.getByRole('button', { name: 'Train dynamics only' })); await flush();
+    (window.drivingModelFiles!.write as jest.Mock).mockClear();
+
+    for (let i = 0; i < 3; i++) {
+        const next = Date.now() + 100;
+        mockInput = { observation: { ...observation, capturedAt: next, measuredAt: next } };
+        act(() => { jest.advanceTimersByTime(100); }); await flush();
+    }
+
+    expect(window.drivingModelFiles!.write).toHaveBeenCalled();
+    const { dynamics, ...sacCheckpoint } = JSON.parse(files.get(MODEL_PATH)!).model;
+    expect(dynamics.steps).toBeGreaterThan(0);
+    expect(mpc.getByLabelText('MPC readiness')).toHaveTextContent(`Warmup · ${dynamics.steps} of 64 samples`);
+    expect(sacCheckpoint).toEqual(checkpoint.model);
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
 });
 
 it.each([false, true])('saves the final partial training window after Stop releases the wheel (remount=%s)', async (remount) => {

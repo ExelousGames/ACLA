@@ -1,4 +1,5 @@
 import { ReadableStream, WritableStream } from 'stream/web';
+import { liveTelemetryStore } from '../live-telemetry-store';
 import { recordSessionVideo } from './session-video';
 
 function deferred<T = void>() {
@@ -46,12 +47,19 @@ function frame(timestamp: number, duration?: number) {
 }
 
 function capture(onError = jest.fn()) {
-    return recordSessionVideo(stream, 'telemetry.jsonl', performance.timeOrigin + 1000, onError);
+    return recordSessionVideo(stream, 'telemetry.jsonl', onError);
+}
+
+function publishTelemetry(sequence: number) {
+    const sample = { Graphics_status: 2, Physics_speed_kmh: sequence };
+    liveTelemetryStore.publishFrame({ type: 'frame', game: 'acc', sample, sequence, committedSequence: 0, committedCount: 0 });
+    return sample;
 }
 
 beforeEach(() => {
     jest.clearAllMocks();
-    jest.spyOn(performance, 'now').mockReturnValue(1250);
+    liveTelemetryStore.resetSession();
+    publishTelemetry(1);
     mockStart.mockResolvedValue(undefined);
     mockFinalize.mockResolvedValue(undefined);
     mockCancel.mockResolvedValue(undefined);
@@ -59,6 +67,7 @@ beforeEach(() => {
     window.sessionVideo = {
         create: jest.fn().mockResolvedValue({ filePath: 'video.mp4', startedAt: 1 }),
         append: jest.fn().mockResolvedValue(undefined), finish: jest.fn().mockResolvedValue(undefined),
+        recordFrame: jest.fn().mockResolvedValue(undefined),
         list: jest.fn().mockResolvedValue([]), read: jest.fn(), delete: jest.fn(), reveal: jest.fn(),
     };
 
@@ -79,24 +88,62 @@ afterEach(() => {
     jest.restoreAllMocks();
 });
 
-it('encodes the actual capture frame times relative to the first frame and saves its telemetry time', async () => {
+it('records one telemetry snapshot at each encoded frame time on the MP4 clock', async () => {
     const first = frame(2200000);
-    const second = frame(2265000, 42000);
+    const second = frame(2265021, 42000);
+    const duplicate = frame(2265022);
+    const invalid = frame(NaN);
+    const adding = deferred();
+    const encoded = deferred();
+    mockAdd.mockImplementationOnce(() => { adding.resolve(); return encoded.promise; });
     const pending = capture();
     await sourceReady.promise;
     sourceController.enqueue(first);
+    await adding.promise;
+    const nextTelemetry = publishTelemetry(2);
+    expect(window.sessionVideo!.recordFrame).not.toHaveBeenCalled();
+    encoded.resolve();
     sourceController.enqueue(second);
+    sourceController.enqueue(duplicate);
+    sourceController.enqueue(invalid);
     sourceController.close();
     await new Promise<void>(resolve => setTimeout(resolve, 0));
     await pending.stop();
 
     expect(MediaStreamTrackProcessor).toHaveBeenCalledWith({ track: mockTrack, maxBufferSize: 8 });
     expect(mockMp4Format).toHaveBeenCalledWith({ fastStart: 'fragmented', minimumFragmentDuration: 1 });
+    expect(window.sessionVideo!.create).toHaveBeenCalledWith('telemetry.jsonl', true);
     expect(mockAdd).toHaveBeenNthCalledWith(1, expect.objectContaining({ timestamp: 0, duration: 0.05 }));
-    expect(mockAdd).toHaveBeenNthCalledWith(2, expect.objectContaining({ timestamp: 0.065, duration: 0.042 }));
+    expect(mockAdd).toHaveBeenNthCalledWith(2, expect.objectContaining({ timestamp: 0.065017, duration: 0.042 }));
+    expect(mockAdd).toHaveBeenCalledTimes(2);
+    expect(window.sessionVideo!.recordFrame).toHaveBeenNthCalledWith(1, 'video.mp4', 0, { Graphics_status: 2, Physics_speed_kmh: 1 });
+    expect(window.sessionVideo!.recordFrame).toHaveBeenNthCalledWith(2, 'video.mp4', 0.065017, nextTelemetry);
+    expect(window.sessionVideo!.recordFrame).toHaveBeenCalledTimes(2);
     expect(first.close).toHaveBeenCalledTimes(1);
     expect(second.close).toHaveBeenCalledTimes(1);
-    expect(window.sessionVideo!.finish).toHaveBeenCalledWith('video.mp4', 0.25);
+    expect(duplicate.close).toHaveBeenCalledTimes(1);
+    expect(invalid.close).toHaveBeenCalledTimes(1);
+    expect(window.sessionVideo!.finish).toHaveBeenCalledWith('video.mp4', true);
+});
+
+it('starts the video clock with the first frame that has a current telemetry sample', async () => {
+    liveTelemetryStore.beginStream();
+    const skipped = frame(10000);
+    const pending = capture();
+    await sourceReady.promise;
+    sourceController.enqueue(skipped);
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+    expect(skipped.close).toHaveBeenCalledTimes(1);
+    expect(mockStart).not.toHaveBeenCalled();
+    const telemetry = publishTelemetry(1);
+    sourceController.enqueue(frame(20000));
+    sourceController.close();
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+    await pending.stop();
+
+    expect(mockAdd).toHaveBeenCalledTimes(1);
+    expect(window.sessionVideo!.recordFrame).toHaveBeenCalledTimes(1);
+    expect(window.sessionVideo!.recordFrame).toHaveBeenCalledWith('video.mp4', 0, telemetry);
 });
 
 it('reports unavailable recording without creating a file', () => {
@@ -105,7 +152,7 @@ it('reports unavailable recording without creating a file', () => {
     expect(window.sessionVideo!.create).not.toHaveBeenCalled();
 });
 
-it('waits for pending MP4 bytes before saving synchronization and splits writes at the bridge limit', async () => {
+it('waits for pending MP4 bytes before finishing and splits writes at the bridge limit', async () => {
     const adding = deferred();
     const writing = deferred();
     const append = window.sessionVideo!.append as jest.Mock;
@@ -128,10 +175,10 @@ it('waits for pending MP4 bytes before saving synchronization and splits writes 
     await stopping;
 
     expect(append.mock.calls.map(([, bytes]) => bytes.byteLength)).toEqual([512 * 1024, 5]);
-    expect(window.sessionVideo!.finish).toHaveBeenCalledWith('video.mp4', 0.25);
+    expect(window.sessionVideo!.finish).toHaveBeenCalledWith('video.mp4', true);
 });
 
-it('cancels a pending start without opening the encoder or writing sync metadata', async () => {
+it('cancels a pending start without opening the encoder', async () => {
     const creating = deferred<{ filePath: string }>();
     const requested = deferred();
     (window.sessionVideo!.create as jest.Mock).mockImplementationOnce(() => {
@@ -146,10 +193,10 @@ it('cancels a pending start without opening the encoder or writing sync metadata
 
     expect(MediaStreamTrackProcessor).not.toHaveBeenCalled();
     expect(mockStart).not.toHaveBeenCalled();
-    expect(window.sessionVideo!.finish).toHaveBeenCalledWith('video.mp4');
+    expect(window.sessionVideo!.finish).toHaveBeenCalledWith('video.mp4', false);
 });
 
-it('finishes an empty recording without writing sync metadata', async () => {
+it('finishes an empty recording without starting the encoder', async () => {
     const pending = capture();
     await sourceReady.promise;
     await pending.stop();
@@ -157,10 +204,10 @@ it('finishes an empty recording without writing sync metadata', async () => {
     expect(mockStart).not.toHaveBeenCalled();
     expect(mockFinalize).not.toHaveBeenCalled();
     expect(mockCancel).toHaveBeenCalledTimes(1);
-    expect(window.sessionVideo!.finish).toHaveBeenCalledWith('video.mp4');
+    expect(window.sessionVideo!.finish).toHaveBeenCalledWith('video.mp4', false);
 });
 
-it('surfaces errors and releases the file while preserving saved bytes', async () => {
+it('surfaces finalization errors and discards the incomplete video', async () => {
     const error = jest.fn();
     const adding = deferred();
     mockAdd.mockImplementationOnce(() => { adding.resolve(); return Promise.resolve(); });
@@ -172,6 +219,29 @@ it('surfaces errors and releases the file while preserving saved bytes', async (
     await expect(pending.stop()).rejects.toThrow('Disk full');
 
     expect(error).toHaveBeenCalledWith(expect.objectContaining({ message: 'Disk full' }));
-    expect(window.sessionVideo!.finish).toHaveBeenCalledWith('video.mp4');
-    expect(window.sessionVideo!.delete).not.toHaveBeenCalled();
+    expect(window.sessionVideo!.finish).toHaveBeenCalledWith('video.mp4', false);
+});
+
+it('waits for a pending telemetry pair on stop and discards video if the pair fails to save', async () => {
+    const pairRequested = deferred();
+    const pairSaved = deferred();
+    (window.sessionVideo!.recordFrame as jest.Mock).mockImplementationOnce(async () => {
+        pairRequested.resolve();
+        await pairSaved.promise;
+        throw new Error('Telemetry write failed');
+    });
+    const error = jest.fn();
+    const pending = capture(error);
+    await sourceReady.promise;
+    sourceController.enqueue(frame(10000));
+    await pairRequested.promise;
+    const stopping = pending.stop();
+    expect(mockFinalize).not.toHaveBeenCalled();
+    expect(window.sessionVideo!.finish).not.toHaveBeenCalled();
+    pairSaved.resolve();
+    await expect(stopping).rejects.toThrow('Telemetry write failed');
+
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(mockFinalize).not.toHaveBeenCalled();
+    expect(window.sessionVideo!.finish).toHaveBeenCalledWith('video.mp4', false);
 });

@@ -1,6 +1,8 @@
 import { DrivingMemory, DrivingPolicyInput } from './driving-memory';
 import { DrivingObservation, encodeDrivingAction } from './driving-observation';
-import { DrivingPlanTraining, RECORDED_PLAN_WINDOW } from './driving-plan-training';
+import { DrivingPlanTraining } from './driving-plan-training';
+import { RecordedDrivingEvaluation, type RecordedValidationMetrics } from './driving-recorded-evaluation';
+import type { RecordedEpochPartition } from './driving-recorded-epochs';
 import { DrivingPolicy } from './driving-policy';
 import { isDrivingGear, type DrivingModelConfig } from './driving-model-config';
 import type { RecordedDrivingBalance } from './recorded-driving-balance';
@@ -13,6 +15,22 @@ export interface RecordedReplayProgress {
     pedalError: number;
     steeringError: number;
     lastError?: string;
+}
+
+export interface RecordedEpochProgress {
+    epoch: number;
+    totalEpochs: number;
+    completedBatches: number;
+    totalBatches: number;
+    phase: 'training' | 'validation' | 'complete';
+    evaluation?: RecordedValidationMetrics;
+    best?: { epoch: number; evaluation: RecordedValidationMetrics };
+}
+
+interface RecordedEpochCallbacks {
+    onProgress?: (progress: RecordedEpochProgress) => void | Promise<void>;
+    /** Called with the selected model still resident on the GPU. Await the checkpoint write before proceeding. */
+    onBestCheckpoint?: (progress: RecordedEpochProgress) => void | Promise<void>;
 }
 
 export function isConsecutiveRecordedObservation(previous: DrivingObservation, current: DrivingObservation,
@@ -34,39 +52,94 @@ export class RecordedDrivingReplay {
     readonly progress: RecordedReplayProgress = { samples: 0, skipped: 0, pedalError: 0, steeringError: 0 };
     private memory: DrivingMemory;
     private plans: DrivingPlanTraining;
+    private validation = new DrivingPlanTraining();
+    private partition: RecordedEpochPartition = 'train';
     private previous?: { observation: DrivingObservation; input: DrivingPolicyInput; clipLabel?: string; clipId?: string };
 
     constructor(private policy: DrivingPolicy, private train: boolean, private balance?: RecordedDrivingBalance) {
         this.memory = new DrivingMemory(policy.configuration, train);
-        const { recordedBatchSize, recordedBatchCount } = policy.configuration;
-        this.plans = new DrivingPlanTraining(balance?.weights, recordedBatchSize, recordedBatchCount);
+        this.plans = new DrivingPlanTraining(balance?.weights);
     }
-
-    get sampled() { return this.plans.sampled; }
-    get completedBatches() { return this.plans.completedBatches; }
 
     startRange(active = () => true) {
         if (!active()) return;
         this.plans.completeRange();
+        this.validation.completeRange();
         this.memory.reset();
         this.previous = undefined;
     }
 
-    async finish(active = () => true, onProgress?: (completedBatches: number) => void | Promise<void>) {
-        if (!this.train) return;
-        const { recordedBatchCount, recordedBatchSize, runtime } = this.policy.configuration;
-        const batchesPerChunk = Math.min(Math.max(1, Math.floor(RECORDED_PLAN_WINDOW / recordedBatchSize)),
-            Math.ceil(runtime.saveEverySteps / recordedBatchSize));
-        while (this.completedBatches < recordedBatchCount && active()) {
-            const previous = this.completedBatches;
-            await this.policy.trainBatchAsync(() => this.plans.finishAsync(this.policy, active, batchesPerChunk));
-            if (this.completedBatches === previous) break;
-            await onProgress?.(this.completedBatches);
+    async finish(active = () => true, { onProgress, onBestCheckpoint }: RecordedEpochCallbacks = {}) {
+        if (!this.train || !active()) return;
+        this.startRange(active);
+        if (!this.plans.size || !this.validation.size) {
+            throw new Error('Recorded training needs separate consecutive samples for training and validation. Select more recorded driving footage.');
+        }
+        const { recordedEpochCount: totalEpochs, recordedBatchSize, recordedBatchesPerEpoch: totalBatches } = this.policy.configuration;
+        const trainingSteps = totalEpochs * totalBatches * recordedBatchSize;
+        if (trainingSteps > Number.MAX_SAFE_INTEGER - this.policy.steps) {
+            throw new Error('The recorded training settings exceed the model’s maximum learning step count. Reduce the epoch count, batches per epoch, or batch size.');
+        }
+        const training = this.plans.trainingSampler(recordedBatchSize);
+        let best: RecordedEpochProgress['best'];
+        const evaluate = async (epoch: number, completedBatches: number) => {
+            const status = { epoch, totalEpochs, completedBatches, totalBatches, best, phase: 'validation' } as const;
+            await onProgress?.(status);
+            const validation = new RecordedDrivingEvaluation(this.policy);
+            for await (const { plans } of this.validation.batches(8, active)) {
+                for (const { input, targets } of plans) {
+                    if (!active()) return;
+                    await validation.consume(input, targets, active);
+                }
+                if (active()) await onProgress?.({ ...status, evaluation: validation.metrics });
+            }
+            if (!active()) return;
+            const evaluation = validation.metrics;
+            if (evaluation.score === null || !Number.isFinite(evaluation.score)) {
+                throw new Error('Recorded validation did not produce a valid score.');
+            }
+            return { evaluation, score: evaluation.score };
+        };
+        // Use the same holdout for a resumed model; never replace it with a worse or tied epoch.
+        if (this.policy.steps > 0) {
+            const result = await evaluate(0, 0);
+            if (!result || !active()) return;
+            best = { epoch: 0, evaluation: result.evaluation };
+            await onProgress?.({ epoch: 0, totalEpochs, completedBatches: 0, totalBatches, phase: 'complete', evaluation: result.evaluation, best });
+        }
+        for (let epoch = 1; epoch <= totalEpochs && active(); epoch++) {
+            let completedBatches = 0;
+            await onProgress?.({ epoch, totalEpochs, completedBatches, totalBatches, phase: 'training', best });
+            for await (const { plans } of training.batches(totalBatches, active)) {
+                let committed = false;
+                await this.policy.trainBatchAsync(async () => { committed = await this.policy.learnRecordedBatchAsync(plans, active); });
+                if (!active()) return;
+                if (!committed) throw new Error('Could not finish a recorded training batch.');
+                completedBatches++;
+                await onProgress?.({ epoch, totalEpochs, completedBatches, totalBatches, phase: 'training', best });
+            }
+            if (!active()) return;
+            if (completedBatches !== totalBatches) throw new Error('Could not finish the recorded training epoch.');
+            const result = await evaluate(epoch, completedBatches);
+            if (!result || !active()) return;
+            const { evaluation, score } = result;
+            const status = { epoch, totalEpochs, completedBatches, totalBatches, phase: 'complete', evaluation } as const;
+            if (score < (best?.evaluation.score ?? Infinity)) {
+                const improved = { epoch, evaluation };
+                await onBestCheckpoint?.({ ...status, best: improved });
+                best = improved;
+            }
+            await onProgress?.({ ...status, best });
         }
     }
 
-    async consume(result: RecordedObservationResult, active = () => true, clipLabel?: string, clipId?: string): Promise<void> {
+    async consume(result: RecordedObservationResult, active = () => true, clipLabel?: string, clipId?: string,
+        partition: RecordedEpochPartition = 'train'): Promise<void> {
         if (!active()) return;
+        if (partition !== this.partition) {
+            this.startRange(active);
+            this.partition = partition;
+        }
         const observation = result.observation;
         if (!observation || !this.policy.matches(observation)) {
             this.progress.skipped++;
@@ -87,12 +160,9 @@ export class RecordedDrivingReplay {
         const knownGear = observation.gearAvailable !== false && isDrivingGear(observation.gear);
         const action = encodeDrivingAction(observation.controls, knownGear ? observation.gear : 1);
         if (this.train) {
-            await this.policy.trainBatchAsync(async () => {
-                if (!active()) return;
-                this.policy.observeDemonstration(pending.input);
-                this.plans.record(this.policy, pending.input, { action, gearWeight: knownGear ? 1 : 0 }, pending.observation.capturedAt,
-                    this.balance?.select(pending.clipLabel), pending.clipId);
-            });
+            const plans = partition === 'train' ? this.plans : this.validation;
+            plans.record(this.policy, pending.input, { action, gearWeight: knownGear ? 1 : 0 }, pending.observation.capturedAt,
+                partition === 'train' ? this.balance?.select(pending.clipLabel) : undefined, pending.clipId);
         } else {
             const decision = await this.policy.decideAsync(pending.input, false);
             try {

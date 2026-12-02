@@ -17,6 +17,7 @@ export function mockDrivingGpu() {
             sac: state.sac,
         };
         let pendingChanges: number | undefined;
+        let pendingCritics: number | undefined;
         const changed = () => {
             if (pendingChanges !== undefined) pendingChanges++;
             else weights.gruWeights[0][0] += 0.00001;
@@ -26,16 +27,28 @@ export function mockDrivingGpu() {
                 ({ index, width, height, channels, values: new Float32Array(width * height * channels) })) })),
             forward: jest.fn(async () => ({ pass: { released: false } as GpuPolicyPass,
                 outputs: weights.outputWeights.map((row) => row[config.network.hiddenUnits]), logStds: weights.sac.logStds.slice() })),
-            scoreActions: jest.fn(async (_pass: GpuPolicyPass, actions: readonly unknown[]) => actions.map((): [number, number] => [0, 0])),
+            predictRecorded: jest.fn(async () => Float32Array.from(weights.outputWeights, (row) => row[config.network.hiddenUnits])),
             learnTransition: jest.fn(() => { if (config.learning.actorRate || config.learning.criticRate) changed(); }),
             learnTargets: jest.fn(() => { if (config.learning.demonstrationRate) changed(); }),
             observeDemonstration: jest.fn(),
             replay: jest.fn(() => ({ released: false } as GpuPolicyPass)),
             beginSequence: jest.fn(() => { pendingChanges = 0; }),
             beginRecordedSequence: jest.fn(() => { pendingChanges = 0; }),
+            beginRecordedCriticSequence: jest.fn(() => { pendingCritics = 0; }),
+            learnRecordedCriticTransition: jest.fn(() => {
+                if (config.learning.criticRate && pendingCritics !== undefined) pendingCritics++;
+            }),
             endSequence: jest.fn((commit: boolean) => {
-                if (commit) weights.gruWeights[0][0] += (pendingChanges ?? 0) * 0.00001;
+                if (commit && pendingChanges) weights.gruWeights[0][0] += pendingChanges * 0.00001;
+                if (commit && pendingCritics) {
+                    const delta = pendingCritics * 0.00001;
+                    weights.sac.criticWeights.forEach((row, i) => {
+                        row[0] += delta;
+                        weights.sac.targetCriticWeights[i][0] += delta * config.learning.targetTau;
+                    });
+                }
                 pendingChanges = undefined;
+                pendingCritics = undefined;
             }),
             release: jest.fn((pass: GpuPolicyPass) => { pass.released = true; }),
             finishTraining: jest.fn(async () => undefined),

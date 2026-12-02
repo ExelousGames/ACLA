@@ -35,7 +35,7 @@ declare global {
                 supported: boolean;
                 detectedGame: DesktopGame | null;
             }>;
-            startRecordingSession: (config: { game: DesktopGame }) => Promise<RecordingStartResult>;
+            startRecordingSession: (config: { game: DesktopGame; video?: boolean }) => Promise<RecordingStartResult>;
             stopRecordingSession: () => Promise<RecordingStopResult>;
             importLocalIRacingTelemetry: () => Promise<{
                 filePath: string; fileName: string; rowCount: number; track: string; car: string;

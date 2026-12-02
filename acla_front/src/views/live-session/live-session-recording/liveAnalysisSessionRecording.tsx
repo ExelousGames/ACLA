@@ -61,10 +61,12 @@ export default function LiveAnalysisSessionRecording({ recorderHostId }: LiveAna
     const [includeVideo, setIncludeVideo] = useState(true);
     const [uploadProgress, setUploadProgress] = useState(0);
     const capture = useSessionScreenCapture();
+    const captureStream = capture?.stream ?? null;
+    const [recordingWithVideo, setRecordingWithVideo] = useState(false);
     const videoStartLocked = isStarting || analysisContext.recordingActive || Boolean(analysisContext.recordingFileKey)
         || (state !== RecordingState.READY && state !== RecordingState.CHECKING);
     const captureStarting = capture?.state === 'starting';
-    const video = useSessionVideo(capture?.stream ?? null, analysisContext.recordingFileKey, analysisContext.telemetryStartedAt,
+    const video = useSessionVideo(recordingWithVideo ? captureStream : null, analysisContext.recordingFileKey,
         state === RecordingState.RECORDING && !isUploading && uploadProgress < 100);
     const { stop: stopVideo, refresh: refreshVideos } = video;
     const [uploadStatus, setUploadStatus] = useState('');
@@ -114,15 +116,20 @@ export default function LiveAnalysisSessionRecording({ recorderHostId }: LiveAna
         if (stopInFlightRef.current) return stopInFlightRef.current;
         stopInFlightRef.current = (async () => {
             try {
-                try { await stopVideo(); }
-                finally { await analysisContextRef.current.stopRecordingSession(reason); }
+                await analysisContextRef.current.stopRecordingSession(reason);
             } finally {
                 startInFlightRef.current = false;
                 stopInFlightRef.current = null;
             }
         })();
         return stopInFlightRef.current;
-    }, [stopVideo]);
+    }, []);
+
+    useEffect(() => {
+        if (recordingWithVideo && state === RecordingState.RECORDING && (!captureStream || video.error)) {
+            void stopRecordingProcess('complete').catch(() => undefined);
+        }
+    }, [captureStream, recordingWithVideo, state, stopRecordingProcess, video.error]);
 
 
     const startRecording = useCallback(async () => {
@@ -146,9 +153,12 @@ export default function LiveAnalysisSessionRecording({ recorderHostId }: LiveAna
         };
         setRecordingUnavailable(null);
         setIncludeVideo(true);
+        setRecordingWithVideo(Boolean(captureStream));
         setIsStarting(true);
         try {
-            const result = await ctx.startRecordingSession(sessionGame);
+            const result = captureStream
+                ? await ctx.startRecordingSession(sessionGame, stopVideo)
+                : await ctx.startRecordingSession(sessionGame);
             if (!result.ok) {
                 if (result.error.type === 'unsupported-recording-game') {
                     setRecordingUnavailable('Live recording for this simulator is coming soon.');
@@ -165,7 +175,7 @@ export default function LiveAnalysisSessionRecording({ recorderHostId }: LiveAna
             startInFlightRef.current = false;
             setIsStarting(false);
         }
-    }, [canRecord, captureStarting]);
+    }, [canRecord, captureStarting, captureStream, stopVideo]);
 
     useEffect(() => {
         return () => {
@@ -191,6 +201,7 @@ export default function LiveAnalysisSessionRecording({ recorderHostId }: LiveAna
         setIsStarting(false);
         stopInFlightRef.current = null;
         setRecordingUnavailable(null);
+        setRecordingWithVideo(false);
     }, []);
 
     const returnToDetectionGate = useCallback(() => {
@@ -530,7 +541,7 @@ export default function LiveAnalysisSessionRecording({ recorderHostId }: LiveAna
             </Flex>
                     <SessionScreenCaptureControls startDisabled={videoStartLocked} />
                     <Text size="1" color={video.saving ? 'red' : 'gray'} role="status">
-                        {video.saving ? 'Recording video locally' : video.clips.length ? 'Video saved locally'
+                        {video.saving ? 'Recording video with one telemetry sample per frame' : video.clips.length ? 'Video saved locally'
                             : videoStartLocked ? 'Video can only start with a new session recording.'
                                 : 'Share a screen before Start Recording to record video with telemetry.'}
                     </Text>

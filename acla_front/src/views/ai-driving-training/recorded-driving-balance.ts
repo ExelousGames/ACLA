@@ -1,10 +1,12 @@
 import { emptyRecordedSamplingWeights, RECORDED_SAMPLING_CATEGORIES, UNLABELED_RECORDED_SAMPLING_CATEGORY,
-    validateRecordedBatchLabelCount, type DrivingModelConfig, type RecordedSamplingCategory, type RecordedSamplingWeights } from './driving-model-config';
+    type DrivingModelConfig, type RecordedSamplingCategory, type RecordedSamplingWeights } from './driving-model-config';
 import type { DrivingObservation } from './driving-observation';
 import { isConsecutiveRecordedObservation } from './recorded-driving-replay';
 
 const normalize = (label: string | undefined) => label?.trim().toLowerCase() ?? '';
 const categoriesByLabel = new Map(RECORDED_SAMPLING_CATEGORIES.map((category) => [normalize(category), category] as const));
+export const recordedSamplingCategory = (label?: string): RecordedSamplingCategory =>
+    categoriesByLabel.get(normalize(label)) ?? UNLABELED_RECORDED_SAMPLING_CATEGORY;
 export interface RecordedDrivingCoverage { eligible: RecordedSamplingWeights }
 
 /** Count aligned origins before decoding video and verify those same origins during replay. */
@@ -23,8 +25,12 @@ export class RecordedDrivingBalance {
         if (startsRange || !previous || !observation
             || !isConsecutiveRecordedObservation(previous.observation, observation, this.config)) return;
 
-        const { label } = previous;
-        const category = categoriesByLabel.get(label) ?? UNLABELED_RECORDED_SAMPLING_CATEGORY;
+        this.countOrigin(previous.label);
+    }
+
+    countOrigin(clipLabel?: string) {
+        const label = normalize(clipLabel);
+        const category = recordedSamplingCategory(label);
         this.eligible[category]++;
         this.samples.push({ label, category });
     }
@@ -43,7 +49,6 @@ export class RecordedDrivingBalance {
         if (!eligibleLabelCount) {
             throw new Error('The recording has no examples with a positive sampling weight. Adjust the sampling weights or select different annotations.');
         }
-        validateRecordedBatchLabelCount(this.config.recordedBatchSize, eligibleLabelCount);
         return { eligible: { ...this.eligible } };
     }
 

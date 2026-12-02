@@ -85,6 +85,44 @@ it('requires GPU initialization before applying AI controls and reports initiali
     expect(run.controller.apply).not.toHaveBeenCalled();
 });
 
+it('learns live dynamics on adjacent observations while keeping SAC frozen', async () => {
+    const run = setup();
+    const before = run.policy.checkpoint();
+    const learnSac = jest.spyOn(run.policy, 'learnSequenceAsync');
+    const observeDynamics = jest.spyOn(run.policy, 'observeDynamicsSequence');
+    const infer = run.policy.decideAsync.bind(run.policy);
+    jest.spyOn(run.policy, 'decideAsync').mockImplementation(async (...args) => {
+        const decision = await infer(...args);
+        decision.explorationGearAt = undefined;
+        decision.plan.forEach((step, index) => {
+            step.action = { pedal: index === 0 ? 0.2 : 0.6, steering: 0.1, gear: 2 };
+        });
+        return decision;
+    });
+    await run.loop.start(run.policy, true, 'dynamics-only'); await flush();
+    run.input({ observation: run.fixture.observation }, 1100);
+    jest.advanceTimersByTime(20); await flush();
+    for (const capturedAt of [1200, 1400]) {
+        run.input({ observation: { ...run.fixture.observation, capturedAt,
+            controls: { throttle: 0, brake: 0.7, steering: -0.6 } } }, capturedAt);
+        jest.advanceTimersByTime(100); await flush();
+    }
+    await run.loop.finishTraining();
+    expect(learnSac).not.toHaveBeenCalled();
+    expect(observeDynamics).toHaveBeenCalledTimes(2);
+    const [first] = observeDynamics.mock.calls[0];
+    const [second] = observeDynamics.mock.calls[1];
+    const gear = run.fixture.observation.gear;
+    expect(first).toMatchObject({ elapsedSeconds: 0.2, spans: [
+        { action: { pedal: 0.2, steering: 0.1, gear }, durationSeconds: 0.1 },
+        { action: { pedal: 0.6, steering: 0.1, gear }, durationSeconds: 0.1 },
+    ] });
+    expect(first.next).toBe(second.input);
+    const { dynamics, ...fixedModel } = (await run.policy.checkpointAsync()).model;
+    expect(dynamics?.steps).toBe(2);
+    expect(fixedModel).toEqual(before.model);
+});
+
 it.each([[true, 30, 0, 0, 0], [false, 30, 0, 0, 0], [true, 30, 23, 0, 0], [false, 30, 23, 0, 0],
     [true, 10 / 3.6, 0, 0, 0], [false, 10 / 3.6, 0, 0, 0], [true, 30, 24, -6, 0.4], [false, 30, 36, 6, 0.4]] as const)(
     'scores an impact once and passes its penalty to AI learning (training=%s, from=%s, forward=%s, right=%s, steering=%s)', async (train, initial, forward, right, steering) => {
@@ -311,7 +349,7 @@ function setup(withManual = false, readImpact?: ConstructorParameters<typeof Dri
     let now = 1000;
     const controller = { connect: jest.fn(), disconnect: jest.fn(), apply: jest.fn().mockResolvedValue(undefined) };
     const publish = jest.fn();
-    // Sample a higher target during training so pulse and handoff tests exercise pressed paddles.
+    // Use a reproducible high draw in tests that enable random exploration.
     const policy = new DrivingPolicy(fixture.observation.context, fixture.observation.features.length, () => 0.98);
     const manual = jest.fn<Promise<ManualControls | null>, []>().mockResolvedValue(null);
     const loop = new DrivingTrainingLoop(new DrivingControlOutput(controller), () => input, publish, () => now, withManual ? manual : undefined, readImpact);
@@ -323,6 +361,7 @@ function setup(withManual = false, readImpact?: ConstructorParameters<typeof Dri
 }
 
 function holdGear(decision: PolicyDecision) {
+    delete decision.explorationGearAt;
     for (const point of decision.plan) {
         point.action.gear = 3;
     }
@@ -586,7 +625,7 @@ it.each([true, false])('caps target gear choices only in training (training=%s)'
     await run.loop.start(run.policy, train); await flush();
 
     const gears = { max: train ? 3 : DRIVING_MAX_GEAR };
-    expect(decide).toHaveBeenCalledWith(expect.anything(), train, gears);
+    expect(decide).toHaveBeenCalledWith(expect.anything(), train, gears, { throttleLimited: false, currentGear: observation.gear });
     for (const point of (await decide.mock.results[0].value).plan) {
         expect(point.action.gear).toBeGreaterThanOrEqual(DRIVING_MIN_GEAR);
         expect(point.action.gear).toBeLessThanOrEqual(gears.max);
@@ -756,6 +795,283 @@ it('keeps a live plan until the configured interval even when exploration would 
     await run.loop.stop();
 });
 
+it('executes and learns a blocked-forward reverse plan before the next warmup plan is due', async () => {
+    const run = setup(), { observation } = run.fixture;
+    jest.spyOn(Math, 'random').mockReturnValue(0.75);
+    Object.assign(run.policy.configuration.learning, {
+        randomExplorationEnabled: false, explorationPlanIntervalSeconds: 10,
+        reverseExplorationEnabled: true, reverseExplorationDurationSeconds: 0.8, reverseSteeringExploration: 0.25,
+    });
+    const first = await plannedDecision(run);
+    first.plan.forEach(({ action }) => { action.gear = 1; });
+    const reverseCandidate = await plannedDecision(run);
+    reverseCandidate.explorationGearAt = () => 1;
+    const decide = jest.spyOn(run.policy, 'decideAsync').mockResolvedValueOnce(first).mockResolvedValueOnce(reverseCandidate);
+    const learn = collectedTransitions(run.policy);
+    const sample = (at: number, throttle: number) => ({
+        ...observation, capturedAt: at, measuredAt: at, gear: 1, speed: 0,
+        localVelocity: [0, 0, 0] as [number, number, number],
+        gForce: [0, 0, 0] as [number, number, number],
+        controls: { throttle, brake: 0, steering: 0 },
+    });
+    const tick = async (at: number, throttle = 0.3) => {
+        const telemetry = sample(at, throttle);
+        run.input({ observation: telemetry, telemetry }, at);
+        run.loop.recordTelemetry(telemetry);
+        jest.advanceTimersByTime(20); await flush();
+    };
+    run.input({ observation: sample(1000, 0.3) }, 1000);
+    await run.loop.start(run.policy, true); await flush();
+    const generalPlan = run.loop.state.plan;
+    for (const at of [1100, 1200, 1300, 1400, 1500]) await tick(at);
+    expect(run.loop.state.plan).toBe(generalPlan);
+    expect(run.loop.state.action.shiftDown).toBe(false);
+
+    await tick(1600);
+    const reversePlan = run.loop.state.plan;
+    const reverseAction = { gear: -1, pedal: 0.35, steering: 0.125 };
+    expect(reversePlan).toEqual(run.policy.planTimes.map((timeSeconds) => ({ timeSeconds, action: reverseAction })));
+    expect(run.loop.state.action).toMatchObject({ ...drivingControllerAction(reverseAction), shiftDown: true, shiftUp: false });
+
+    // The reverse interval runs from the first acknowledged command.
+    for (const at of [1700, 1880, 2000, 2200, 2380]) await tick(at, 0.35);
+    expect(run.loop.state.plan).toBe(reversePlan);
+    expect(decide).toHaveBeenCalledTimes(2);
+    expect(run.loop.state.action).toMatchObject({ ...drivingControllerAction(reverseAction), shiftUp: false });
+    const credits = learn.mock.calls.flatMap(([, , , , actions]) => actions);
+    expect(credits).toEqual(expect.arrayContaining([
+        expect.objectContaining({ action: reverseAction }),
+    ]));
+
+    await tick(2400, 0.35);
+    expect(decide).toHaveBeenCalledTimes(3);
+    expect(run.loop.state.plan).not.toBe(reversePlan);
+    expect(run.loop.state.plan?.[0].action.gear).toBe(1);
+    expect(run.loop.state.action).toMatchObject({ brake: 0, shiftUp: false });
+    await run.loop.stop();
+});
+
+it.each(['disabled', 'evaluation'] as const)('skips blocked-forward reverse exploration (%s)', async (state) => {
+    const run = setup(), { observation } = run.fixture;
+    Object.assign(run.policy.configuration.learning, {
+        randomExplorationEnabled: false, reverseExplorationEnabled: state !== 'disabled', explorationPlanIntervalSeconds: 10,
+    });
+    await run.loop.start(run.policy, state !== 'evaluation'); await flush();
+    for (const at of [1100, 1200, 1300, 1400, 1500, 1600]) {
+        const telemetry = { ...observation, measuredAt: at, capturedAt: at, gear: 1, speed: 0,
+            localVelocity: [0, 0, 0] as [number, number, number], gForce: [0, 0, 0] as [number, number, number],
+            controls: { throttle: 0.3, brake: 0, steering: 0 } };
+        run.input({ observation: telemetry, telemetry }, at);
+        run.loop.recordTelemetry(telemetry);
+        jest.advanceTimersByTime(20); await flush();
+    }
+    expect(run.loop.state.plan?.[0].action.gear).toBe(1);
+    await run.loop.stop();
+});
+
+it('learns from executed controls and replaces the SAC plan at the warmup interval', async () => {
+    const run = setup(), { observation } = run.fixture;
+    const targetGear = observation.gear + 1;
+    Object.assign(run.policy.configuration.learning, {
+        randomExplorationEnabled: false, explorationPlanIntervalSeconds: 0.6,
+        maxExplorationGear: targetGear, throttleExplorationSpeedLimitKmh: 120,
+    });
+    const plan = await plannedDecision(run), replacement = await plannedDecision(run);
+    const initial = { pedal: 0.25, steering: -0.2, gear: observation.gear };
+    const middle = { pedal: -0.4, steering: 0.3, gear: targetGear };
+    const late = { pedal: 0.75, steering: -0.5, gear: targetGear };
+    const final = { pedal: 0.35, steering: 0.1, gear: targetGear };
+    const preferred = Math.atanh(0.1);
+    plan.plan = plan.plan.map((point) => ({ ...point, means: [preferred, 0],
+        action: point.timeSeconds < 0.2 ? initial : point.timeSeconds < 0.4 ? middle : point.timeSeconds < 5 ? late : final }));
+    const decide = jest.spyOn(run.policy, 'decideAsync').mockResolvedValueOnce(plan).mockResolvedValue(replacement);
+    const learn = collectedTransitions(run.policy);
+    const tick = async (time: number, gear: number, speed = 119) => {
+        run.input({ observation: { ...observation, capturedAt: time, gear, speed } }, time);
+        jest.advanceTimersByTime(20); await flush();
+    };
+    run.input({ observation: { ...observation, speed: 119 } }, 1000);
+    await run.loop.start(run.policy, true); await flush();
+    expect(decide).toHaveBeenCalledWith(expect.anything(), true, { max: targetGear },
+        { throttleLimited: false, currentGear: observation.gear });
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(initial));
+    expect(run.loop.state.plan?.at(-1)).toEqual({ timeSeconds: 5, action: final });
+    const published = run.loop.state.plan;
+
+    await tick(1200, observation.gear);
+    expect(run.loop.state.action).toMatchObject({ ...drivingControllerAction(middle), shiftUp: true });
+    await tick(1300, targetGear);
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(middle));
+    await tick(1400, targetGear, 121);
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction({ ...late, pedal: 0.1 }));
+    await tick(1500, targetGear);
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(late));
+    await tick(1599, targetGear);
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(run.loop.state.plan).toBe(published);
+
+    await tick(1600, targetGear);
+    expect(decide).toHaveBeenCalledTimes(2);
+    expect(run.loop.state.plan).not.toBe(published);
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(replacement.plan[0].action));
+    const credits = learn.mock.calls.filter(([decision]) => decision === plan).flatMap(([, , , , actions]) => actions);
+    expect(credits).toEqual(expect.arrayContaining([middle, { ...late, pedal: 0.1 }, late]
+        .map((action) => expect.objectContaining({ action }))));
+    expect(credits).not.toContainEqual(expect.objectContaining({ action: final }));
+    await run.loop.stop();
+});
+
+it('waits for gear telemetry to shift on an MPC plan', async () => {
+    const run = setup(), { observation } = run.fixture;
+    const decision = await plannedDecision(run);
+    decision.mpcPlan = true;
+    decision.plan[0].action.gear = observation.gear + 1;
+    const decide = jest.spyOn(run.policy, 'decideAsync').mockResolvedValueOnce(decision);
+    run.input({ observation: { ...observation, gearAvailable: false } }, 1000);
+
+    await run.loop.start(run.policy, true); await flush();
+    expect(decide).toHaveBeenCalledWith(expect.anything(), true, { max: DRIVING_MAX_GEAR },
+        { throttleLimited: false, currentGear: undefined });
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(decision.plan[0].action));
+    expect(run.loop.state.action).toMatchObject({ shiftUp: false, shiftDown: false });
+    await run.loop.stop();
+});
+
+it('publishes the full MPC preview and applies only its first action before replanning in evaluation', async () => {
+    const run = setup(), { observation } = run.fixture;
+    run.policy.configuration.learning.explorationPlanIntervalSeconds = 2;
+    run.policy.configuration.runtime.inferencePlanTolerance = 0.5;
+    const first = await plannedDecision(run), replacement = await plannedDecision(run);
+    first.mpcPlan = true;
+    replacement.mpcPlan = true;
+    const firstAction = { ...first.plan[0].action, steering: 0.1 };
+    first.plan[0].action = firstAction;
+    first.plan[1].action = { ...firstAction, steering: 0.45 };
+    const finalStep = first.plan[first.plan.length - 1];
+    finalStep.action = { ...firstAction, steering: -0.6 };
+    replacement.plan = first.plan.map((step) => ({ ...step, action: { ...step.action } }));
+    replacement.plan[0].action.steering = 0.12;
+    const decide = jest.spyOn(run.policy, 'decideAsync').mockResolvedValueOnce(first).mockResolvedValueOnce(replacement);
+    run.input({ observation }, 1000);
+    await run.loop.start(run.policy, false); await flush();
+    expect(run.loop.state.plan).toHaveLength(first.plan.length);
+    expect(run.loop.state.plan?.at(-1)).toEqual({ timeSeconds: finalStep.timeSeconds, action: finalStep.action });
+
+    run.input({ observation: { ...observation, capturedAt: 1050, measuredAt: 1050 } }, 1050);
+    jest.advanceTimersByTime(20); await flush();
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(firstAction));
+
+    run.input({ observation: { ...observation, capturedAt: 1100, measuredAt: 1100 } }, 1100);
+    jest.advanceTimersByTime(20); await flush();
+    expect(decide).toHaveBeenCalledTimes(2);
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(replacement.plan[0].action));
+    await run.loop.stop();
+});
+
+it('executes and learns timed MPC controls until the replacement is acknowledged in training', async () => {
+    const run = setup(), { observation } = run.fixture;
+    run.policy.configuration.learning.explorationMode = 'mpc';
+    run.policy.configuration.learning.explorationPlanIntervalSeconds = 0.35;
+    const first = await plannedDecision(run), replacement = await plannedDecision(run, -1);
+    first.mpcPlan = replacement.mpcPlan = true;
+    const actualGear = observation.gear;
+    first.plan.forEach(({ action }) => { action.gear = actualGear + 1; });
+    let finishInference!: (decision: PolicyDecision) => void;
+    const decide = jest.spyOn(run.policy, 'decideAsync').mockResolvedValueOnce(first)
+        .mockImplementationOnce(() => new Promise((resolve) => { finishInference = resolve; }));
+    const dynamics = jest.spyOn(run.policy, 'observeDynamicsSequence');
+    const sac = collectedTransitions(run.policy);
+    const tick = async (at: number, offTrack = false) => {
+        run.input({ observation: { ...observation, capturedAt: at, offTrack } }, at);
+        jest.advanceTimersByTime(20); await flush();
+        return run.loop.state.reward!.total;
+    };
+    let acknowledgeFirst!: (value: undefined) => void;
+    run.controller.apply.mockImplementationOnce(() => new Promise((resolve) => { acknowledgeFirst = resolve; }));
+    await run.loop.start(run.policy, true); await flush();
+    run.input({ observation }, 1050);
+    acknowledgeFirst(undefined); await flush();
+    const published = run.loop.state.plan;
+    expect(published).toHaveLength(first.plan.length);
+
+    await tick(1050);
+    expect(dynamics).not.toHaveBeenCalled();
+    const rewards = [await tick(1100)];
+    expect(run.loop.state.action.throttle).toBeCloseTo(0.21);
+    expect(run.loop.state.action.steering).toBeCloseTo(0.03);
+    rewards.push(await tick(1250));
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(first.plan[2].action));
+
+    rewards.push(await tick(1399));
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(run.loop.state.plan).toBe(published);
+    rewards.push(await tick(1400)); // 350 ms after the first controller acknowledgement.
+    expect(decide).toHaveBeenCalledTimes(2);
+    expect(run.loop.state.plan).toBe(published);
+    rewards.push(await tick(1450, true));
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(first.plan[4].action));
+    rewards.push(await tick(1475));
+    expect(run.loop.state.plan).toBe(published);
+
+    finishInference(replacement); await flush();
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(replacement.plan[0].action));
+    expect(run.loop.state.plan).not.toBe(published);
+    rewards.push(await tick(1525));
+    await run.loop.finishTraining();
+
+    const transitions = dynamics.mock.calls.map(([transition]) => transition);
+    expect(transitions.map(({ reward }) => reward)).toEqual(rewards);
+    expect(transitions.map(({ elapsedSeconds }) => elapsedSeconds)).toEqual([0.05, 0.15, 0.149, 0.001, 0.05, 0.025, 0.05]);
+    expect(transitions.every(({ spans }) => spans.every(({ action }) => action.gear === actualGear))).toBe(true);
+    expect(transitions[1].spans[0].action.steering).toBeCloseTo(0.03);
+    expect(transitions.flatMap(({ spans }) => spans).some(({ action }) => action.steering === first.plan[1].action.steering)).toBe(false);
+    expect(transitions[5].spans).toEqual([{ action: { ...first.plan[4].action, gear: actualGear }, durationSeconds: 0.025 }]);
+    expect(transitions[6].spans).toEqual([{ action: replacement.plan[0].action, durationSeconds: 0.05 }]);
+    const outgoingCredits = sac.mock.calls.filter(([decision]) => decision === first).flatMap(([, , , , credits]) => credits);
+    expect(outgoingCredits).toEqual(expect.arrayContaining([expect.objectContaining({ step: 4, action: first.plan[4].action })]));
+    expect(outgoingCredits.some(({ step }) => step > 4)).toBe(false);
+});
+
+it('starts a fresh gear interval on replacement and switches at its plan-relative boundary', async () => {
+    const run = setup(), { observation } = run.fixture;
+    run.policy.configuration.learning.explorationMode = 'random';
+    run.policy.configuration.learning.gearExplorationUpdateHz = 1 / 0.35;
+    await run.policy.initializeGpu();
+    const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
+    const input = new DrivingMemory(run.policy.configuration).encode(observation);
+    const first = await gpu.forward(input);
+    const replacement = await gpu.forward(input);
+    const gear = observation.gear, nextGear = gear + 1;
+    const outputs = (initialGear: number, laterGear: number) => [...run.policy.planTimes.flatMap((_, step) => {
+        const logits = Array(DRIVING_GEAR_COUNT).fill(0);
+        logits[drivingGearIndex(step === 0 ? initialGear : laterGear)] = 20;
+        return [0, 0, ...logits];
+    }), 0];
+    first.outputs = outputs(gear, nextGear);
+    replacement.outputs = outputs(nextGear, gear);
+    jest.mocked(gpu.forward).mockResolvedValueOnce(first).mockResolvedValueOnce(replacement);
+
+    await run.loop.start(run.policy, true); await flush();
+    expect(run.loop.state.plan?.slice(0, 5).map(({ action }) => action.gear)).toEqual([gear, gear, gear, gear, nextGear]);
+
+    const fresh = { ...observation, capturedAt: 1200 };
+    const tick = async (time: number, measuredGear: number) => {
+        run.input({ observation: fresh, telemetry: { ...fresh, gear: measuredGear, measuredAt: time } }, time);
+        jest.advanceTimersByTime(20); await flush();
+    };
+    await tick(1200, gear);
+    expect(run.loop.state.plan?.slice(0, 5).map(({ action }) => action.gear)).toEqual([nextGear, nextGear, nextGear, nextGear, gear]);
+    expect(run.controller.apply).toHaveBeenLastCalledWith(expect.objectContaining({ shiftUp: true, shiftDown: false }));
+    await tick(1350, nextGear);
+    expect(run.controller.apply).toHaveBeenLastCalledWith(expect.objectContaining({ shiftUp: false, shiftDown: false }));
+    await tick(1549, nextGear);
+    expect(run.controller.apply).toHaveBeenLastCalledWith(expect.objectContaining({ shiftUp: false, shiftDown: false }));
+    await tick(1550, nextGear);
+    expect(run.controller.apply).toHaveBeenLastCalledWith(expect.objectContaining({ shiftUp: false, shiftDown: true }));
+    await run.loop.stop();
+});
+
 it('schedules live plans from the first acknowledgement and uses the latest unused frame', async () => {
     const run = setup();
     run.policy.configuration.learning.explorationPlanIntervalSeconds = 0.6;
@@ -793,125 +1109,6 @@ it('schedules live plans from the first acknowledgement and uses the latest unus
 
     await tick(1500, 2300);
     expect(decide).toHaveBeenCalledTimes(2);
-    await run.loop.stop();
-});
-
-it('executes a small directed trial, learns from its applied controls, and resumes the regular plan', async () => {
-    const run = setup();
-    run.policy.configuration.learning.explorationPlanIntervalSeconds = 0.3;
-    const { gear } = run.fixture.observation;
-    const first = await plannedDecision(run), trial = await plannedDecision(run);
-    const replacement = await plannedDecision(run);
-    for (const decision of [first, trial, replacement]) {
-        const steering = decision === first || decision === trial ? 0 : 0.65;
-        decision.plan.forEach((point) => { point.action = { gear, pedal: 0.1, steering }; });
-    }
-    trial.directedAction = { gear, pedal: 0.15, steering: 0.1 };
-    const decide = jest.spyOn(run.policy, 'decideAsync').mockResolvedValueOnce(first).mockResolvedValueOnce(trial)
-        .mockResolvedValueOnce(replacement);
-    const learn = collectedTransitions(run.policy);
-    const tick = async (capturedAt: number, time = capturedAt) => {
-        run.input({ observation: { ...run.fixture.observation, capturedAt } }, time);
-        jest.advanceTimersByTime(20); await flush();
-    };
-
-    await run.loop.start(run.policy, true); await flush();
-    const initialPlan = run.loop.state.plan;
-    await tick(1200);
-    expect(run.loop.state.plan).toBe(initialPlan);
-    expect(decide).toHaveBeenCalledTimes(1);
-
-    await tick(1300);
-    const trialPlan = run.loop.state.plan;
-    expect(trialPlan).not.toBe(initialPlan);
-    const trialControls = expect.objectContaining({ throttle: 0.15, steering: 0.1 });
-    expect(run.controller.apply).toHaveBeenLastCalledWith(trialControls);
-
-    await tick(1550);
-    await tick(1550, 1799);
-    expect(run.loop.state.plan).toBe(trialPlan);
-    expect(run.controller.apply).toHaveBeenLastCalledWith(trialControls);
-    expect(decide).toHaveBeenCalledTimes(2);
-
-    await tick(1820);
-    expect(run.loop.state.plan).not.toBe(trialPlan);
-    expect(run.controller.apply).toHaveBeenLastCalledWith(expect.objectContaining({ throttle: 0.1, steering: 0.65 }));
-    expect(learn.mock.calls.filter(([decision]) => decision === trial).flatMap(([, , , , credits]) => credits))
-        .toContainEqual(expect.objectContaining({ action: expect.objectContaining(trial.directedAction) }));
-    await run.loop.stop();
-});
-
-it('shifts to a distant directed target before holding the scored controls for half a second', async () => {
-    const run = setup();
-    const initialGear = run.fixture.observation.gear;
-    const targetGear = initialGear + 5;
-    const prepare = (decision: PolicyDecision) => {
-        decision.plan.forEach((point) => { point.action = { gear: initialGear, pedal: 0.1, steering: 0 }; });
-        return decision;
-    };
-    const first = prepare(await plannedDecision(run));
-    const trial = prepare(await plannedDecision(run));
-    trial.directedAction = { gear: targetGear, pedal: 0.75, steering: -0.5 };
-    const decideAsync = run.policy.decideAsync.bind(run.policy);
-    const decide = jest.spyOn(run.policy, 'decideAsync').mockResolvedValueOnce(first).mockResolvedValueOnce(trial)
-        .mockImplementation(async (...options) => prepare(await decideAsync(...options)));
-    const learn = collectedTransitions(run.policy);
-    const tick = async (time: number, gear: number, measuredAt = time) => {
-        const observation = { ...run.fixture.observation, capturedAt: time, gear };
-        run.input({ observation, telemetry: { ...observation, measuredAt } }, time);
-        jest.advanceTimersByTime(20); await flush();
-    };
-    const regular = { throttle: 0.1, steering: 0 };
-    const scored = { throttle: 0.75, steering: -0.5 };
-
-    await run.loop.start(run.policy, true); await flush();
-    await tick(1100, initialGear);
-    expect(run.loop.state.action).toMatchObject({ ...regular, shiftUp: true });
-    for (let i = 1; i < 5; i++) {
-        await tick(1080 + 120 * i, initialGear + i);
-        expect(run.loop.state.action).toMatchObject({ ...regular, shiftUp: false });
-        await tick(1100 + 120 * i, initialGear + i);
-        expect(run.loop.state.action).toMatchObject({ ...regular, shiftUp: true });
-    }
-    // The target can be reported while its paddle is still held. Confirm after release.
-    await tick(1600, targetGear);
-    expect(run.loop.state.action).toMatchObject({ ...regular, shiftUp: true });
-    await tick(1680, targetGear);
-    expect(run.loop.state.action).toMatchObject({ ...scored, shiftUp: false });
-    await tick(2179, targetGear);
-    expect(run.loop.state.action).toMatchObject(scored);
-    await tick(2180, targetGear);
-    expect(run.loop.state.action).toMatchObject(regular);
-    expect(decide.mock.calls.slice(2).every((call) => call[3] === undefined)).toBe(true);
-    const trialCredits = learn.mock.calls.filter(([decision]) => decision === trial).flatMap(([, , , , credits]) => credits);
-    expect(trialCredits).toContainEqual(expect.objectContaining({ action: { gear: targetGear, pedal: 0.1, steering: 0 } }));
-    expect(trialCredits).toContainEqual(expect.objectContaining({ action: trial.directedAction }));
-    await run.loop.stop();
-});
-
-it('abandons a directed trial after its gear cannot be confirmed', async () => {
-    const run = setup();
-    const initialGear = run.fixture.observation.gear;
-    const prepare = (decision: PolicyDecision) => {
-        decision.plan.forEach((point) => { point.action = { gear: initialGear, pedal: 0.1, steering: 0 }; });
-        return decision;
-    };
-    const trial = prepare(await plannedDecision(run));
-    trial.directedAction = { gear: initialGear + 1, pedal: 0.75, steering: -0.5 };
-    const decideAsync = run.policy.decideAsync.bind(run.policy);
-    jest.spyOn(run.policy, 'decideAsync').mockResolvedValueOnce(trial)
-        .mockImplementation(async (...options) => prepare(await decideAsync(...options)));
-    const tick = async (time: number, gear: number, gearAvailable: boolean) => {
-        run.input({ observation: { ...run.fixture.observation, capturedAt: time, gear, gearAvailable } }, time);
-        jest.advanceTimersByTime(20); await flush();
-    };
-    await run.loop.start(run.policy, true); await flush();
-    expect(run.loop.state.action).toMatchObject({ throttle: 0.1, steering: 0, shiftUp: true });
-    await tick(1499, initialGear, false);
-    expect(run.loop.state.action).toMatchObject({ throttle: 0.1, steering: 0, shiftUp: false });
-    await tick(1500, initialGear + 1, true);
-    expect(run.loop.state.action).toMatchObject({ throttle: 0.1, steering: 0, shiftUp: false });
-    expect(run.loop.state.plan?.[0].action.gear).toBe(initialGear);
     await run.loop.stop();
 });
 
@@ -2544,7 +2741,7 @@ it.each([true, false])('attributes reward to the action’s aggression while the
     expect(run.loop.state.reward!.timing).toBeCloseTo(0);
     const memory = new DrivingMemory();
     memory.encode(withAggression(0, 1000, 0.25));
-    expect(decide).toHaveBeenLastCalledWith(memory.encode(next), train, expect.anything());
+    expect(decide).toHaveBeenLastCalledWith(memory.encode(next), train, expect.anything(), { throttleLimited: false, currentGear: observation.gear });
     expect(learn).toHaveBeenCalledTimes(train ? 1 : 0);
     expect(learn.mock.calls[0]?.[0].input.features.slice(-3)[0]).toBe(train ? -1 : undefined);
     expect((await run.policy.checkpointAsync())).toEqual(train ? expect.not.objectContaining(before) : before);

@@ -37,9 +37,9 @@ let nextSessionId = 0;
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 const object = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
-// Replay needs the observation inputs, reference-lap context and off-track reward data.
+// Keep replay inputs and the lap clock used by the timeline.
 const REPLAY_TELEMETRY_FIELDS = [
-    'Graphics_analyst_session_time', 'Graphics_game_time', 'Graphics_status', 'Graphics_normalized_car_position',
+    'Graphics_analyst_session_time', 'Graphics_game_time', 'Graphics_current_time', 'Graphics_status', 'Graphics_normalized_car_position',
     'Graphics_track_grip_status', 'Graphics_player_track_surface', 'Static_car_model', 'Static_track', 'Static_number_of_session',
     'Physics_gas', 'Physics_brake', 'Physics_steer_angle', 'Physics_gear', 'Physics_rpm', 'Physics_speed_kmh',
     'Physics_local_velocity_x', 'Physics_local_velocity_y', 'Physics_local_velocity_z',

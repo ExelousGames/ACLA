@@ -2,6 +2,17 @@ import { DrivingPolicyInput, drivingMemoryInputs } from './driving-memory';
 import { DRIVING_ANALOG_AXES, DrivingModelConfig, drivingExplorationFrequencies, drivingExplorationSigmas, drivingFeatureSizes,
     isReservedPositionFeature } from './driving-model-config';
 
+export interface DrivingExplorationSample {
+    axes: number[];
+    variances: number[];
+    gear: number;
+    gearBucket: number;
+}
+
+export function gearExplorationBucket(planSeconds: number, frequency: number) {
+    return Math.floor(planSeconds * frequency + 1e-9);
+}
+
 /** Fixed observation features keep exploration independent of actor weight updates.
  * Retain the saved group widths and scaling when reserved position slots are zeroed.
  * The bias keeps exploration alive at rest; bounded features limit its variance. */
@@ -29,7 +40,7 @@ export class DrivingExploration {
     private startedAt?: number;
     private updatedAt = -Infinity;
     private episode?: object;
-    private samples = Array.from({ length: DRIVING_ANALOG_AXES + 1 }, () => new Map<number, number[]>());
+    private samples = Array.from({ length: DRIVING_ANALOG_AXES }, () => new Map<number, number[]>());
 
     constructor(private config: DrivingModelConfig, private random: () => number) {}
 
@@ -40,7 +51,7 @@ export class DrivingExploration {
         this.samples.forEach((samples) => samples.clear());
     }
 
-    plan(input: DrivingPolicyInput, now: number) {
+    plan(input: DrivingPolicyInput, now: number): DrivingExplorationSample[] {
         const episode = input.recurrent?.episode;
         // A long plan interval can span many uninterrupted observations.
         // With an episode, use the observation stream's continuity instead of the plan cadence.
@@ -50,7 +61,10 @@ export class DrivingExploration {
         this.updatedAt = now;
         this.episode = episode;
         const elapsed = now - this.startedAt;
-        const intervals = drivingExplorationFrequencies(this.config).map((frequency) => 1000 / frequency);
+        const frequencies = drivingExplorationFrequencies(this.config);
+        const intervals = frequencies.slice(0, DRIVING_ANALOG_AXES).map((frequency) => 1000 / frequency);
+        const gearFrequency = frequencies[DRIVING_ANALOG_AXES];
+        const gearDraws = new Map<number, number>();
         const features = explorationFeatures(input, this.config);
         const variance = features.reduce((sum, value) => sum + value * value, 0);
         const variances = drivingExplorationSigmas(this.config).map((sigma) => sigma * sigma * variance);
@@ -59,8 +73,9 @@ export class DrivingExploration {
             samples.forEach((_, key) => { if (key < oldest) samples.delete(key); });
         });
         return this.config.actions.planTimesSeconds.map((seconds) => {
-            const times = intervals.map((interval) => (elapsed + seconds * 1000) / interval);
-            const axes = times.slice(0, DRIVING_ANALOG_AXES).map((time, axis) => {
+            const at = elapsed + seconds * 1000;
+            const axes = intervals.map((interval, axis) => {
+                let time = at / interval;
                 // Snap rounding error at shared plan boundaries, not elapsed time.
                 const nearest = Math.round(time);
                 if (Math.abs(time - nearest) < 1e-9) time = nearest;
@@ -72,16 +87,21 @@ export class DrivingExploration {
                 return features.reduce((sum, feature, i) => sum
                     + feature * (a * left[i] + b * right[i]), 0);
             });
-            const gear = this.sample(DRIVING_ANALOG_AXES, Math.floor(times[DRIVING_ANALOG_AXES] + 1e-9), 1)[0];
-            return { axes, variances: [...variances], gear };
+            const gearBucket = gearExplorationBucket(seconds, gearFrequency);
+            let gear = gearDraws.get(gearBucket);
+            if (gear === undefined) {
+                gear = this.random();
+                gearDraws.set(gearBucket, gear);
+            }
+            return { axes, variances: [...variances], gear, gearBucket };
         });
     }
 
     private sample(axis: number, bucket: number, size: number): number[] {
         let sample = this.samples[axis].get(bucket);
         if (!sample) {
-            sample = Array.from({ length: size }, () => axis === DRIVING_ANALOG_AXES ? this.random()
-                : Math.sqrt(-2 * Math.log(Math.max(1e-9, this.random()))) * Math.cos(2 * Math.PI * this.random()));
+            sample = Array.from({ length: size }, () => Math.sqrt(-2 * Math.log(Math.max(1e-9, this.random())))
+                * Math.cos(2 * Math.PI * this.random()));
             this.samples[axis].set(bucket, sample);
         }
         return sample;

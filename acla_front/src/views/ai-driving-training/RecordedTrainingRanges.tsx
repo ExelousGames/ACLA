@@ -10,7 +10,7 @@ export interface TrainingRangeDraft {
     fullRecordingLabel?: string;
     /** Null clears a saved simulator override. */
     game?: DesktopGame | null;
-    /** Manual alignment when the video has no usable telemetry start time. */
+    /** Manual alignment relative to the first telemetry sample. */
     offsetSeconds?: number;
 }
 interface SavedTrainingSelection extends TrainingRangeDraft {

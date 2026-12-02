@@ -52,16 +52,16 @@ it('bounds path size and preserves a brief pedal spike in a dense chart', () => 
 
 it('reads the last aligned sample with available channels, within the recorded time and freshness limits', () => {
     const session = recording([
-        [0, { Physics_gas: 0.75, Physics_gear: 0 }],
-        [0.25, { Physics_brake: 0.2, Physics_gear: 1 }],
-        [0.25, { Physics_brake: 0.33, Physics_gear: 2 }],
-        [1.25, { Physics_gas: 0.5, Physics_gear: 4 }],
+        [0, { Physics_gas: 0.75, Physics_gear: 0, Graphics_current_time: 62_123 }],
+        [0.25, { Physics_brake: 0.2, Physics_gear: 1, Graphics_current_time: 62_373 }],
+        [0.25, { Physics_brake: 0.33, Physics_gear: 2, Graphics_current_time: 0 }],
+        [1.25, { Physics_gas: 0.5, Physics_gear: 4, Graphics_current_time: -1 }],
     ]);
-    const empty = { throttle: null, brake: null, gear: null };
+    const empty = { throttle: null, brake: null, gear: null, lapTimeMs: null };
     expect(recordedTimelineValues(session, 99.5, 0.4)).toEqual(empty);
-    expect(recordedTimelineValues(session, 99.5, 0.6)).toEqual({ throttle: 0.75, brake: null, gear: -1 });
-    expect(recordedTimelineValues(session, 99.5, 0.75)).toEqual({ throttle: null, brake: 0.33, gear: 1 });
+    expect(recordedTimelineValues(session, 99.5, 0.6)).toEqual({ throttle: 0.75, brake: null, gear: -1, lapTimeMs: 62_123 });
+    expect(recordedTimelineValues(session, 99.5, 0.75)).toEqual({ throttle: null, brake: 0.33, gear: 1, lapTimeMs: 0 });
     expect(recordedTimelineValues(session, 99.5, 1.5)).toEqual(empty);
-    expect(recordedTimelineValues(session, 99.5, 1.75)).toEqual({ throttle: 0.5, brake: null, gear: 3 });
+    expect(recordedTimelineValues(session, 99.5, 1.75)).toEqual({ throttle: 0.5, brake: null, gear: 3, lapTimeMs: null });
     expect(recordedTimelineValues(session, 99.5, 2)).toEqual(empty);
 });

@@ -1,0 +1,50 @@
+import { splitRecordedEpochs, type MeasuredRecordedEpochFrame } from './driving-recorded-epochs';
+
+function clip(sourceId: string, start: number, count: number, telemetrySourceId = `${sourceId}-telemetry`): MeasuredRecordedEpochFrame[] {
+    return Array.from({ length: count }, (_, index) => ({ sourceId, telemetrySourceId,
+        videoSeconds: start + index, telemetrySampleTime: (start + index) * 1000,
+        consecutive: index > 0, trainable: index > 0 }));
+}
+
+it('holds out a whole source and keeps annotations sharing its video or telemetry together', () => {
+    const train = clip('main-video', 0, 18);
+    const original = clip('held-out-video', 0, 3, 'shared-telemetry');
+    const overlapping = clip('held-out-video', 1, 2, 'another-telemetry');
+    const alternateAngle = clip('other-video', 0, 2, 'shared-telemetry');
+
+    const frames = [...train, ...original, ...overlapping, ...alternateAngle];
+    const partitions = splitRecordedEpochs(frames);
+    expect(partitions.slice(0, train.length)).toEqual(train.map(() => 'train'));
+    expect(partitions.slice(train.length)).toEqual([...original, ...overlapping, ...alternateAngle].map(() => 'validation'));
+});
+
+it('reserves a chronological tail for validation when one source is available', () => {
+    const frames = clip('only-source', 0, 11);
+    expect(splitRecordedEpochs(frames)).toEqual([
+        'train', 'train', 'train', 'train', 'train', 'train', 'train', 'train',
+        'validation', 'validation', 'validation',
+    ]);
+});
+
+it('discards rows reused across the chronological cut and keeps duplicate frames on the same side', () => {
+    const frames = clip('only-source', 0, 11);
+    frames[10] = { ...frames[10], telemetrySampleTime: 0, consecutive: false, trainable: false };
+    const overlap = clip('only-source', 7, 2);
+    const partitions = splitRecordedEpochs([...frames, ...overlap]);
+    expect(partitions[0]).toBeUndefined();
+    expect(partitions[10]).toBeUndefined();
+    expect(partitions).toContain('train');
+    expect(partitions).toContain('validation');
+    expect(partitions.slice(11)).toEqual(partitions.slice(7, 9));
+});
+
+it('can use an earlier block when the only trainable examples are near the end', () => {
+    const frames = clip('only-source', 0, 4).map((frame, index) => ({ ...frame, trainable: index === 3 }));
+    expect(splitRecordedEpochs(frames)).toEqual(['validation', 'validation', 'train', 'train']);
+});
+
+it('requires disjoint pairs of aligned frames', () => {
+    expect(() => splitRecordedEpochs(clip('only-source', 0, 3))).toThrow(/separate consecutive samples/);
+    const frames = clip('only-source', 0, 6).map(frame => ({ ...frame, trainable: false }));
+    expect(() => splitRecordedEpochs(frames)).toThrow(/positive sampling weight/);
+});

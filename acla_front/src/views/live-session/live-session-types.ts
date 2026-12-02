@@ -121,7 +121,6 @@ export interface LiveSessionRuntime {
     recordingState: RecordingState;
     recordingMetadata: LiveRecordingMetadata | null;
     recordingFileKey: string | null;
-    telemetryStartedAt: number | null;
     recordingActive: boolean;
     recordingGame: DesktopGame | null;
     restorationStatus: LiveSessionRestorationStatus;
@@ -134,7 +133,7 @@ export interface LiveSessionRuntime {
     endLiveSession: () => void;
     setRecordingMetadata: (metadata: LiveRecordingMetadata | null) => void;
     transitionRecordingState: (event: RecordingEvent) => void;
-    startRecordingSession: (game: DesktopGame) => Promise<RecordingStartResult>;
+    startRecordingSession: (game: DesktopGame, stopVideo?: () => Promise<void>) => Promise<RecordingStartResult>;
     stopRecordingSession: (reason?: StopReason) => Promise<RecordingStopResult | null>;
     streamRecordedTelemetry: (
         onChunk: (rows: StandardTelemetrySample[]) => void | Promise<void>,

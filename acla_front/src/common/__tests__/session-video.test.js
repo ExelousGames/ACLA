@@ -5,7 +5,7 @@ const path = require('path');
 const { EventEmitter } = require('events');
 const { runInThisContext } = require('vm');
 const { registerSessionVideo } = require('../../../electron/session-video');
-const { VIDEO_TIMING_BYTES, readVideoTelemetryStart } = require('../../data/session-video-timing');
+const { encodeVideoTelemetryStart } = require('../../data/session-video-timing');
 
 jest.mock('../../data/recorded-training-labels.json', () => [
     'Warmup', 'Configured corner', 'Switch lane left', 'Switch lane right', 'Decreasing radius corner',
@@ -16,6 +16,8 @@ let handlers;
 let event;
 let telemetry;
 let serveTrainingMedia;
+let recordVideoFrame;
+let waitForVideoFrames;
 
 beforeEach(async () => {
     directory = await fs.mkdtemp(path.join(os.tmpdir(), 'acla-video-test-'));
@@ -23,11 +25,14 @@ beforeEach(async () => {
     await fs.writeFile(telemetry, '{}\n');
     handlers = {};
     const contents = new EventEmitter();
+    contents.id = 12;
     contents.mainFrame = {};
     event = { sender: contents, senderFrame: contents.mainFrame };
+    recordVideoFrame = jest.fn().mockResolvedValue(undefined);
+    waitForVideoFrames = jest.fn().mockResolvedValue(undefined);
     serveTrainingMedia = registerSessionVideo({ ipcMain: { handle: (name, callback) => { handlers[name] = callback; } },
         getMainWindow: () => ({ isDestroyed: () => false, webContents: contents }),
-        getRecordingDirectory: () => directory, shell: { showItemInFolder: jest.fn() } });
+        getRecordingDirectory: () => directory, shell: { showItemInFolder: jest.fn() }, recordVideoFrame, waitForVideoFrames });
 });
 afterEach(async () => { await fs.rm(directory, { recursive: true, force: true }); });
 const call = (name, ...args) => handlers[`session-video-${name}`](event, ...args);
@@ -72,17 +77,73 @@ it('persists ordered bytes and discovers clips again for the same telemetry file
     expect(await call('list', telemetry)).toEqual([]);
 });
 
-it('persists video timing inside the uploaded MP4 bytes and exposes it when opening an annotation', async () => {
+it('publishes the paired video only after its telemetry rows commit', async () => {
+    const { filePath } = await call('create', telemetry, true);
+    const sample = { Graphics_status: 2, Physics_speed_kmh: 70 };
+    const appending = call('append', filePath, Uint8Array.from([1, 2, 3]));
+    await expect(call('finish', filePath, true)).rejects.toThrow('Unknown video recording');
+    await appending;
+    await expect(call('create', telemetry, true)).rejects.toThrow('Only one video');
+    await expect(call('frame', filePath, 0.1, sample)).rejects.toThrow('Invalid recorded video frame');
+    await call('frame', filePath, 0, sample);
+    await call('frame', filePath, 0.04, sample);
+    await expect(call('frame', filePath, 0.04, sample)).rejects.toThrow('Invalid recorded video frame');
+    expect(recordVideoFrame.mock.calls).toEqual([
+        [{ ownerWebContentsId: 12, filePath: telemetry, timestamp: 0, sample }],
+        [{ ownerWebContentsId: 12, filePath: telemetry, timestamp: 0.04, sample }],
+    ]);
+    let finishCommit;
+    const pendingCommit = new Promise(resolve => { finishCommit = resolve; });
+    let startedCommit;
+    const commitStarted = new Promise(resolve => { startedCommit = resolve; });
+    waitForVideoFrames.mockImplementationOnce(() => { startedCommit(); return pendingCommit; });
+
+    const finishing = call('finish', filePath, true);
+    await commitStarted;
+    expect(waitForVideoFrames).toHaveBeenCalledWith({ ownerWebContentsId: 12, filePath: telemetry, frameCount: 2 });
+    expect(await call('list', telemetry)).toEqual([]);
+    await expect(fs.stat(filePath)).rejects.toHaveProperty('code', 'ENOENT');
+    finishCommit();
+    await finishing;
+
+    expect(await call('list', telemetry)).toEqual([expect.objectContaining({ filePath, size: 3 })]);
+    await expect(call('frame', filePath, 0.08, sample)).rejects.toThrow('Invalid recorded video frame');
+});
+
+it('discards a paired video if its telemetry rows cannot commit', async () => {
+    const { filePath } = await call('create', telemetry, true);
+    await call('append', filePath, Uint8Array.from([1, 2, 3]));
+    await call('frame', filePath, 0, { Graphics_status: 2 });
+    waitForVideoFrames.mockRejectedValueOnce(new Error('Telemetry write failed'));
+
+    await expect(call('finish', filePath, true)).rejects.toThrow('Telemetry write failed');
+
+    expect(await fs.readdir(directory)).toEqual([path.basename(telemetry)]);
+});
+
+it('leaves a paired video undiscoverable when its renderer exits', async () => {
+    const { filePath } = await call('create', telemetry, true);
+    await call('append', filePath, Uint8Array.from([1]));
+    event.sender.emit('render-process-gone');
+
+    expect(await call('list', telemetry)).toEqual([]);
+    await expect(call('append', filePath, Uint8Array.from([2]))).rejects.toThrow('Invalid video write');
+});
+
+it.each([NaN, 0, -1, 0.37125])('ignores a legacy finish offset of %s and saves only video bytes', async (offset) => {
     const { filePath } = await call('create', telemetry);
     await call('append', filePath, Uint8Array.from([1, 2, 3, 4]));
-    await expect(call('finish', filePath, NaN)).rejects.toThrow('Invalid video telemetry start time');
-    const finishing = call('finish', filePath, 0.37125);
+    const finishing = call('finish', filePath, offset);
     await expect(call('read', filePath, 0)).rejects.toThrow('not ready');
     await finishing;
-    const { data, bytesRead } = await call('read', filePath, 4);
-    expect(bytesRead).toBe(VIDEO_TIMING_BYTES);
-    expect(readVideoTelemetryStart(Buffer.from(data, 'base64'))).toBe(0.37125);
-    expect((await call('list', telemetry))[0].size).toBe(4 + VIDEO_TIMING_BYTES);
+    expect(await call('read', filePath, 0)).toEqual({ data: 'AQIDBA==', bytesRead: 4 });
+    await call('delete', filePath);
+});
+
+it('reads timing from older MP4 files when opening a training annotation', async () => {
+    const filePath = `${telemetry}.video-1-abc.mp4`;
+    const timing = encodeVideoTelemetryStart(0.37125);
+    await fs.writeFile(filePath, Buffer.concat([Buffer.from([1, 2, 3, 4]), timing]));
     await expect(call('training-write', filePath, telemetry, { ranges: null })).resolves.toMatchObject({
         videoTelemetryStartSeconds: 0.37125,
     });

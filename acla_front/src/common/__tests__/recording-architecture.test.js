@@ -1,6 +1,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { EventEmitter } = require('events');
 const {
     LIVE_TELEMETRY_DATASET,
     LIVE_TELEMETRY_FIELDS,
@@ -74,6 +75,11 @@ describe('shared recording architecture', () => {
             error: expect.objectContaining({ type: 'unknown-recording-game' }),
         });
         expect(validateRecordingStartConfig({ game: 'acc' })).toBeNull();
+        expect(validateRecordingStartConfig({ game: 'acc', video: true })).toBeNull();
+        expect(validateRecordingStartConfig({ game: 'acc', video: 'true' })).toMatchObject({
+            ok: false,
+            error: { type: 'malformed-recording-game' },
+        });
     });
 
     it('keeps manager construction and unsupported resolution side-effect free', async () => {
@@ -103,6 +109,61 @@ describe('shared recording architecture', () => {
         expect(fork).not.toHaveBeenCalled();
         expect(channel).not.toHaveBeenCalled();
         expect(getMainWindow).not.toHaveBeenCalled();
+    });
+
+    it.each(['stop', 'save'])('coordinates the final video telemetry frame during %s', async (action) => {
+        const directory = path.join(os.tmpdir(), 'acla-paired-recording');
+        const game = 'acc';
+        const filePath = path.join(directory, 'acc-recording.jsonl');
+        const worker = (onMessage) => Object.assign(new EventEmitter(), { postMessage: jest.fn(onMessage) });
+        const writer = worker(({ type }) => {
+            if (type === 'initialize') writer.emit('message', { type: 'ready', game, filePath });
+        });
+        const view = worker(({ type }) => {
+            if (type === 'initialize') view.emit('message', { type: 'ready', game });
+        });
+        const reportCommit = () => {
+            writer.emit('message', { type: 'committed', game, fromSequence: 1, toSequence: 1, committedCount: 1 });
+        };
+        const reader = worker(({ type }) => {
+            if (type === 'initialize') reader.emit('message', { type: 'ready', game, startedAt: 1 });
+            if (type === 'stop') {
+                reader.emit('message', { type: 'stopped', game });
+                if (action === 'stop') reportCommit();
+                writer.emit('message', { type: 'finalized', game, filePath, writtenSamples: 1 });
+                view.emit('message', { type: 'stopped', game });
+            }
+        });
+        const manager = new RecordingSessionManager({
+            utilityProcess: { fork: jest.fn().mockReturnValueOnce(writer).mockReturnValueOnce(view).mockReturnValueOnce(reader) },
+            MessageChannelMain: jest.fn(() => ({ port1: {}, port2: {} })),
+            getMainWindow: () => ({ webContents: { id: 7, postMessage: jest.fn() } }),
+            getReaderLaunchConfig: () => ({ ok: true, config: { game, readerEntryPath: path.join(directory, 'reader.js'), readerOptions: {} } }),
+            recordingDirectory: directory,
+        });
+        await manager.startSession({ game, video: true, ownerWebContentsId: 7 });
+        expect(writer.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'initialize', video: true }), expect.any(Array));
+        const request = { ownerWebContentsId: 7, filePath, timestamp: 0, sample: { Physics_speed_kmh: 110 } };
+        await expect(manager.recordVideoFrame({ ...request, ownerWebContentsId: 8 })).rejects.toThrow('active paired recording');
+        await expect(manager.recordVideoFrame({ ...request, timestamp: 0.1 })).rejects.toThrow('start at zero');
+        const accepted = manager.recordVideoFrame(request);
+        expect(writer.postMessage).toHaveBeenLastCalledWith({ type: 'video-frame', timestamp: 0, sample: request.sample });
+        const stopped = action === 'stop' ? manager.stopSession(7) : undefined;
+        expect(reader.postMessage).not.toHaveBeenCalledWith({ type: 'stop' });
+        writer.emit('message', { type: 'video-frame-accepted', game, timestamp: 0 });
+        await accepted;
+        if (action === 'save') {
+            const finalization = { ownerWebContentsId: 7, filePath, frameCount: 1 };
+            await expect(manager.waitForVideoFrames({ ...finalization, frameCount: 2 })).rejects.toThrow('frame counts');
+            const onSaved = jest.fn();
+            const saved = manager.waitForVideoFrames(finalization).then(onSaved);
+            await expect(manager.recordVideoFrame({ ...request, timestamp: 0.1 })).rejects.toThrow();
+            expect(onSaved).not.toHaveBeenCalled();
+            reportCommit();
+            await saved;
+            expect(onSaved).toHaveBeenCalledTimes(1);
+        }
+        await expect(stopped ?? manager.stopSession(7)).resolves.toEqual({ game, filePath, writtenSamples: 1 });
     });
 
     it('preserves source samples and keeps commit metadata in memory', async () => {
@@ -139,6 +200,38 @@ describe('shared recording architecture', () => {
                 expect.objectContaining({ type: 'finalized', writtenSamples: 2 }),
             ]);
         } finally {
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    it('writes one telemetry row per video frame and acknowledges simulator packets independently', async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'acla-video-telemetry-'));
+        const onReaderFrameAccepted = jest.fn();
+        const writer = new RecordingWriter({
+            game: 'iracing', video: true, recordingDirectory: directory, onReaderFrameAccepted,
+            progressPort: { postMessage: jest.fn() }, parentSend: jest.fn(),
+        });
+        try {
+            const filePath = await writer.open();
+            const sample = { Physics_speed_kmh: 100, Graphics_analyst_session_time: 2.5 };
+            for (let index = 0; index < 130; index++) {
+                writer.acceptFrame({ game: 'iracing', sample });
+            }
+            expect(onReaderFrameAccepted).toHaveBeenCalledTimes(130);
+            expect(onReaderFrameAccepted).toHaveBeenLastCalledWith(130);
+            expect(() => writer.acceptVideoFrame(0.001, sample)).toThrow('out-of-order');
+            writer.acceptVideoFrame(0, sample);
+            expect(() => writer.acceptVideoFrame(0, sample)).toThrow('out-of-order');
+            writer.acceptVideoFrame(0.065, sample);
+            await expect(writer.end()).resolves.toEqual({ filePath, writtenSamples: 2 });
+            const rows = fs.readFileSync(filePath, 'utf8').trim().split('\n').map(JSON.parse);
+            expect(rows).toEqual([
+                { ...sample, Graphics_analyst_session_time: 0 },
+                { ...sample, Graphics_analyst_session_time: 0.065 },
+            ]);
+            expect(sample.Graphics_analyst_session_time).toBe(2.5);
+        } finally {
+            if (writer.stream) await writer.end();
             fs.rmSync(directory, { recursive: true, force: true });
         }
     });

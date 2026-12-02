@@ -8,59 +8,72 @@ const PENALTY_PER_SECOND = 2;
 const BUMP_WINDOW_MS = 2000;
 const MIN_REPEAT_MS = 150;
 const MAX_BUMP_HOLD_MS = 750;
-const MIN_SWING_MPS = { vertical: 0.5, horizontal: 0.25 };
-const MIN_THROTTLE = 0.3;
+const MIN_LATERAL_SWING_MPS = 0.25;
 const MIN_STEERING = 0.04;
-const STATIONARY_SPEED_MPS = 0.5;
-const MIN_STATIONARY_PEDAL = 0.05;
-const STATIONARY_GRACE_MS = 350;
+const MIN_THROTTLE = 0.05;
+const LONGITUDINAL_RECOVERY_MS = 500;
+const MAX_LONGITUDINAL_BLOCKED_SPEED_KMH = 5;
+const DIRECTION_CHANGE_GRACE_MS = 500;
+const FORWARD_BLOCKED_MS = 500;
+const MAX_FORWARD_BLOCKED_SPEED_KMH = 3;
+const MAX_FORWARD_BLOCKED_BRAKE = 0.05;
 const MIN_TURN_RATE_RAD_S = 0.05;
 const CONSISTENT_TURN_FRACTION = 0.75;
 
-const BLOCKING_AXES = ['vertical', 'horizontal'] as const;
-type BlockingAxis = typeof BLOCKING_AXES[number];
-type ByAxis<T> = Record<BlockingAxis, T>;
-export type BlockedMotionPenalties = ByAxis<number>;
+export type BlockedMotionPenalties = { vertical: number; horizontal: number };
 
 interface MotionSample {
     at: number;
-    velocity: ByAxis<number>;
+    sampleIndex?: number;
+    lateralVelocity: number;
     yawRate: number;
-    input: ByAxis<number>;
-    inputSince: ByAxis<number>;
-    blockedSince: ByAxis<number | undefined>;
-    forwardSpeed: number;
-    stationarySince: number | undefined;
+    steeringDirection: number;
+    steeringSince: number;
+    driveDirection: number;
+    lastEngagedDirection: number;
+    directionChange?: { until: number; bestVelocityInGear: number; progressSince?: number };
+    speed: number;
+    driveForceMatches: boolean;
+    acceleratingSince?: number;
+    longitudinalRecovered: boolean;
+    longitudinalBlockedSince?: number;
+    forwardBlockedSince?: number;
+    lateralBlockedSince?: number;
 }
 
-function hasRepeatedBumps(samples: MotionSample[], start: number, axis: BlockingAxis) {
-    const minSwing = MIN_SWING_MPS[axis];
-    let low = samples[start].velocity[axis], high = low;
+function hasRepeatedLateralBumps(samples: MotionSample[]) {
+    let start = samples.length - 1;
+    const { at: now, steeringSince } = samples[start];
+    // Initial settling from the seed sample is not evidence of a rebound.
+    const evidenceStart = Math.max(steeringSince + AVERAGE_SETTLE_MS, now - BUMP_WINDOW_MS);
+    while (start > 0 && samples[start - 1].at >= evidenceStart) start--;
+
+    let low = samples[start].lateralVelocity, high = low;
     let direction: 'rise' | 'fall' | undefined;
     const lastSwingIndex: { rise?: number; fall?: number } = {};
     let repeatStart: number | undefined;
-    const now = samples[samples.length - 1].at;
     for (let i = start + 1; i < samples.length; i++) {
-        const value = samples[i].velocity[axis];
+        const value = samples[i].lateralVelocity;
         low = Math.min(low, value);
         high = Math.max(high, value);
-        if (direction !== 'rise' && value - low >= minSwing) {
+        if (direction !== 'rise' && value - low >= MIN_LATERAL_SWING_MPS) {
             direction = 'rise';
             high = value;
-        } else if (direction !== 'fall' && high - value >= minSwing) {
+        } else if (direction !== 'fall' && high - value >= MIN_LATERAL_SWING_MPS) {
             direction = 'fall';
             low = value;
         } else continue;
         // The return from one jolt is an opposite swing. Look for another swing
         // in the original direction, allowing time for a distinct rebound.
         const at = samples[i].at, previous = lastSwingIndex[direction];
+        // Compare adjacent swings so rapid jitter cannot build up to the minimum period.
+        lastSwingIndex[direction] = i;
         if (previous !== undefined) {
             const period = at - samples[previous].at;
             if (period < MIN_REPEAT_MS) continue;
             const holdMs = Math.min(MAX_BUMP_HOLD_MS, Math.max(MAX_SAMPLE_GAP_MS, period));
             if (now - at <= holdMs) repeatStart = previous;
         }
-        lastSwingIndex[direction] = i;
     }
     if (repeatStart === undefined) return false;
     // Judge the turn over the rebounds themselves. A straight approach to a bumpy
@@ -71,16 +84,8 @@ function hasRepeatedBumps(samples: MotionSample[], start: number, axis: Blocking
         if (samples[i].yawRate >= MIN_TURN_RATE_RAD_S) positiveYawMs += elapsed;
         if (samples[i].yawRate <= -MIN_TURN_RATE_RAD_S) negativeYawMs += elapsed;
     }
-    return Math.max(positiveYawMs, negativeYawMs) < CONSISTENT_TURN_FRACTION * (now - samples[repeatStart].at);
-}
-
-function isBlocked(samples: MotionSample[], axis: BlockingAxis) {
-    let start = samples.length - 1;
-    const current = samples[start];
-    // Initial settling from the seed sample is not evidence of a rebound.
-    const evidenceStart = Math.max(current.inputSince[axis] + AVERAGE_SETTLE_MS, current.at - BUMP_WINDOW_MS);
-    while (start > 0 && samples[start - 1].at >= evidenceStart) start--;
-    return hasRepeatedBumps(samples, start, axis);
+    const duration = now - samples[repeatStart].at;
+    return Math.max(positiveYawMs, negativeYawMs) < CONSISTENT_TURN_FRACTION * duration;
 }
 
 // Area under the penalty ramp, expressed in milliseconds at full strength.
@@ -89,61 +94,118 @@ function integratedStrength(elapsedMs: number) {
     return ramp ** 2 / (2 * RAMP_MS) + Math.max(0, elapsedMs - RAMP_MS);
 }
 
+function blockedPenalty(since: number, start: number, end: number) {
+    if (end <= start) return 0;
+    return -PENALTY_PER_SECOND * (integratedStrength(end - since) - integratedStrength(start - since)) / 1000;
+}
+
 /** Keep the sustained response history on the telemetry clock. */
 export class DrivingBlockedMotionMonitor {
     private samples: MotionSample[] = [];
 
     reset() { this.samples = []; }
 
-    observe({ measuredAt: at, context, controls, localVelocity, yawRate }: DrivingTelemetrySample) {
+    observe({ measuredAt: at, sampleIndex, context, controls, localVelocity, gForce, speed, gear, gearAvailable, yawRate }: DrivingTelemetrySample) {
         const last = this.samples[this.samples.length - 1];
-        if (last && at <= last.at) return;
-        const velocity = { vertical: localVelocity[context.game === 'iracing' ? 2 : 1], horizontal: localVelocity[0] };
-        const input = {
-            vertical: Number(controls.throttle > MIN_THROTTLE),
-            horizontal: Math.abs(controls.steering) >= MIN_STEERING ? Math.sign(controls.steering) : 0,
-        };
-        const inputSince = { vertical: at, horizontal: at };
+        // Queued live frames can share a receipt time. Keep distinct frames in source order.
+        if (last && (at < last.at || (at === last.at
+            && (sampleIndex === undefined || last.sampleIndex === undefined || sampleIndex <= last.sampleIndex)))) return;
         const previous = last && at - last.at <= MAX_SAMPLE_GAP_MS ? last : undefined;
-        // Weight by elapsed time so the average behaves similarly at different sample rates.
-        const weight = previous ? 1 - Math.exp(-(at - previous.at) / VELOCITY_AVERAGE_MS) : 1;
-        // Average the magnitude so forward and backward movement cannot cancel into a standstill.
-        const measuredForwardSpeed = Math.abs(velocity.vertical);
-        const forwardSpeed = previous ? previous.forwardSpeed + weight * (measuredForwardSpeed - previous.forwardSpeed) : measuredForwardSpeed;
-        const pedalHeld = Math.max(controls.throttle, controls.brake) > MIN_STATIONARY_PEDAL;
-        const stationarySince = pedalHeld && forwardSpeed < STATIONARY_SPEED_MPS ? previous?.stationarySince ?? at : undefined;
-        const sustainedStop = stationarySince !== undefined && at - stationarySince >= STATIONARY_GRACE_MS;
-        if (previous) {
-            for (const axis of BLOCKING_AXES) {
-                if (previous.input[axis] === input[axis]) {
-                    velocity[axis] = previous.velocity[axis] + weight * (velocity[axis] - previous.velocity[axis]);
-                    inputSince[axis] = previous.inputSince[axis];
-                }
-            }
+        const longitudinalAxis = context.game === 'iracing' ? 2 : 1;
+        const longitudinalVelocity = localVelocity[longitudinalAxis];
+        const gearDirection = gearAvailable === false ? 0 : Math.sign(gear);
+        const lastEngagedDirection = gearDirection || previous?.lastEngagedDirection || 0;
+        const driveDirection = gearAvailable === false ? Math.sign(longitudinalVelocity) : gearDirection;
+        const checkThrottle = controls.throttle > MIN_THROTTLE && (gearAvailable !== false || driveDirection !== 0);
+        // Forward needs negative longitudinal G, reverse needs positive G.
+        const driveForceMatches = checkThrottle && driveDirection * gForce[longitudinalAxis] < 0;
+        const acceleratingSince = driveForceMatches && previous?.driveForceMatches
+            && previous.driveDirection === driveDirection && speed > previous.speed
+            ? previous.acceleratingSince ?? previous.at : undefined;
+        const sustainedAcceleration = acceleratingSince !== undefined && at - acceleratingSince >= LONGITUDINAL_RECOVERY_MS;
+        // A recovered car can hold a steady crawl without immediately registering another block.
+        const holdingRecoveredSpeed = previous?.longitudinalRecovered === true && previous.driveDirection === driveDirection
+            && speed > 0 && speed >= previous.speed;
+
+        // Only a measured gear change can initiate a reversal. Remember the last
+        // engaged direction through neutral so a wall rebound alone cannot qualify.
+        const changedDirection = gearDirection !== 0 && previous?.lastEngagedDirection === -gearDirection;
+        const priorChange = previous?.directionChange;
+        const velocityInGear = gearDirection * longitudinalVelocity;
+        let directionChange: MotionSample['directionChange'];
+        if (changedDirection) {
+            directionChange = { until: at + DIRECTION_CHANGE_GRACE_MS, bestVelocityInGear: velocityInGear };
+        } else if (priorChange && at <= priorChange.until) {
+            // Improvement includes slowing in the old direction. Require a new
+            // best so successive rebounds cannot keep extending the grace period.
+            const makingProgress = gearDirection !== 0 && driveForceMatches && velocityInGear > priorChange.bestVelocityInGear;
+            const extendGrace = gearDirection !== 0 && (!checkThrottle || makingProgress);
+            directionChange = {
+                until: extendGrace ? at + DIRECTION_CHANGE_GRACE_MS : priorChange.until,
+                bestVelocityInGear: gearDirection !== 0 ? Math.max(velocityInGear, priorChange.bestVelocityInGear) : priorChange.bestVelocityInGear,
+                progressSince: makingProgress ? priorChange.progressSince ?? at : undefined,
+            };
         }
-        const current: MotionSample = { at, velocity, yawRate, input, inputSince,
-            blockedSince: { vertical: undefined, horizontal: undefined }, forwardSpeed, stationarySince };
+        // Count progress through zero once the car is moving in the new direction.
+        const recoveredFromReversal = directionChange?.progressSince !== undefined && velocityInGear > 0
+            && at - directionChange.progressSince >= LONGITUDINAL_RECOVERY_MS;
+        const longitudinalRecovered = checkThrottle && (holdingRecoveredSpeed || recoveredFromReversal
+            || (sustainedAcceleration && (directionChange === undefined || velocityInGear > 0)));
+        if (longitudinalRecovered) directionChange = undefined;
+        const changingDirection = directionChange !== undefined && at < directionChange.until;
+        // Start monitoring blockage near a standstill and keep it through rebounds.
+        const longitudinalBlocked = checkThrottle && !longitudinalRecovered && !changingDirection
+            && (speed <= MAX_LONGITUDINAL_BLOCKED_SPEED_KMH || previous?.longitudinalBlockedSince !== undefined);
+
+        const forwardBlocked = checkThrottle && gearAvailable !== false && driveDirection > 0
+            && speed <= MAX_FORWARD_BLOCKED_SPEED_KMH && controls.brake <= MAX_FORWARD_BLOCKED_BRAKE
+            && (acceleratingSince === undefined || at - acceleratingSince < FORWARD_BLOCKED_MS);
+
+        const steeringDirection = Math.abs(controls.steering) >= MIN_STEERING ? Math.sign(controls.steering) : 0;
+        let steeringSince = at;
+        let lateralVelocity = localVelocity[0];
+        if (previous?.steeringDirection === steeringDirection) {
+            // Weight by elapsed time so the average behaves similarly at different sample rates.
+            const weight = 1 - Math.exp(-(at - previous.at) / VELOCITY_AVERAGE_MS);
+            lateralVelocity = previous.lateralVelocity + weight * (lateralVelocity - previous.lateralVelocity);
+            steeringSince = previous.steeringSince;
+        }
+        const current: MotionSample = {
+            at, sampleIndex, lateralVelocity, yawRate, steeringDirection, steeringSince, driveDirection,
+            lastEngagedDirection, directionChange, speed, driveForceMatches, acceleratingSince, longitudinalRecovered,
+            longitudinalBlockedSince: longitudinalBlocked ? previous?.longitudinalBlockedSince ?? at : undefined,
+            forwardBlockedSince: forwardBlocked ? previous?.forwardBlockedSince ?? at : undefined,
+        };
         this.samples.push(current);
         if (this.samples.length > 512) this.samples.shift();
-        for (const axis of BLOCKING_AXES) {
-            if ((axis === 'vertical' && sustainedStop) || (input[axis] && isBlocked(this.samples, axis))) {
-                current.blockedSince[axis] = previous?.blockedSince[axis] ?? at;
-            }
+        if (steeringDirection && hasRepeatedLateralBumps(this.samples)) {
+            current.lateralBlockedSince = previous?.lateralBlockedSince ?? at;
         }
+    }
+
+    isForwardBlocked(now: number): boolean {
+        const last = this.samples[this.samples.length - 1];
+        return last?.forwardBlockedSince !== undefined && last.acceleratingSince === undefined
+            && last.at - last.forwardBlockedSince >= FORWARD_BLOCKED_MS
+            && now >= last.at && now - last.at <= MAX_SAMPLE_GAP_MS;
     }
 
     penaltyBetween(start: number, end: number): BlockedMotionPenalties {
         const penalty = { vertical: 0, horizontal: 0 };
         for (let i = 1; i < this.samples.length; i++) {
             const from = this.samples[i - 1], to = this.samples[i];
-            if (to.at > end) break;
+            if (from.at >= end) break;
             const overlapStart = Math.max(start, from.at);
-            if (to.at <= overlapStart) continue;
-            for (const axis of BLOCKING_AXES) {
-                const rampStart = from.blockedSince[axis];
-                if (rampStart === undefined || rampStart !== to.blockedSince[axis]) continue;
-                const weightedMs = integratedStrength(to.at - rampStart) - integratedStrength(overlapStart - rampStart);
-                penalty[axis] -= PENALTY_PER_SECOND * weightedMs / 1000;
+            const overlapEnd = Math.min(end, to.at);
+            if (overlapEnd <= overlapStart || to.at - from.at > MAX_SAMPLE_GAP_MS) continue;
+            if (from.longitudinalBlockedSince !== undefined) {
+                // Recovery can land between telemetry samples. Score up to the exact deadline.
+                const blockedUntil = to.acceleratingSince === undefined
+                    ? overlapEnd : Math.min(overlapEnd, to.acceleratingSince + LONGITUDINAL_RECOVERY_MS);
+                penalty.vertical += blockedPenalty(from.longitudinalBlockedSince, overlapStart, blockedUntil);
+            }
+            if (from.lateralBlockedSince !== undefined && from.lateralBlockedSince === to.lateralBlockedSince) {
+                penalty.horizontal += blockedPenalty(from.lateralBlockedSince, overlapStart, overlapEnd);
             }
         }
         return penalty;

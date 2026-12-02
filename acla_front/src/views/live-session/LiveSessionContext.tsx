@@ -73,7 +73,6 @@ const defaultRuntime: LiveSessionRuntime = {
     recordingState: RecordingState.CHECKING,
     recordingMetadata: null,
     recordingFileKey: null,
-    telemetryStartedAt: null,
     recordingActive: false,
     recordingGame: null,
     restorationStatus: 'idle',
@@ -130,10 +129,7 @@ export const LiveSessionProvider = ({
     const [staticData, setStaticDataState] = useState<LiveSessionStaticData>({});
     const [recordingState, setRecordingState] = useState(RecordingState.CHECKING);
     const [recordingMetadata, setRecordingMetadataState] = useState<LiveRecordingMetadata | null>(null);
-    const [{ recordingFileKey, telemetryStartedAt }, setRecordingFile] = useState<{
-        recordingFileKey: string | null;
-        telemetryStartedAt: number | null;
-    }>({ recordingFileKey: null, telemetryStartedAt: null });
+    const [recordingFileKey, setRecordingFile] = useState<string | null>(null);
     const [recordingActive, setRecordingActive] = useState(false);
     const [recordingGame, setRecordingGame] = useState<DesktopGame | null>(null);
     const [restorationStatus, setRestorationStatus] = useState<LiveSessionRestorationStatus>(
@@ -153,6 +149,7 @@ export const LiveSessionProvider = ({
     const recordingGameRef = useRef<DesktopGame | null>(null);
     const recordingStartPromiseRef = useRef<Promise<RecordingStartResult> | null>(null);
     const recordingStopPromiseRef = useRef<Promise<RecordingStopResult | null> | null>(null);
+    const recordingVideoStopRef = useRef<(() => Promise<void>) | null>(null);
     const analysisResultsRef = useRef(analysisResults);
     const analysisOwnerEmailRef = useRef(normalizedOwnerEmail);
     const persistDraftRef = useRef<() => void>(() => undefined);
@@ -306,10 +303,9 @@ export const LiveSessionProvider = ({
         persistDraftRef.current();
     }, []);
 
-    const setRecordingFileKey = useCallback((fileKey: string | null, startedAt: number | null = null) => {
+    const setRecordingFileKey = useCallback((fileKey: string | null) => {
         recordingFileKeyRef.current = fileKey;
-        setRecordingFile((current) => current.recordingFileKey === fileKey && current.telemetryStartedAt === startedAt
-            ? current : { recordingFileKey: fileKey, telemetryStartedAt: startedAt });
+        setRecordingFile(fileKey);
         persistDraftRef.current();
     }, []);
 
@@ -318,6 +314,7 @@ export const LiveSessionProvider = ({
     }, []);
     const applyRecordingTerminal = useCallback((result: RecordingStopResult) => {
         if (!result || (recordingGameRef.current && result.game !== recordingGameRef.current)) return;
+        recordingVideoStopRef.current = null;
         recordingActiveRef.current = false;
         recordingGameRef.current = null;
         setRecordingActive(false);
@@ -335,7 +332,7 @@ export const LiveSessionProvider = ({
         persistDraftRef.current();
     }, [setRecordingFileKey]);
 
-    const startRecordingSession = useCallback(async (game: DesktopGame): Promise<RecordingStartResult> => {
+    const startRecordingSession = useCallback(async (game: DesktopGame, stopVideo?: () => Promise<void>): Promise<RecordingStartResult> => {
         if (sessionGameRef.current !== game) throw new Error('Recording game must match the active live session.');
         if (recordingActiveRef.current) throw new Error('A recording session is already active.');
         if (typeof window.electronAPI?.startRecordingSession !== 'function') {
@@ -346,16 +343,18 @@ export const LiveSessionProvider = ({
         }
         recordingActiveRef.current = true;
         recordingGameRef.current = game;
+        recordingVideoStopRef.current = stopVideo ?? null;
         setRecordingActive(true);
         setRecordingGame(game);
         liveTelemetryStore.beginStream();
 
         const startPromise = Promise.resolve()
-            .then(() => window.electronAPI.startRecordingSession({ game }))
+            .then(() => window.electronAPI.startRecordingSession(stopVideo ? { game, video: true } : { game }))
             .then((result) => {
                 if (!result.ok) {
                     recordingActiveRef.current = false;
                     recordingGameRef.current = null;
+                    recordingVideoStopRef.current = null;
                     setRecordingActive(false);
                     setRecordingGame(null);
                     return result;
@@ -363,7 +362,7 @@ export const LiveSessionProvider = ({
                 if (result.game !== game || !isAbsoluteFilePath(result.filePath)) {
                     throw new Error('Recording startup returned mismatched session data.');
                 }
-                setRecordingFileKey(result.filePath, result.startedAt);
+                setRecordingFileKey(result.filePath);
                 resetSampleCount();
                 transitionRecordingState({ type: 'recordingStarted' });
                 return result;
@@ -371,6 +370,7 @@ export const LiveSessionProvider = ({
             .catch((error) => {
                 recordingActiveRef.current = false;
                 recordingGameRef.current = null;
+                recordingVideoStopRef.current = null;
                 setRecordingActive(false);
                 setRecordingGame(null);
                 throw error;
@@ -393,7 +393,9 @@ export const LiveSessionProvider = ({
         }
         recordingStopPromiseRef.current = Promise.resolve(startPromise)
             .catch(() => null)
-            .then(() => {
+            .then(async () => {
+                // Keep the telemetry writer open for the last accepted video frame.
+                await recordingVideoStopRef.current?.().catch(() => undefined);
                 if (!recordingActiveRef.current) return null;
                 return window.electronAPI.stopRecordingSession();
             })
@@ -652,7 +654,6 @@ export const LiveSessionProvider = ({
         recordingState,
         recordingMetadata,
         recordingFileKey,
-        telemetryStartedAt,
         recordingActive,
         recordingGame,
         restorationStatus,
@@ -685,7 +686,6 @@ export const LiveSessionProvider = ({
         analysisResultPages,
         activeAnalysisResultPageId,
         recordingFileKey,
-        telemetryStartedAt,
         recordingActive,
         recordingGame,
         recordingMetadata,

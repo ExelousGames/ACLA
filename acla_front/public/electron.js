@@ -52,15 +52,28 @@ function getPythonExecutable() {
 
 const devMode = app.isPackaged ? false : isDev;
 let mainWindow;
+let recordingManager = null;
 const configureScreenCapture = registerScreenCapture({ ipcMain, desktopCapturer, getMainWindow: () => mainWindow });
 protocol.registerSchemesAsPrivileged([{ scheme: TRAINING_MEDIA_SCHEME,
   privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true, corsEnabled: true } }]);
-const serveTrainingMedia = registerSessionVideo({ ipcMain, getMainWindow: () => mainWindow, getRecordingDirectory, shell });
+const serveTrainingMedia = registerSessionVideo({
+  ipcMain,
+  getMainWindow: () => mainWindow,
+  getRecordingDirectory,
+  shell,
+  recordVideoFrame: (request) => {
+    if (!recordingManager) throw new Error('No recording session is active.');
+    return recordingManager.recordVideoFrame(request);
+  },
+  waitForVideoFrames: (request) => {
+    if (!recordingManager) throw new Error('No recording session is active.');
+    return recordingManager.waitForVideoFrames(request);
+  },
+});
 registerTrackVisionModels({ app, ipcMain, getMainWindow: () => mainWindow });
 registerVirtualController({ app, ipcMain, getMainWindow: () => mainWindow, getPythonExecutable });
 registerDrivingModelFiles({ app, ipcMain, dialog, getMainWindow: () => mainWindow });
 let isAppQuitting = false;
-let recordingManager = null;
 let latestDetectedGame = null;
 let recordingIpcRegistered = false;
 let quitAfterRecordingShutdown = false;
@@ -222,6 +235,7 @@ function registerRecordingIpc() {
     }
     return getOrCreateRecordingManager().startSession({
       game: config.game,
+      video: config.video,
       ownerWebContentsId: event.sender.id,
     });
   });

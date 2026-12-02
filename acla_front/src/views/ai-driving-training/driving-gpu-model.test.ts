@@ -1,4 +1,4 @@
-import { DrivingGpuModel, GpuPolicyPass, MAX_DRIVING_SCORE_ACTIONS } from './driving-gpu-model';
+import { DrivingGpuModel, GpuPolicyPass } from './driving-gpu-model';
 import { DrivingPolicy } from './driving-policy';
 import { cloneConfig, drivingCameraLayers, drivingMemorySlots, drivingObservationInputs } from './driving-model-config';
 import { drivingMemoryInputs, drivingMemorySlotInputs } from './driving-memory';
@@ -29,7 +29,7 @@ async function setup() {
             destroy: jest.fn(), mapAsync: jest.fn(() => mapping()), unmap: jest.fn(),
             getMappedRange: jest.fn(() => new ArrayBuffer(size)) })),
         createShaderModule: jest.fn(),
-        createComputePipelineAsync: jest.fn(async () => ({ getBindGroupLayout: jest.fn(() => ({})) })),
+        createComputePipelineAsync: jest.fn(async ({ label }: GPUComputePipelineDescriptor) => ({ label, getBindGroupLayout: jest.fn(() => ({})) })),
         createBindGroup: jest.fn((descriptor) => descriptor),
         createCommandEncoder: jest.fn(() => ({ beginComputePass: () => compute, clearBuffer: jest.fn(),
             copyBufferToBuffer: jest.fn(), finish: jest.fn(() => ({})) })),
@@ -159,62 +159,22 @@ it('queues predictions in episode order and does not remember a failed capture',
     model.release(afterFailure);
 });
 
-it('scores joint actions in one GPU batch using the active recurrent prediction and both critics', async () => {
-    const { model, input, device, mapping, buffers, allocations, compute } = await setup();
-    const { pass } = await model.forward(input());
+it('evaluates recorded history from a fresh state without updating the recurrent cache', async () => {
+    const { model, config, input, device } = await setup();
+    const episode = {};
+    const first = { ...input(false), recurrent: { episode, capturedAt: 100, historyTimes: [null, null] } };
+    model.release((await model.forward(first)).pass);
+
+    const second = { ...input(), recurrent: { episode, capturedAt: 200, historyTimes: [100, 0] },
+        recordedHistory: [{ capturedAt: 100, features: first.features.slice(-drivingObservationInputs(config)), camera: first.cameras[2]! }] };
     device.queue.writeBuffer.mockClear();
-    device.queue.submit.mockClear();
-    mapping.mockClear();
-    compute.dispatchWorkgroups.mockClear();
-    mapping.mockImplementationOnce(async () => {
-        const staging = buffers().find((buffer) => (buffer.usage & GPUBufferUsage.MAP_READ)
-            && buffer.size === 2 * 2 * 4)!;
-        const values = new Float32Array(staging.size / 4);
-        values.set([1, -2, 3, 4]);
-        staging.getMappedRange.mockReturnValue(values.buffer);
-    });
-    const actions = [{ pedal: -0.5, steering: 0.25, gear: -1 }, { pedal: 0.75, steering: -0.25, gear: 4 }];
-    await expect(model.scoreActions(pass, actions)).resolves.toEqual([[1, -2], [3, 4]]);
-    expect(device.queue.writeBuffer).toHaveBeenCalledTimes(1);
-    expect(device.queue.writeBuffer.mock.calls[0][2]).toEqual(new Float32Array([-0.5, 0.25, 0, 0.75, -0.25, 5]));
-    expect(device.queue.submit).toHaveBeenCalledTimes(1);
-    expect(mapping).toHaveBeenCalledTimes(1);
-    expect(compute.dispatchWorkgroups.mock.calls).toEqual([[1, 2], [4, 1]]);
-    const [projection, scoring] = device.createBindGroup.mock.calls.slice(-2).map(([descriptor]) => descriptor.entries);
-    expect(projection[1].resource.buffer).toBe(pass.states);
-    expect(projection[2].resource.buffer).toBe(pass.count);
-    expect(scoring[1].resource.buffer).toBe(projection[3].resource.buffer);
+    await model.predictRecorded(second);
+    const count = device.queue.writeBuffer.mock.calls.find(([, , values]) => values instanceof Uint32Array);
+    expect(Array.from(count?.[2] ?? [])).toEqual([2]);
 
-    const warmed = allocations();
-    await expect(model.scoreActions(pass, actions.slice(0, 1))).resolves.toEqual([[1, -2]]);
-    expect(allocations()).toEqual(warmed);
-    model.release(pass);
-    await expect(model.scoreActions(pass, actions)).rejects.toThrow(/active prediction/);
-});
-
-it('grows directed scoring to the maximum grid and reads back only active scores', async () => {
-    const { model, input, device, mapping, allocations, compute } = await setup();
-    const { pass } = await model.forward(input());
-    const action = { pedal: 1, steering: 1, gear: 1 };
-    await model.scoreActions(pass, [action]);
-
-    const actions = Array(MAX_DRIVING_SCORE_ACTIONS).fill(action);
-    device.queue.submit.mockClear();
-    mapping.mockClear();
-    compute.dispatchWorkgroups.mockClear();
-    await expect(model.scoreActions(pass, actions)).resolves.toHaveLength(MAX_DRIVING_SCORE_ACTIONS);
-    expect(compute.dispatchWorkgroups.mock.calls).toEqual([[1, 2], [MAX_DRIVING_SCORE_ACTIONS * 2, 1]]);
-    expect(device.queue.submit).toHaveBeenCalledTimes(1);
-    expect(mapping).toHaveBeenCalledTimes(1);
-
-    const warmed = allocations();
-    await model.scoreActions(pass, actions.slice(0, 3));
-    expect(allocations()).toEqual(warmed);
-    const copy = device.createCommandEncoder.mock.results.slice(-1)[0].value.copyBufferToBuffer;
-    expect(copy.mock.calls[0][4]).toBe(3 * 2 * 4);
-    expect(copy.mock.calls[0][2].mapAsync).toHaveBeenLastCalledWith(GPUMapMode.READ, 0, 3 * 2 * 4);
-    await expect(model.scoreActions(pass, [...actions, action])).rejects.toThrow(/Invalid driving action candidates/);
-    model.release(pass);
+    const sequential = await model.forward(second);
+    expect(sequential.pass.steps).toBe(1);
+    model.release(sequential.pass);
 });
 
 it('uploads executed target gear numbers and current/next gear limits for sparse SAC credits', async () => {
@@ -233,17 +193,69 @@ it('uploads executed target gear numbers and current/next gear limits for sparse
     model.release(pass);
 });
 
-it('uploads reverse and neutral as distinct recorded gear classes', async () => {
+it.each([
+    { analog: [0.25, 0.75], gear: [1, 0], critic: [0.25, 0.75] },
+    { analog: [0, 0], gear: [1, 0.5], critic: [2 / 3, 1 / 3] },
+])('applies live sample recency to actor and critic coefficients (%j)', async ({ analog, gear, critic }) => {
+    const { model, input, device } = await setup();
+    const { pass } = await model.forward(input());
+    const actions = transition.actions.map((action, i) => ({ ...action, weight: analog[i], gearWeight: gear[i] }));
+    const sampleWeight = 0.5;
+    device.queue.writeBuffer.mockClear();
+    model.learnTransition(pass, input(), { ...transition, terminal: true, actions, sampleWeight });
+    const data = device.queue.writeBuffer.mock.calls.map(([, , values]) => values)
+        .filter((values): values is Float32Array => values instanceof Float32Array && values.length === 16);
+    expect(data.map((values) => values.slice(4, 7))).toEqual(analog.map((weight, i) =>
+        Float32Array.from([weight, gear[i], critic[i]], (value) => value * sampleWeight)));
+    model.release(pass);
+});
+
+it('uploads equal weights for immediate and delayed recorded steps and masks unknown gear labels', async () => {
     const { model, input, device, config } = await setup();
+    const finalStep = config.actions.planTimesSeconds.length - 1;
     device.queue.writeBuffer.mockClear();
     model.learnTargets(input(), [
         { step: 0, action: { pedal: 0, steering: 0, gear: -1 } },
         { step: 1, action: { pedal: 0, steering: 0, gear: 0 } },
+        { step: finalStep, action: { pedal: 0.5, steering: -0.25, gear: 1 }, gearWeight: 0 },
     ], false, 'recorded');
     const stride = drivingDemonstrationTargetStride;
     const target = device.queue.writeBuffer.mock.calls.map(([, , values]) => values).find((values) =>
         values instanceof Float32Array && values.length === config.actions.planTimesSeconds.length * stride);
-    expect(Array.from(target.slice(0, 2 * stride))).toEqual([1, 0, 0, 0, 1, 0.5, 0, 0, 1, 1]);
+    expect(Array.from(target.slice(0, 2 * stride))).toEqual([1, 0, 0, 0, 1, 1, 0, 0, 1, 1]);
+    expect(Array.from(target.slice(finalStep * stride))).toEqual([1, 0.5, -0.25, 2, 0]);
+});
+
+it('uses recorded behavior at both critic states and only dispatches critic weight updates', async () => {
+    const { model, input, device, compute, mapping } = await setup();
+    const current = { input: input(), action: { pedal: -0.5, steering: 0.25, gear: 3 } };
+    const next = { input: input(false), action: { pedal: 0.75, steering: -0.25, gear: -1 } };
+    model.beginRecordedCriticSequence();
+    model.learnRecordedCriticTransition({ ...current, reward: 1, elapsedSeconds: 0.25, next });
+    model.learnRecordedCriticTransition({ ...next, reward: -2, elapsedSeconds: 0.5 });
+    model.endSequence(true);
+
+    const uploaded = device.queue.writeBuffer.mock.calls.map(([, , values]) => values)
+        .filter((values): values is Float32Array => values instanceof Float32Array && values.length === 15);
+    expect(uploaded.map((values) => Array.from(values))).toEqual([
+        [1, 0.25, 0, 0, 0, 0, 1, 0, 0, -0.5, 0.25, 4, 0.75, -0.25, 0],
+        [-2, 0.5, 1, 0, 0, 0, 1, 0, 0, 0.75, -0.25, 0, 0, 0, 0],
+    ]);
+    const recordedCriticForwards = compute.setPipeline.mock.calls.flatMap(([{ label }], index) =>
+        label === 'Driving sacRecordedCriticForward' ? [compute.dispatchWorkgroups.mock.calls[index][0]] : []);
+    expect(recordedCriticForwards).toEqual([4, 2]);
+    const labels = compute.setPipeline.mock.calls.map(([{ label }]) => label);
+    expect(labels.filter((label) => label.startsWith('Driving sac'))).toEqual([
+        'Driving sacRecordedCriticForward', 'Driving sacRecordedCriticLoss', 'Driving sacCriticWeightGradient',
+        'Driving sacRecordedCriticForward', 'Driving sacRecordedCriticLoss', 'Driving sacCriticWeightGradient',
+        'Driving sacTargetUpdate',
+    ]);
+    expect(labels).not.toContain('Driving output');
+    expect(labels.filter((label) => label === 'Driving applyGradient')).toHaveLength(1);
+    expect(mapping).not.toHaveBeenCalled();
+    const [, normBindings] = compute.setBindGroup.mock.calls[labels.indexOf('Driving gradientGlobalNorm')];
+    const sampleCount = normBindings.entries[1].resource.buffer;
+    expect(device.queue.writeBuffer).toHaveBeenCalledWith(sampleCount, 0, new Uint32Array([2]));
 });
 
 it('retains distinct interpolation actions instead of replacing them with a plan endpoint', async () => {

@@ -4,12 +4,17 @@ import { POLICY_CAMERA_HEIGHT, POLICY_CAMERA_WIDTH } from 'views/live-session/li
 
 export const UNLABELED_RECORDED_SAMPLING_CATEGORY = 'Unlabeled';
 export const RECORDED_SAMPLING_CATEGORIES: readonly string[] = [...trainingLabels, UNLABELED_RECORDED_SAMPLING_CATEGORY];
-export const MAX_RECORDED_BATCH_COUNT = 1_000_000;
+export const MAX_RECORDED_EPOCH_COUNT = 1_000;
 export const MAX_RECORDED_BATCH_SIZE = 256;
+export const MAX_RECORDED_BATCHES_PER_EPOCH = 1_000_000;
 export const MAX_INFERENCE_PLAN_TOLERANCE = 2; // Difference between two controls in [-1, 1].
 export type RecordedSamplingCategory = typeof RECORDED_SAMPLING_CATEGORIES[number];
 export type RecordedSamplingWeights = Record<RecordedSamplingCategory, number>;
-export type DrivingModelConfig = Omit<typeof defaults, 'recordedSamplingWeights'> & { recordedSamplingWeights: RecordedSamplingWeights };
+export type DrivingExplorationMode = 'random' | 'mpc';
+export type DrivingModelConfig = Omit<typeof defaults, 'recordedSamplingWeights' | 'learning'> & {
+    recordedSamplingWeights: RecordedSamplingWeights;
+    learning: Omit<typeof defaults.learning, 'explorationMode'> & { explorationMode: DrivingExplorationMode };
+};
 
 export const emptyRecordedSamplingWeights = (): RecordedSamplingWeights =>
     Object.fromEntries(RECORDED_SAMPLING_CATEGORIES.map((label) => [label, 0]));
@@ -26,6 +31,7 @@ function normalizeRecordedSamplingWeights(saved: RecordedSamplingWeights): Recor
 
 export const DEFAULT_DRIVING_CONFIG: DrivingModelConfig = {
     ...defaults, recordedSamplingWeights: normalizeRecordedSamplingWeights(defaults.recordedSamplingWeights),
+    learning: { ...defaults.learning, explorationMode: defaults.learning.explorationMode as DrivingExplorationMode },
 };
 export const cloneConfig = (config = DEFAULT_DRIVING_CONFIG): DrivingModelConfig => JSON.parse(JSON.stringify(config));
 
@@ -33,14 +39,12 @@ export function validRecordedBatchSize(value: unknown): value is number {
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= MAX_RECORDED_BATCH_SIZE;
 }
 
-export function validRecordedBatchCount(value: unknown): value is number {
-    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= MAX_RECORDED_BATCH_COUNT;
+export function validRecordedBatchesPerEpoch(value: unknown): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= MAX_RECORDED_BATCHES_PER_EPOCH;
 }
 
-export function validateRecordedBatchLabelCount(batchSize: number, eligibleLabelCount: number): void {
-    if (batchSize < eligibleLabelCount) {
-        throw new Error(`Recorded batch size must be at least ${eligibleLabelCount} to include all ${eligibleLabelCount} eligible labels with positive sampling weights.`);
-    }
+export function validRecordedEpochCount(value: unknown): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= MAX_RECORDED_EPOCH_COUNT;
 }
 
 function validSamplingPercentages(values: unknown[]): values is number[] {
@@ -86,11 +90,12 @@ export const DRIVING_DEMONSTRATION_BACKLOG = 512;
 export const DRIVING_MIN_GEAR = -1;
 export const DRIVING_MAX_GEAR = 10;
 export const DRIVING_GEAR_COUNT = DRIVING_MAX_GEAR - DRIVING_MIN_GEAR + 1;
+export const MAX_DRIVING_PLAN_STEPS = 64;
 export const MAX_EXPLORATION_GEAR = DRIVING_MAX_GEAR;
 export const MIN_EXPLORATION_PLAN_INTERVAL_SECONDS = 0.1;
 export const MAX_EXPLORATION_PLAN_INTERVAL_SECONDS = 10;
-export const MIN_DIRECTED_CONTROL_SAMPLES = 2;
-export const MAX_DIRECTED_CONTROL_SAMPLES = 15;
+export const MIN_REVERSE_EXPLORATION_DURATION_SECONDS = 0.1;
+export const MAX_REVERSE_EXPLORATION_DURATION_SECONDS = 10;
 export const isDrivingGear = (gear: number): boolean => Number.isInteger(gear) && gear >= DRIVING_MIN_GEAR && gear <= DRIVING_MAX_GEAR;
 export const drivingGearIndex = (gear: number): number => gear - DRIVING_MIN_GEAR;
 export const drivingGearFromIndex = (index: number): number => index + DRIVING_MIN_GEAR;
@@ -103,11 +108,10 @@ export const drivingExplorationSigmas = (config: DrivingModelConfig): [number, n
 export const drivingExplorationFrequencies = (config: DrivingModelConfig): [number, number, number] =>
     [config.learning.pedalExplorationUpdateHz, config.learning.steeringExplorationUpdateHz, config.learning.gearExplorationUpdateHz];
 
-const directedRangeKeys = ['directedSteeringMin', 'directedSteeringMax', 'directedPedalMin', 'directedPedalMax'] as const;
-const directedRangePaths = new Set(directedRangeKeys.map((key) => `learning.${key}`));
-const compatibleLearningKeys = ['throttleExplorationSpeedLimitKmh', 'maxExplorationGear', ...directedRangeKeys,
-    'directedSteeringSamples', 'directedPedalSamples', 'randomExplorationEnabled', 'directedExplorationEnabled',
-    'explorationPlanIntervalSeconds'] as const;
+const compatibleLearningKeys = ['throttleExplorationSpeedLimitKmh', 'maxExplorationGear', 'explorationMode', 'randomExplorationEnabled',
+    'explorationPlanIntervalSeconds', 'reverseExplorationEnabled', 'reverseExplorationDurationSeconds', 'reverseSteeringExploration'] as const;
+const retiredLearningKeys = ['directedExplorationEnabled', 'directedSteeringMin', 'directedSteeringMax',
+    'directedSteeringSamples', 'directedPedalMin', 'directedPedalMax', 'directedPedalSamples', 'maneuverExplorationEnabled'] as const;
 
 export function readDrivingConfig(value: unknown): DrivingModelConfig {
     const outputs = (value as Partial<DrivingModelConfig> | null)?.actions?.outputs;
@@ -121,22 +125,30 @@ export function readDrivingConfig(value: unknown): DrivingModelConfig {
         throw new Error('This checkpoint uses only forward gear outputs. Create a new model file to train with neutral and reverse.');
     }
     if (value && typeof value === 'object' && !Array.isArray(value)) {
+        if ('recordedBatchCount' in value) {
+            throw new Error('This checkpoint uses fixed recorded batches. Create a new model file to train with recorded epochs.');
+        }
         const weights = 'recordedSamplingWeights' in value ? migrateRecordedSamplingWeights(value.recordedSamplingWeights)
             : DEFAULT_DRIVING_CONFIG.recordedSamplingWeights;
         if (weights) value = {
             ...value,
             recordedSamplingWeights: { ...weights },
             recordedBatchSize: 'recordedBatchSize' in value ? value.recordedBatchSize : defaults.recordedBatchSize,
-            recordedBatchCount: 'recordedBatchCount' in value ? value.recordedBatchCount : defaults.recordedBatchCount,
+            ...('recordedEpochCount' in value && !('recordedBatchesPerEpoch' in value)
+                ? { recordedBatchesPerEpoch: defaults.recordedBatchesPerEpoch } : {}),
         };
     }
     const learning = (value as { learning?: Record<string, unknown> } | null)?.learning;
     if (learning && typeof learning === 'object' && !Array.isArray(learning)
-        && compatibleLearningKeys.some((key) => !(key in learning))) {
+        && (learning.explorationMode === 'directed' || compatibleLearningKeys.some((key) => !(key in learning))
+            || retiredLearningKeys.some((key) => key in learning))) {
         const settings = { ...learning };
+        // Retired controls were runtime settings. Removing them preserves the saved model weights.
+        for (const key of retiredLearningKeys) delete settings[key];
         for (const key of compatibleLearningKeys) {
             if (!(key in learning)) settings[key] = defaults.learning[key];
         }
+        if (settings.explorationMode === 'directed') settings.explorationMode = 'mpc';
         value = { ...value as object, learning: settings };
     }
     const runtime = (value as { runtime?: Record<string, unknown> } | null)?.runtime;
@@ -229,7 +241,7 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
                 if (actual.length !== expected.length) return invalid();
                 actual.forEach((layer, i) => shape(layer, expected[i], `${path}.${i}`));
             } else if (path === 'actions.planTimesSeconds') {
-                if (actual.length > 64 || actual[0] !== 0 || actual.some((n, i) => typeof n !== 'number'
+                if (actual.length > MAX_DRIVING_PLAN_STEPS || actual[0] !== 0 || actual.some((n, i) => typeof n !== 'number'
                     || !Number.isFinite(n) || n < 0 || n > 30 || (i > 0 && n <= actual[i - 1]))) invalid();
             } else if (path === 'network.initialActionBias') {
                 if (actual.length !== expected.length || actual.some((n) => typeof n !== 'number' || !Number.isFinite(n))) invalid();
@@ -239,11 +251,11 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
                 || Object.keys(actual).length !== Object.keys(expected).length) return invalid();
             Object.keys(expected).forEach((key) => shape(actual[key], expected[key], path ? `${path}.${key}` : key));
         } else if (typeof expected === 'number') {
-            const directedEndpoint = directedRangePaths.has(path);
-            if (typeof actual !== 'number' || !Number.isFinite(actual)
-                || actual < (directedEndpoint ? -1 : 0) || actual > (directedEndpoint ? 1 : 1e6)) invalid();
+            if (typeof actual !== 'number' || !Number.isFinite(actual) || actual < 0 || actual > 1e6) invalid();
         } else if (typeof expected === 'boolean') {
             if (typeof actual !== 'boolean') invalid();
+        } else if (path === 'learning.explorationMode') {
+            if (actual !== 'random' && actual !== 'mpc') invalid();
         } else if (actual !== expected) invalid();
     };
     shape(value, DEFAULT_DRIVING_CONFIG);
@@ -256,7 +268,8 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
         || c.network.cameraPooling.height !== defaults.network.cameraPooling.height
         || !integer(c.network.cameraProjectionUnits, 1, 256)
         || c.network.layerNormEpsilon < 1e-9 || c.network.layerNormEpsilon > 0.01) return invalid();
-    if (!validRecordedBatchSize(c.recordedBatchSize) || !validRecordedBatchCount(c.recordedBatchCount)
+    if (!validRecordedBatchSize(c.recordedBatchSize) || !validRecordedBatchesPerEpoch(c.recordedBatchesPerEpoch)
+        || !validRecordedEpochCount(c.recordedEpochCount)
         || !validRecordedSamplingWeights(c.recordedSamplingWeights)
         || !integer(c.network.hiddenUnits, 1, 256) || !integer(o.categoryBits, 1, 32)
         || o.cameraWidth !== POLICY_CAMERA_WIDTH || o.cameraHeight !== POLICY_CAMERA_HEIGHT
@@ -273,13 +286,13 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
         || l.actionEpsilon < 1e-9 || l.actionEpsilon >= 0.5
         || l.shiftTemperature < 0.001 || l.shiftTemperature > 1
         || !integer(l.maxExplorationGear, 0, MAX_EXPLORATION_GEAR)
-        || l.directedSteeringMin > l.directedSteeringMax || l.directedPedalMin > l.directedPedalMax
-        || !integer(l.directedSteeringSamples, MIN_DIRECTED_CONTROL_SAMPLES, MAX_DIRECTED_CONTROL_SAMPLES)
-        || !integer(l.directedPedalSamples, MIN_DIRECTED_CONTROL_SAMPLES, MAX_DIRECTED_CONTROL_SAMPLES)
         || !integer(l.throttleExplorationSpeedLimitKmh, 0, defaults.learning.throttleExplorationSpeedLimitKmh)
         || drivingExplorationFrequencies(c).some((frequency) => frequency < 0.1 || frequency > 10)
         || l.explorationPlanIntervalSeconds < MIN_EXPLORATION_PLAN_INTERVAL_SECONDS
         || l.explorationPlanIntervalSeconds > MAX_EXPLORATION_PLAN_INTERVAL_SECONDS
+        || l.reverseExplorationDurationSeconds < MIN_REVERSE_EXPLORATION_DURATION_SECONDS
+        || l.reverseExplorationDurationSeconds > MAX_REVERSE_EXPLORATION_DURATION_SECONDS
+        || l.reverseSteeringExploration > 1
         || [c.reward.steeringChangeWeight, c.reward.throttleChangeWeight, c.reward.brakeChangeWeight].some((weight) => weight > 1)
         || l.sequenceSeconds <= 0 || l.sequenceSeconds > 30
         || !integer(c.memory.intervalMs, 1, 30000) || !integer(c.memory.windowMs, 1, 30000)

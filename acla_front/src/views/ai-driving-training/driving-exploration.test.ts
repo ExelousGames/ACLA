@@ -14,10 +14,12 @@ function setup() {
     return { config, sampler, input, random };
 }
 
+const analogSamples = (samples: ReturnType<DrivingExploration['plan']>) =>
+    samples.map(({ axes, variances }) => ({ axes, variances }));
+
 it('responds to state changes using the same persistent weights and recovers the same noise for the same state', () => {
-    const { sampler, input, random } = setup();
+    const { sampler, input } = setup();
     const first = sampler.plan(input(), 1000);
-    random.mockClear();
     for (let feature = 0; feature < 5; feature++) {
         const values = [0, 0, 0, 0, 0]; values[feature] = 0.7;
         const changed = sampler.plan(input(values), 1000);
@@ -26,8 +28,7 @@ it('responds to state changes using the same persistent weights and recovers the
             expect(changed[0].variances[axis]).toBeGreaterThan(first[0].variances[axis]);
         });
     }
-    expect(sampler.plan(input(), 1000)).toEqual(first);
-    expect(random).not.toHaveBeenCalled();
+    expect(analogSamples(sampler.plan(input(), 1000))).toEqual(analogSamples(first));
 });
 
 it('uses the configured current feature layout and ignores history and category bits', () => {
@@ -37,7 +38,7 @@ it('uses the configured current feature layout and ignores history and category 
     const sample = input([...new Array(config.observation.categoryBits).fill(0), 0.1, 0.2, 0.3, 0.4, 0.5]);
     const first = sampler.plan(sample, 1000);
     sample.features.fill(1, 0, drivingMemoryInputs(config) + config.observation.categoryBits);
-    expect(sampler.plan(sample, 1000)).toEqual(first);
+    expect(analogSamples(sampler.plan(sample, 1000))).toEqual(analogSamples(first));
     sample.features[sample.features.length - 1] += 0.01;
     expect(sampler.plan(sample, 1000)[0].axes).not.toEqual(first[0].axes);
 });
@@ -49,7 +50,7 @@ it('conditions exploration on centerline while ignoring reserved lap-position an
     const missingCenterline = new Array(centerline).fill(0);
     const before = sampler.plan(input([0, 0, 0.4, ...missingCenterline, 0, 0, 0.2]), 1000);
     const changedReserved = input([0.9, -0.3, 0.4, ...missingCenterline, 0.8, 0.9, 0.2]);
-    expect(sampler.plan(changedReserved, 1000)).toEqual(before);
+    expect(analogSamples(sampler.plan(changedReserved, 1000))).toEqual(analogSamples(before));
     const changedCenterline = sampler.plan(input([0.9, -0.3, 0.4, ...new Array(centerline).fill(0.6), 0.8, 0.9, 0.2]), 1000);
     expect(changedCenterline[0].axes).not.toEqual(before[0].axes);
     expect(changedCenterline[0].variances[0]).toBeGreaterThan(before[0].variances[0]);
@@ -106,13 +107,19 @@ it('keeps noise finite and nonzero at rest and bounds variance for extreme obser
     extreme.axes.forEach((value) => expect(Number.isFinite(value)).toBe(true));
 });
 
-it('keeps discrete gear draws until their own refresh interval', () => {
+it('starts fresh gear draws at each plan and keeps them through each plan-local interval', () => {
     const { config, sampler, input } = setup();
     config.learning.gearExplorationUpdateHz = 1;
     const first = sampler.plan(input(), 1000);
-    expect(first.slice(0, -1).every((sample) => sample.gear === first[0].gear)).toBe(true);
-    expect(first[5].gear).not.toBe(first[0].gear);
-    expect(sampler.plan(input(), 2000)[0].gear).toBe(first[5].gear);
+    const replacement = sampler.plan(input(), 1500);
+
+    for (const plan of [first, replacement]) {
+        expect(plan.map(({ gearBucket }) => gearBucket)).toEqual([0, 0, 0, 0, 0, 1]);
+        expect(plan.slice(0, -1).every(({ gear }) => gear === plan[0].gear)).toBe(true);
+        expect(plan[5].gear).not.toBe(plan[0].gear);
+    }
+    expect(replacement[0].gear).not.toBe(first[4].gear);
+    expect(replacement[0].axes).toEqual(first[4].axes);
 });
 
 it('uses separate durations for pedal blend, steering blend and gear draw', () => {
@@ -129,7 +136,7 @@ it('uses separate durations for pedal blend, steering blend and gear draw', () =
     expect(after500Ms.gear).not.toBe(start.gear);
 });
 
-it('keeps overlapping samples after a long plan interval in the same observation episode', () => {
+it('keeps overlapping analog samples after a long plan interval in the same observation episode', () => {
     const { config, sampler, input } = setup();
     config.actions.planTimesSeconds = [0, 2, 4];
     config.runtime.maxTransitionSeconds = 1.5;
@@ -139,8 +146,8 @@ it('keeps overlapping samples after a long plan interval in the same observation
 
     const first = sampler.plan(sample(1000), 1000);
     const next = sampler.plan(sample(3000), 3000);
-    expect(next.slice(0, 2)).toEqual(first.slice(1));
-    expect(sampler.plan(sample(3100, {}), 3100)[0]).not.toEqual(next[0]);
+    expect(analogSamples(next.slice(0, 2))).toEqual(analogSamples(first.slice(1)));
+    expect(sampler.plan(sample(3100, {}), 3100)[0].axes).not.toEqual(next[0].axes);
 });
 
 it.each(['explicit', 'rewind', 'gap'])('resets persistent weights on %s', (reason) => {
@@ -158,5 +165,4 @@ it('retires expired weights instead of accumulating an episode of samples', () =
     for (let i = 0; i < 200; i++) sampler.plan(input(), 1000 + i * 100);
     const caches = (sampler as any).samples as Map<number, number[]>[];
     expect(caches.slice(0, 2).every((cache) => cache.size <= 5)).toBe(true);
-    expect(caches[2].size).toBeLessThanOrEqual(11);
 });

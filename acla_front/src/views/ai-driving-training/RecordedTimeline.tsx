@@ -13,6 +13,13 @@ const CHANNEL_LABELS = { throttle: 'Throttle', brake: 'Brake', gear: 'Gear' };
 const clamp = (value: number, start: number, end: number) => Math.max(start, Math.min(end, value));
 const gearLabel = (gear: number) => gear === -1 ? 'R' : gear === 0 ? 'N' : String(gear);
 
+function formatLapTime(ms: number): string {
+    const minutes = Math.floor(ms / 60_000);
+    const seconds = String(Math.floor(ms / 1_000) % 60).padStart(2, '0');
+    const milliseconds = String(ms % 1_000).padStart(3, '0');
+    return `${minutes}:${seconds}.${milliseconds}`;
+}
+
 interface ScrubGesture {
     pointerId: number;
     startX: number;
@@ -194,5 +201,8 @@ export default function RecordedTimeline({ time, duration, disabled, seek, sessi
                 {fine ? 'Fine adjustment active · drag left or right' : 'Hold the progress bar, then drag to fine-tune.'}
             </span>
         </small>
+        <div className="recorded-timeline-lap-time">
+            Current lap time <strong>{values?.lapTimeMs == null ? '—' : formatLapTime(values.lapTimeMs)}</strong>
+        </div>
     </section>;
 }

@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { DESKTOP_GAME_SET } = require('../recording-protocol');
+const { DESKTOP_GAME_SET, isNextVideoTimestamp } = require('../recording-protocol');
 const { validateSourceFrame } = require('../telemetry-contract');
 
 const BATCH_INTERVAL_MS = 100;
@@ -39,7 +39,7 @@ function streamEnd(stream) {
 }
 
 class RecordingWriter {
-  constructor({ game, recordingDirectory, progressPort, parentSend, onCommitted, fsModule = fs }) {
+  constructor({ game, video = false, recordingDirectory, progressPort, parentSend, onCommitted, onReaderFrameAccepted, fsModule = fs }) {
     if (!DESKTOP_GAME_SET.has(game)) throw new TypeError('Writer game is invalid.');
     if (typeof recordingDirectory !== 'string' || !path.isAbsolute(recordingDirectory)) {
       throw new TypeError('Writer recording directory must be absolute.');
@@ -48,15 +48,19 @@ class RecordingWriter {
       throw new TypeError('Writer progress port is invalid.');
     }
     this.game = game;
+    this.video = video;
     this.recordingDirectory = path.resolve(recordingDirectory);
     this.progressPort = progressPort;
     this.parentSend = parentSend;
     this.onCommitted = onCommitted;
+    this.onReaderFrameAccepted = onReaderFrameAccepted;
     this.fs = fsModule;
     this.stream = null;
     this.filePath = null;
     this.pathPublished = false;
     this.sequence = 0;
+    this.readerSequence = 0;
+    this.lastVideoTimestamp = null;
     this.committedCount = 0;
     this.batch = [];
     this.batchTimer = null;
@@ -117,8 +121,29 @@ class RecordingWriter {
       this.fail(new Error(validation.error));
       return;
     }
+    if (this.video) {
+      // The iRacing reader counts source packets independently of saved video frames.
+      const sequence = ++this.readerSequence;
+      this.onReaderFrameAccepted?.(sequence);
+      return;
+    }
+    this.queueSample({ ...frame.sample });
+  }
+
+  acceptVideoFrame(timestamp, sample) {
+    if (!this.video || this.ending || this.finalized || this.failed
+      || !isNextVideoTimestamp(timestamp, this.lastVideoTimestamp)) {
+      throw new Error('Writer received an out-of-order video frame.');
+    }
+    const validation = validateSourceFrame({ game: this.game, sample }, this.game);
+    if (!validation.ok) throw new Error(validation.error);
+    this.queueSample({ ...sample, Graphics_analyst_session_time: timestamp });
+    this.lastVideoTimestamp = timestamp;
+  }
+
+  queueSample(sample) {
     const sequence = ++this.sequence;
-    this.batch.push({ sequence, sample: { ...frame.sample } });
+    this.batch.push({ sequence, sample });
     if (this.batch.length >= MAX_BATCH_SAMPLES) {
       this.flush();
     } else if (this.batchTimer === null) {
@@ -229,6 +254,15 @@ function runWriterWorker() {
       writer?.markPublished();
       return;
     }
+    if (message?.type === 'video-frame' && writer) {
+      try {
+        writer.acceptVideoFrame(message.timestamp, message.sample);
+        parentSend({ type: 'video-frame-accepted', service: 'writer', game: writer.game, timestamp: message.timestamp });
+      } catch (error) {
+        writer.fail(error);
+      }
+      return;
+    }
     if (message?.type === 'rollback' || message?.type === 'stop') {
       void writer?.rollback().finally(() => parentSend({ type: 'stopped', service: 'writer' }));
       return;
@@ -240,6 +274,7 @@ function runWriterWorker() {
 
     try {
       if (!DESKTOP_GAME_SET.has(message.game)
+        || (message.video !== undefined && typeof message.video !== 'boolean')
         || typeof message.recordingDirectory !== 'string'
         || !path.isAbsolute(message.recordingDirectory)
         || !Array.isArray(message.portRoles)
@@ -259,14 +294,17 @@ function runWriterWorker() {
         || typeof progressPort?.start !== 'function') {
         throw new TypeError('Writer initialization ports are invalid.');
       }
+      const acknowledge = message.game === 'iracing'
+        ? (sequence) => framePort.postMessage({ type: 'ack', game: message.game, sequence })
+        : undefined;
       writer = new RecordingWriter({
         game: message.game,
+        video: message.video,
         recordingDirectory: message.recordingDirectory,
         progressPort,
         parentSend,
-        onCommitted: message.game === 'iracing'
-          ? (sequence) => framePort.postMessage({ type: 'ack', game: message.game, sequence })
-          : undefined,
+        onCommitted: message.video ? undefined : acknowledge,
+        onReaderFrameAccepted: message.video ? acknowledge : undefined,
       });
       framePort.on('message', (portEvent) => {
         const portMessage = eventData(portEvent);

@@ -3,7 +3,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { Readable } = require('stream');
 const trainingLabels = require('../src/data/recorded-training-labels.json');
-const { VIDEO_TIMING_BYTES, encodeVideoTelemetryStart, readVideoTelemetryStart } = require('../src/data/session-video-timing');
+const { VIDEO_TIMING_BYTES, readVideoTelemetryStart } = require('../src/data/session-video-timing');
 const { DESKTOP_GAME_SET } = require('./recording/recording-protocol');
 
 const CHUNK_BYTES = 512 * 1024;
@@ -144,7 +144,7 @@ async function streamTrainingMedia(request, filePath, type) {
   finally { await file?.close(); }
 }
 
-function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, shell }) {
+function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, shell, recordVideoFrame, waitForVideoFrames }) {
   const writers = new Map();
   const creating = new Set();
   const watched = new WeakSet();
@@ -163,7 +163,14 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     if (watched.has(sender)) return;
     watched.add(sender);
     const clear = (inPlace = false) => {
-      for (const [file, writer] of writers) if (writer.sender === sender) writers.delete(file);
+      for (const [file, writer] of writers) {
+        if (writer.sender !== sender) continue;
+        writers.delete(file);
+        if (writer.paired) {
+          void Promise.resolve(writer.pendingAppend).catch(() => undefined)
+            .then(() => fs.unlink(writer.storagePath)).catch(() => undefined);
+        }
+      }
       if (!inPlace) {
         for (const [key, source] of media) if (source.sender === sender) media.delete(key);
         for (const [key, source] of annotations) if (source.sender === sender) annotations.delete(key);
@@ -295,41 +302,81 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     await writeTrainingSelection(sidecar, selection);
     return describeAnnotation(event, sidecar, selection, video, telemetry);
   });
-  ipcMain.handle('session-video-create', async (event, telemetryPath) => {
+  ipcMain.handle('session-video-create', async (event, telemetryPath, paired = false) => {
     owner(event);
     watchOwner(event.sender);
     const source = await authorized(telemetryPath);
     if (!source.endsWith('.jsonl')) throw new Error('Invalid telemetry file.');
-    if (creating.has(source)) throw new Error('Only one video is allowed per session.');
+    if (paired && (typeof recordVideoFrame !== 'function' || typeof waitForVideoFrames !== 'function')) {
+      throw new Error('Paired video recording is unavailable.');
+    }
+    if (creating.has(source) || [...writers.values()].some(writer => writer.source === source)) {
+      throw new Error('Only one video is allowed per session.');
+    }
     creating.add(source);
     try {
       const files = await fs.readdir(path.dirname(source));
       if (files.some(name => belongsToSession(name, source))) throw new Error('Only one video is allowed per session.');
       const startedAt = Date.now();
       const filePath = `${source}.video-${startedAt}-${crypto.randomUUID()}.mp4`;
-      await fs.writeFile(filePath, Buffer.alloc(0), { flag: 'wx' });
-      writers.set(filePath, { sender: event.sender, finishing: false });
+      const storagePath = paired ? `${filePath}.partial` : filePath;
+      await fs.writeFile(storagePath, Buffer.alloc(0), { flag: 'wx' });
+      writers.set(filePath, { sender: event.sender, source, telemetryPath, storagePath, paired, frameCount: 0, finishing: false });
       return { filePath, startedAt };
     } finally { creating.delete(source); }
   });
   ipcMain.handle('session-video-append', async (event, filePath, bytes) => {
     owner(event);
     const writer = writers.get(filePath);
-    if (writer?.sender !== event.sender || writer.finishing || !(bytes instanceof Uint8Array) || bytes.byteLength > CHUNK_BYTES) {
+    if (writer?.sender !== event.sender || writer.finishing || (writer.paired && (writer.pendingAppend || writer.failed))
+      || !(bytes instanceof Uint8Array) || bytes.byteLength > CHUNK_BYTES) {
       throw new Error('Invalid video write.');
     }
-    await fs.appendFile(await videoPath(filePath), bytes);
+    const pendingAppend = authorized(writer.storagePath).then(resolved => fs.appendFile(resolved, bytes));
+    if (writer.paired) writer.pendingAppend = pendingAppend;
+    try { await pendingAppend; }
+    catch (error) { writer.failed = true; throw error; }
+    finally { writer.pendingAppend = undefined; }
   });
-  ipcMain.handle('session-video-finish', async (event, filePath, videoTelemetryStartSeconds) => {
+  ipcMain.handle('session-video-frame', async (event, filePath, timestamp, sample) => {
     owner(event);
     const writer = writers.get(filePath);
-    if (writer?.sender !== event.sender || writer.finishing) throw new Error('Unknown video recording.');
-    const timing = videoTelemetryStartSeconds === undefined ? null : encodeVideoTelemetryStart(videoTelemetryStartSeconds);
+    if (writer?.sender !== event.sender || !writer.paired || writer.finishing || writer.framePending || writer.failed
+      || !Number.isFinite(timestamp) || (writer.lastTimestamp === undefined ? timestamp !== 0 : timestamp <= writer.lastTimestamp)) {
+      throw new Error('Invalid recorded video frame.');
+    }
+    writer.framePending = true;
+    try {
+      await recordVideoFrame({ ownerWebContentsId: event.sender.id, filePath: writer.telemetryPath, timestamp, sample });
+      writer.lastTimestamp = timestamp;
+      writer.frameCount++;
+    } catch (error) {
+      writer.failed = true;
+      throw error;
+    } finally { writer.framePending = false; }
+  });
+  ipcMain.handle('session-video-finish', async (event, filePath, keep) => {
+    owner(event);
+    const writer = writers.get(filePath);
+    if (writer?.sender !== event.sender || writer.finishing || writer.framePending || writer.pendingAppend) {
+      throw new Error('Unknown video recording.');
+    }
     writer.finishing = true;
     try {
-      const resolved = await videoPath(filePath);
-      if (!(await fs.stat(resolved)).size) await fs.unlink(resolved);
-      else if (timing) await fs.appendFile(resolved, timing);
+      const resolved = await authorized(writer.storagePath);
+      if (keep === false || (writer.paired && (writer.failed || writer.lastTimestamp === undefined))
+        || !(await fs.stat(resolved)).size) {
+        await fs.unlink(resolved);
+      } else if (writer.paired) {
+        await waitForVideoFrames({
+          ownerWebContentsId: event.sender.id, filePath: writer.telemetryPath, frameCount: writer.frameCount,
+        });
+        if (writers.get(filePath) !== writer) throw new Error('The video recording workspace closed.');
+        await fs.rename(resolved, filePath);
+      }
+    } catch (error) {
+      if (writer.paired) await fs.unlink(writer.storagePath).catch(() => undefined);
+      throw error;
     } finally { writers.delete(filePath); }
   });
   ipcMain.handle('session-video-list', async (event, telemetryPath) => {

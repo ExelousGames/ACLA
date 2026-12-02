@@ -23,9 +23,10 @@ contextBridge.exposeInMainWorld('screenCapture', {
     selectSource: (id) => ipcRenderer.invoke('screen-capture-select', id),
 });
 contextBridge.exposeInMainWorld('sessionVideo', {
-    create: (filePath) => ipcRenderer.invoke('session-video-create', filePath),
+    create: (filePath, paired) => ipcRenderer.invoke('session-video-create', filePath, paired),
     append: (filePath, bytes) => ipcRenderer.invoke('session-video-append', filePath, bytes),
-    finish: (filePath, videoTelemetryStartSeconds) => ipcRenderer.invoke('session-video-finish', filePath, videoTelemetryStartSeconds),
+    recordFrame: (filePath, timestamp, sample) => ipcRenderer.invoke('session-video-frame', filePath, timestamp, sample),
+    finish: (filePath, keep) => ipcRenderer.invoke('session-video-finish', filePath, keep),
     list: (filePath) => ipcRenderer.invoke('session-video-list', filePath),
     read: (filePath, offset) => ipcRenderer.invoke('session-video-read', filePath, offset),
     delete: (filePath) => ipcRenderer.invoke('session-video-delete', filePath),

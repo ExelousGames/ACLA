@@ -101,24 +101,43 @@ it.each([0, -1, 1.5, 257, '8', null, undefined, Infinity, NaN])('rejects an inva
         .toThrow(/configuration/);
 });
 
-it('defaults an older model to 100 recorded batches while keeping its configured batch size', () => {
+it('requires the epoch setting and rejects checkpoints with a legacy fixed batch count', () => {
     const document = emptyTrainingDocument({ ...cloneConfig(), recordedBatchSize: 48 });
-    const legacy = JSON.parse(JSON.stringify(document));
-    delete legacy.configuration.recordedBatchCount;
-    expect(document.configuration.recordedBatchCount).toBe(100);
-    expect(readTrainingDocument(legacy)).toEqual(document);
-    expect(legacy.configuration).not.toHaveProperty('recordedBatchCount');
+    const { recordedEpochCount, ...configuration } = document.configuration;
+    expect(recordedEpochCount).toBe(10);
+    expect(() => readTrainingDocument({ ...document, configuration })).toThrow(/configuration/);
+    expect(() => readTrainingDocument({ ...document, configuration: { ...configuration, recordedBatchCount: 100 } }))
+        .toThrow(/create a new model file.*recorded epochs/i);
 });
 
-it.each([1, 250, 1_000_000])('round-trips a recorded batch count of %s', (recordedBatchCount) => {
-    const document = emptyTrainingDocument({ ...cloneConfig(), recordedBatchCount });
+it.each([1, 250, 1_000])('round-trips a recorded epoch count of %s', (recordedEpochCount) => {
+    const document = emptyTrainingDocument({ ...cloneConfig(), recordedEpochCount });
+    expect(readTrainingDocument(JSON.parse(JSON.stringify(document)))).toEqual(document);
+});
+
+it.each([0, -1, 1.5, 1_001, '100', null, undefined, Infinity, NaN])(
+    'rejects an invalid recorded epoch count %s', (recordedEpochCount) => {
+        const document = emptyTrainingDocument();
+        expect(() => readTrainingDocument({ ...document, configuration: { ...document.configuration, recordedEpochCount } }))
+            .toThrow(/configuration/);
+    });
+
+it('defaults batches per epoch for checkpoints that already use recorded epochs', () => {
+    const document = emptyTrainingDocument();
+    const { recordedBatchesPerEpoch, ...configuration } = document.configuration;
+    expect(recordedBatchesPerEpoch).toBe(100);
+    expect(readTrainingDocument({ ...document, configuration })).toEqual(document);
+});
+
+it.each([1, 250, 1_000_000])('round-trips %s recorded batches per epoch', (recordedBatchesPerEpoch) => {
+    const document = emptyTrainingDocument({ ...cloneConfig(), recordedBatchesPerEpoch });
     expect(readTrainingDocument(JSON.parse(JSON.stringify(document)))).toEqual(document);
 });
 
 it.each([0, -1, 1.5, 1_000_001, '100', null, undefined, Infinity, NaN])(
-    'rejects an invalid recorded batch count %s', (recordedBatchCount) => {
+    'rejects an invalid batches-per-epoch setting of %s', (recordedBatchesPerEpoch) => {
         const document = emptyTrainingDocument();
-        expect(() => readTrainingDocument({ ...document, configuration: { ...document.configuration, recordedBatchCount } }))
+        expect(() => readTrainingDocument({ ...document, configuration: { ...document.configuration, recordedBatchesPerEpoch } }))
             .toThrow(/configuration/);
     });
 
@@ -351,14 +370,14 @@ it('uses the JSON plan times and target tolerance for delayed training', async (
         for (const { input, targets } of plans) await policy.learnRecordedPlanAsync(input, targets);
         return true;
     });
-    const training = new DrivingPlanTraining(undefined, 1, 1);
+    const training = new DrivingPlanTraining();
     const features = new DrivingMemory(config).encode(observation);
     const target = { action: { pedal: 0, steering: 0, gear: 4 } };
     training.record(policy, features, target, 1000);
     training.record(policy, undefined, target, 1310);
     expect(learn).not.toHaveBeenCalled();
     training.record(policy, undefined, target, 2221);
-    await training.finishAsync(policy);
+    for await (const { plans } of training.batches(1)) await policy.learnRecordedBatchAsync(plans, () => true);
     expect(learn).toHaveBeenCalledTimes(1);
     expect(learn).toHaveBeenCalledWith(features, [{ step: 0, ...target }, { step: 1, ...target }]);
 });
@@ -627,26 +646,20 @@ it.each([-1, 2.5, 11, '3', null])('rejects an invalid maximum exploration gear %
     expect(() => readTrainingDocument({ ...document, configuration: { ...document.configuration, learning } })).toThrow(/configuration/);
 });
 
-it.each([false, true])('fills missing directed range settings and keeps saved values and weights (trained=%s)', (trained) => {
+it.each([false, true])('removes retired exploration settings while preserving random exploration settings and weights (trained=%s)', (trained) => {
     const { observation } = trainingFixture(), config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
     config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
-    config.learning.directedSteeringMin = -0.65;
+    config.learning.randomExplorationEnabled = false;
+    config.learning.explorationPlanIntervalSeconds = 0.75;
     const checkpoint = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
-    const { directedSteeringMax, directedPedalMin, directedPedalMax, directedSteeringSamples, directedPedalSamples, ...learning }
-        = checkpoint.configuration.learning;
+    const learning = { ...checkpoint.configuration.learning, maneuverExplorationEnabled: true, directedExplorationEnabled: false,
+        directedSteeringMin: -0.65, directedSteeringMax: 1, directedSteeringSamples: 7,
+        directedPedalMin: -1, directedPedalMax: 1, directedPedalSamples: 9 };
     const legacy = { ...checkpoint, configuration: { ...checkpoint.configuration, learning } };
     expect(readTrainingDocument(JSON.parse(JSON.stringify(legacy)))).toEqual(checkpoint);
 });
-
-it.each([{ directedSteeringMin: -1.1 }, { directedSteeringMax: 1.1 }, { directedPedalMin: 0.6, directedPedalMax: 0.4 },
-    { directedSteeringSamples: 1 }, { directedPedalSamples: 16 }, { directedPedalSamples: 5.5 }])(
-    'rejects invalid directed exploration settings %j', (settings) => {
-        const config = cloneConfig();
-        Object.assign(config.learning, settings);
-        expect(() => validateDrivingConfig(config)).toThrow(/configuration/);
-    });
 
 it.each([false, true])('loads exploration defaults into older model files without changing weights (trained=%s)', (trained) => {
     const { observation } = trainingFixture(), config = cloneConfig();
@@ -655,24 +668,47 @@ it.each([false, true])('loads exploration defaults into older model files withou
     const checkpoint = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
     const learning: Partial<typeof config.learning> = { ...checkpoint.configuration.learning };
+    delete learning.explorationMode;
     delete learning.randomExplorationEnabled;
-    delete learning.directedExplorationEnabled;
     delete learning.explorationPlanIntervalSeconds;
-    expect(readTrainingDocument({ ...checkpoint, configuration: { ...checkpoint.configuration, learning } })).toEqual(checkpoint);
+    delete learning.reverseExplorationEnabled;
+    delete learning.reverseExplorationDurationSeconds;
+    delete learning.reverseSteeringExploration;
+    const restored = readTrainingDocument({ ...checkpoint, configuration: { ...checkpoint.configuration, learning } });
+    expect(restored.configuration.learning.explorationMode).toBe('mpc');
+    expect(restored).toEqual(checkpoint);
 });
 
 it.each([
-    { randomExplorationEnabled: false, directedExplorationEnabled: true, explorationPlanIntervalSeconds: 0.1 },
-    { randomExplorationEnabled: true, directedExplorationEnabled: false, explorationPlanIntervalSeconds: 10 },
-])('round-trips independent live exploration settings %j', (settings) => {
+    ['random', true], ['random', false], ['directed', true], ['directed', false],
+] as const)('loads legacy %s exploration with random exploration %s without changing the actor', (explorationMode, randomExplorationEnabled) => {
+    const { observation } = trainingFixture(), config = cloneConfig();
+    config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
+    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    const learning = { ...checkpoint.configuration.learning, explorationMode, randomExplorationEnabled };
+    const restored = readTrainingDocument({ ...checkpoint, configuration: { ...checkpoint.configuration, learning } });
+    expect(restored.configuration.learning).toEqual({ ...checkpoint.configuration.learning,
+        explorationMode: explorationMode === 'directed' ? 'mpc' : explorationMode, randomExplorationEnabled });
+    expect(restored.model).toEqual(checkpoint.model);
+});
+
+it.each([
+    { explorationMode: 'mpc', randomExplorationEnabled: false, explorationPlanIntervalSeconds: 0.1,
+        reverseExplorationEnabled: true, reverseExplorationDurationSeconds: 0.1, reverseSteeringExploration: 0 },
+    { explorationMode: 'random', randomExplorationEnabled: true, explorationPlanIntervalSeconds: 10,
+        reverseExplorationEnabled: false, reverseExplorationDurationSeconds: 10, reverseSteeringExploration: 1 },
+])('round-trips live exploration settings %j', (settings) => {
     const document = emptyTrainingDocument();
     Object.assign(document.configuration.learning, settings);
     expect(readTrainingDocument(JSON.parse(JSON.stringify(document)))).toEqual(document);
 });
 
-it.each([{ randomExplorationEnabled: 0 }, { directedExplorationEnabled: 'false' },
+it.each([{ randomExplorationEnabled: 0 }, { explorationMode: 'none' }, { explorationMode: null },
     { explorationPlanIntervalSeconds: 0.09 }, { explorationPlanIntervalSeconds: 10.01 },
-    { explorationPlanIntervalSeconds: '2' }, { explorationPlanIntervalSeconds: Infinity }])(
+    { explorationPlanIntervalSeconds: '2' }, { explorationPlanIntervalSeconds: Infinity },
+    { reverseExplorationEnabled: 1 }, { reverseExplorationDurationSeconds: 0.09 }, { reverseExplorationDurationSeconds: 10.01 },
+    { reverseSteeringExploration: -0.01 }, { reverseSteeringExploration: 1.01 }])(
     'rejects invalid live exploration settings %j', (settings) => {
         const document = emptyTrainingDocument();
         Object.assign(document.configuration.learning, settings);

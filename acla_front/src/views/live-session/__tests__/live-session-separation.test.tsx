@@ -1,5 +1,5 @@
 import React, { useContext, useState } from 'react';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { LiveSessionContext, LiveSessionProvider } from '../LiveSessionContext';
 import { AnalysisContext } from 'views/recorded-session/analysis-context';
 import { ACC_STATUS } from 'data/live-analysis/live-map-data';
@@ -124,6 +124,26 @@ describe('live session state separation', () => {
                 onRecordingSessionEnded: jest.fn().mockReturnValue(jest.fn()),
             },
         });
+    });
+
+    it('waits for paired video to finish before stopping the telemetry writer', async () => {
+        const filePath = 'C:\\recordings\\acc.jsonl';
+        const start = jest.fn().mockResolvedValue({ ok: true, game: 'acc', filePath, startedAt: 1 });
+        const stop = jest.fn().mockResolvedValue({ game: 'acc', filePath, writtenSamples: 3 });
+        Object.assign(window.electronAPI, { startRecordingSession: start, stopRecordingSession: stop });
+        let finishVideo!: () => void;
+        const stopVideo = jest.fn(() => new Promise<void>((resolve) => { finishVideo = resolve; }));
+        render(<LiveSessionProvider><LiveSessionCapture /></LiveSessionProvider>);
+        act(() => capturedLiveSession.startLiveSession('acc'));
+        await act(async () => { await capturedLiveSession.startRecordingSession('acc', stopVideo); });
+        expect(start).toHaveBeenCalledWith({ game: 'acc', video: true });
+
+        act(() => capturedLiveSession.endLiveSession());
+        await waitFor(() => expect(stopVideo).toHaveBeenCalledTimes(1));
+        expect(stop).not.toHaveBeenCalled();
+        await act(async () => finishVideo());
+        expect(stop).toHaveBeenCalledTimes(1);
+        expect(capturedLiveSession.sessionGame).toBeNull();
     });
 
     it('derives snapshot and corner data from only the latest telemetry sample', () => {

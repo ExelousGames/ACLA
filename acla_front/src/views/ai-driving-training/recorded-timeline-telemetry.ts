@@ -15,13 +15,17 @@ function channelValue(row: RecordedDrivingRow | undefined, channel: Channel): nu
     return Math.min(1, Math.max(0, value));
 }
 
-/** Pedals are fractions and gear is -1 for reverse, 0 for neutral, or the forward gear. */
+/** Pedals are fractions, gear is -1 for reverse or 0 for neutral, and lap time is in milliseconds. */
 export function recordedTimelineValues(session: RecordedDrivingSession, telemetryAtStart: number, time: number) {
     const telemetrySeconds = telemetryAtStart + time;
     const elapsed = telemetrySeconds - session.startTimeSeconds;
     const row = elapsed <= session.durationSeconds + CLOCK_EPSILON
         ? findRecordedTelemetry(session, telemetrySeconds) ?? undefined : undefined;
-    return { throttle: channelValue(row, 'throttle'), brake: channelValue(row, 'brake'), gear: channelValue(row, 'gear') };
+    const lapTime = row?.sample.Graphics_current_time;
+    return {
+        throttle: channelValue(row, 'throttle'), brake: channelValue(row, 'brake'), gear: channelValue(row, 'gear'),
+        lapTimeMs: typeof lapTime === 'number' && Number.isSafeInteger(lapTime) && lapTime >= 0 ? lapTime : null,
+    };
 }
 
 function firstRowAfter(rows: readonly RecordedDrivingRow[], time: number) {

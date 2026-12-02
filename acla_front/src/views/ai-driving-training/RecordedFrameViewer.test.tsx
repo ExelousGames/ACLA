@@ -1,7 +1,8 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { ReadableStream as NodeReadableStream } from 'stream/web';
 import trainingLabels from 'data/recorded-training-labels.json';
-import { encodeVideoTelemetryStart, VIDEO_TIMING_BYTES } from 'data/session-video-timing';
+import { encodeVideoTelemetryStart } from 'data/session-video-timing';
 import RecordedFrameViewer, { RecordedFrameViewerHandle, type RecordedReplayFrame } from './RecordedFrameViewer';
 import { cloneConfig } from './driving-model-config';
 import type { DrivingPolicy } from './driving-policy';
@@ -127,7 +128,7 @@ async function loadAnnotationPreview(duration: number) {
     return preview;
 }
 
-it('pairs local frames using timing saved in the video and revokes its video URL', async () => {
+it('uses manual alignment for local video with embedded timing and revokes its video URL', async () => {
     const onFrame = jest.fn();
     const view = render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={onFrame} />);
     const timing = encodeVideoTelemetryStart(100.125);
@@ -136,14 +137,20 @@ it('pairs local frames using timing saved in the video and revokes its video URL
     const video = await loadVideo(2.5, file);
     await loadTelemetry();
     expect(parse).toHaveBeenCalledWith(telemetryStream('drive.jsonl'), 'acc', expect.any(AbortSignal));
-    expect(readTail).toHaveBeenCalledWith(-VIDEO_TIMING_BYTES);
-    expect(onFrame).toHaveBeenLastCalledWith(expect.objectContaining({ session: recording, videoSeconds: 0, telemetrySeconds: 100.125,
+    expect(readTail).not.toHaveBeenCalled();
+    expect(onFrame).toHaveBeenLastCalledWith(expect.objectContaining({ session: recording, videoSeconds: 0, telemetrySeconds: 100,
         camera: expect.objectContaining({ width: 384, height: 216, rgb: expect.any(Uint8Array) }) }));
     const timeline = within(screen.getByRole('region', { name: 'Recorded telemetry timeline' }));
+    expect(timeline.getByLabelText('Throttle at playhead')).toHaveTextContent('20%');
+    expect(timeline.getByLabelText('Brake at playhead')).toHaveTextContent('60%');
+    expect(timeline.getByLabelText('Gear at playhead')).toHaveTextContent('1');
+    const offset = screen.getByRole('spinbutton', { name: 'Telemetry offset (ms)' });
+    expect(offset).toBeEnabled();
+    fireEvent.change(offset, { target: { value: '-125' } });
+    expect(onFrame).toHaveBeenLastCalledWith(expect.objectContaining({ telemetrySeconds: 100.125 }));
     expect(timeline.getByLabelText('Throttle at playhead')).toHaveTextContent('45%');
     expect(timeline.getByLabelText('Brake at playhead')).toHaveTextContent('30%');
     expect(timeline.getByLabelText('Gear at playhead')).toHaveTextContent('2');
-    expect(screen.queryByLabelText('Telemetry offset (ms)')).not.toBeInTheDocument();
     await act(async () => { video.currentTime = 0.125; });
     expect(onFrame).toHaveBeenLastCalledWith(expect.objectContaining({ telemetrySeconds: 100.25 }));
     expect(timeline.getByLabelText('Throttle at playhead')).toHaveTextContent('70%');
@@ -152,6 +159,39 @@ it('pairs local frames using timing saved in the video and revokes its video URL
     view.unmount();
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:recorded-video');
     expect(onFrame).toHaveBeenLastCalledWith(null);
+});
+
+it('shows the formatted lap time from streamed telemetry while scrubbing and playing', async () => {
+    const actual = jest.requireActual<typeof import('./recorded-driving-session')>('./recorded-driving-session');
+    parse.mockImplementationOnce(actual.parseRecordedDrivingSessionStream);
+    const telemetry = new File(['telemetry'], 'drive.jsonl');
+    const rows = [
+        { Graphics_analyst_session_time: 100, Graphics_current_time: 62_095 },
+        { Graphics_analyst_session_time: 100.25, Graphics_current_time: 62_345 },
+        { Graphics_analyst_session_time: 100.5, Graphics_current_time: 0 },
+        { Graphics_analyst_session_time: 100.75 },
+    ];
+    Object.defineProperty(telemetry, 'stream', { value: () => new NodeReadableStream<Uint8Array>({ start(controller) {
+        controller.enqueue(new TextEncoder().encode(rows.map((row) => JSON.stringify(row)).join('\n')));
+        controller.close();
+    } }) });
+    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
+    const player = await loadVideo();
+    fireEvent.change(screen.getByLabelText('Telemetry JSONL'), { target: { files: [telemetry] } });
+
+    const timeline = within(screen.getByRole('region', { name: 'Recorded telemetry timeline' }));
+    const lapTime = timeline.getByText('Current lap time');
+    await waitFor(() => expect(lapTime).toHaveTextContent('1:02.095'));
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Telemetry offset (ms)' }), { target: { value: '-250' } });
+    expect(lapTime).toHaveTextContent('1:02.345');
+
+    const playhead = timeline.getByRole('slider', { name: 'Recorded frame' });
+    await act(async () => { fireEvent.change(playhead, { target: { value: '0.25' } }); });
+    expect(lapTime).toHaveTextContent('0:00.000');
+
+    Object.defineProperty(player, 'currentTime', { configurable: true, value: 0.5 });
+    fireEvent.timeUpdate(player);
+    expect(lapTime).toHaveTextContent('—');
 });
 
 it('changes recorded video playback speed without moving the playhead and keeps it across videos', async () => {
@@ -329,9 +369,9 @@ it.each([[108, 88, 0], [1092, 1112, 599.999]])('keeps a fine adjustment from %s 
     }
 });
 
-it('previews, saves and replays an edited offset for a legacy annotation and supports resetting to zero', async () => {
+it('previews, saves and replays an edited offset for a timed annotation and supports resetting to zero', async () => {
     const ranges = [{ start: 0.1, end: 0.3, label: 'Warmup' }];
-    const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', undefined, ranges);
+    const annotation = { ...savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', undefined, ranges), videoTelemetryStartSeconds: 100.125 };
     mockAnnotationPicker([annotation]);
     const update = jest.mocked(window.recordedTrainingRanges!.update).mockImplementation(async (_, draft) => ({
         ...annotation, selection: { ...annotation.selection, ...draft },
@@ -372,14 +412,11 @@ it('previews, saves and replays an edited offset for a legacy annotation and sup
     expect(offset).toHaveValue(0);
 });
 
-it('allows negative manual alignment when embedded timing uses a different clock', async () => {
+it('allows negative manual alignment with legacy telemetry using the game clock', async () => {
     const onFrame = jest.fn();
     parse.mockResolvedValue({ ...recording, timestampField: 'Graphics_game_time' });
     render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={onFrame} />);
-    const timing = encodeVideoTelemetryStart(100.125);
-    const file = new File(['video', timing], 'drive.mp4', { type: 'video/mp4' });
-    jest.spyOn(file, 'slice').mockReturnValue({ arrayBuffer: async () => timing.buffer } as Blob);
-    const video = await loadVideo(2.5, file);
+    const video = await loadVideo();
     await loadTelemetry();
     await act(async () => { video.currentTime = 0.1; });
     expect(onFrame.mock.lastCall?.[0].telemetrySeconds).toBeCloseTo(100.1, 8);
@@ -521,8 +558,8 @@ it('shows actual feature-map values and ranks real sampled frames for every chan
 });
 
 it('replays only the overlap, awaits each training consumer, and stops on cancellation', async () => {
-    const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', 0.25, null);
-    mockAnnotationPicker([{ ...annotation, videoTelemetryStartSeconds: 99.5,
+    const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', 0.5, null);
+    mockAnnotationPicker([{ ...annotation, videoTelemetryStartSeconds: 99.75,
         selection: { ...annotation.selection, fullRecordingLabel: 'Warmup' } }]);
     const ref = React.createRef<RecordedFrameViewerHandle>();
     const onBusyChange = jest.fn();
@@ -630,7 +667,7 @@ it.each([
 ])('adds shift $direction history and nearby matches only in unmarked footage', async ({ direction, opposite }) => {
     enableShiftLabels();
     const hairpin = { start: 0.5, end: 1.75, label: 'Hairpin' };
-    const annotation = { ...savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', undefined, [hairpin]), videoTelemetryStartSeconds: 99.5 };
+    const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', 0.5, [hairpin]);
     mockAnnotationPicker([annotation]);
     const update = jest.mocked(window.recordedTrainingRanges!.update).mockImplementation(async (_, draft) => ({
         ...annotation, selection: { ...annotation.selection, ranges: draft.ranges },
@@ -1140,6 +1177,8 @@ it('keeps clip IDs stable across measurement and replay and distinguishes same-l
     expect(clipIds).toEqual([expect.any(String), clipIds[0], expect.any(String), clipIds[2]]);
     expect(clipIds[0]).not.toBe(clipIds[2]);
     expect(replayed.map(({ clipId }) => clipId)).toEqual(clipIds);
+    expect([...measured, ...replayed].every(({ sourceId, telemetrySourceId }) =>
+        sourceId === annotation.videoUrl && telemetrySourceId === annotation.telemetryUrl)).toBe(true);
 });
 
 it('ignores an in-flight inspection after the selected model changes', async () => {

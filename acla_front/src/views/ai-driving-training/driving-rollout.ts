@@ -34,10 +34,18 @@ export function drivingSequenceTargets(sequence: DrivingRolloutInterval[], learn
         const next = end.next ?? (end === last ? finalInput : undefined);
         // Commands in the same observed interval share its full return. Splitting
         // it would make the learned value depend on controller polling frequency.
-        return interval.samples.map(({ decision, credits }) => ({
-            decision, credits, input: interval.input ?? decision.input, next,
-            nextGears: end.nextGears, terminal: end.terminal ?? false,
-            reward, elapsedSeconds: (end.endedAt - interval.startedAt) / 1000,
-        }));
+        return interval.samples.map(({ decision, credits, startedAt }) => {
+            const observedAt = startedAt !== undefined && Number.isFinite(startedAt) ? startedAt : interval.startedAt;
+            let appliedAt = -Infinity;
+            for (const credit of credits) {
+                if (credit.appliedAt !== undefined && Number.isFinite(credit.appliedAt)) {
+                    appliedAt = Math.max(appliedAt, credit.appliedAt);
+                }
+            }
+            return { decision, credits, input: interval.input ?? decision.input, next,
+                nextGears: end.nextGears, terminal: end.terminal ?? false,
+                reward, elapsedSeconds: (end.endedAt - interval.startedAt) / 1000,
+                appliedAt: Number.isFinite(appliedAt) ? appliedAt : observedAt };
+        });
     });
 }

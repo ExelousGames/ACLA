@@ -1,5 +1,4 @@
 import { DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, DrivingModelConfig, drivingExplorationSigmas } from './driving-model-config';
-import { drivingGruStateWidth } from './driving-gru-shaders';
 import { drivingLearningRate } from './driving-update-shaders';
 
 export const sacPolicySampleFloats = 5 * DRIVING_ANALOG_AXES + 1 + DRIVING_GEAR_COUNT;
@@ -50,13 +49,58 @@ fn gearChoice(evaluation: u32) -> u32 {
     if (evaluation == 0u) { return u32(transition[BEHAVIOR_ACTION + AXES]); }
     return (evaluation - 1u) % GEARS;
 }
+fn usesTarget(evaluation: u32) -> bool { return evaluation >= NEXT_EVALUATION; }
+`;
+    const recordedActionFunctions = `
+// The two evaluations use the controls the human applied at these states.
+fn actionOffset(evaluation: u32) -> u32 { return BEHAVIOR_ACTION + evaluation * (AXES + 1u); }
+fn actionValue(evaluation: u32, axis: u32) -> f32 { return transition[actionOffset(evaluation) + axis]; }
+fn gearChoice(evaluation: u32) -> u32 { return u32(transition[actionOffset(evaluation) + AXES]); }
+fn usesTarget(evaluation: u32) -> bool { return evaluation == 1u; }
+`;
+    const inputFunction = `
 fn inputValue(evaluation: u32, column: u32) -> f32 {
-    if (column < H) { return features[select(0u, H, evaluation >= NEXT_EVALUATION) + column]; }
+    if (column < H) { return features[select(0u, H, usesTarget(evaluation)) + column]; }
     if (column < H + AXES) { return actionValue(evaluation, column - H); }
     if (column < H + ACTIONS) { return select(0.0, 1.0, column - H - AXES == gearChoice(evaluation)); }
     return 1.0;
 }
 `;
+    const criticForward = (recorded: boolean) => constants + (recorded ? '' : sampleType) + `
+@group(0) @binding(0) var<storage, read> weights: array<f32>;
+@group(0) @binding(1) var<storage, read> targetWeights: array<f32>;
+@group(0) @binding(2) var<storage, read> features: array<f32>;
+@group(0) @binding(3) var<storage, read> transition: array<f32>;
+${recorded ? '' : '@group(0) @binding(4) var<storage, read> samples: array<PolicySample>;'}
+@group(0) @binding(${recorded ? 4 : 5}) var<storage, read_write> activations: array<f32>;
+@group(0) @binding(${recorded ? 5 : 6}) var<storage, read_write> values: array<f32>;
+var<workgroup> sums: array<f32, 64>;
+${recorded ? recordedActionFunctions : actionFunctions}
+${inputFunction}
+fn weightValue(useTarget: bool, index: u32) -> f32 {
+    if (useTarget) { return targetWeights[index]; }
+    return weights[index];
+}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) local: u32) {
+    let evaluation = group.x / 2u; let critic = group.x % 2u;
+    let useTarget = usesTarget(evaluation); let offset = critic * QSIZE;
+    var result = 0.0;
+    for (var unit = local; unit < H; unit += 64u) {
+        var sum = 0.0;
+        for (var column = 0u; column < QCOLS; column++) {
+            sum += weightValue(useTarget, offset + unit * QCOLS + column) * inputValue(evaluation, column);
+        }
+        let hidden = stableTanh(sum); activations[group.x * H + unit] = hidden;
+        result += hidden * weightValue(useTarget, offset + H * QCOLS + unit);
+    }
+    sums[local] = result; workgroupBarrier();
+    for (var stride = 32u; stride > 0u; stride /= 2u) {
+        if (local < stride) { sums[local] += sums[local + stride]; }
+        workgroupBarrier();
+    }
+    if (local == 0u) { values[group.x] = sums[0] + weightValue(useTarget, offset + QSIZE - 1u); }
+}`;
     return {
         sacSample: constants + sampleType + `
 @group(0) @binding(0) var<storage, read> outputs: array<f32>;
@@ -114,90 +158,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     for (var gear = 0u; gear < GEARS; gear++) { samples[id.x].gearProbabilities[gear] /= total; }
 }`,
-        sacCriticForward: constants + sampleType + `
-@group(0) @binding(0) var<storage, read> weights: array<f32>;
-@group(0) @binding(1) var<storage, read> targetWeights: array<f32>;
-@group(0) @binding(2) var<storage, read> features: array<f32>;
-@group(0) @binding(3) var<storage, read> transition: array<f32>;
-@group(0) @binding(4) var<storage, read> samples: array<PolicySample>;
-@group(0) @binding(5) var<storage, read_write> activations: array<f32>;
-@group(0) @binding(6) var<storage, read_write> values: array<f32>;
-var<workgroup> sums: array<f32, 64>;
-${actionFunctions}
-fn weightValue(useTarget: bool, index: u32) -> f32 {
-    if (useTarget) { return targetWeights[index]; }
-    return weights[index];
-}
-@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) local: u32) {
-    let evaluation = group.x / 2u; let critic = group.x % 2u;
-    let useTarget = evaluation >= NEXT_EVALUATION; let offset = critic * QSIZE;
-    var result = 0.0;
-    for (var unit = local; unit < H; unit += 64u) {
-        var sum = 0.0;
-        for (var column = 0u; column < QCOLS; column++) {
-            sum += weightValue(useTarget, offset + unit * QCOLS + column) * inputValue(evaluation, column);
-        }
-        let hidden = stableTanh(sum); activations[group.x * H + unit] = hidden;
-        result += hidden * weightValue(useTarget, offset + H * QCOLS + unit);
-    }
-    sums[local] = result; workgroupBarrier();
-    for (var stride = 32u; stride > 0u; stride /= 2u) {
-        if (local < stride) { sums[local] += sums[local + stride]; }
-        workgroupBarrier();
-    }
-    if (local == 0u) { values[group.x] = sums[0] + weightValue(useTarget, offset + QSIZE - 1u); }
-}`,
-        sacScoreState: constants + `
-@group(0) @binding(0) var<storage, read> weights: array<f32>;
-@group(0) @binding(1) var<storage, read> states: array<f32>;
-@group(0) @binding(2) var<storage, read> count: array<u32>;
-@group(0) @binding(3) var<storage, read_write> stateSums: array<f32>;
-
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-    let unit = id.x;
-    let critic = id.y;
-    if (unit >= H) { return; }
-    let row = critic * QSIZE + unit * QCOLS;
-    let state = count[0] * ${drivingGruStateWidth}u * H;
-    var sum = 0.0;
-    for (var column = 0u; column < H; column++) {
-        sum += weights[row + column] * states[state + column];
-    }
-    stateSums[critic * H + unit] = sum + weights[row + QCOLS - 1u];
-}`,
-        sacScoreActions: constants + `
-@group(0) @binding(0) var<storage, read> weights: array<f32>;
-@group(0) @binding(1) var<storage, read> stateSums: array<f32>;
-@group(0) @binding(2) var<storage, read> candidates: array<f32>;
-@group(0) @binding(3) var<storage, read_write> scores: array<f32>;
-var<workgroup> sums: array<f32, 64>;
-
-@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) local: u32) {
-    let candidate = group.x / 2u * (AXES + 1u);
-    let critic = group.x % 2u;
-    let offset = critic * QSIZE;
-    let gear = u32(candidates[candidate + AXES]);
-    var result = 0.0;
-    for (var unit = local; unit < H; unit += 64u) {
-        let row = offset + unit * QCOLS;
-        var sum = stateSums[critic * H + unit];
-        for (var axis = 0u; axis < AXES; axis++) {
-            sum += weights[row + H + axis] * candidates[candidate + axis];
-        }
-        sum += weights[row + H + AXES + gear];
-        result += stableTanh(sum) * weights[offset + H * QCOLS + unit];
-    }
-    sums[local] = result;
-    workgroupBarrier();
-    for (var stride = 32u; stride > 0u; stride /= 2u) {
-        if (local < stride) { sums[local] += sums[local + stride]; }
-        workgroupBarrier();
-    }
-    if (local == 0u) { scores[group.x] = sums[0] + weights[offset + QSIZE - 1u]; }
-}`,
+        sacCriticForward: criticForward(false),
+        sacRecordedCriticForward: criticForward(true),
         sacLoss: constants + sampleType + `
 @group(0) @binding(0) var<storage, read> transition: array<f32>;
 @group(0) @binding(1) var<storage, read> samples: array<PolicySample>;
@@ -266,15 +228,29 @@ fn main() {
         outputGradient[slot * ACTIONS + AXES + gear] += transition[5] * ACTOR_RATE * clamp(samples[0].gearProbabilities[gear] * (gearObjectives[gear] - currentValue) / TEMPERATURE, -POLICY_LIMIT, POLICY_LIMIT);
     }
 }`,
-        sacCriticWeightGradient: constants + sampleType + `
+        sacRecordedCriticLoss: constants + `
+@group(0) @binding(0) var<storage, read> transition: array<f32>;
+@group(0) @binding(1) var<storage, read> values: array<f32>;
+@group(0) @binding(2) var<storage, read_write> errors: array<f32>;
+@compute @workgroup_size(1)
+fn main() {
+    var bellmanTarget = transition[0];
+    if (transition[2] == 0.0 && ${learning.discount.toExponential()}f > 0.0) {
+        let discount = pow(${learning.discount.toExponential()}f, transition[1] / ${learning.discountIntervalSeconds.toExponential()}f);
+        bellmanTarget += discount * min(values[2], values[3]);
+    }
+    errors[0] = CRITIC_RATE * clamp(bellmanTarget - values[0], -CRITIC_LIMIT, CRITIC_LIMIT);
+    errors[1] = CRITIC_RATE * clamp(bellmanTarget - values[1], -CRITIC_LIMIT, CRITIC_LIMIT);
+}`,
+        sacCriticWeightGradient: constants + `
 @group(0) @binding(0) var<storage, read> weights: array<f32>;
 @group(0) @binding(1) var<storage, read> features: array<f32>;
 @group(0) @binding(2) var<storage, read> transition: array<f32>;
-@group(0) @binding(3) var<storage, read> samples: array<PolicySample>;
-@group(0) @binding(4) var<storage, read> activations: array<f32>;
-@group(0) @binding(5) var<storage, read> errors: array<f32>;
-@group(0) @binding(6) var<storage, read_write> gradients: array<f32>;
-${actionFunctions}
+@group(0) @binding(3) var<storage, read> activations: array<f32>;
+@group(0) @binding(4) var<storage, read> errors: array<f32>;
+@group(0) @binding(5) var<storage, read_write> gradients: array<f32>;
+${recordedActionFunctions}
+${inputFunction}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     if (id.x >= 2u * QSIZE) { return; }

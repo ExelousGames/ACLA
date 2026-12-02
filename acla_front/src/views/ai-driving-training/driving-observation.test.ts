@@ -110,6 +110,18 @@ it.each(['throttle', 'brake'] as const)('scales the %s penalty by movement speed
     expect(cost(1, 100)).toBe(0);
 });
 
+it.each([0, 0.01])('includes both telemetry blocking penalties at %f km/h', (speed) => {
+    const { observation } = trainingFixture();
+    const before = { ...observation, speed: 0, localVelocity: [0, 0, 0] as [number, number, number] };
+    const after = { ...before, capturedAt: 1200, measuredAt: 1200, speed,
+        localVelocity: [0, speed / 3.6, 0] as [number, number, number] };
+    const blockedMotion = { vertical: -0.3, horizontal: -0.2 };
+    const baseline = drivingReward(before, after);
+    const reward = drivingReward(before, after, undefined, undefined, undefined, blockedMotion);
+    expect(reward.blockedMotion).toEqual(blockedMotion);
+    expect(reward.total).toBeCloseTo(baseline.total + blockedMotion.vertical + blockedMotion.horizontal);
+});
+
 describe('impact reward', () => {
     it.each(['acc', 'iracing'])('penalizes diagonal impacts in all four directions for %s', (game) => {
         const { observation } = trainingFixture();

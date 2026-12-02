@@ -51,6 +51,8 @@
 .recorded-timeline input { margin: 0; touch-action: none; }
 .recorded-timeline small { display: block; padding: 5px 12px 9px; color: #a3adb7; font-size: 11px; }
 .recorded-timeline .recorded-timeline-fine { color: #00e676; }
+.recorded-timeline-lap-time { display: flex; align-items: baseline; gap: 8px; padding: 8px 12px; border-top: 1px solid #303846; color: #c0cad5; font-size: 12px; }
+.recorded-timeline-lap-time strong { color: #edf3f2; }
 @media (max-width: 540px) { .recorded-timeline-axis span:nth-child(even) { display: none; } }
 .recorded-training-set { display: grid; gap: 8px; min-width: 0; margin: 14px 0; padding: 12px; border: 1px solid #3a414d; border-radius: 8px; }
 .recorded-training-set label { display: flex; align-items: flex-start; color: #edf3f2; overflow-wrap: anywhere; }

@@ -1,17 +1,13 @@
-// The last box in a synchronized MP4 is a UUID box containing the telemetry
-// reader time, in seconds, at the first video frame. The file stays playable
-// by MP4 readers that ignore application metadata.
+// Older session MP4s can end with a UUID box containing the telemetry reader
+// time, in seconds, at the first video frame.
 const VIDEO_TIMING_BYTES = 32;
 const HEADER = Uint8Array.of(
   0, 0, 0, VIDEO_TIMING_BYTES, 0x75, 0x75, 0x69, 0x64, // size and 'uuid'
   0x5a, 0xf9, 0x4e, 0x89, 0x71, 0xb5, 0x4c, 0xc4, 0x80, 0x66, 0x76, 0x6b, 0x62, 0x35, 0x9f, 0x85,
 );
 
-/** @param {number} telemetryStartSeconds */
+/** Creates a legacy timing box for compatibility tests. @param {number} telemetryStartSeconds */
 function encodeVideoTelemetryStart(telemetryStartSeconds) {
-  if (!Number.isFinite(telemetryStartSeconds) || telemetryStartSeconds <= 0) {
-    throw new TypeError('Invalid video telemetry start time.');
-  }
   const bytes = new Uint8Array(VIDEO_TIMING_BYTES);
   bytes.set(HEADER);
   new DataView(bytes.buffer).setFloat64(HEADER.length, telemetryStartSeconds);

@@ -103,7 +103,7 @@ function setup(sequenceSeconds = 4) {
     } };
 }
 
-it.each([3, 4, 5])('waits for the %s-second return and frees GPU samples', async (seconds) => {
+it.each([3, 4, 5])('waits for the %s-second SAC return and frees GPU samples', async (seconds) => {
     const run = setup(seconds), learn = jest.spyOn(run.policy, 'learnAsync'), decide = jest.spyOn(run.policy, 'decideAsync');
     await run.loop.start(run.policy, true); await flush();
     const before = await run.policy.checkpointAsync();
@@ -113,7 +113,10 @@ it.each([3, 4, 5])('waits for the %s-second return and frees GPU samples', async
         rewards.push(run.loop.state.reward!.total);
         if (second < seconds) {
             expect(learn).not.toHaveBeenCalled();
-            expect(await run.policy.checkpointAsync()).toEqual(before);
+            const checkpoint = await run.policy.checkpointAsync();
+            const { dynamics, ...model } = checkpoint.model;
+            expect({ ...checkpoint, model }).toEqual(before);
+            expect(dynamics?.steps).toBe(second);
         }
         const decisions = await Promise.all(decide.mock.results.map(({ value }) => value));
         expect(decisions.filter(({ gpu }) => !gpu.released).length).toBeLessThanOrEqual(2);
@@ -190,7 +193,7 @@ it('never trains in evaluation even after a full sequence duration', async () =>
     await run.loop.stop();
 });
 
-it('rolls back a stopped batch and keeps its checkpoint consistent', async () => {
+it('rolls back a stopped SAC batch and keeps completed dynamics updates', async () => {
     const run = setup(3);
     await run.loop.start(run.policy, true); await flush();
     const before = await run.policy.checkpointAsync();
@@ -208,7 +211,10 @@ it('rolls back a stopped batch and keeps its checkpoint consistent', async () =>
     expect(saved).toBe(false);
     await run.loop.stop();
     finish(); await flush();
-    expect(await checkpoint).toEqual(before);
+    const savedCheckpoint = await checkpoint;
+    const { dynamics, ...model } = savedCheckpoint.model;
+    expect({ ...savedCheckpoint, model }).toEqual(before);
+    expect(dynamics?.steps).toBe(3);
     expect(run.policy.steps).toBe(0);
     const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
     expect(gpu.endSequence).toHaveBeenCalledWith(false);

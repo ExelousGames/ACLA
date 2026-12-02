@@ -216,7 +216,7 @@ export interface DrivingReward {
         measuredAcceleration: number; referenceAcceleration: number; targetAcceleration: number } | null;
 }
 
-function longitudinalVelocity({ context, localVelocity }: DrivingObservation): number {
+export function longitudinalVelocity({ context, localVelocity }: DrivingObservation): number {
     return localVelocity[context.game === 'iracing' ? 2 : 1];
 }
 
@@ -288,7 +288,8 @@ export function drivingReward(previous: DrivingObservation, current: DrivingObse
     const steeringChange = penalty(r.steeringChangeWeight, changes.steering);
     const throttleChange = penalty(r.throttleChangeWeight, changes.throttle);
     const brakeChange = penalty(r.brakeChangeWeight, changes.brake);
-    return { timing, progress, impact, impactEstimate, blockedMotion, onTrack, offTrack, steeringChange, throttleChange, brakeChange,
+    return { timing, progress, impact, impactEstimate, blockedMotion, onTrack, offTrack,
+        steeringChange, throttleChange, brakeChange,
         offTrackDetected: current.offTrack,
         speedComparison,
         total: clamp(timing + progress + impact + blockedMotion.vertical + blockedMotion.horizontal

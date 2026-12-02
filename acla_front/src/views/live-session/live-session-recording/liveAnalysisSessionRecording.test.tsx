@@ -5,9 +5,12 @@ import { RecordingState } from '../recording-state';
 import LiveAnalysisSessionRecording from './liveAnalysisSessionRecording';
 import { liveTelemetryStore } from 'views/live-session/live-telemetry-store';
 import { SessionScreenCaptureProvider } from './SessionScreenCapture';
+import { recordSessionVideo } from './session-video';
 
 const mockApiPost = jest.fn();
 const mockApiDelete = jest.fn();
+
+jest.mock('./session-video', () => ({ recordSessionVideo: jest.fn() }));
 
 jest.mock('hooks/AuthProvider', () => ({
     useAuth: () => ({
@@ -102,6 +105,7 @@ describe('recording session controls', () => {
     beforeEach(() => {
         liveTelemetryStore.resetSession();
         jest.clearAllMocks();
+        (recordSessionVideo as jest.Mock).mockReturnValue({ stop: jest.fn().mockResolvedValue(undefined) });
         mockApiDelete.mockResolvedValue({});
         Object.defineProperty(window, 'electronAPI', {
             configurable: true,
@@ -136,13 +140,13 @@ describe('recording session controls', () => {
             expect(getDisplayMedia).toHaveBeenCalledWith(expect.objectContaining({ audio: false }));
             expect(bar.getByRole('combobox', { name: 'Game window or screen' })).toBeDisabled();
             fireEvent.click(bar.getByRole('button', { name: 'Start Recording' }));
-            await waitFor(() => expect(runtime.startRecordingSession).toHaveBeenCalledWith('acc'));
+            await waitFor(() => expect(runtime.startRecordingSession).toHaveBeenCalledWith('acc', expect.any(Function)));
             view.rerenderRuntime({ ...runtime, recordingState: RecordingState.RECORDING, recordingActive: true,
                 recordingFileKey: 'C:\\recordings\\acc.jsonl' });
             expect(track.stop).not.toHaveBeenCalled();
             fireEvent.click(bar.getByRole('button', { name: 'Stop capture' }));
             expect(track.stop).toHaveBeenCalledTimes(1);
-            expect(runtime.stopRecordingSession).not.toHaveBeenCalled();
+            await waitFor(() => expect(runtime.stopRecordingSession).toHaveBeenCalledWith('complete'));
             expect(bar.getByRole('combobox', { name: 'Game window or screen' })).toBeDisabled();
             expect(bar.getByRole('button', { name: 'Share game screen' })).toBeDisabled();
         } finally {

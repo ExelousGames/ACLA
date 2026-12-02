@@ -3,9 +3,11 @@
 const path = require('path');
 const {
   DESKTOP_GAME_SET,
+  isNextVideoTimestamp,
   isReaderLaunchConfigResult,
   validateRecordingStartConfig,
 } = require('./recording-protocol');
+const { validateSourceFrame } = require('./telemetry-contract');
 
 const STARTUP_TIMEOUT_MS = 10000;
 const SHUTDOWN_TIMEOUT_MS = 5000;
@@ -44,6 +46,11 @@ function settleReject(target, error) {
   if (target.settled) return;
   target.settled = true;
   target.reject(error instanceof Error ? error : new Error(String(error)));
+}
+
+function rejectPendingVideoOperations(managed, error) {
+  if (managed.pendingVideoFrame) settleReject(managed.pendingVideoFrame.accepted, error);
+  if (managed.pendingVideoCommit) settleReject(managed.pendingVideoCommit.committed, error);
 }
 
 function withTimeout(promise, timeoutMs, message) {
@@ -127,8 +134,68 @@ class RecordingSessionManager {
     return managed.committedRowCount;
   }
 
-  async startSession({ game, ownerWebContentsId } = {}) {
-    const requestFailure = validateRecordingStartConfig({ game });
+  _requireActiveVideoRecording(ownerWebContentsId, filePath) {
+    const managed = this.active;
+    if (!managed || managed.status !== 'running' || !managed.video
+      || managed.ownerWebContentsId !== ownerWebContentsId
+      || typeof filePath !== 'string' || !path.isAbsolute(filePath)
+      || !managed.activeFilePath || !pathsEqual(managed.activeFilePath, filePath)) {
+      throw new Error('Video telemetry requires the active paired recording.');
+    }
+    return managed;
+  }
+
+  async recordVideoFrame({ ownerWebContentsId, filePath, timestamp, sample } = {}) {
+    const managed = this._requireActiveVideoRecording(ownerWebContentsId, filePath);
+    if (managed.videoFinalizing || managed.pendingVideoFrame) {
+      throw new Error('The recording writer is not accepting another video frame.');
+    }
+    if (!isNextVideoTimestamp(timestamp, managed.lastVideoTimestamp)) {
+      throw new Error('Video frame timestamps must start at zero and increase in recording order.');
+    }
+    const validation = validateSourceFrame({ game: managed.game, sample }, managed.game);
+    if (!validation.ok) throw new Error(validation.error);
+
+    const accepted = deferred();
+    const completion = withTimeout(
+      accepted.promise,
+      SHUTDOWN_TIMEOUT_MS,
+      'The recording writer did not accept the video frame telemetry.',
+    );
+    const pending = { timestamp, accepted, completion };
+    managed.pendingVideoFrame = pending;
+    try {
+      try {
+        safePostMessage(managed.writer, { type: 'video-frame', timestamp, sample });
+      } catch (error) {
+        settleReject(accepted, error);
+      }
+      await completion;
+    } finally {
+      managed.pendingVideoFrame = null;
+    }
+  }
+
+  async waitForVideoFrames({ ownerWebContentsId, filePath, frameCount } = {}) {
+    const managed = this._requireActiveVideoRecording(ownerWebContentsId, filePath);
+    if (!Number.isSafeInteger(frameCount) || frameCount <= 0 || managed.pendingVideoFrame
+      || managed.pendingVideoCommit || frameCount !== managed.videoFrameCount) {
+      throw new Error('The video and telemetry frame counts do not match.');
+    }
+    managed.videoFinalizing = true;
+    if (managed.committedRowCount === frameCount) return;
+
+    const committed = deferred();
+    managed.pendingVideoCommit = { frameCount, committed };
+    try {
+      await withTimeout(committed.promise, SHUTDOWN_TIMEOUT_MS, 'The writer did not save the paired video telemetry.');
+    } finally {
+      managed.pendingVideoCommit = null;
+    }
+  }
+
+  async startSession({ game, video, ownerWebContentsId } = {}) {
+    const requestFailure = validateRecordingStartConfig({ game, ...(video === undefined ? {} : { video }) });
     if (requestFailure) return requestFailure;
     if (!Number.isSafeInteger(ownerWebContentsId) || ownerWebContentsId < 0) {
       throw new TypeError('Recording owner webContents id is invalid.');
@@ -193,6 +260,7 @@ class RecordingSessionManager {
     const listeners = [];
     const managed = {
       game,
+      video: video === true,
       status: 'starting',
       ownerWebContentsId,
       reader,
@@ -205,12 +273,18 @@ class RecordingSessionManager {
       endedWorkers: new Set(),
       activeFilePath: null,
       committedRowCount: 0,
+      lastVideoTimestamp: null,
+      videoFrameCount: 0,
+      videoFinalizing: false,
+      pendingVideoFrame: null,
+      pendingVideoCommit: null,
     };
     this.active = managed;
 
     const fail = (error) => {
       const failure = error instanceof Error ? error : new Error(String(error));
       settleReject(signals.failure, failure);
+      rejectPendingVideoOperations(managed, failure);
       if (this.active === managed && managed.status === 'running') {
         void this._stopManaged(managed, failure);
       }
@@ -235,6 +309,14 @@ class RecordingSessionManager {
             managed.readyWorkers.add('reader');
             settleResolve(signals.readerReady, message);
           } else fail(new Error(`${service} sent an invalid ready message.`));
+        } else if (message.type === 'video-frame-accepted' && service === 'writer') {
+          const pending = managed.pendingVideoFrame;
+          if (!pending || pending.accepted.settled || message.game !== game || message.timestamp !== pending.timestamp) {
+            return fail(new Error('Writer acknowledged an unexpected video frame.'));
+          }
+          managed.lastVideoTimestamp = pending.timestamp;
+          managed.videoFrameCount += 1;
+          settleResolve(pending.accepted);
         } else if (message.type === 'committed' && service === 'writer') {
           if (message.game !== game
             || !Number.isSafeInteger(message.fromSequence)
@@ -242,10 +324,13 @@ class RecordingSessionManager {
             || !Number.isSafeInteger(message.committedCount)
             || message.fromSequence !== managed.committedRowCount + 1
             || message.toSequence < message.fromSequence
-            || message.committedCount !== message.toSequence) {
+            || message.committedCount !== message.toSequence
+            || (managed.video && message.committedCount > managed.videoFrameCount)) {
             fail(new Error('Writer sent a non-contiguous commit range.'));
           } else {
             managed.committedRowCount = message.committedCount;
+            const pending = managed.pendingVideoCommit;
+            if (pending?.frameCount === managed.committedRowCount) settleResolve(pending.committed);
           }
         } else if (message.type === 'stopped') {
           if (message.game && message.game !== game) return fail(new Error(`${service} stopped for another game.`));
@@ -299,6 +384,7 @@ class RecordingSessionManager {
       safePostMessage(writer, {
         type: 'initialize',
         game,
+        ...(managed.video ? { video: true } : {}),
         recordingDirectory: this.recordingDirectory,
         portRoles: ['frameFromReader', 'progressToView'],
       }, [readerToWriter.port2, writerToView.port1]);
@@ -366,6 +452,7 @@ class RecordingSessionManager {
     managed.status = 'stopping';
     managed.stopPromise = (async () => {
       try {
+        if (!failure && managed.pendingVideoFrame) await managed.pendingVideoFrame.completion;
         safePostMessage(managed.reader, { type: 'stop' });
         if (failure) {
           safePostMessage(managed.view, { type: 'stop', error: failure.message });
@@ -421,6 +508,7 @@ class RecordingSessionManager {
   _terminateManaged(managed) {
     if (managed.status === 'terminated') return;
     managed.status = 'terminated';
+    rejectPendingVideoOperations(managed, new Error('The recording ended before saving the paired video telemetry.'));
     for (const listener of managed.listeners) {
       listener.processHandle.off?.('message', listener.onMessage);
       listener.processHandle.off?.('exit', listener.onExit);

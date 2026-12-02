@@ -39,11 +39,14 @@ car positions expire after two seconds without an update.
 
 ## AI Self-Driving Training (Windows desktop)
 
-The sidebar's **AI Self-Driving Training** page trains a local, mixed-action
-actor–critic neural policy against the running simulator. Start live telemetry,
-add **Live Map** with a matching reference lap, and add **Track Vision** with
-screen capture enabled. Self-driving does not require a position model. The training
-page reports any missing inputs. Live Session stays mounted when switching tabs.
+In **AI Self-Driving Training**, select **Live Session** as the observation input
+source to train or run the local SAC policy and MPC in the running simulator. The
+**Training exploration** settings let you choose **Random** or **MPC** before a run.
+The **Model predictive control (MPC)** panel in the **AI driver** card shows warmup
+progress and offers **Train dynamics only**. Start live telemetry, add **Live Map**
+with a matching reference lap, and add **Track Vision** with screen capture enabled.
+The training page reports missing inputs. Self-driving does not require a position
+model. Live Session stays mounted when switching tabs.
 
 Track Vision supports temporal GRU position exports: it reads the model's saved
 window length and keeps aligned image, reference-lap and telemetry history automatically.
@@ -219,14 +222,16 @@ Create and train a new model for this output layout.
 Repositioning and restarting laps are not automated.
 **Run trained model** uses deterministic inference without updating weights.
 
-The AI executes its action plan on the control timer. By default, 51 samples span
+In both Random and MPC training modes, the AI executes its timed plan on the control timer.
+By default, 51 samples span
 0 through 5 seconds at 100 ms spacing after the first control acknowledgement.
 Between samples, steering and signed throttle/brake are linearly interpolated
 every 20 ms (or faster if the configured control interval is shorter). Pedal
 transitions pass through zero. The controller uses the target gear from the current
 plan step. Each step has two continuous controls and twelve gear logits.
 The current plan continues while learning or inference runs. In **Run trained model**,
-**Plan difference tolerance** is saved with the model. It defaults to `0`, so each
+**Plan difference tolerance** is saved with the model and applies to SAC plans during
+MPC warmup. It defaults to `0`, so each
 valid new plan replaces the current plan. With a positive tolerance, the current
 plan can continue for up to four seconds if the pending gear changes agree in order
 and the average absolute differences for steering and signed pedal are each below
@@ -235,18 +240,35 @@ tolerance to `0.4` to restore the previous threshold. A late control tick skips
 expired steps. After the final step, the AI keeps its pedals, steering and target
 gear until the next plan or input interruption.
 
-In live training, **New plan interval (s)** sets the minimum time from a plan's
-first acknowledged command to its replacement (default: 2 seconds). The first
-plan starts as soon as inputs are ready. Later plans use a fresh observation when
-due, and an active directed trial can finish before a replacement is made.
-**Random exploration** and **Directed exploration** can each be turned off in
-**Training exploration** before a run. Random exploration varies pedal and steering
-smoothly around learned controls and samples gear from learned probabilities. Each
-control has its own exploration duration in seconds. Directed exploration scores
-allowed gears against combinations of steering and signed pedal sampled evenly
-between their configured minimum and maximum. The throttle exploration speed
-limit applies to both modes. With both modes off, live training still learns
-from the model's preferred controls within the training limits.
+SAC supplies the action plan. After 64 accepted dynamics training samples, model
+predictive control (MPC) starts at the latest observation and carries the predicted
+state forward through the plan. It scores each bounded pedal and steering change
+across every remaining action step, through planned gear changes and the final
+hold. It accepts a change only when the predicted total reward improves and every
+interval scores at least as well as before the change. SAC chooses gears and
+supplies the controls at shift steps. Live MPC training predicts the interpolated
+controls and plays the timed plan until a replacement takes over. In **Run trained
+model**, ready MPC applies the first command and replans from fresh telemetry.
+The dynamics model fits the ordered controls the controller acknowledged between
+two real observations, using the measured next state and the total observed reward.
+This includes commands from the outgoing plan while its replacement is computing.
+The car's XYZ coordinates are excluded from the model inputs.
+
+The selected **Exploration mode** is saved with the model. **Random** varies pedal
+and steering around SAC's preferred controls and samples gears from learned
+probabilities while its **Random exploration** toggle is on. Each control has its
+own exploration duration. **MPC** uses SAC's plan during warmup and evaluates
+alternatives once the dynamics model is ready. **New plan interval (s)** sets the
+earliest time a new plan can replace an acknowledged plan in either mode
+(default: 2 seconds). **Reverse exploration** controls
+blocked-forward recovery in either mode. **Run trained model** uses MPC when ready.
+
+**Start training** updates SAC and the dynamics model. **Train dynamics only**
+collects live transitions while freezing the SAC actor, critics and shared encoder.
+**Train dynamics from recordings** fits only the dynamics model on consecutive
+observations and human controls from the selected footage. Dynamics weights and
+the training sample count are saved with the SAC checkpoint. Existing compatible
+checkpoints can start training the dynamics model from scratch.
 For each contributing future step, the two SAC critics score that step's choices
 at the observed state where it took effect. The lower estimate of reward after
 penalties guides the step's preferred controls, exploration spread and gear
@@ -337,9 +359,9 @@ each later decision re-encodes images with the current learned weights. Pending
 decisions retain their own activations while active; sequence training replays
 all decisions from their stored inputs using that batch's weights.
 Saving the model reads the current trained weights back after the entire training tick.
-Training and evaluation require GPU acceleration and report an error if unavailable;
-the CPU inference/training implementation has been removed. Human driving remains
-available without WebGPU. Run `npx electron scripts/check-driving-gpu.cjs` for real-GPU
+SAC training and inference require WebGPU and report an error if it is unavailable.
+Human driving and recorded dynamics-only training are available without WebGPU.
+Run `npx electron scripts/check-driving-gpu.cjs` for real-GPU
 gradient checks using finite differences, readback checks and a full training-tick
 benchmark, without connecting to simulator controls.
 
@@ -430,6 +452,17 @@ Distance weighting keeps accumulated reward independent of sampling frequency
 at a constant rate below the existing progress cap. Camera processing delays do
 not affect the measured rate. The reward appears separately under **Reward signal**
 and contributes to the total used for learning.
+
+**Forward/backward blocking penalty** can start at 5 km/h or below when measured
+throttle exceeds 5%. A rebound can carry the car above 5 km/h while the penalty
+continues. Recovery requires 500 ms of increasing speed with the expected
+longitudinal G-force sign, negative in a forward gear and positive in reverse.
+Releasing the throttle also ends the penalty. A measured shift between forward
+and reverse gives the car 500 ms to make progress toward the new direction. As
+long as signed velocity keeps improving with matching G-force, time spent
+slowing through zero counts toward recovery. If progress stops before recovery,
+low-speed blockage can incur a penalty again.
+
 **Impact penalty** monitors live horizontal local velocity independently of camera
 and GPU processing. A bounded history checks telemetry intervals 20–500 ms apart
 inside each training transition, so a brief bounce can be detected even when AI
@@ -468,8 +501,8 @@ progress. It appears separately under **Reward signal** and
 scales with telemetry time so additional samples do not earn extra credit.
 
 The total reward combines acceleration/deceleration timing, normalized-position progress,
-on-track reward, and the off-track, impact, steering, throttle and brake penalties. The configured
-total limit caps the result at ±10 by default. Yaw rate
+on-track reward, and the off-track, impact, blocking, steering, throttle and brake penalties.
+The configured total limit caps the result at ±10 by default. Yaw rate
 remains a policy input but does not incur an instability penalty. The removed reward
 settings `yawWindowMs`, `yawDeadband` and `yawPenalty` are no longer accepted in model
 JSON. New policies are untrained;
@@ -490,21 +523,56 @@ at stop. **Save model** saves immediately. The selected path is shown on the pag
 must match the current game, car, map and observation configuration.
 All three local velocity and g-force components and yaw rate must be present in telemetry. Gear and RPM do not gate observation validity, so stalled-engine readings can still be used. Missing or non-finite gear/RPM readings use neutral gear and zero RPM as policy inputs. Pitch and roll rates are not used or required.
 
-### Recorded training batches
+### Recorded annotation training
 
-In **Recorded session → Fixed sampling weights**, set **Recorded batch size** and
-**Recorded batch count**, then save each setting. A model defaults to 8 samples
-per batch and 100 batches per run. Batch size can be 1 to 256, and batch count can
-be 1 to 1,000,000. Training collects examples from the selected annotations
-and runs the chosen number of full batches, reusing eligible examples as needed.
-Each batch includes every label that has eligible examples and a positive sampling
-weight. The weights guide the remaining draws. Set the batch size to at least the
-number of those labels.
+In **Recorded session**, select saved annotations and choose **Train from annotations**
+to teach the policy to imitate the recorded driver. Both recorded training modes use
+the saved **Recorded batch size**, **Batches per epoch**, and **Recorded epochs**.
+New models default to 8 examples per batch, 100 batches per epoch, and 10 epochs.
+One full batch makes one optimizer update.
+
+Kestrel applies GT Sophy's multi-table replay approach to recorded annotations.
+Each full batch draws a mix of plans from the driving labels
+according to their configured weights. Fractional allocations carry across batches.
+Eligible labels get a slot in every batch when the batch is large enough. Zero-weight
+labels are excluded from training, and configured weights for labels without training
+examples are distributed among those with examples. A label's shuffled examples are
+reused after all its examples have been drawn. Validation uses the full holdout.
+[Sony AI's description of multi-table replay](https://ai.sony/archive/how-to-train-your-race-car)
+
+Training aims to hold out about 20% of the aligned examples for validation. It
+prefers whole recordings that don't share video or telemetry with the training set.
+If that isn't possible, it uses a chronological split and resets history and plan
+targets at the split. Both sets need consecutive aligned samples. The same holdout
+is scored after every epoch, without updating the model. The app shows signed-pedal
+and steering mean absolute error and gear accuracy when gear labels are available.
+It saves the checkpoint with the lowest combined normalized error. When resuming,
+the starting checkpoint is scored on that same holdout and retained if no epoch
+improves it. Stopping never saves an incomplete or worse epoch. This score measures
+agreement with recorded controls, not how well the model drives in the simulator.
+
 Use **Count training clips** to count the saved ranges in the selected annotations.
 An annotation set to use the full recording counts as one clip.
 The label list comes from [`recorded-training-labels.json`](src/data/recorded-training-labels.json).
 Labels removed from that list are treated as **Unlabeled** without dropping their clips.
-The progress bar switches from recording progress to completed batches once updates begin.
+The progress bar switches from recording progress to epoch and batch progress once
+updates begin. Model files with the old fixed batch count aren't supported; select
+**New model** before retraining.
+
+### Pretrain SAC critics from a recorded session
+
+Create or open a model file, select the saved annotations to replay, then choose
+**Pretrain SAC critics**. Kestrel uses the model's reward settings to score transitions
+between aligned observations and fits both SAC value estimates to the human driver's
+recorded controls. The value targets follow the next recorded human action, never
+crossing a clip boundary or a telemetry gap. Car XYZ position is not a model input.
+
+Critic pretraining does not use annotation sampling weights or imitation validation.
+It leaves the driving policy and its learning-step count unchanged, so a fresh
+critic-only checkpoint still needs policy training before it can drive. On completion
+the app saves the checkpoint and reports the number of scored transitions, plus the
+total and average human reward. **Stop replay** before saving leaves the prior
+checkpoint intact. Use the saved checkpoint when starting live SAC training.
 
 ### Self-contained model JSON
 
@@ -526,6 +594,8 @@ GRU weights (`gruWeights` with update, reset and candidate row blocks, each with
 input, previous hidden state and bias columns), optional GRU normalization scales and
 offsets (`gruNormWeights`), the actor output matrix (`outputWeights`),
 and the SAC parameters (`sac`), including the online and target critic weights.
+If present, `criticPretrainingSteps` counts the recorded samples used to fit the
+critics, separately from the policy's learning steps.
 An untrained document has `model: null`.
 The format and algorithm names identify supported operations; there is no numeric model version.
 

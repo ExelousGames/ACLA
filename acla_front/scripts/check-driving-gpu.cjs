@@ -34,11 +34,10 @@ const server = http.createServer((_req, res) => res.end('<!doctype html><title>D
 
 async function checks(soakIterations, targetGearsOnly) {
     const { DrivingPolicy } = require('views/ai-driving-training/driving-policy');
-    const { cloneConfig, DEFAULT_DRIVING_CONFIG, DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, DRIVING_MAX_GEAR, DRIVING_MIN_GEAR, MAX_DIRECTED_CONTROL_SAMPLES,
+    const { cloneConfig, DEFAULT_DRIVING_CONFIG, DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, DRIVING_MAX_GEAR, DRIVING_MIN_GEAR,
         drivingCameraInputs, drivingCameraLayers, drivingCameraPooledInputs, drivingGearIndex: gearIndex, drivingGearFromIndex,
         drivingMemorySlots, drivingObservationInputs, drivingPolicyInputs } = require('views/ai-driving-training/driving-model-config');
     const { drivingMemoryInputs, drivingMemorySlotInputs } = require('views/ai-driving-training/driving-memory');
-    const { drivingGruStateWidth } = require('views/ai-driving-training/driving-gru-shaders');
     const { sacPolicySampleFloats } = require('views/ai-driving-training/driving-sac-shaders');
     const actionOutputs = DEFAULT_DRIVING_CONFIG.actions.outputs.length;
     const gearRow = gear => DRIVING_ANALOG_AXES + gearIndex(gear);
@@ -75,6 +74,7 @@ async function checks(soakIterations, targetGearsOnly) {
     };
     const compare = (a, b, label) => {
         assert(a.model.steps === b.model.steps, `${label}: steps`);
+        assert(a.model.criticPretrainingSteps === b.model.criticPretrainingSteps, `${label}: recorded critic steps`);
         for (const key of ['cameraWeights', 'cameraProjectionWeights', 'cameraNormWeights', 'gruWeights', 'gruNormWeights', 'outputWeights']) {
             if (!a.model[key] && !b.model[key]) continue;
             close(a.model[key].flat(2), b.model[key].flat(2), `${label}/${key}`);
@@ -136,6 +136,7 @@ async function checks(soakIterations, targetGearsOnly) {
         ({ step, weight: 1 / steps.length, action: decision.plan[step].action, gear: decision.plan[step].action.gear, gears: decision.plan[step].gears }));
 
     const explorationConfig = unnormalizedConfig();
+    explorationConfig.learning.explorationMode = 'random';
     explorationConfig.network.hiddenUnits = 1;
     explorationConfig.network.cameraLayers.forEach(layer => { layer.channels = 1; });
     explorationConfig.network.cameraProjectionUnits = 1;
@@ -155,27 +156,6 @@ async function checks(soakIterations, targetGearsOnly) {
     const restoredPlan = await restoredExploration.decideAsync(explorationInput, true);
     assert(JSON.stringify(freshPlan.plan) === JSON.stringify(restoredPlan.plan), 'Restored critic weights do not change the sampled plan');
     assert(readbacks === beforeExploration + 2, 'Each exploration plan uses one actor readback');
-    const scoreGpu = restoredExploration.gpu;
-    const hidden = (await scoreGpu.download([restoredPlan.gpu.states]))[restoredPlan.gpu.steps * drivingGruStateWidth];
-    close([hidden], [Math.tanh(0.5) / (1 + Math.exp(1))], 'Scoring fixture current recurrent state');
-    const controls = Array.from({ length: MAX_DIRECTED_CONTROL_SAMPLES }, (_, index) =>
-        -1 + 2 * index / (MAX_DIRECTED_CONTROL_SAMPLES - 1));
-    const candidates = [{ pedal: -0.45, steering: 0.2, gear: 2 }];
-    for (let gear = DRIVING_MIN_GEAR; gear <= DRIVING_MAX_GEAR; gear++) {
-        for (const pedal of controls) {
-            for (const steering of controls) candidates.push({ pedal, steering, gear });
-        }
-    }
-    const candidateReadbacks = readbacks;
-    const candidateScores = await scoreGpu.scoreActions(restoredPlan.gpu, candidates);
-    assert(readbacks === candidateReadbacks + 1, 'Joint action scoring reads both critics in one batch');
-    const candidateColumns = 1 + actionOutputs + 1;
-    const expectedScores = candidates.map(({ pedal, steering, gear }) => {
-        const criticInput = [hidden, pedal, steering, ...Array.from({ length: DRIVING_GEAR_COUNT }, (_, index) => Number(index === gearIndex(gear))), 1];
-        return explorationSeed.model.sac.criticWeights.map(weights => Math.tanh(
-            criticInput.reduce((sum, value, index) => sum + value * weights[index], 0)) * weights[candidateColumns] + weights[candidateColumns + 1]);
-    });
-    close(candidateScores.flat(), expectedScores.flat(), 'Twin-critic joint action scores against CPU oracle');
     freshExploration.releaseDecision(freshPlan); restoredExploration.releaseDecision(restoredPlan);
     freshExploration.dispose(); restoredExploration.dispose();
 
@@ -232,6 +212,7 @@ async function checks(soakIterations, targetGearsOnly) {
     const results = [];
     for (const layout of ['default', 'custom', 'boundary']) {
         const config = unnormalizedConfig();
+        config.learning.explorationMode = 'random';
         if (layout !== 'default') {
             config.network.cameraLayers.forEach(layer => { layer.channels = 3; });
             config.observation.features = ['camera', 'speed', 'controls', 'centerline'];
@@ -389,10 +370,10 @@ async function checks(soakIterations, targetGearsOnly) {
     const sacInput = makeInput(sacConfig), sacNext = makeInput(sacConfig, 1);
     const sacAction = { pedal: 0.4, steering: -0.2, gear: -1 };
     const sacCredit = { step: 0, weight: 1, gear: -1, gears: reverseOnly, action: sacAction };
-    const directSac = async (policy, next, terminal, actions = [sacCredit], reward = 0.25) => {
+    const directSac = async (policy, next, terminal, actions = [sacCredit], reward = 0.25, sampleWeight) => {
         const pass = policy.gpu.replay(sacInput);
         try { policy.gpu.learnTransition(pass, next, { reward, elapsedSeconds: 0.4, terminal, actions,
-            nextGears: reverseOnly }); }
+            nextGears: reverseOnly, sampleWeight }); }
         finally { policy.gpu.release(pass); }
         await policy.gpu.finishTraining();
     };
@@ -409,6 +390,49 @@ async function checks(soakIterations, targetGearsOnly) {
         }
         close(before.model.outputWeights.flat(), after.model.outputWeights.flat(), 'Reward does not directly weight old actor actions', 1e-10);
         close(before.model.sac.logStds, after.model.sac.logStds, 'Zero Q and entropy leave actor deviation unchanged', 1e-10);
+        finite(after); policy.dispose();
+    }
+
+    const recordedCriticSeed = JSON.parse(JSON.stringify(sacSeed));
+    const hidden = sacConfig.network.hiddenUnits, outputStart = hidden * (hidden + actionOutputs + 1);
+    const nextRecordedAction = { pedal: 0.8, steering: 0.1, gear: 2 };
+    recordedCriticSeed.model.sac.criticWeights.forEach((row, q) => { row[outputStart] = 0.5 + q * 0.1; });
+    recordedCriticSeed.model.sac.targetCriticWeights.forEach((row, q) => {
+        row[hidden] = 0.5;
+        row[hidden + gearRow(nextRecordedAction.gear)] = 0.25;
+        row[outputStart] = 1;
+        row[row.length - 1] = q + 0.1;
+    });
+    for (const terminal of [true, false]) {
+        const policy = await create(sacConfig, recordedCriticSeed), before = await policy.checkpointAsync();
+        const sample = { input: sacInput, action: sacAction, reward: 0.25, elapsedSeconds: 0.4,
+            ...(terminal ? {} : { next: { input: sacNext, action: nextRecordedAction } }) };
+        await withoutReadbacks('Recorded critic pretraining', () => policy.trainBatchAsync(async () => {
+            assert(await policy.pretrainRecordedCriticsAsync([sample], () => true), 'Recorded critic batch commits');
+        }));
+        const after = await policy.checkpointAsync();
+        const nextQ = Math.tanh(0.5 * nextRecordedAction.pedal + 0.25) + 0.1;
+        const target = sample.reward + (terminal ? 0 : nextQ * sacConfig.learning.discount ** (sample.elapsedSeconds / sacConfig.learning.discountIntervalSeconds));
+        const delta = sacConfig.learning.criticRate * target;
+        after.model.sac.criticWeights.forEach((row, q) => {
+            const inputDelta = delta * before.model.sac.criticWeights[q][outputStart];
+            close([row.at(-1), row[hidden], row[hidden + 1], row[hidden + gearRow(sacAction.gear)]],
+                [delta, inputDelta * sacAction.pedal, inputDelta * sacAction.steering, inputDelta],
+                `Recorded critic ${q} fits human action and observed return (terminal=${terminal})`, 1e-7);
+            close(after.model.sac.targetCriticWeights[q], before.model.sac.targetCriticWeights[q]
+                .map((old, i) => old + sacConfig.learning.targetTau * (row[i] - old)),
+            'Recorded pretraining updates target critics', 1e-7);
+        });
+        const { criticPretrainingSteps, sac: { criticWeights, targetCriticWeights, ...fixedSac }, ...fixedModel } = after.model;
+        const { sac: { criticWeights: initialQ, targetCriticWeights: initialTargetQ, ...beforeSac }, ...beforeModel } = before.model;
+        assert(criticPretrainingSteps === 1, 'The recorded critic sample count is saved separately');
+        assert(JSON.stringify(fixedModel) === JSON.stringify(beforeModel) && JSON.stringify(fixedSac) === JSON.stringify(beforeSac),
+            'Recorded critic pretraining keeps the actor and encoders fixed');
+        await policy.trainBatchAsync(async () => {
+            let checks = 0;
+            assert(!await policy.pretrainRecordedCriticsAsync([sample], () => ++checks < 3), 'Interrupted critic batch is discarded');
+        });
+        compare(after, await policy.checkpointAsync(), 'Recorded critic cancellation');
         finite(after); policy.dispose();
     }
 
@@ -429,6 +453,18 @@ async function checks(soakIterations, targetGearsOnly) {
     assert(changed(actionSeed.model.outputWeights, lowAfter.model.outputWeights), 'Current actor sample exercises Q policy improvement');
     assert(changed(lowAfter.model.sac.criticWeights, highAfter.model.sac.criticWeights), 'Critics consume actual replay controls');
     lowAction.dispose(); highAction.dispose();
+
+    const olderAction = await create(sacConfig, actionSeed);
+    const olderWeight = 0.25;
+    await withoutReadbacks('SAC live sample recency', () => directSac(olderAction, sacNext, true,
+        [{ ...sacCredit, action: { ...sacAction, pedal: 0.1 } }], 0.25, olderWeight));
+    const olderAfter = await olderAction.checkpointAsync();
+    const weightedUpdate = (before, after) => before.flat().map((value, i) => value + (after[i] - value) * olderWeight);
+    close(olderAfter.model.outputWeights.flat(), weightedUpdate(actionSeed.model.outputWeights, lowAfter.model.outputWeights.flat()),
+        'Live replay recency scales the actor update', 1e-7);
+    close(olderAfter.model.sac.criticWeights.flat(), weightedUpdate(actionSeed.model.sac.criticWeights, lowAfter.model.sac.criticWeights.flat()),
+        'Live replay recency scales the critic update', 1e-7);
+    olderAction.dispose();
 
     // Shift all Q scores with their output biases. Reverse and neutral select
     // different critics, and both critics prefer less brake.
@@ -504,6 +540,7 @@ async function checks(soakIterations, targetGearsOnly) {
     // every horizon. The other critic is optimistic and favors the opposite pedal.
     for (const reward of [-1, 1]) {
         const seed = JSON.parse(JSON.stringify(sacSeed)), h = sacConfig.network.hiddenUnits;
+        seed.configuration.learning.explorationMode = 'random';
         seed.configuration.learning.criticRate = 0.1;
         seed.configuration.learning.actorRate = 0.05;
         seed.model.outputWeights.forEach(row => row.fill(0));
@@ -632,8 +669,8 @@ async function checks(soakIterations, targetGearsOnly) {
     for (const target of recordedCases) {
         close(analogBias(recordedAfter.model, target.step), expectedRecordedBias(target), `Recorded analog finite differences at slot ${target.step}`);
     }
-    const expectedGearGradient = (target, scale = 1) => Array.from({ length: DRIVING_GEAR_COUNT }, (_, i) =>
-        scale * (Number(i === gearIndex(target)) - 1 / DRIVING_GEAR_COUNT) * config.learning.demonstrationRate / config.learning.shiftTemperature);
+    const expectedGearGradient = (target) => Array.from({ length: DRIVING_GEAR_COUNT }, (_, i) =>
+        (Number(i === gearIndex(target)) - 1 / DRIVING_GEAR_COUNT) * config.learning.demonstrationRate / config.learning.shiftTemperature);
     close(recordedAfter.model.outputWeights.slice(DRIVING_ANALOG_AXES, actionOutputs).map((row) => row[biasColumn]),
         expectedGearGradient(-1),
         'Recorded reverse uses the categorical cross-entropy derivative');
@@ -652,19 +689,18 @@ async function checks(soakIterations, targetGearsOnly) {
         [...linkedTargets, delayedGear], false, 'recorded'));
     const linkedWeights = (await linkedRecorded.checkpointAsync()).model;
     for (const target of linkedTargets) {
-        const scale = target.step === 0 ? 1 : 0.25;
-        close(analogBias(linkedWeights, target.step), expectedRecordedBias(target, scale),
-            `Grouped recorded analog weight at slot ${target.step}`);
+        close(analogBias(linkedWeights, target.step), expectedRecordedBias(target),
+            `Uniform recorded analog weight at slot ${target.step}`);
     }
     close(linkedWeights.outputWeights.slice(actionOutputs + DRIVING_ANALOG_AXES, 2 * actionOutputs).map((row) => row[biasColumn]),
-        expectedGearGradient(0, 0.25),
-        'Grouped recorded neutral uses the delayed target weight');
+        expectedGearGradient(0),
+        'Delayed recorded neutral uses the same weight as immediate gear targets');
     linkedRecorded.dispose();
 
     if (targetGearsOnly) {
         assert(errors.length === 0, errors.join('\n'));
         return { adapter: { vendor: adapter.info.vendor, architecture: adapter.info.architecture },
-            checks: 'Target gear distributions and limits, twin-Q SAC gradients, recorded categorical targets, and delayed gear labels passed', results };
+            checks: 'Target gear distributions and limits, twin-Q SAC gradients, recorded critic pretraining, recorded categorical targets, and delayed gear labels passed', results };
     }
 
     const clippedRecordedSeed = JSON.parse(JSON.stringify(recordedSeed));

@@ -21,7 +21,8 @@ function recordingStartFailure(type, message) {
 
 function validateRecordingStartConfig(config) {
   if (!config || typeof config !== 'object' || Array.isArray(config)
-    || Object.keys(config).length !== 1
+    || !Object.prototype.hasOwnProperty.call(config, 'game')
+    || Object.keys(config).some((key) => key !== 'game' && key !== 'video')
     || typeof config.game !== 'string' || !config.game.trim()) {
     return recordingStartFailure(
       'malformed-recording-game',
@@ -34,7 +35,15 @@ function validateRecordingStartConfig(config) {
       `The simulator identifier "${config.game}" is not recognized.`,
     );
   }
+  if (Object.prototype.hasOwnProperty.call(config, 'video') && typeof config.video !== 'boolean') {
+    return recordingStartFailure('malformed-recording-game', 'The recording video option must be a boolean.');
+  }
   return null;
+}
+
+function isNextVideoTimestamp(timestamp, previousTimestamp) {
+  return Number.isFinite(timestamp)
+    && (previousTimestamp === null ? timestamp === 0 : timestamp > previousTimestamp);
 }
 
 function isRecordingStartFailure(value) {
@@ -77,6 +86,7 @@ module.exports = {
   START_FAILURE_TYPES,
   isReaderLaunchConfigResult,
   isRecordingStartFailure,
+  isNextVideoTimestamp,
   recordingStartFailure,
   validateRecordingStartConfig,
 };
