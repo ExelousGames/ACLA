@@ -1,7 +1,7 @@
 import { DrivingBlockedMotionMonitor } from './driving-blocked-motion';
 import { DrivingControlChanges } from './driving-control-changes';
 import { cloneConfig } from './driving-model-config';
-import { drivingReward, type DrivingObservation } from './driving-observation';
+import { drivingReward, readDrivingObservation, type DrivingObservation } from './driving-observation';
 import { assembleDrivingInput } from './driving-policy-input';
 import { DrivingPolicy, type RecordedCriticTransition } from './driving-policy';
 import { RecordedCriticPretraining } from './driving-recorded-critic-pretraining';
@@ -78,8 +78,8 @@ it('ends bootstrap at clip boundaries, missing gear and telemetry gaps', async (
     expect(transitions.every(({ next, input }) => !next && input.recordedHistory?.length === 0)).toBe(true);
 });
 
-it('fits dynamics from the last aligned pair in each clip without training the SAC critics', async () => {
-    const { observation } = trainingFixture();
+it('fits recorded shifts with both measured gears without training the SAC critics', async () => {
+    const { observation, live, vision, referenceLap, circuitMap } = trainingFixture();
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
     config.network.cameraLayers.forEach((layer) => { layer.channels = 2; });
@@ -90,18 +90,23 @@ it('fits dynamics from the last aligned pair in each clip without training the S
     const fit = jest.spyOn(policy, 'trainRecordedDynamicsAsync');
     const pretrain = jest.spyOn(policy, 'pretrainRecordedCriticsAsync');
     const replay = new RecordedCriticPretraining(policy, () => 0.999, 'dynamics-only');
-    const consume = (at: number, gear: number) => replay.consume({ observation: {
-        ...observation, gear, capturedAt: at, measuredAt: at,
-    } });
+    const consume = (at: number, gear?: number) => {
+        const telemetry = { ...live, receivedAt: at,
+            currentTelemetry: { ...live.currentTelemetry, Physics_gear: gear === undefined ? undefined : gear + 1 } };
+        replay.consume(readDrivingObservation(telemetry, { ...vision, capturedAt: at, telemetry }, referenceLap, 50, at, config, circuitMap));
+    };
     consume(1000, 1);
     consume(1100, 2);
     replay.startRange();
-    consume(1200, 3);
-    consume(1300, 4);
+    consume(1200);
+    consume(1300, 8);
+    consume(1400, 9);
     await replay.finish();
 
+    expect(replay.progress).toMatchObject({ samples: 2, skipped: 1 });
     expect(fit).toHaveBeenCalledTimes(1);
-    expect(fit.mock.calls[0][0].map(({ action }) => action.gear).sort()).toEqual([2, 4]);
+    expect(fit.mock.calls[0][0].map(({ input, action, next }) => [input.gear, action.gear, next.gear]).sort())
+        .toEqual([[1, 2, 2], [8, 9, 9]]);
     expect(pretrain).not.toHaveBeenCalled();
     const { dynamics, ...fixedModel } = policy.checkpoint().model;
     expect(dynamics?.steps).toBe(2);

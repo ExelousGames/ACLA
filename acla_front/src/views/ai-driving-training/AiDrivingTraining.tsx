@@ -22,7 +22,7 @@ import type { ControlSource } from './driving-control';
 import { DrivingImpactMonitor } from './driving-impact-monitor';
 import type { AccControlPreset, ControllerAction, VirtualController } from './virtual-controller';
 import ManualDrivingControls, { ManualDrivingControlsHandle } from './ManualDrivingControls';
-import ObservationInputDelays, { ObservationDelaySnapshot } from './ObservationInputDelays';
+import ObservationInputDelays, { type ObservationDelaySnapshot, type ObservationInputTiming } from './ObservationInputDelays';
 import RecordedFrameViewer, { RecordedDrivingFrame, RecordedFrameViewerHandle, RecordedReplayFrame, RecordedReplayPosition } from './RecordedFrameViewer';
 import { RecordedDrivingBalance, recordedSamplingCategory } from './recorded-driving-balance';
 import { splitRecordedEpochs, type MeasuredRecordedEpochFrame, type RecordedEpochPartition } from './driving-recorded-epochs';
@@ -142,8 +142,12 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     const [installingPreset, setInstallingPreset] = useState(false);
     const [accPreset, setAccPreset] = useState<AccControlPreset | null>(null);
     const [state, setState] = useState(initialTrainingState);
-    const [inputs, setInputs] = useState<ObservationResult & { delays?: ObservationDelaySnapshot }>({ error: 'Waiting for Live Session inputs.' });
+    const [inputs, setInputs] = useState<ObservationResult>({ error: 'Waiting for Live Session inputs.' });
     const sampledInputs = useRef(inputs);
+    const [profilingEnabled, setProfilingEnabled] = useState(false);
+    const profilingEnabledRef = useRef(false);
+    const sampledInputTiming = useRef<ObservationInputTiming | undefined>(undefined);
+    const [inputDelays, setInputDelays] = useState<ObservationDelaySnapshot>();
     const [modelSteps, setModelSteps] = useState<number | null>(null);
     const [updateDiagnostics, setUpdateDiagnostics] = useState<Awaited<ReturnType<DrivingPolicy['trainingDiagnosticsAsync']>> | null>(null);
     const [measuringUpdate, setMeasuringUpdate] = useState(false);
@@ -245,21 +249,31 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         return readRecordedDrivingObservation(frame.session, frame.telemetrySeconds, frame.camera, lap,
             aggressionRef.current, configuration.current, map);
     };
-    const readLive = (): ObservationResult & { delays?: ObservationDelaySnapshot } => {
+    const readLive = (): ObservationResult => {
         const session = directoryRef.current?.findComponentRef<LiveSessionHandle>(OPERATION_COMPONENT_NAMES.LIVE_SESSION)?.current;
         const map = directoryRef.current?.findComponentRef<LiveTrajectoryMapHandle>(getVisualizationComponentName('live-trajectory-map'))?.current;
         const frame = screenFrames.read(session?.getScreenCaptureStream() ?? null);
         const live = liveTelemetryStore.getSnapshot();
-        const checkedAt = Date.now(), started = performance.now();
+        const checkedAt = Date.now();
+        const started = profilingEnabledRef.current ? performance.now() : undefined;
         const result = readDrivingObservation(live, frame,
             map?.getReferenceLap() ?? null, aggressionRef.current, checkedAt, configuration.current, map?.getCircuitMap?.() ?? null);
-        return { ...result, delays: { checkedAt, telemetryReceivedAt: live.receivedAt,
-            capturedAt: frame?.capturedAt, pairedTelemetryReceivedAt: frame?.telemetry.receivedAt,
-            captureMs: frame?.processingMs, publishedAt: frame?.publishedAt, captureIntervalMs: frame?.captureIntervalMs,
-            observationMs: performance.now() - started, observationReady: Boolean(result.observation),
-            modelTiming: loop.current?.getModelTimingSnapshot() } };
+        if (started !== undefined) {
+            const observationMs = performance.now() - started;
+            sampledInputTiming.current = {
+                telemetryReceivedAt: live.receivedAt,
+                capturedAt: frame?.capturedAt,
+                pairedTelemetryReceivedAt: frame?.telemetry.receivedAt,
+                captureMs: frame?.timing?.processingMs,
+                publishedAt: frame?.timing?.publishedAt,
+                captureIntervalMs: frame?.timing?.captureIntervalMs,
+                observationMs,
+                observationReady: Boolean(result.observation),
+            };
+        }
+        return result;
     };
-    const read = (): ObservationResult & { delays?: ObservationDelaySnapshot } => {
+    const read = (): ObservationResult => {
         // The consumer and the panel share the same sampled observation.
         const result = inputSourceRef.current === 'recorded' ? readRecorded(recordedFrame.current) : readLive();
         sampledInputs.current = result;
@@ -269,10 +283,22 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         const mode = loop.current?.state.mode;
         const consuming = replayAbort.current || mode === 'training' || mode === 'evaluation' || mode === 'finishing';
         // Preview while idle; active runs own sampling, even while awaiting work.
-        const result = consuming ? sampledInputs.current : read();
-        // Refresh profiling without acquiring another observation.
-        setInputs(result.delays ? { ...result, delays: { ...result.delays, checkedAt: Date.now(),
-            modelTiming: loop.current?.getModelTimingSnapshot() } } : result);
+        setInputs(consuming ? sampledInputs.current : read());
+        if (profilingEnabledRef.current && inputSourceRef.current === 'live') {
+            setInputDelays({ checkedAt: Date.now(), observation: sampledInputTiming.current,
+                modelTiming: loop.current?.getModelTimingSnapshot() });
+        }
+    };
+    const changeProfiling = (enabled: boolean) => {
+        profilingEnabledRef.current = enabled;
+        screenFrames.setProfilingEnabled(enabled);
+        loop.current?.setProfilingEnabled(enabled);
+        setProfilingEnabled(enabled);
+        if (enabled) refreshInputs();
+        else {
+            sampledInputTiming.current = undefined;
+            setInputDelays(undefined);
+        }
     };
     const updateRecordedFrame = useCallback((frame: RecordedDrivingFrame | null) => {
         recordedFrame.current = frame;
@@ -420,6 +446,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 }
             }, Date.now, () => manualControls.current?.read() ?? Promise.resolve(null),
             (previous, current) => monitor.between(previous, current));
+            loop.current.setProfilingEnabled(profilingEnabledRef.current);
         }
         const timer = setInterval(refreshInputs, 250);
         const releaseTest = () => {
@@ -844,7 +871,11 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     const changeInputSource = (source: 'live' | 'recorded') => {
         if (running || replayAbort.current || viewerBusy || initializingGpu || testTimer.current) return;
         inputSourceRef.current = source;
-        if (source === 'recorded') screenFrames.stop();
+        if (source === 'recorded') {
+            screenFrames.stop();
+            sampledInputTiming.current = undefined;
+            setInputDelays(undefined);
+        }
         clearReplaySelectionResults();
         setInputSource(source); setError(''); setReplayStatus(''); setInputs(read());
     };
@@ -1040,10 +1071,10 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                         {dynamicsSamples >= DRIVING_MPC_WARMUP_SAMPLES ? `Ready · ${dynamicsSamples.toLocaleString()} samples`
                             : `Warmup · ${dynamicsSamples} of ${DRIVING_MPC_WARMUP_SAMPLES} samples`}
                     </p>
-                    <p>MPC uses the SAC plan during warmup. When ready, it scores each candidate through the end of the plan. Live training executes the timed steps until a new plan takes over.</p>
+                    <p>MPC uses the SAC plan during warmup. Once ready, it scores steering and pedal changes and considers forward shifts it has seen in telemetry. Live training scores through the end of the plan and executes its timed steps until a new plan takes over.</p>
                     <button disabled={Boolean(liveStartBlocker)} aria-describedby="driving-dynamics-training-description driving-start-status"
                         onClick={() => { void start(true, 'dynamics-only'); }}>Train dynamics only</button>
-                    <p id="driving-dynamics-training-description" className="driving-note">Train on live transitions with the SAC actor and critics frozen.</p>
+                    <p id="driving-dynamics-training-description" className="driving-note">Learn from live telemetry, including confirmed gear shifts, with the SAC actor and critics frozen.</p>
                 </fieldset>}
                 {inputSource === 'live' && <fieldset className="driving-exploration" disabled={liveSettingsDisabled}>
                     <legend>Training exploration</legend>
@@ -1241,7 +1272,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     </div>
                     <p id="driving-critic-pretraining-description" className="driving-note">Score the human driver in the selected footage and teach
                         the two SAC critics which recorded actions earned reward. This gives live SAC training a head start without changing the driving policy.</p>
-                    <p id="driving-recorded-dynamics-description" className="driving-note">Teach MPC to predict the next driving state and reward from consecutive recorded controls while keeping the SAC weights frozen.</p>
+                    <p id="driving-recorded-dynamics-description" className="driving-note">Teach MPC to predict the next driving state and reward from consecutive recorded controls and measured gear shifts while keeping the SAC weights frozen.</p>
                     {criticReward && <dl className="driving-details" aria-label="Recorded human reward">
                         <dt>Scored human transitions</dt><dd>{criticReward.samples.toLocaleString()}</dd>
                         <dt>Skipped samples</dt><dd>{criticReward.skipped.toLocaleString()}</dd>
@@ -1421,7 +1452,8 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     </div>
                 </dl>
             </section>}
-            {inputSource === 'live' && <ObservationInputDelays snapshot={inputs.delays} telemetryMaxAgeMs={config.runtime.telemetryMaxAgeMs}
+            {inputSource === 'live' && <ObservationInputDelays enabled={profilingEnabled} onEnabledChange={changeProfiling}
+                snapshot={inputDelays} telemetryMaxAgeMs={config.runtime.telemetryMaxAgeMs}
                 visionMaxAgeMs={config.runtime.visionMaxAgeMs} />}
         </div>
     </section>;

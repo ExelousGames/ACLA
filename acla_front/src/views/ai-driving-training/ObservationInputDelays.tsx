@@ -1,8 +1,7 @@
 import React from 'react';
-import { DRIVING_MODEL_TIMING_STAGES, DrivingModelTimingSnapshot } from './driving-model-timing';
+import { DRIVING_MODEL_TIMING_STAGES, type DrivingModelTimingSnapshot } from './driving-model-timing';
 
-export interface ObservationDelaySnapshot {
-    checkedAt: number;
+export interface ObservationInputTiming {
     telemetryReceivedAt?: number;
     capturedAt?: number;
     pairedTelemetryReceivedAt?: number;
@@ -11,7 +10,18 @@ export interface ObservationDelaySnapshot {
     captureIntervalMs?: number;
     observationMs: number;
     observationReady: boolean;
+}
+
+export interface ObservationDelaySnapshot {
+    checkedAt: number;
+    observation?: ObservationInputTiming;
     modelTiming?: DrivingModelTimingSnapshot;
+}
+
+interface TimingDetailsProps {
+    snapshot?: ObservationDelaySnapshot;
+    telemetryMaxAgeMs: number;
+    visionMaxAgeMs: number;
 }
 
 const milliseconds = (value?: number) => value !== undefined && Number.isFinite(value) && value >= 0
@@ -25,26 +35,41 @@ function Freshness({ value, limit }: { value?: number; limit: number }) {
         {valid && ` · ${stale ? 'Stale' : 'Fresh'}`}</dd>;
 }
 
-export default function ObservationInputDelays({ snapshot, telemetryMaxAgeMs, visionMaxAgeMs }: {
-    snapshot?: ObservationDelaySnapshot; telemetryMaxAgeMs: number; visionMaxAgeMs: number;
+export default function ObservationInputDelays({ enabled, onEnabledChange, ...details }: TimingDetailsProps & {
+    enabled: boolean;
+    onEnabledChange: (enabled: boolean) => void;
 }) {
-    const now = snapshot?.checkedAt ?? Date.now();
-    const model = snapshot?.modelTiming;
     return <section className="driving-card driving-input-delays" aria-label="Input profiling">
-        <h2>Input profiling</h2>
-        <p>Telemetry freshness, input processing and driving model timings for diagnosing delays.</p>
+        <div className="driving-card-title">
+            <h2>Input profiling</h2>
+            <label className="driving-profiling-toggle">
+                <input type="checkbox" checked={enabled} onChange={(event) => onEnabledChange(event.target.checked)}
+                    aria-describedby="driving-profiling-description" />
+                Enable profiling
+            </label>
+        </div>
+        <p id="driving-profiling-description">Measure screen capture, observation and driving model delays in live sessions.</p>
+        {enabled && <TimingDetails {...details} />}
+    </section>;
+}
+
+function TimingDetails({ snapshot, telemetryMaxAgeMs, visionMaxAgeMs }: TimingDetailsProps) {
+    const now = snapshot?.checkedAt ?? Date.now();
+    const observation = snapshot?.observation;
+    const model = snapshot?.modelTiming;
+    return <>
         <dl className="driving-details">
-            <dt>Live telemetry age</dt><Freshness value={age(now, snapshot?.telemetryReceivedAt)} limit={telemetryMaxAgeMs} />
+            <dt>Live telemetry age</dt><Freshness value={age(now, observation?.telemetryReceivedAt)} limit={telemetryMaxAgeMs} />
             <dt>Telemetry age at image capture</dt><Freshness
-                value={snapshot?.capturedAt === undefined ? undefined : age(snapshot.capturedAt, snapshot.pairedTelemetryReceivedAt)}
+                value={observation?.capturedAt === undefined ? undefined : age(observation.capturedAt, observation.pairedTelemetryReceivedAt)}
                 limit={telemetryMaxAgeMs} />
-            <dt>Paired telemetry age now</dt><dd>{milliseconds(age(now, snapshot?.pairedTelemetryReceivedAt))}</dd>
-            <dt>Image age for AI</dt><Freshness value={age(now, snapshot?.capturedAt)} limit={visionMaxAgeMs} />
-            <dt>Screen frame copy and RGB conversion</dt><dd>{milliseconds(snapshot?.captureMs)}</dd>
-            <dt>Time since frame published</dt><dd>{milliseconds(age(now, snapshot?.publishedAt))}</dd>
-            <dt>Capture interval</dt><dd>{milliseconds(snapshot?.captureIntervalMs)}</dd>
-            <dt>Observation validation / assembly</dt><dd>{milliseconds(snapshot?.observationMs)}
-                {snapshot && !snapshot.observationReady && ' · Inputs invalid'}</dd>
+            <dt>Paired telemetry age now</dt><dd>{milliseconds(age(now, observation?.pairedTelemetryReceivedAt))}</dd>
+            <dt>Image age for AI</dt><Freshness value={age(now, observation?.capturedAt)} limit={visionMaxAgeMs} />
+            <dt>Screen frame copy and RGB conversion</dt><dd>{milliseconds(observation?.captureMs)}</dd>
+            <dt>Time since frame published</dt><dd>{milliseconds(age(now, observation?.publishedAt))}</dd>
+            <dt>Capture interval</dt><dd>{milliseconds(observation?.captureIntervalMs)}</dd>
+            <dt>Observation validation / assembly</dt><dd>{milliseconds(observation?.observationMs)}
+                {observation && !observation.observationReady && ' · Inputs invalid'}</dd>
         </dl>
         <table className="driving-delay-stages">
             <caption>Driving model processing</caption>
@@ -59,24 +84,16 @@ export default function ObservationInputDelays({ snapshot, telemetryMaxAgeMs, vi
                 : `${milliseconds(model?.totalMs)}${model ? ` · ${model.state === 'complete' ? 'Complete' : 'Incomplete'}` : ''}`}</td></tr></tfoot>
         </table>
         <dl className="driving-details">
-            <dt>Replay count</dt><dd>{model?.replayCount ?? 'Unavailable'}</dd>
             <dt>History length</dt><dd>{model?.historyLength ?? 'Unavailable'}</dd>
         </dl>
         <p className="driving-note">{model
-            ? `Latest model cycle: ${model.training ? 'Training' : 'Evaluation'} · AI control.
-                Observation age: ${milliseconds(age(now, model.capturedAt))}.${model.finishedAt === undefined ? ''
+            ? `Latest model cycle · ${model.training ? 'Training' : 'Evaluation'} · AI control.
+                Observation age ${milliseconds(age(now, model.capturedAt))}.${model.finishedAt === undefined ? ''
                     : ` Finished ${milliseconds(age(now, model.finishedAt))} ago.`}`
             : 'Waiting for a driving model cycle on fresh inputs.'}</p>
-        <p className="driving-note">Training CPU preparation / submission measures elapsed CPU-side work through the last submission,
-            including learning from AI actions and delayed plan replays.
-            GPU completion wait measures the subsequent queue wait, including queued work and scheduling delays.
+        <p className="driving-note">Training CPU preparation / submission measures work through the last SAC learning submission.
+            GPU completion wait measures the subsequent wait for queued work, including scheduling delays.
             Inference includes camera encoding, policy evaluation and output readback.
-            These elapsed times are separate from GPU timestamp queries used to measure individual passes.
-            Replay count counts delayed plan samples submitted this cycle. History length counts populated history bins
-            in the current input, excluding the current observation.
-            The latest cycle remains visible while stopped or waiting for fresh inputs.</p>
-        <p className="driving-note">Updates every 250 ms, including when inputs are invalid. Driving model stage times include queue waits.
-            Game/car, speed, velocity, yaw, gear/RPM and controls share the paired telemetry timestamp.
-            Simulator rendering and transport before the app receives telemetry or copies the screen are not measured.</p>
-    </section>;
+            History length counts populated history bins before the current observation.</p>
+    </>;
 }

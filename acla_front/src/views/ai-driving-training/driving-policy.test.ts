@@ -406,7 +406,8 @@ it('uses deterministic SAC while MPC warms up and refines the plan when dynamics
     jest.spyOn(DrivingDynamicsModel.prototype, 'ready', 'get').mockReturnValue(true);
     const refinedActions = warmup.plan.map(({ action }) => action);
     const last = refinedActions.length - 1;
-    refinedActions[0] = { ...refinedActions[0], pedal: -0.35 };
+    const mpcGear = refinedActions[0].gear === gears.max ? gears.max - 1 : gears.max;
+    refinedActions[0] = { ...refinedActions[0], pedal: -0.35, gear: mpcGear };
     refinedActions[last] = { ...refinedActions[last], steering: -0.2 };
     const trainingPlanner = jest.spyOn(DrivingDynamicsModel.prototype, 'planTrainingAsync').mockResolvedValue(refinedActions);
     const evaluationPlanner = jest.spyOn(DrivingDynamicsModel.prototype, 'plan').mockReturnValue(refinedActions);

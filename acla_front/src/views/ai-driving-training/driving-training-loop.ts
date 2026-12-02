@@ -4,7 +4,7 @@ import { ControlChanges, DrivingControlChanges } from './driving-control-changes
 import { DrivingPolicy, PlannedAction, PlanStepCredit, PolicyDecision, type DrivingTrainingTarget } from './driving-policy';
 import { ControlSource, DrivingControlSelector, ManualControls } from './driving-control';
 import { ControlLease, DrivingControlOutput } from './driving-control-output';
-import { DrivingMemory, DrivingPolicyInput, drivingMemorySlotInputs } from './driving-memory';
+import { DrivingMemory, DrivingPolicyInput } from './driving-memory';
 import { DrivingConsequenceBatch, DrivingConsequenceBuffer } from './driving-consequence-buffer';
 import { DrivingModelTimer } from './driving-model-timing';
 import { DRIVING_PLAN_REFRESH_SECONDS, drivingPlanControlsDiffer } from './driving-plan-agreement';
@@ -13,7 +13,7 @@ import type { ControllerAction } from './virtual-controller';
 import type { DrivingImpact } from './driving-impact';
 import { DrivingBlockedMotionMonitor } from './driving-blocked-motion';
 
-import { DEFAULT_DRIVING_CONFIG, DRIVING_MAX_GEAR, DRIVING_MIN_GEAR, drivingMemorySlots, isDrivingGear } from './driving-model-config';
+import { DEFAULT_DRIVING_CONFIG, DRIVING_MAX_GEAR, DRIVING_MIN_GEAR, isDrivingGear } from './driving-model-config';
 
 const PLAN_CONTROL_INTERVAL_MS = 20;
 
@@ -77,6 +77,7 @@ export class DrivingTrainingLoop {
     private policy?: DrivingPolicy;
     private trainingTarget: DrivingTrainingTarget = 'standard';
     private memory = new DrivingMemory();
+    private profilingEnabled = false;
     private modelTiming?: DrivingModelTimer;
     private measuredSpeedKmh = 0;
     private measuredGear?: Pick<DrivingTelemetrySample, 'gear' | 'gearAvailable' | 'measuredAt'>;
@@ -90,6 +91,14 @@ export class DrivingTrainingLoop {
         private publish: (state: TrainingState) => void, private now = Date.now,
         private readManual?: () => Promise<ManualControls | null>,
         private readImpact?: (previous: DrivingObservation, current: DrivingObservation) => DrivingImpact | undefined) {}
+
+    setProfilingEnabled(enabled: boolean) {
+        this.profilingEnabled = enabled;
+        if (!enabled) {
+            this.modelTiming?.finish(false);
+            this.modelTiming = undefined;
+        }
+    }
 
     getModelTimingSnapshot() { return this.modelTiming?.snapshot(); }
 
@@ -587,16 +596,16 @@ export class DrivingTrainingLoop {
     }
 
     private async refreshPlan(policy: DrivingPolicy, sample: TrainingSample, lease: ControlLease,
-        timing: DrivingModelTimer, active: () => boolean) {
+        active: () => boolean, timing?: DrivingModelTimer) {
         this.lastInferenceFrame = sample.observation.capturedAt;
         const training = this.state.mode === 'training';
-        timing.start('inference');
+        timing?.start('inference');
         const gears = this.availableGears();
         const decision = await policy.decideAsync(sample.input, training, gears,
             { throttleLimited: this.throttleExplorationLimited(), currentGear: this.freshMeasuredGear(this.now())?.gear });
         if (!active()) { policy.releaseDecision(decision); return false; }
         this.installingPlan = true;
-        timing.start('control');
+        timing?.start('control');
         try {
             // Finish an acknowledged plan step before checking its remaining tail.
             await this.planWrite;
@@ -641,18 +650,17 @@ export class DrivingTrainingLoop {
         const active = () => generation === this.generation && lease === this.lease && revision === this.modelRevision;
         const learningRevision = this.learningRevision;
         const learningActive = () => generation === this.generation && learningRevision === this.learningRevision;
-        const timing = this.modelTiming = new DrivingModelTimer(sample.observation.capturedAt, 'ai', this.state.mode === 'training');
+        const timing = this.profilingEnabled
+            ? new DrivingModelTimer(sample.observation.capturedAt, 'ai', this.state.mode === 'training') : undefined;
+        this.modelTiming = timing;
         try {
-            timing.historyLength = 0;
-            const slotInputs = drivingMemorySlotInputs(this.config);
-            for (let bin = 0; bin < drivingMemorySlots(this.config); bin++) {
-                if (sample.input.features[bin * slotInputs]) timing.historyLength++;
-            }
+            if (timing) timing.historyLength = sample.input.recurrent?.historyTimes.reduce<number>(
+                (count, capturedAt) => count + Number(capturedAt !== null), 0);
             if (!active()) return;
             // Refresh control before learning from earlier executed actions.
             if (infer) {
-                if (!await this.refreshPlan(policy, sample, lease, timing, active) || !active()) return;
-                timing.end();
+                if (!await this.refreshPlan(policy, sample, lease, active, timing) || !active()) return;
+                timing?.end();
                 this.state = { ...this.state, status: this.driverStatus() };
                 this.publish(this.state);
             }
@@ -660,16 +668,16 @@ export class DrivingTrainingLoop {
             // bounded update consumes a previous action's rolling consequences.
             const batch = this.state.mode === 'training' ? this.consequences.take() : undefined;
             if (batch) {
-                timing.start('learning');
-                await this.trainConsequences(policy, batch, learningActive, () => timing.start('learningWait'));
-                timing.end();
+                timing?.start('learning');
+                await this.trainConsequences(policy, batch, learningActive, timing && (() => timing.start('learningWait')));
+                timing?.end();
             }
-            if (active()) timing.finish(true);
+            if (active()) timing?.finish(true);
         } catch (error) {
             if (active() || (learningActive() && (this.handoffWork || this.state.mode === 'finishing'))) {
                 await this.stop(error instanceof Error ? error.message : 'Training failed.');
             }
-        } finally { timing.finish(false); this.modelLease = undefined; this.installingPlan = false; }
+        } finally { timing?.finish(false); this.modelLease = undefined; this.installingPlan = false; }
     }
 
     private async trainConsequences(policy: DrivingPolicy, batch: DrivingConsequenceBatch, active: () => boolean, onSubmitted?: () => void) {
@@ -713,13 +721,13 @@ export class DrivingTrainingLoop {
             brake: sum.brake + controlChanges.brake,
         }), { steering: 0, throttle: 0, brake: 0 });
         const reward = this.scoreReward(previous.observation, observation, controlChanges);
-        const gear = observation.gear;
-        // Fit only intervals with near-complete acknowledged controls and a
-        // stable measured gear. A requested shift may not have happened yet.
+        // Keep the requested gear in each acknowledged command and the actual
+        // gear in the observation, including while the simulator is shifting.
         if (this.state.mode === 'training' && duration >= elapsed * 0.9 && previous.observation.gearAvailable !== false
-            && observation.gearAvailable !== false && previous.observation.gear === gear && isDrivingGear(gear)) {
-            const spans = samples.map(({ action, duration }) => ({ action: { ...action, gear }, durationSeconds: duration / 1000 }));
-            policy.observeDynamicsSequence({ input: previous.input, next: input, reward: reward.total, elapsedSeconds: elapsed / 1000, spans });
+            && observation.gearAvailable !== false && isDrivingGear(previous.observation.gear) && isDrivingGear(observation.gear)) {
+            const spans = samples.map(({ action, duration }) => ({ action, durationSeconds: duration / 1000 }));
+            policy.observeDynamicsSequence({ input: previous.input, next: input, reward: reward.total, elapsedSeconds: elapsed / 1000,
+                spans, currentGear: previous.observation.gear, nextGear: observation.gear });
         }
         if (samples.length && this.state.mode === 'training' && this.trainingTarget === 'standard') this.consequences.add({
             startedAt: previous.observation.measuredAt, endedAt: observation.measuredAt, reward: reward.total,

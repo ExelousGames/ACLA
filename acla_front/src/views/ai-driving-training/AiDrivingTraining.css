@@ -68,6 +68,8 @@
 .driving-details dt { color: #a3adb7; }
 .driving-details dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
 .driving-input-delays { grid-column: 1 / -1; }
+.driving-profiling-toggle { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.driving-profiling-toggle input { margin: 0; accent-color: var(--lp-green, #00e676); }
 .driving-input-delays .driving-details { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px 12px; margin: 14px 0; font-size: 12px; }
 .driving-input-delays dd { font-variant-numeric: tabular-nums; }
 .driving-input-delays dd[data-stale="true"] { color: #ffb3b3; }

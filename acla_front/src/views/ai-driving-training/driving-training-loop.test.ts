@@ -90,12 +90,13 @@ it('learns live dynamics on adjacent observations while keeping SAC frozen', asy
     const before = run.policy.checkpoint();
     const learnSac = jest.spyOn(run.policy, 'learnSequenceAsync');
     const observeDynamics = jest.spyOn(run.policy, 'observeDynamicsSequence');
+    const gear = run.fixture.observation.gear;
     const infer = run.policy.decideAsync.bind(run.policy);
     jest.spyOn(run.policy, 'decideAsync').mockImplementation(async (...args) => {
         const decision = await infer(...args);
         decision.explorationGearAt = undefined;
         decision.plan.forEach((step, index) => {
-            step.action = { pedal: index === 0 ? 0.2 : 0.6, steering: 0.1, gear: 2 };
+            step.action = { pedal: index === 0 ? 0.2 : 0.6, steering: 0.1, gear };
         });
         return decision;
     });
@@ -112,7 +113,6 @@ it('learns live dynamics on adjacent observations while keeping SAC frozen', asy
     expect(observeDynamics).toHaveBeenCalledTimes(2);
     const [first] = observeDynamics.mock.calls[0];
     const [second] = observeDynamics.mock.calls[1];
-    const gear = run.fixture.observation.gear;
     expect(first).toMatchObject({ elapsedSeconds: 0.2, spans: [
         { action: { pedal: 0.2, steering: 0.1, gear }, durationSeconds: 0.1 },
         { action: { pedal: 0.6, steering: 0.1, gear }, durationSeconds: 0.1 },
@@ -242,6 +242,7 @@ it('times out startup when fresh inputs never arrive and permits another start',
 
 it.each(['stop', 'handoff'] as const)('discards an asynchronous GPU decision after %s', async (boundary) => {
     const run = setup();
+    run.loop.setProfilingEnabled(true);
     await run.policy.initializeGpu();
     const decision = await run.policy.decideAsync(new DrivingMemory().encode(run.fixture.observation), false);
     let ready!: () => void;
@@ -265,6 +266,7 @@ it.each(['stop', 'handoff'] as const)('discards an asynchronous GPU decision aft
 
 it('keeps the training sample alive until pending GPU backprop finishes after Stop', async () => {
     const run = setup();
+    run.loop.setProfilingEnabled(true);
     await run.loop.start(run.policy, true); await flush();
     let finish!: () => void;
     const learn = jest.spyOn(run.policy, 'learnAsync').mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
@@ -976,14 +978,20 @@ it('executes and learns timed MPC controls until the replacement is acknowledged
     const first = await plannedDecision(run), replacement = await plannedDecision(run, -1);
     first.mpcPlan = replacement.mpcPlan = true;
     const actualGear = observation.gear;
-    first.plan.forEach(({ action }) => { action.gear = actualGear + 1; });
+    const targetGear = actualGear + 1;
+    first.plan.forEach(({ action }) => { action.gear = targetGear; });
     let finishInference!: (decision: PolicyDecision) => void;
     const decide = jest.spyOn(run.policy, 'decideAsync').mockResolvedValueOnce(first)
         .mockImplementationOnce(() => new Promise((resolve) => { finishInference = resolve; }));
     const dynamics = jest.spyOn(run.policy, 'observeDynamicsSequence');
     const sac = collectedTransitions(run.policy);
+    let measuredGear = actualGear;
     const tick = async (at: number, offTrack = false) => {
-        run.input({ observation: { ...observation, capturedAt: at, offTrack } }, at);
+        const { live, vision, referenceLap, circuitMap } = run.fixture;
+        const telemetry = { ...live, receivedAt: at, currentTelemetry: { ...live.currentTelemetry, Physics_gear: measuredGear + 1 } };
+        const measured = readDrivingObservation(telemetry, { ...vision, capturedAt: at, telemetry }, referenceLap,
+            50, at, run.policy.configuration, circuitMap).observation!;
+        run.input({ observation: { ...measured, offTrack } }, at);
         jest.advanceTimersByTime(20); await flush();
         return run.loop.state.reward!.total;
     };
@@ -1000,6 +1008,7 @@ it('executes and learns timed MPC controls until the replacement is acknowledged
     const rewards = [await tick(1100)];
     expect(run.loop.state.action.throttle).toBeCloseTo(0.21);
     expect(run.loop.state.action.steering).toBeCloseTo(0.03);
+    measuredGear = targetGear;
     rewards.push(await tick(1250));
     expect(run.loop.state.action).toMatchObject(drivingControllerAction(first.plan[2].action));
 
@@ -1023,10 +1032,13 @@ it('executes and learns timed MPC controls until the replacement is acknowledged
     const transitions = dynamics.mock.calls.map(([transition]) => transition);
     expect(transitions.map(({ reward }) => reward)).toEqual(rewards);
     expect(transitions.map(({ elapsedSeconds }) => elapsedSeconds)).toEqual([0.05, 0.15, 0.149, 0.001, 0.05, 0.025, 0.05]);
-    expect(transitions.every(({ spans }) => spans.every(({ action }) => action.gear === actualGear))).toBe(true);
+    expect(transitions[0]).toMatchObject({ currentGear: actualGear, nextGear: actualGear });
+    expect(transitions[1]).toMatchObject({ currentGear: actualGear, nextGear: targetGear });
+    expect(transitions[2]).toMatchObject({ currentGear: targetGear, nextGear: targetGear });
+    expect(transitions.slice(0, 6).every(({ spans }) => spans.every(({ action }) => action.gear === targetGear))).toBe(true);
     expect(transitions[1].spans[0].action.steering).toBeCloseTo(0.03);
     expect(transitions.flatMap(({ spans }) => spans).some(({ action }) => action.steering === first.plan[1].action.steering)).toBe(false);
-    expect(transitions[5].spans).toEqual([{ action: { ...first.plan[4].action, gear: actualGear }, durationSeconds: 0.025 }]);
+    expect(transitions[5].spans).toEqual([{ action: first.plan[4].action, durationSeconds: 0.025 }]);
     expect(transitions[6].spans).toEqual([{ action: replacement.plan[0].action, durationSeconds: 0.05 }]);
     const outgoingCredits = sac.mock.calls.filter(([decision]) => decision === first).flatMap(([, , , , credits]) => credits);
     expect(outgoingCredits).toEqual(expect.arrayContaining([expect.objectContaining({ step: 4, action: first.plan[4].action })]));
@@ -1652,8 +1664,53 @@ it('does not re-press a released paddle when a new output arrives during its ack
     await run.loop.stop();
 });
 
+it('keeps model inference and GPU training active with profiling disabled', async () => {
+    const run = setup();
+    const decide = jest.spyOn(run.policy, 'decideAsync');
+    const learn = jest.spyOn(run.policy, 'learnSequenceAsync');
+    const trainBatch = jest.spyOn(run.policy, 'trainBatchAsync');
+    await run.loop.start(run.policy, true); await flush();
+    const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
+    run.input({ observation: { ...run.fixture.observation, capturedAt: 1200 } }, 1200);
+    jest.advanceTimersByTime(200); await flush();
+    expect(decide).toHaveBeenCalledTimes(2);
+    expect(learn).toHaveBeenCalledTimes(1);
+    expect(trainBatch).toHaveBeenCalledWith(expect.any(Function), undefined);
+    expect(gpu.finishTraining).toHaveBeenCalled();
+    expect(run.loop.getModelTimingSnapshot()).toBeUndefined();
+    await run.loop.stop();
+});
+
+it('starts profiling at the next model cycle after re-enabling during an in-flight inference', async () => {
+    const run = setup();
+    run.loop.setProfilingEnabled(true);
+    const decide = run.policy.decideAsync.bind(run.policy);
+    let finishInference!: () => void;
+    jest.spyOn(run.policy, 'decideAsync').mockImplementationOnce(async (...args) => {
+        await new Promise<void>((resolve) => { finishInference = resolve; });
+        return decide(...args);
+    });
+    await run.loop.start(run.policy, false); await flush();
+    expect(run.loop.getModelTimingSnapshot()).toMatchObject({ currentStage: 'inference' });
+
+    run.loop.setProfilingEnabled(false);
+    expect(run.loop.getModelTimingSnapshot()).toBeUndefined();
+    run.loop.setProfilingEnabled(true);
+    finishInference(); await flush();
+    expect(run.loop.state.plan).not.toBeNull();
+    expect(run.loop.getModelTimingSnapshot()).toBeUndefined();
+
+    run.input({ observation: { ...run.fixture.observation, capturedAt: 1200 } }, 1200);
+    jest.advanceTimersByTime(200); await flush();
+    expect(run.loop.getModelTimingSnapshot()).toMatchObject({ capturedAt: 1200, state: 'complete' });
+    run.loop.setProfilingEnabled(false);
+    expect(run.loop.getModelTimingSnapshot()).toBeUndefined();
+    await run.loop.stop();
+});
+
 it.each([true, false])('profiles model work on fresh AI cycles and retains it while waiting (training=%s)', async (train) => {
     const run = setup();
+    run.loop.setProfilingEnabled(true);
     run.policy.configuration.runtime.inferencePlanTolerance = 0.4;
     let elapsed = 0;
     jest.spyOn(performance, 'now').mockImplementation(() => elapsed);
@@ -1673,12 +1730,11 @@ it.each([true, false])('profiles model work on fresh AI cycles and retains it wh
     jest.mocked(gpu.finishTraining).mockImplementation(async () => {
         elapsed += 17;
         expect(run.loop.getModelTimingSnapshot()).toMatchObject({ currentStage: 'learningWait', stageElapsedMs: 17,
-            stages: { learning: 11 }, replayCount: 0, historyLength: 1 });
+            stages: { learning: 11 }, historyLength: 1 });
     });
     const first = run.loop.getModelTimingSnapshot();
     expect(first).toMatchObject({ capturedAt: 1000, training: train, source: 'ai', state: 'complete', currentStage: null,
-        stages: { inference: 7, control: 3 }, totalMs: 10, replayCount: 0, historyLength: 0 });
-    expect(first?.stages.memory).toBeUndefined(); // History now belongs to independent collection.
+        stages: { inference: 7, control: 3 }, totalMs: 10, historyLength: 0 });
     expect(first?.stages.learning).toBeUndefined();
     expect(first?.stages.learningWait).toBeUndefined();
     jest.advanceTimersByTime(200); await flush();
@@ -1686,7 +1742,7 @@ it.each([true, false])('profiles model work on fresh AI cycles and retains it wh
     run.input({ observation: { ...run.fixture.observation, capturedAt: 1200 } }, 1200);
     jest.advanceTimersByTime(200); await flush();
     const second = run.loop.getModelTimingSnapshot();
-    expect(second).toMatchObject({ capturedAt: 1200, state: 'complete', totalMs: train ? 38 : 7, replayCount: 0, historyLength: 1 });
+    expect(second).toMatchObject({ capturedAt: 1200, state: 'complete', totalMs: train ? 38 : 7, historyLength: 1 });
     expect(second?.stages.control).toBe(train ? 3 : 0); // Evaluation keeps the agreeing plan.
     expect(second?.stages.learning).toBe(train ? 11 : undefined);
     expect(second?.stages.learningWait).toBe(train ? 17 : undefined);
@@ -1706,6 +1762,7 @@ it.each([true, false])('profiles model work on fresh AI cycles and retains it wh
 
 it('retains separate CPU and wait timings when GPU completion fails', async () => {
     const run = setup();
+    run.loop.setProfilingEnabled(true);
     let elapsed = 0;
     jest.spyOn(performance, 'now').mockImplementation(() => elapsed);
     await run.loop.start(run.policy, true); await flush();
@@ -1714,13 +1771,14 @@ it('retains separate CPU and wait timings when GPU completion fails', async () =
     run.input({ observation: { ...run.fixture.observation, capturedAt: 1200 } }, 1200);
     jest.advanceTimersByTime(200); await flush();
     expect(run.loop.getModelTimingSnapshot()).toMatchObject({ state: 'incomplete', currentStage: null,
-        stages: { learning: 0, learningWait: 19 }, totalMs: 19, replayCount: 0, historyLength: 1 });
+        stages: { learning: 0, learningWait: 19 }, totalMs: 19, historyLength: 1 });
     expect(run.loop.getModelTimingSnapshot()?.stages.inference).toBe(0); // Inference preceded the failed learning wait.
     expect(run.loop.state).toMatchObject({ mode: 'idle', status: 'GPU lost' });
 });
 
 it('keeps a failed model cycle incomplete and clears its running stage', async () => {
     const run = setup();
+    run.loop.setProfilingEnabled(true);
     jest.spyOn(run.policy, 'decideAsync').mockRejectedValue(new Error('GPU lost'));
     await run.loop.start(run.policy, false); await flush();
     expect(run.loop.state).toMatchObject({ mode: 'idle', status: 'GPU lost' });
@@ -2080,6 +2138,7 @@ it('releases standalone human control when the controller disappears', async () 
 
 it.each([true, false])('routes manual control through vJoy between images without learning (training=%s)', async (train) => {
     const run = setup(true);
+    run.loop.setProfilingEnabled(true);
     const learn = jest.spyOn(run.policy, 'trainBatchAsync');
     const decide = jest.spyOn(run.policy, 'decideAsync');
     const manual = { action: { throttle: 0.8, brake: 0.1, steering: -0.6 }, toggleControl: false };

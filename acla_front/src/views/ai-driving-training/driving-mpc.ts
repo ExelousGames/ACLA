@@ -1,5 +1,5 @@
 import type { DrivingPolicyInput } from './driving-memory';
-import { drivingFeatureEncoding, drivingFeatureSizes, drivingObservationInputs, isDrivingGear, MAX_DRIVING_PLAN_STEPS,
+import { DRIVING_MAX_GEAR, drivingFeatureEncoding, drivingFeatureSizes, drivingObservationInputs, isDrivingGear, MAX_DRIVING_PLAN_STEPS,
     type DrivingModelConfig } from './driving-model-config';
 import type { DrivingAction } from './driving-observation';
 import type { PlannedAction } from './driving-policy';
@@ -17,6 +17,7 @@ const WEIGHT_LIMIT = 16;
 const CONTROL_OFFSET = 0.12;
 const CONTROL_PENALTY = 0.02;
 const MIN_IMPROVEMENT = 1e-4;
+const MIN_SHIFT_SAMPLES = 4;
 const AXES = ['pedal', 'steering'] as const;
 const MOTION_GROUPS = ['localVelocity', 'speed', 'controls', 'gear', 'rpm', 'yawRate', 'gForce'] as const;
 const CONTEXT_SIZE = 4; // Aggression and three relative track turning angles.
@@ -33,6 +34,8 @@ export interface DrivingDynamicsState {
     rewardErrorSquared: number;
     minControl: ControlBounds;
     maxControl: ControlBounds;
+    // Present when fitted with exact gear telemetry. Each row counts downshifts and upshifts from one forward gear.
+    forwardShiftSamples?: [number, number][];
 }
 
 export interface DrivingMpcLimits {
@@ -45,6 +48,7 @@ export interface DrivingMpcLimits {
 export interface DrivingDynamicsObservation {
     motion: readonly number[];
     context: readonly number[];
+    gear?: number;
 }
 
 export interface DrivingDynamicsCommand {
@@ -91,6 +95,12 @@ function controlBounds(value: unknown): value is ControlBounds {
         typeof control === 'number' && Number.isFinite(control) && Math.abs(control) <= 1);
 }
 
+function validShiftSamples(value: unknown, steps: number): boolean {
+    return Array.isArray(value) && value.length === DRIVING_MAX_GEAR && Array.from(value).every((row) =>
+        Array.isArray(row) && row.length === 2 && Array.from(row).every((count) =>
+            Number.isSafeInteger(count) && count >= 0 && count <= steps));
+}
+
 export function readDrivingDynamicsState(value: unknown, config: DrivingModelConfig): DrivingDynamicsState {
     const state = value as DrivingDynamicsState | null;
     const { motion, inputs } = dimensions(config);
@@ -100,6 +110,7 @@ export function readDrivingDynamicsState(value: unknown, config: DrivingModelCon
         || !matrix(state.outputWeights, motion + 1, inputs + HIDDEN_UNITS)
         || !Number.isFinite(state.rewardErrorSquared) || state.rewardErrorSquared < 0
         || !controlBounds(state.minControl) || !controlBounds(state.maxControl)
+        || (state.forwardShiftSamples !== undefined && !validShiftSamples(state.forwardShiftSamples, state.steps))
         || (state.steps > 0 && state.minControl.some((min, index) => min > state.maxControl[index]))) {
         throw new Error('Invalid or incompatible learned driving dynamics checkpoint.');
     }
@@ -109,7 +120,8 @@ export function readDrivingDynamicsState(value: unknown, config: DrivingModelCon
 function copyState(state: DrivingDynamicsState): DrivingDynamicsState {
     return { version: state.version, featureEncoding: state.featureEncoding, steps: state.steps,
         inputWeights: state.inputWeights.map((row) => row.slice()), outputWeights: state.outputWeights.map((row) => row.slice()),
-        rewardErrorSquared: state.rewardErrorSquared, minControl: [...state.minControl], maxControl: [...state.maxControl] };
+        rewardErrorSquared: state.rewardErrorSquared, minControl: [...state.minControl], maxControl: [...state.maxControl],
+        ...(state.forwardShiftSamples && { forwardShiftSamples: state.forwardShiftSamples.map(([down, up]) => [down, up]) }) };
 }
 
 function validAction({ pedal, steering, gear }: DrivingAction) {
@@ -161,7 +173,7 @@ export class DrivingDynamicsModel {
 
     checkpoint(): DrivingDynamicsState { return copyState(this.state); }
 
-    encode({ features }: DynamicsInput): DrivingDynamicsObservation | undefined {
+    encode({ features }: DynamicsInput, gear?: number): DrivingDynamicsObservation | undefined {
         // An allowlist reads only current motion and relative map geometry. The
         // memory prefix and reserved position slots never enter the dynamics model.
         const start = features.length - this.observationInputs;
@@ -184,11 +196,15 @@ export class DrivingDynamicsModel {
         }
         const context = [aggression === undefined ? 0 : features[start + aggression], ...turns];
         if (![...motion, ...context].every(Number.isFinite)) return;
-        return { motion: motion.map((value) => clamp(value)), context: context.map((value) => clamp(value)) };
+        const boundedMotion = motion.map((value) => clamp(value));
+        if (gear !== undefined && isDrivingGear(gear)) {
+            return { motion: this.motionInGear(boundedMotion, gear, true), context: context.map((value) => clamp(value)), gear };
+        }
+        return { motion: boundedMotion, context: context.map((value) => clamp(value)) };
     }
 
     private predict({ motion, context }: DrivingDynamicsObservation, action: DrivingAction): DynamicsPrediction {
-        const inputs = [...motion, ...context, action.pedal, action.steering, action.gear / 10, 1];
+        const inputs = [...motion, ...context, action.pedal, action.steering, action.gear / DRIVING_MAX_GEAR, 1];
         const hidden = this.state.inputWeights.map((row) => Math.tanh(dot(row, inputs)));
         const encoded = [...inputs, ...hidden];
         return { inputs, hidden, encoded, outputs: this.state.outputWeights.map((row) => dot(row, encoded)) };
@@ -200,26 +216,27 @@ export class DrivingDynamicsModel {
     }
 
     /** Fit one measured interval from its ordered held controls and final observation. */
-    observeCommands(input: DynamicsInput, commands: readonly DrivingDynamicsCommand[], next: DynamicsInput, reward: number): boolean {
+    observeCommands(input: DynamicsInput, commands: readonly DrivingDynamicsCommand[], next: DynamicsInput, reward: number,
+        currentGear?: number, nextGear?: number): boolean {
         if (!commands.length || commands.length > MAX_TRAINING_SPANS) return false;
         const merged: DrivingDynamicsCommand[] = [];
-        const gear = commands[0].action.gear;
         let elapsedSeconds = 0;
         for (const { action, durationSeconds } of commands) {
-            if (!validAction(action) || action.gear !== gear || !Number.isFinite(durationSeconds) || durationSeconds <= 0) return false;
+            if (!validAction(action) || !Number.isFinite(durationSeconds) || durationSeconds <= 0) return false;
             elapsedSeconds += durationSeconds;
             const previous = merged[merged.length - 1];
-            if (previous && previous.action.pedal === action.pedal && previous.action.steering === action.steering) {
+            if (previous && previous.action.pedal === action.pedal && previous.action.steering === action.steering
+                && previous.action.gear === action.gear) {
                 previous.durationSeconds += durationSeconds;
             } else merged.push({ action, durationSeconds });
         }
         const maxSeconds = this.config.runtime.maxTransitionSeconds;
         if (!Number.isFinite(elapsedSeconds) || elapsedSeconds > maxSeconds + 1e-9) return false;
         elapsedSeconds = Math.min(elapsedSeconds, maxSeconds);
-        if (merged.length === 1) return this.observe(input, merged[0].action, next, reward, elapsedSeconds);
         if (!this.validSample(reward, elapsedSeconds)) return false;
-        const current = this.encode(input), following = this.encode(next);
+        const current = this.encode(input, currentGear), following = this.encode(next, nextGear);
         if (!current || !following) return false;
+        if (merged.length === 1) return this.observeEncoded(current, merged[0].action, following, reward, elapsedSeconds);
         return this.fitCommandSequence(current, merged, following, reward, elapsedSeconds);
     }
 
@@ -255,6 +272,7 @@ export class DrivingDynamicsModel {
             row[index] = clamp(weight - hiddenGradients[unit] * inputs[index], -WEIGHT_LIMIT, WEIGHT_LIMIT);
         }));
         this.recordSample(errors[errors.length - 1], duration, [action]);
+        this.recordShift(current, following, action.gear);
         return true;
     }
 
@@ -270,8 +288,7 @@ export class DrivingDynamicsModel {
                 const seconds = Math.min(remaining, DRIVING_MPC_STEP_SECONDS);
                 const scale = seconds / DRIVING_MPC_STEP_SECONDS;
                 const prediction = this.predict({ motion, context: current.context }, action);
-                const rawMotion = motion.map((feature, index) => index === this.motionGearIndex
-                    ? feature : feature + prediction.outputs[index] * scale);
+                const rawMotion = motion.map((feature, index) => feature + prediction.outputs[index] * scale);
                 const rawReward = prediction.outputs[motionSize] * scale;
                 frames.push({ prediction, scale, rawMotion, rawReward });
                 motion = rawMotion.map((feature) => clamp(feature));
@@ -294,7 +311,7 @@ export class DrivingDynamicsModel {
             const { prediction, scale, rawMotion, rawReward } = frames[frame];
             const { inputs, hidden, encoded } = prediction;
             const motionDerivatives = motionAdjoints.map((adjoint, index) => Math.abs(rawMotion[index]) <= 1 ? adjoint : 0);
-            const outputAdjoints = motionDerivatives.map((adjoint, index) => index === this.motionGearIndex ? 0 : scale * adjoint);
+            const outputAdjoints = motionDerivatives.map((adjoint) => scale * adjoint);
             // Back off saturation when the measured reward calls for a smaller
             // prediction; do not propagate a gradient further into saturation.
             outputAdjoints.push(Math.abs(rawReward) <= rewardLimit || rawReward * rewardAdjoint > 0 ? scale * rewardAdjoint : 0);
@@ -321,6 +338,7 @@ export class DrivingDynamicsModel {
             row[index] = clamp(weight - inputUpdates[unit][index], -WEIGHT_LIMIT, WEIGHT_LIMIT);
         }));
         this.recordSample(rewardError, totalScale, commands.map(({ action }) => action));
+        this.recordShift(current, following, commands[commands.length - 1].action.gear);
         return true;
     }
 
@@ -335,20 +353,52 @@ export class DrivingDynamicsModel {
         this.state.steps++;
     }
 
-    private forecast(state: DrivingDynamicsObservation, action: DrivingAction, scale: number) {
-        const { outputs } = this.predict(state, action);
+    private recordShift(current: DrivingDynamicsObservation, following: DrivingDynamicsObservation, target: number) {
+        const { gear: from } = current, { gear: to } = following;
+        if (this.motionGearIndex < 0 || from === undefined || to === undefined || !isDrivingGear(from) || !isDrivingGear(to)) return;
+        const samples = this.state.forwardShiftSamples ??= Array.from({ length: DRIVING_MAX_GEAR }, () => [0, 0]);
+        if (from > 0 && to > 0 && to === target && Math.abs(to - from) === 1) samples[from - 1][Number(to > from)]++;
+    }
+
+    private observedShift(from: number, to: number): boolean {
+        if (from < 1 || to < 1 || Math.abs(to - from) !== 1) return false;
+        return (this.state.forwardShiftSamples?.[from - 1]?.[Number(to > from)] ?? 0) >= MIN_SHIFT_SAMPLES;
+    }
+
+    private forecast({ motion, context }: DrivingDynamicsObservation, action: DrivingAction, scale: number, exactGear: boolean) {
+        let shiftTarget: number | undefined;
+        if (exactGear) {
+            const current = motion[this.motionGearIndex];
+            const target = this.gearMotion(action.gear, true);
+            if (current !== target) {
+                // A fractional gear along a shift still belongs to the pair
+                // that started it. Other shifts retain SAC's gear boundary.
+                const gearUnits = current * Math.max(this.config.observation.gearScale, DRIVING_MAX_GEAR);
+                const from = current < target ? Math.floor(gearUnits + 1e-9) : Math.ceil(gearUnits - 1e-9);
+                if (this.observedShift(from, action.gear)) shiftTarget = target;
+                else motion = this.motionInGear(motion, action.gear, true);
+            }
+        }
+        const { outputs } = this.predict({ motion, context }, action);
         return {
-            // Each forecast substep uses a fixed gear. The rollout supplies
-            // SAC's new gear at a boundary without predicting a shift transient.
-            motion: state.motion.map((feature, column) => column === this.motionGearIndex ? feature : clamp(feature + outputs[column] * scale)),
-            rewardRate: outputs[state.motion.length],
+            motion: motion.map((feature, column) => {
+                const next = feature + outputs[column] * scale;
+                if (column !== this.motionGearIndex) return clamp(next);
+                return shiftTarget === undefined ? feature : clamp(next, Math.min(feature, shiftTarget), Math.max(feature, shiftTarget));
+            }),
+            rewardRate: outputs[motion.length],
         };
     }
 
-    private motionInGear(motion: readonly number[], gear: number) {
+    private gearMotion(gear: number, exact: boolean) {
+        const scale = this.config.observation.gearScale;
+        return clamp(gear / (exact ? Math.max(scale, DRIVING_MAX_GEAR) : scale));
+    }
+
+    private motionInGear(motion: readonly number[], gear: number, exact: boolean) {
         if (this.motionGearIndex < 0) return motion;
         const conditioned = motion.slice();
-        conditioned[this.motionGearIndex] = clamp(gear / this.config.observation.gearScale);
+        conditioned[this.motionGearIndex] = this.gearMotion(gear, exact);
         return conditioned;
     }
 
@@ -364,8 +414,12 @@ export class DrivingDynamicsModel {
         return pedal === action.pedal ? action : { ...action, pedal };
     }
 
+    private inControlBounds(action: DrivingAction) {
+        return AXES.every((axis, index) => action[axis] >= this.state.minControl[index] && action[axis] <= this.state.maxControl[index]);
+    }
+
     private scoreWindow(initial: DrivingDynamicsObservation, intervals: readonly PreviewInterval[], actions: readonly DrivingAction[],
-        nominal: readonly DrivingAction[], throttleLimited: boolean, reference?: readonly number[]) {
+        nominal: readonly DrivingAction[], throttleLimited: boolean, reference?: readonly number[], exactGear = false) {
         let motion = initial.motion, value = 0;
         let gear = actions[intervals[0]?.knot ?? 0].gear;
         const rewardRates: number[] = [];
@@ -374,11 +428,11 @@ export class DrivingDynamicsModel {
             const preferred = this.previewAction(nominal, knot, nextWeight);
             const proposed = this.previewAction(actions, knot, nextWeight);
             const action = throttleLimited ? this.limitThrottle(proposed, preferred) : proposed;
-            if (action.gear !== gear) {
+            if (!exactGear && action.gear !== gear) {
                 gear = action.gear;
-                motion = this.motionInGear(motion, gear);
+                motion = this.motionInGear(motion, gear, false);
             }
-            const forecast = this.forecast({ motion, context: initial.context }, action, scale);
+            const forecast = this.forecast({ motion, context: initial.context }, action, scale, exactGear);
             // Check rates so the guarantee also covers a shorter earlier window
             // ending partway through this same substep.
             if (reference && forecast.rewardRate + 1e-9 < reference[i]) return { value: -Infinity, rewardRates };
@@ -392,12 +446,12 @@ export class DrivingDynamicsModel {
     }
 
     private previewWindow(nominal: readonly DrivingAction[], durations: readonly number[], index: number,
-        firstKnot: number, interpolate: boolean): PreviewInterval[] {
+        firstKnot: number, interpolate: boolean, lookThroughShifts = interpolate): PreviewInterval[] {
         const intervals: PreviewInterval[] = [];
         const { discount, discountIntervalSeconds } = this.config.learning;
         const gear = nominal[index].gear;
         let elapsed = 0;
-        for (let knot = firstKnot; knot < nominal.length && (interpolate || nominal[knot].gear === gear); knot++) {
+        for (let knot = firstKnot; knot < nominal.length && (lookThroughShifts || nominal[knot].gear === gear); knot++) {
             // Scored training rolls the changed ramp through the final hold.
             // Evaluation applies only the first command before planning again.
             const duration = interpolate ? durations[knot] : Math.min(durations[knot], DRIVING_MPC_HORIZON_SECONDS - elapsed);
@@ -417,14 +471,14 @@ export class DrivingDynamicsModel {
     }
 
     private advanceSpan(state: DrivingDynamicsObservation, actions: readonly DrivingAction[], knot: number,
-        duration: number, interpolate: boolean, throttleReference?: readonly DrivingAction[]) {
+        duration: number, interpolate: boolean, throttleReference?: readonly DrivingAction[], exactGear = false) {
         let { motion } = state;
         for (let offset = 0; offset < duration - 1e-9;) {
             const seconds = Math.min(duration - offset, DRIVING_MPC_STEP_SECONDS);
             const nextWeight = interpolate ? (offset + seconds / 2) / duration : 0;
             const proposed = this.previewAction(actions, knot, nextWeight);
             const action = throttleReference ? this.limitThrottle(proposed, this.previewAction(throttleReference, knot, nextWeight)) : proposed;
-            motion = this.forecast({ motion, context: state.context }, action, seconds / DRIVING_MPC_STEP_SECONDS).motion;
+            motion = this.forecast({ motion, context: state.context }, action, seconds / DRIVING_MPC_STEP_SECONDS, exactGear).motion;
             offset += seconds;
         }
         return motion;
@@ -453,6 +507,57 @@ export class DrivingDynamicsModel {
         }
     }
 
+    private *planGears(initial: DrivingDynamicsObservation, actorPlan: readonly PlannedAction[], durations: readonly number[],
+        limits: DrivingMpcLimits, currentGear: number, minimumGain: number): Generator<void, DrivingAction[]> {
+        const { maxGear, interpolate = false } = limits;
+        let actions = actorPlan.map(({ action }) => action);
+        let motion = initial.motion, from = currentGear, lastShiftAt = -Infinity;
+        const pulseMs = this.config.actions.shiftPulseMs;
+        const minShiftSpacing = Math.max(2 * pulseMs, pulseMs + 20) / 1000;
+        for (let index = 0; index < actions.length; index++) {
+            const { timeSeconds } = actorPlan[index];
+            const preferred = actions[index].gear;
+            if (from > 0 && from <= maxGear && preferred > 0 && (preferred === from || this.observedShift(from, preferred))
+                && this.inControlBounds(actions[index])
+                && motion[this.motionGearIndex] === this.gearMotion(from, true)) {
+                let end = index + 1;
+                while (end < actions.length && actions[end].gear === preferred) end++;
+                const nextGear = actions[end]?.gear;
+                const candidates = [from, from - 1, from + 1].filter((gear) => gear !== preferred && gear <= maxGear
+                    && (gear === from || (this.observedShift(from, gear) && timeSeconds - lastShiftAt >= minShiftSpacing))
+                    && (nextGear === undefined || nextGear === gear || (this.observedShift(gear, nextGear)
+                        && (gear === from || actorPlan[end].timeSeconds - timeSeconds >= minShiftSpacing))));
+                if (candidates.length) {
+                    const state = { motion, context: initial.context };
+                    const intervals = this.previewWindow(actions, durations, index, index, interpolate, true);
+                    const reference = this.scoreWindow(state, intervals, actions, actions, false, undefined, true);
+                    let best = actions, bestValue = reference.value + minimumGain;
+                    yield;
+                    for (const gear of candidates) {
+                        // Keep the target through the rest of this gear segment.
+                        const candidate = actions.map((action, knot) => knot >= index && knot < end ? { ...action, gear } : action);
+                        const score = this.scoreWindow(state, intervals, candidate, actions, false, undefined, true);
+                        if (score.value > bestValue) {
+                            best = candidate;
+                            bestValue = score.value;
+                        }
+                        yield;
+                    }
+                    actions = best;
+                }
+            }
+            if (!interpolate) break;
+            if (actions[index].gear !== from) {
+                from = actions[index].gear;
+                lastShiftAt = timeSeconds;
+            }
+            if (index + 1 < actions.length) motion = this.advanceSpan({ motion, context: initial.context }, actions,
+                index, durations[index], true, undefined, true);
+            yield;
+        }
+        return actions;
+    }
+
     private *planCandidates(input: DynamicsInput, actorPlan: readonly PlannedAction[], limits: DrivingMpcLimits):
         Generator<void, DrivingAction[] | undefined> {
         const planTimes = this.config.actions.planTimesSeconds;
@@ -460,32 +565,43 @@ export class DrivingDynamicsModel {
             || !actorPlan.every(({ timeSeconds, action }, index) => Number.isFinite(timeSeconds)
                 && timeSeconds <= planTimes[planTimes.length - 1] && (index === 0 || timeSeconds > actorPlan[index - 1].timeSeconds)
                 && validAction(action) && action.gear <= limits.maxGear)) return;
-        const initial = this.encode(input);
+        const { currentGear, interpolate = false, throttleLimited = false } = limits;
+        const exactGear = currentGear !== undefined && isDrivingGear(currentGear) && this.motionGearIndex >= 0
+            && this.state.forwardShiftSamples !== undefined;
+        const initial = this.encode(input, exactGear ? currentGear : undefined);
         if (!initial) return;
-        const { interpolate = false, throttleLimited = false } = limits;
         const durations = actorPlan.map(({ timeSeconds }, index) => actorPlan[index + 1]
             ? actorPlan[index + 1].timeSeconds - timeSeconds
             : Math.max(DRIVING_MPC_STEP_SECONDS, interpolate ? this.config.learning.explorationPlanIntervalSeconds - timeSeconds : 0));
         const nominal = actorPlan.map(({ action }) => action);
         const throttleReference = throttleLimited ? nominal : undefined;
-        const refined = nominal.slice();
         const minimumGain = Math.max(MIN_IMPROVEMENT, 0.15 * Math.sqrt(this.state.rewardErrorSquared));
-        let previewGear = limits.currentGear;
-        let motion = previewGear !== undefined && isDrivingGear(previewGear) ? this.motionInGear(initial.motion, previewGear) : initial.motion;
+        let gearPlan = nominal;
+        if (exactGear && this.state.forwardShiftSamples?.some((row) => row.some((count) => count >= MIN_SHIFT_SAMPLES))) {
+            const search = this.planGears(initial, actorPlan, durations, limits, currentGear, minimumGain);
+            let result = search.next();
+            while (!result.done) {
+                yield;
+                result = search.next();
+            }
+            gearPlan = result.value;
+        }
+        const refined = gearPlan.slice();
+        let previewGear = currentGear;
+        let motion = !exactGear && previewGear !== undefined && isDrivingGear(previewGear)
+            ? this.motionInGear(initial.motion, previewGear, false) : initial.motion;
         let previousStart = motion;
         for (let index = 0; index < nominal.length; index++) {
-            const preferred = nominal[index];
+            const preferred = gearPlan[index];
             let action = preferred;
-            const includesPrevious = interpolate && nominal[index - 1]?.gear === preferred.gear;
+            const includesPrevious = interpolate && gearPlan[index - 1]?.gear === preferred.gear;
             if (preferred.gear !== previewGear) {
-                // The learned model covers stable gears. Keep the shift knot in
-                // SAC control and preview later knots conditional on the target gear.
                 previewGear = preferred.gear;
-                motion = this.motionInGear(motion, preferred.gear);
-            } else if (AXES.every((axis, i) => preferred[axis] >= this.state.minControl[i] && preferred[axis] <= this.state.maxControl[i])) {
-                const intervals = this.previewWindow(nominal, durations, index, includesPrevious ? index - 1 : index, interpolate);
+                if (!exactGear) motion = this.motionInGear(motion, preferred.gear, false);
+            } else if (this.inControlBounds(preferred)) {
+                const intervals = this.previewWindow(gearPlan, durations, index, includesPrevious ? index - 1 : index, interpolate);
                 const state = { motion: includesPrevious ? previousStart : motion, context: initial.context };
-                const reference = this.scoreWindow(state, intervals, refined, nominal, throttleLimited);
+                const reference = this.scoreWindow(state, intervals, refined, nominal, throttleLimited, undefined, exactGear);
                 yield;
                 let bestValue = reference.value;
                 for (let axisIndex = 0; axisIndex < AXES.length; axisIndex++) {
@@ -499,7 +615,7 @@ export class DrivingDynamicsModel {
                         if (control === preferred[axis]) continue;
                         const candidate = { ...previous, [axis]: control };
                         refined[index] = candidate;
-                        const score = this.scoreWindow(state, intervals, refined, nominal, throttleLimited, reference.rewardRates);
+                        const score = this.scoreWindow(state, intervals, refined, nominal, throttleLimited, reference.rewardRates, exactGear);
                         if (score.value > bestValue) {
                             action = candidate;
                             bestValue = score.value;
@@ -514,11 +630,12 @@ export class DrivingDynamicsModel {
             // accepted prefix using the current ramp.
             if (includesPrevious && action !== preferred) {
                 motion = this.advanceSpan({ motion: previousStart, context: initial.context }, refined,
-                    index - 1, durations[index - 1], interpolate, throttleReference);
+                    index - 1, durations[index - 1], interpolate, throttleReference, exactGear);
             }
             previousStart = motion;
             if (index + 1 < nominal.length) {
-                motion = this.advanceSpan({ motion, context: initial.context }, refined, index, durations[index], interpolate, throttleReference);
+                motion = this.advanceSpan({ motion, context: initial.context }, refined, index, durations[index], interpolate,
+                    throttleReference, exactGear);
             }
             yield;
         }

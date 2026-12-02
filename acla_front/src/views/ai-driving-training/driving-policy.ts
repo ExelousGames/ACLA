@@ -63,6 +63,8 @@ export interface DrivingDynamicsTransition {
 }
 export interface DrivingDynamicsSequence extends Omit<DrivingDynamicsTransition, 'action'> {
     spans: readonly DrivingDynamicsCommand[];
+    currentGear?: number;
+    nextGear?: number;
 }
 export interface RecordedDynamicsTransition extends Omit<DrivingDynamicsTransition, 'input' | 'next'> {
     input: DrivingDynamicsObservation;
@@ -494,13 +496,13 @@ export class DrivingPolicy {
         }
     }
 
-    observeDynamicsSequence({ input, spans, next, reward, elapsedSeconds }: DrivingDynamicsSequence): void {
+    observeDynamicsSequence({ input, spans, next, reward, elapsedSeconds, currentGear, nextGear }: DrivingDynamicsSequence): void {
         if (this.disposed) throw new Error('The driving model has been released.');
         if (!Number.isFinite(elapsedSeconds) || elapsedSeconds <= 0 || elapsedSeconds > this.configuration.runtime.maxTransitionSeconds) return;
-        this.dynamics.observeCommands(input, spans, next, reward);
+        this.dynamics.observeCommands(input, spans, next, reward, currentGear, nextGear);
     }
 
-    encodeDynamicsObservation(input: Pick<DrivingPolicyInput, 'features'>) { return this.dynamics.encode(input); }
+    encodeDynamicsObservation(input: Pick<DrivingPolicyInput, 'features'>, gear?: number) { return this.dynamics.encode(input, gear); }
 
     async trainRecordedDynamicsAsync(batch: readonly RecordedDynamicsTransition[], active: () => boolean): Promise<boolean> {
         if (this.disposed) throw new Error('The driving model has been released.');

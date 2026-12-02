@@ -93,34 +93,42 @@ export class RecordedCriticPretraining {
             this.startRange(active);
         }
         const previous = this.previous;
+        const gear = observation.gearAvailable !== false && isDrivingGear(observation.gear) ? observation.gear : undefined;
         this.previous = { observation };
         if (this.target === 'standard') {
             const input = this.memory.encode(observation);
             // Recorded forward passes reconstruct their camera state from consecutive history.
             input.cameras.fill(null, 0, input.cameras.length - 1);
             this.previous.input = this.archive.archive(input);
-        } else this.previous.dynamics = this.policy.encodeDynamicsObservation(observation);
+        } else if (gear !== undefined) {
+            this.previous.dynamics = this.policy.encodeDynamicsObservation(observation, gear);
+        }
         this.blockedMotion.observe(observation);
         if (!previous) return;
 
         const origin = previous.observation;
         const elapsedMs = observation.measuredAt - origin.measuredAt;
         const controlChanges = this.controlChanges.record(origin.controls, observation.controls, elapsedMs);
-        if (observation.gearAvailable === false || !isDrivingGear(observation.gear)) {
+        if (gear === undefined) {
             this.skip('Recorded telemetry is missing a valid gear for the human action.');
             this.storePending();
             return;
         }
 
         // As in imitation replay, controls measured at the next aligned sample label the earlier state.
-        const action = encodeDrivingAction(observation.controls, observation.gear);
+        const action = encodeDrivingAction(observation.controls, gear);
         const scored = drivingReward(origin, observation, configuration, undefined, controlChanges,
             this.blockedMotion.penaltyBetween(origin.measuredAt, observation.measuredAt));
         const elapsedSeconds = elapsedMs / 1000;
         if (previous.input) {
             this.storePending({ input: previous.input, action });
             this.pending = { input: previous.input, action, reward: scored.total, elapsedSeconds };
+        } else if (origin.gearAvailable === false || !isDrivingGear(origin.gear)) {
+            this.skip('Recorded telemetry is missing a valid starting gear for the dynamics model.');
+            return;
         } else if (previous.dynamics && this.previous.dynamics) {
+            // The recording provides the engaged gear, so use the next measured
+            // gear as the target. Live training can observe requests before engagement.
             this.dynamicsTransitions.push({ input: previous.dynamics, next: this.previous.dynamics,
                 action, reward: scored.total, elapsedSeconds });
         } else {

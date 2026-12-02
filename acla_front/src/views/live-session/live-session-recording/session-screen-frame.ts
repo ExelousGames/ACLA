@@ -5,9 +5,11 @@ export interface SessionScreenFrame {
     capturedAt: number;
     telemetry: LiveTelemetrySnapshot;
     camera: PolicyCameraImage;
-    processingMs: number;
-    publishedAt: number;
-    captureIntervalMs?: number;
+    timing?: {
+        processingMs: number;
+        publishedAt: number;
+        captureIntervalMs?: number;
+    };
 }
 
 /** Follow the recorder's video without taking ownership of its media tracks. */
@@ -15,6 +17,12 @@ export class SessionScreenFrameReader {
     private stream: MediaStream | null = null;
     private latest: SessionScreenFrame | null = null;
     private detach?: () => void;
+    private profilingEnabled = false;
+
+    setProfilingEnabled(enabled: boolean) {
+        this.profilingEnabled = enabled;
+        if (!enabled && this.latest?.timing) this.latest = { ...this.latest, timing: undefined };
+    }
 
     read(stream: MediaStream | null): SessionScreenFrame | null {
         const track = stream?.getVideoTracks()[0];
@@ -47,12 +55,17 @@ export class SessionScreenFrameReader {
             if (video.readyState >= 2 && video.videoWidth && video.videoHeight) {
                 const capturedAt = Date.now();
                 const telemetry = liveTelemetryStore.getSnapshot();
-                const started = performance.now();
-                const captureIntervalMs = this.latest ? capturedAt - this.latest.capturedAt : undefined;
+                const started = this.profilingEnabled ? performance.now() : undefined;
                 try {
                     const camera = capturePolicyCameraImage(video, canvas);
-                    this.latest = { capturedAt, telemetry, camera, captureIntervalMs,
-                        publishedAt: Date.now(), processingMs: performance.now() - started };
+                    const frame: SessionScreenFrame = { capturedAt, telemetry, camera };
+                    if (started !== undefined) {
+                        frame.timing = {
+                            publishedAt: Date.now(), processingMs: performance.now() - started,
+                            captureIntervalMs: this.latest ? capturedAt - this.latest.capturedAt : undefined,
+                        };
+                    }
+                    this.latest = frame;
                 } catch {
                     this.latest = null;
                 }

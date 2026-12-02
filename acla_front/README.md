@@ -242,15 +242,19 @@ gear until the next plan or input interruption.
 
 SAC supplies the action plan. After 64 accepted dynamics training samples, model
 predictive control (MPC) starts at the latest observation and carries the predicted
-state forward through the plan. It scores each bounded pedal and steering change
-across every remaining action step, through planned gear changes and the final
-hold. It accepts a change only when the predicted total reward improves and every
-interval scores at least as well as before the change. SAC chooses gears and
-supplies the controls at shift steps. Live MPC training predicts the interpolated
-controls and plays the timed plan until a replacement takes over. In **Run trained
-model**, ready MPC applies the first command and replans from fresh telemetry.
+state forward through the plan. It scores bounded pedal and steering changes and
+can choose whether to hold, upshift or downshift between adjacent forward gears
+after four confirmed examples of that shift in simulator telemetry. A shift can trade a brief
+loss of acceleration for a higher predicted total reward. Pedal and steering
+changes must also preserve or improve each predicted interval's reward. Live MPC
+training predicts the interpolated controls through the final hold and plays the
+timed plan until a replacement takes over. In
+**Run trained model**, ready MPC applies the first command and replans from fresh
+telemetry.
 The dynamics model fits the ordered controls the controller acknowledged between
-two real observations, using the measured next state and the total observed reward.
+two real observations, using the measured next state and the total observed
+reward. It learns from both the requested target gear and the measured gear as the
+simulator responds.
 This includes commands from the outgoing plan while its replacement is computing.
 The car's XYZ coordinates are excluded from the model inputs.
 
@@ -267,8 +271,9 @@ blocked-forward recovery in either mode. **Run trained model** uses MPC when rea
 collects live transitions while freezing the SAC actor, critics and shared encoder.
 **Train dynamics from recordings** fits only the dynamics model on consecutive
 observations and human controls from the selected footage. Dynamics weights and
-the training sample count are saved with the SAC checkpoint. Existing compatible
-checkpoints can start training the dynamics model from scratch.
+the training sample count are saved with the SAC checkpoint, along with observed
+forward shift counts. An existing compatible checkpoint can learn gear selection
+from new live training or recordings.
 For each contributing future step, the two SAC critics score that step's choices
 at the observed state where it took effect. The lower estimate of reward after
 penalties guides the step's preferred controls, exploration spread and gear

@@ -30,7 +30,7 @@ const getDefinition = (label: string) => screen.getAllByRole('definition')[
     screen.getAllByRole('term').findIndex((term) => term.textContent === label)];
 const flush = async () => { await act(async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); }); };
 const screenFrame = ({ vision }: ReturnType<typeof trainingFixture>) => ({ capturedAt: vision.capturedAt,
-    camera: vision.camera!, telemetry: vision.telemetry!, processingMs: 5, publishedAt: vision.capturedAt + 5 });
+    camera: vision.camera!, telemetry: vision.telemetry!, timing: { processingMs: 5, publishedAt: vision.capturedAt + 5 } });
 const MODEL_PATH = 'C:/models/driving.json';
 const files = new Map<string, string>();
 let selectedFile: string | null;
@@ -672,9 +672,22 @@ it('uses pixels from the recording stream with Track Vision closed and clears th
     rgba.fill(0);
     expect(Array.from(frame.camera.rgb.slice(0, 3))).toEqual([12, 34, 56]);
     expect(frame.telemetry).toBe(fixture.live);
+    expect(frame.timing).toBeUndefined();
     expect(getDefinition('Speed')).toHaveTextContent('108.0 km/h');
     expect(mockFindComponentRef).not.toHaveBeenCalledWith('visualization:track-vision');
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Enable profiling' }));
+    expect(getDefinition('Screen frame copy and RGB conversion')).toHaveTextContent('Unavailable');
+    act(() => { jest.advanceTimersByTime(250); });
+    emitFrame.mock.calls[1][0]();
+    act(() => { jest.advanceTimersByTime(250); });
+    expect(getDefinition('Screen frame copy and RGB conversion')).toHaveTextContent('0 ms');
+    expect(getDefinition('Capture interval')).toHaveTextContent('500 ms');
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Enable profiling' }));
+    expect(screen.queryByRole('table', { name: 'Driving model processing' })).not.toBeInTheDocument();
+    expect(video.srcObject).toBe(stream);
     getScreenCaptureStream.mockReturnValue(null);
+    telemetry.mockReturnValue({ ...latest, receivedAt: Date.now() });
     act(() => { jest.advanceTimersByTime(250); });
     expect(screen.getByText(/A fresh image is required/)).toBeInTheDocument();
     expect(cancelFrame).toHaveBeenCalledWith(1);
@@ -727,6 +740,15 @@ it.each([true, false])('displays the live consumer sample without independently 
     expect(mockRead).not.toHaveBeenCalled();
     expect(getDefinition('Speed')).toHaveTextContent('128.0 km/h');
 
+    const profiling = screen.getByRole('checkbox', { name: 'Enable profiling' });
+    fireEvent.click(profiling);
+    expect(profiling).toBeChecked();
+    expect(mockRead).not.toHaveBeenCalled();
+    expect(getDefinition('Speed')).toHaveTextContent('128.0 km/h');
+    fireEvent.click(profiling);
+    expect(profiling).not.toBeChecked();
+    expect(mockRead).not.toHaveBeenCalled();
+
     // Configuration changes also wait for the consumer's next sample.
     fireEvent.change(screen.getByLabelText('Driving aggression'), { target: { value: '60' } }); await flush();
     expect(mockRead).not.toHaveBeenCalled();
@@ -757,9 +779,15 @@ it('keeps all input delays visible across stale frames and recovery using the sa
     files.set(MODEL_PATH, JSON.stringify(document));
     let fixture = trainingFixture(Date.now() - 900);
     jest.spyOn(liveTelemetryStore, 'getSnapshot').mockImplementation(() => ({ ...fixture.live, receivedAt: Date.now() - 40 }));
-    const reader = jest.spyOn(SessionScreenFrameReader.prototype, 'read').mockReturnValue({ ...screenFrame(fixture), captureIntervalMs: 67 });
+    const frame = screenFrame(fixture);
+    const reader = jest.spyOn(SessionScreenFrameReader.prototype, 'read')
+        .mockReturnValue({ ...frame, timing: { ...frame.timing, captureIntervalMs: 67 } });
     mockInput = { observation: fixture.observation };
     await renderTraining();
+    const profiling = screen.getByRole('checkbox', { name: 'Enable profiling' });
+    expect(profiling).not.toBeChecked();
+    expect(screen.queryByText('Live telemetry age')).not.toBeInTheDocument();
+    fireEvent.click(profiling);
     expect(getDefinition('Live telemetry age')).toHaveTextContent('40 ms / 300 ms limit · Fresh');
     expect(getDefinition('Image age for AI')).toHaveTextContent('900 ms / 1000 ms limit · Fresh');
     expect(getDefinition('Telemetry age at image capture')).toHaveTextContent('0 ms / 300 ms limit · Fresh');
@@ -807,6 +835,8 @@ it('shows completed driving model timings without running timers and retains the
         return new Promise((resolve) => { finish = () => resolve(decision); });
     });
     await renderTraining();
+    const profiling = screen.getByRole('checkbox', { name: 'Enable profiling' });
+    fireEvent.click(profiling);
     const table = screen.getByRole('table', { name: 'Driving model processing' });
     expect(within(table).getByRole('row', { name: 'Driving policy inference Unavailable' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
@@ -820,14 +850,18 @@ it('shows completed driving model timings without running timers and retains the
     expect(within(table).getByRole('row', { name: 'Driving policy inference 250 ms' })).toBeInTheDocument();
     expect(within(table).getByRole('row', { name: 'Training CPU preparation / submission Not run' })).toBeInTheDocument();
     expect(within(table).getByRole('row', { name: 'Training GPU completion wait Not run' })).toBeInTheDocument();
-    expect(getDefinition('Replay count')).toHaveTextContent('0');
     expect(getDefinition('History length')).toHaveTextContent('0');
     expect(within(table).getByRole('row', { name: 'Total driving model cycle 250 ms · Complete' })).toBeInTheDocument();
-    expect(screen.getByText(/Latest model cycle: Evaluation · AI control/)).toHaveTextContent('Finished 250 ms ago.');
+    expect(screen.getByText(/Latest model cycle · Evaluation · AI control/)).toHaveTextContent('Finished 250 ms ago.');
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
     act(() => { jest.advanceTimersByTime(250); }); await flush();
     expect(within(table).getByRole('row', { name: 'Total driving model cycle 250 ms · Complete' })).toBeInTheDocument();
-    expect(screen.getByText(/Latest model cycle: Evaluation · AI control/)).toHaveTextContent('Finished 500 ms ago.');
+    expect(screen.getByText(/Latest model cycle · Evaluation · AI control/)).toHaveTextContent('Finished 500 ms ago.');
+
+    fireEvent.click(profiling);
+    expect(table).not.toBeInTheDocument();
+    fireEvent.click(profiling);
+    expect(screen.getByRole('row', { name: 'Driving policy inference Unavailable' })).toBeInTheDocument();
 });
 
 it('omits the AI driver overview while keeping the recorded-session guidance', async () => {
@@ -838,6 +872,7 @@ it('omits the AI driver overview while keeping the recorded-session guidance', a
 
     fireEvent.change(screen.getByLabelText('AI observation input source'), { target: { value: 'recorded' } });
     await flush();
+    expect(screen.queryByRole('checkbox', { name: 'Enable profiling' })).not.toBeInTheDocument();
     expect(aiDriver.queryByText(overview)).not.toBeInTheDocument();
     expect(aiDriver.getByText(/Annotation training learns signed pedal intent/)).toBeInTheDocument();
 });
