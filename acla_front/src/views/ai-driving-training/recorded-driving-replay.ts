@@ -1,5 +1,5 @@
 import { DrivingMemory, DrivingPolicyInput } from './driving-memory';
-import { DrivingObservation, encodeDrivingAction } from './driving-observation';
+import { DrivingObservation, type DrivingObservationMetadata, encodeDrivingAction } from './driving-observation';
 import { DrivingPlanTraining } from './driving-plan-training';
 import { RecordedDrivingEvaluation, type RecordedValidationMetrics } from './driving-recorded-evaluation';
 import type { RecordedEpochPartition } from './driving-recorded-epochs';
@@ -33,7 +33,7 @@ interface RecordedEpochCallbacks {
     onBestCheckpoint?: (progress: RecordedEpochProgress) => void | Promise<void>;
 }
 
-export function isConsecutiveRecordedObservation(previous: DrivingObservation, current: DrivingObservation,
+export function isConsecutiveRecordedObservation(previous: DrivingObservationMetadata, current: DrivingObservationMetadata,
     { learning, runtime }: DrivingModelConfig): boolean {
     const maxTransitionMs = runtime.maxTransitionSeconds * 1000;
     const maxCaptureGapMs = Math.min(maxTransitionMs, Math.max(100, runtime.controlIntervalMs) + learning.planTargetToleranceMs);

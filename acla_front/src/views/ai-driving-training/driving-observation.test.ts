@@ -211,13 +211,15 @@ describe('impact reward', () => {
     });
 });
 
-it('uses telemetry and the full-resolution camera from the capture time', () => {
+it('uses telemetry and the encoded segmentation and depth from the capture time', () => {
     const { live, vision, referenceLap, observation } = trainingFixture();
     expect(observation.features).toHaveLength(366);
     expect(observation).toMatchObject({ gear: 3, rpm: 6000 });
     expect(observation.features.slice(57, 59)).toEqual([3 / 8, 6000 / 20000]);
-    expect(observation.camera).toBe(vision.camera);
-    expect(observation.camera).toMatchObject({ width: 384, height: 216 });
+    expect(observation.vision).toBe(vision.vision);
+    expect(observation.vision.features).toHaveLength(576);
+    expect(observation.vision.features.some((value) => value > 0)).toBe(true);
+    expect(observation).not.toHaveProperty('camera');
     expect(observation.context).not.toHaveProperty('classes');
     // Learning keeps the sample paired with the image as live telemetry advances.
     const latest = readDrivingObservation({ ...live, currentTelemetry: { ...live.currentTelemetry, Physics_speed_kmh: 200 } },
@@ -227,13 +229,13 @@ it('uses telemetry and the full-resolution camera from the capture time', () => 
 });
 
 it.each(['missing', 'stale', 'invalid', 'unpaired'])(
-    'keeps current timestamped telemetry available when the camera is %s', (fault) => {
+    'keeps current timestamped telemetry available when the vision frame is %s', (fault) => {
         const { live, vision, referenceLap } = trainingFixture();
         live.receivedAt = 2000;
         live.currentTelemetry.Physics_gas = 0.7;
         live.currentTelemetry.Physics_speed_kmh = 180;
         if (fault === 'stale') vision.capturedAt = 0;
-        if (fault === 'invalid') delete vision.camera;
+        if (fault === 'invalid') delete vision.vision;
         if (fault === 'unpaired') delete vision.telemetry;
         const result = readDrivingObservation(live, fault === 'missing' ? null : vision,
             referenceLap, 50, 2000, undefined, circuitMapFixture(referenceLap));
@@ -242,7 +244,7 @@ it.each(['missing', 'stale', 'invalid', 'unpaired'])(
         expect(result.telemetry).toMatchObject({ measuredAt: 2000, speed: 180, gear: 3, rpm: 6000,
             controls: { throttle: 0.7, brake: 0, steering: 0 }, context: { game: 'acc', car: 'GT3', map: 'monza' } });
         expect(result.telemetry?.session).toBe(JSON.stringify([live.sessionGeneration, live.streamGeneration, 'acc', 'GT3', 'monza']));
-        expect(result.telemetry).not.toHaveProperty('camera');
+        expect(result.telemetry).not.toHaveProperty('vision');
         live.currentTelemetry.Physics_gas = 0.1;
         live.currentTelemetry.Physics_local_velocity_x = 90;
         expect(result.telemetry?.controls.throttle).toBe(0.7);
@@ -258,6 +260,24 @@ it('reports live telemetry separately from the older sample paired with a valid 
     expect(result.telemetry).toMatchObject({ measuredAt: 1200, speed: 200, gear: 4, controls: { steering: -0.3 } });
 });
 
+it('does not pass simulator car coordinates or Track Vision position predictions into history', () => {
+    const { live, vision, referenceLap, circuitMap, observation } = trainingFixture();
+    Object.assign(vision.telemetry!.currentTelemetry, {
+        Graphics_player_car_id: 8, Graphics_car_id: [8], Graphics_car_coordinates: [{ x: 150, y: -200, z: 33 }],
+    });
+    vision.position!.referenceDelta = [10, -20, 30];
+    const changed = readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMap).observation!;
+    expect(changed.features).toEqual(observation.features);
+    expect(changed.vision).toEqual(observation.vision);
+    const encode = (first: typeof changed) => {
+        const memory = new DrivingMemory();
+        memory.encode(first);
+        const { features, vision } = memory.encode({ ...first, capturedAt: 1300, measuredAt: 1300 });
+        return { features, vision };
+    };
+    expect(encode(changed)).toEqual(encode(observation));
+});
+
 it('reports reference errors alongside current telemetry', () => {
     const { live, vision, referenceLap } = trainingFixture();
     const result = readDrivingObservation(live, vision, { ...referenceLap, car: 'other' }, 50, 1000,
@@ -267,7 +287,7 @@ it('reports reference errors alongside current telemetry', () => {
 });
 
 it.each(['stale', 'future', 'paused', 'missing-context', 'invalid-control', 'automatic-shifting'])(
-    'does not collect %s telemetry independently of the camera', (fault) => {
+    'does not collect %s telemetry independently of the vision frame', (fault) => {
         const { live, referenceLap } = trainingFixture();
         if (fault === 'stale') live.receivedAt = 0;
         if (fault === 'future') live.receivedAt = 1001;
@@ -278,44 +298,28 @@ it.each(['stale', 'future', 'paused', 'missing-context', 'invalid-control', 'aut
         expect(readDrivingObservation(live, null, referenceLap, 50, 1000).telemetry).toBeUndefined();
     });
 
-it.each(['telemetry', 'camera', 'pair', 'paused', 'pixels', 'reference'])(
+it.each(['telemetry', 'capture', 'pair', 'paused', 'pending-vision', 'invalid-vision', 'reference'])(
     'only retries delayed input delivery during startup (%s)', (fault) => {
         const { live, vision, referenceLap, circuitMap } = trainingFixture();
         if (fault === 'telemetry') live.receivedAt = 0;
-        if (fault === 'camera') vision.capturedAt = -1000;
+        if (fault === 'capture') vision.capturedAt = -1000;
         if (fault === 'pair') delete vision.telemetry;
         if (fault === 'paused') live.telemetryStatus = 3;
-        if (fault === 'pixels') delete vision.camera;
+        if (fault === 'pending-vision') delete vision.vision;
+        if (fault === 'invalid-vision') vision.vision = { features: new Float32Array(1) };
         const result = readDrivingObservation(live, vision, fault === 'reference' ? null : referenceLap, 50, 1000, undefined, circuitMap);
         expect(result.observation).toBeUndefined();
-        expect(Boolean(result.waitingForFreshInputs)).toBe(['telemetry', 'camera', 'pair'].includes(fault));
+        expect(Boolean(result.waitingForFreshInputs)).toBe(['telemetry', 'capture', 'pair', 'pending-vision'].includes(fault));
     });
 
-it.each(['missing', 'invalid', 'changed'])('ignores %s segmentation, depth and reconstructed scene', (fault) => {
-    const { live, vision, referenceLap, observation } = trainingFixture();
-    if (fault === 'missing') {
-        vision.detections = {};
-        delete vision.reconstructedScene;
-    } else {
-        vision.detections.segment!.classNames = fault === 'invalid' ? [] : ['different'];
-        const segment = vision.detections.segment!;
-        if (segment.task === 'segment') segment.instances[0].mask = new Uint8Array(1);
-        vision.reconstructedScene = null;
-        delete vision.detections.depth;
-    }
-    const result = readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap));
-    expect(result.observation!.features).toEqual(observation.features);
-    expect(result.observation!.context).toEqual(observation.context);
-});
-
-it.each(['missing', 'width', 'height', 'length', 'type'])('rejects %s camera data instead of fabricating visual history', (fault) => {
+it.each(['missing', 'length', 'type', 'nonfinite', 'range'])('rejects %s vision data instead of fabricating visual history', (fault) => {
     const { live, vision, referenceLap } = trainingFixture();
-    if (fault === 'missing') delete vision.camera;
-    if (fault === 'width') vision.camera!.width = 4;
-    if (fault === 'height') vision.camera!.height = 4;
-    if (fault === 'length') vision.camera!.rgb = new Uint8Array(191);
-    if (fault === 'type') Object.assign(vision.camera!, { rgb: new Array(192).fill(NaN) });
-    expect(readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).error).toMatch(/camera pixels/);
+    if (fault === 'missing') delete vision.vision;
+    if (fault === 'length') vision.vision!.features = new Float32Array(1);
+    if (fault === 'type') Object.assign(vision.vision!, { features: new Array(576).fill(0) });
+    if (fault === 'nonfinite') vision.vision!.features[0] = NaN;
+    if (fault === 'range') vision.vision!.features[0] = -0.1;
+    expect(readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).error).toMatch(/segmentation and (relative )?depth/);
 });
 
 it('preserves adapted ACC axes and signs in capture-time policy inputs and driving memory', () => {

@@ -12,7 +12,7 @@ const MIN_LATERAL_SWING_MPS = 0.25;
 const MIN_STEERING = 0.04;
 const MIN_THROTTLE = 0.05;
 const LONGITUDINAL_RECOVERY_MS = 500;
-const MAX_LONGITUDINAL_BLOCKED_SPEED_KMH = 5;
+const LONGITUDINAL_BLOCKED_SPEED_KMH = 5;
 const DIRECTION_CHANGE_GRACE_MS = 500;
 const FORWARD_BLOCKED_MS = 500;
 const MAX_FORWARD_BLOCKED_SPEED_KMH = 3;
@@ -31,11 +31,11 @@ interface MotionSample {
     steeringSince: number;
     driveDirection: number;
     lastEngagedDirection: number;
-    directionChange?: { until: number; bestVelocityInGear: number; progressSince?: number };
+    directionChangeUntil?: number;
     speed: number;
-    driveForceMatches: boolean;
-    acceleratingSince?: number;
-    longitudinalRecovered: boolean;
+    explorationForceMatches: boolean;
+    explorationAcceleratingSince?: number;
+    movingInGearSince?: number;
     longitudinalBlockedSince?: number;
     forwardBlockedSince?: number;
     lateralBlockedSince?: number;
@@ -115,51 +115,29 @@ export class DrivingBlockedMotionMonitor {
         const longitudinalVelocity = localVelocity[longitudinalAxis];
         const gearDirection = gearAvailable === false ? 0 : Math.sign(gear);
         const lastEngagedDirection = gearDirection || previous?.lastEngagedDirection || 0;
-        const driveDirection = gearAvailable === false ? Math.sign(longitudinalVelocity) : gearDirection;
-        const checkThrottle = controls.throttle > MIN_THROTTLE && (gearAvailable !== false || driveDirection !== 0);
-        // Forward needs negative longitudinal G, reverse needs positive G.
-        const driveForceMatches = checkThrottle && driveDirection * gForce[longitudinalAxis] < 0;
-        const acceleratingSince = driveForceMatches && previous?.driveForceMatches
-            && previous.driveDirection === driveDirection && speed > previous.speed
-            ? previous.acceleratingSince ?? previous.at : undefined;
-        const sustainedAcceleration = acceleratingSince !== undefined && at - acceleratingSince >= LONGITUDINAL_RECOVERY_MS;
-        // A recovered car can hold a steady crawl without immediately registering another block.
-        const holdingRecoveredSpeed = previous?.longitudinalRecovered === true && previous.driveDirection === driveDirection
-            && speed > 0 && speed >= previous.speed;
-
-        // Only a measured gear change can initiate a reversal. Remember the last
-        // engaged direction through neutral so a wall rebound alone cannot qualify.
-        const changedDirection = gearDirection !== 0 && previous?.lastEngagedDirection === -gearDirection;
-        const priorChange = previous?.directionChange;
-        const velocityInGear = gearDirection * longitudinalVelocity;
-        let directionChange: MotionSample['directionChange'];
-        if (changedDirection) {
-            directionChange = { until: at + DIRECTION_CHANGE_GRACE_MS, bestVelocityInGear: velocityInGear };
-        } else if (priorChange && at <= priorChange.until) {
-            // Improvement includes slowing in the old direction. Require a new
-            // best so successive rebounds cannot keep extending the grace period.
-            const makingProgress = gearDirection !== 0 && driveForceMatches && velocityInGear > priorChange.bestVelocityInGear;
-            const extendGrace = gearDirection !== 0 && (!checkThrottle || makingProgress);
-            directionChange = {
-                until: extendGrace ? at + DIRECTION_CHANGE_GRACE_MS : priorChange.until,
-                bestVelocityInGear: gearDirection !== 0 ? Math.max(velocityInGear, priorChange.bestVelocityInGear) : priorChange.bestVelocityInGear,
-                progressSince: makingProgress ? priorChange.progressSince ?? at : undefined,
-            };
+        const checkThrottle = controls.throttle > MIN_THROTTLE;
+        const scoreLongitudinal = checkThrottle && gearAvailable !== false;
+        let movingInGearSince: number | undefined;
+        if (scoreLongitudinal && gearDirection * longitudinalVelocity > 0) {
+            movingInGearSince = (previous?.driveDirection === gearDirection ? previous.movingInGearSince : undefined) ?? at;
         }
-        // Count progress through zero once the car is moving in the new direction.
-        const recoveredFromReversal = directionChange?.progressSince !== undefined && velocityInGear > 0
-            && at - directionChange.progressSince >= LONGITUDINAL_RECOVERY_MS;
-        const longitudinalRecovered = checkThrottle && (holdingRecoveredSpeed || recoveredFromReversal
-            || (sustainedAcceleration && (directionChange === undefined || velocityInGear > 0)));
-        if (longitudinalRecovered) directionChange = undefined;
-        const changingDirection = directionChange !== undefined && at < directionChange.until;
-        // Start monitoring blockage near a standstill and keep it through rebounds.
-        const longitudinalBlocked = checkThrottle && !longitudinalRecovered && !changingDirection
-            && (speed <= MAX_LONGITUDINAL_BLOCKED_SPEED_KMH || previous?.longitudinalBlockedSince !== undefined);
+        const longitudinalRecovered = movingInGearSince !== undefined && at - movingInGearSince >= LONGITUDINAL_RECOVERY_MS;
+        // Remember the last engaged direction through neutral to recognize a reversal.
+        const changedDirection = gearDirection !== 0 && previous?.lastEngagedDirection === -gearDirection;
+        const directionChangeUntil = changedDirection ? at + DIRECTION_CHANGE_GRACE_MS : previous?.directionChangeUntil;
+        const changingDirection = directionChangeUntil !== undefined && at < directionChangeUntil;
+        const longitudinalBlocked = scoreLongitudinal && !longitudinalRecovered && !changingDirection
+            && (speed < LONGITUDINAL_BLOCKED_SPEED_KMH || previous?.longitudinalBlockedSince !== undefined);
 
-        const forwardBlocked = checkThrottle && gearAvailable !== false && driveDirection > 0
+        // Automatic reverse exploration still checks for acceleration before reversing.
+        const driveDirection = gearAvailable === false ? Math.sign(longitudinalVelocity) : gearDirection;
+        const explorationForceMatches = checkThrottle && driveDirection * gForce[longitudinalAxis] < 0;
+        const explorationAcceleratingSince = explorationForceMatches && previous?.explorationForceMatches
+            && previous.driveDirection === driveDirection && speed > previous.speed
+            ? previous.explorationAcceleratingSince ?? previous.at : undefined;
+        const forwardBlocked = checkThrottle && gearDirection > 0
             && speed <= MAX_FORWARD_BLOCKED_SPEED_KMH && controls.brake <= MAX_FORWARD_BLOCKED_BRAKE
-            && (acceleratingSince === undefined || at - acceleratingSince < FORWARD_BLOCKED_MS);
+            && (explorationAcceleratingSince === undefined || at - explorationAcceleratingSince < FORWARD_BLOCKED_MS);
 
         const steeringDirection = Math.abs(controls.steering) >= MIN_STEERING ? Math.sign(controls.steering) : 0;
         let steeringSince = at;
@@ -172,7 +150,7 @@ export class DrivingBlockedMotionMonitor {
         }
         const current: MotionSample = {
             at, sampleIndex, lateralVelocity, yawRate, steeringDirection, steeringSince, driveDirection,
-            lastEngagedDirection, directionChange, speed, driveForceMatches, acceleratingSince, longitudinalRecovered,
+            lastEngagedDirection, directionChangeUntil, speed, explorationForceMatches, explorationAcceleratingSince, movingInGearSince,
             longitudinalBlockedSince: longitudinalBlocked ? previous?.longitudinalBlockedSince ?? at : undefined,
             forwardBlockedSince: forwardBlocked ? previous?.forwardBlockedSince ?? at : undefined,
         };
@@ -185,7 +163,7 @@ export class DrivingBlockedMotionMonitor {
 
     isForwardBlocked(now: number): boolean {
         const last = this.samples[this.samples.length - 1];
-        return last?.forwardBlockedSince !== undefined && last.acceleratingSince === undefined
+        return last?.forwardBlockedSince !== undefined && last.explorationAcceleratingSince === undefined
             && last.at - last.forwardBlockedSince >= FORWARD_BLOCKED_MS
             && now >= last.at && now - last.at <= MAX_SAMPLE_GAP_MS;
     }
@@ -200,8 +178,8 @@ export class DrivingBlockedMotionMonitor {
             if (overlapEnd <= overlapStart || to.at - from.at > MAX_SAMPLE_GAP_MS) continue;
             if (from.longitudinalBlockedSince !== undefined) {
                 // Recovery can land between telemetry samples. Score up to the exact deadline.
-                const blockedUntil = to.acceleratingSince === undefined
-                    ? overlapEnd : Math.min(overlapEnd, to.acceleratingSince + LONGITUDINAL_RECOVERY_MS);
+                const blockedUntil = to.movingInGearSince === undefined
+                    ? overlapEnd : Math.min(overlapEnd, to.movingInGearSince + LONGITUDINAL_RECOVERY_MS);
                 penalty.vertical += blockedPenalty(from.longitudinalBlockedSince, overlapStart, blockedUntil);
             }
             if (from.lateralBlockedSince !== undefined && from.lateralBlockedSince === to.lateralBlockedSince) {

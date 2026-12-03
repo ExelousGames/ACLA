@@ -41,6 +41,8 @@ export type VisionResult = (SegmentResult | DepthResult) & {
     inferenceMs: number;
     inferenceTiming?: import('./vision-timing').VisionModelTiming;
     classNames: string[];
+    /** Non-padding area of the model output in normalized letterbox coordinates. */
+    imageRect?: readonly [number, number, number, number];
 };
 export interface CameraParameters {
     heightM: number;
@@ -120,7 +122,6 @@ export interface TrackVisionFrame {
     capturedAt: number;
     /** Original capture timings; retained when calibration or display settings change. */
     timing?: import('./vision-timing').VisionTimingSnapshot;
-    /** Clean 384 × 216 RGB pixels for the driving convolutional encoder and its history. */
     /** Immutable telemetry paired with the image before asynchronous inference. */
     telemetry?: import('../live-telemetry-store').LiveTelemetrySnapshot;
     position?: TrackPositionResult & { normalizedPosition: number; references: PositionReferences;

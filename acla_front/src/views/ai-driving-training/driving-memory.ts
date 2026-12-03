@@ -1,19 +1,19 @@
 import { DrivingObservation } from './driving-observation';
 import { DEFAULT_DRIVING_CONFIG, drivingFeatureSizes, drivingMemorySlots } from './driving-model-config';
-import type { PolicyCameraImage } from 'views/live-session/live-session-recording/policy-camera';
+import type { DrivingVisionFrame } from './driving-vision-frame';
 
 export const RECORDED_BPTT_STEPS = 8;
 
 interface RecordedDrivingStep {
     capturedAt: number;
     features: readonly number[];
-    camera: PolicyCameraImage;
+    vision: DrivingVisionFrame;
 }
 
 export interface DrivingPolicyInput {
     features: number[];
-    /** Historical images in bin order, followed by the current full-resolution image. */
-    cameras: (PolicyCameraImage | null)[];
+    /** Historical perception in bin order, followed by the current frame. */
+    vision: (DrivingVisionFrame | null)[];
     /** Consecutive full observations before the current recorded frame, oldest first. */
     recordedHistory?: readonly RecordedDrivingStep[];
     /** Capture timestamps and episode identity used to advance recurrent state. */
@@ -34,8 +34,8 @@ export const drivingMemoryInputs = (config = DEFAULT_DRIVING_CONFIG) =>
 /** A timestamped history shared by inference, the critic and recorded training.
  * Defaults retain the complete observation; saved models keep their declared feature layout. */
 export class DrivingMemory {
-    private frames: { capturedAt: number; features: number[]; camera: PolicyCameraImage; recordedFeatures?: number[] }[] = [];
-    private cameraCopies = new WeakMap<PolicyCameraImage, PolicyCameraImage>();
+    private frames: { capturedAt: number; features: number[]; vision: DrivingVisionFrame; recordedFeatures?: number[] }[] = [];
+    private visionCopies = new WeakMap<DrivingVisionFrame, DrivingVisionFrame>();
     private last?: DrivingObservation;
     private episode = {};
 
@@ -44,7 +44,7 @@ export class DrivingMemory {
     reset() {
         this.frames = [];
         this.last = undefined;
-        this.cameraCopies = new WeakMap();
+        this.visionCopies = new WeakMap();
         this.episode = {};
     }
 
@@ -63,7 +63,7 @@ export class DrivingMemory {
         const slotInputs = drivingMemorySlotInputs(this.config);
         const history = new Array(drivingMemoryInputs(this.config)).fill(0);
         const slots = drivingMemorySlots(this.config);
-        const cameras: (PolicyCameraImage | null)[] = new Array(slots).fill(null);
+        const visionHistory: (DrivingVisionFrame | null)[] = new Array(slots).fill(null);
         const historyTimes: (number | null)[] = new Array(slots).fill(null);
         // Newest sample per elapsed-time bin; missing bins stay explicitly absent.
         for (let i = this.frames.length - 1; i >= 0; i--) {
@@ -77,17 +77,17 @@ export class DrivingMemory {
             history[offset + 1] = age / this.config.memory.windowMs;
             historyTimes[bin] = frame.capturedAt;
             frame.features.forEach((value, j) => { history[offset + 2 + j] = value; });
-            if (this.config.memory.features.includes('camera')) cameras[bin] = frame.camera;
+            if (this.config.memory.features.includes('vision')) visionHistory[bin] = frame.vision;
         }
         // Own one immutable copy per capture, shared by every history/plan that needs it.
-        let camera = this.cameraCopies.get(observation.camera);
-        if (!camera) {
-            camera = { ...observation.camera, rgb: observation.camera.rgb.slice() };
-            this.cameraCopies.set(observation.camera, camera);
+        let vision = this.visionCopies.get(observation.vision);
+        if (!vision) {
+            vision = { features: observation.vision.features.slice() };
+            this.visionCopies.set(observation.vision, vision);
         }
         const recordedHistory = this.recordedTraining ? this.frames.slice(-RECORDED_BPTT_STEPS)
             .filter(({ capturedAt }) => capturedAt < observation.capturedAt).slice(1 - RECORDED_BPTT_STEPS)
-            .map(({ capturedAt, camera, recordedFeatures }) => ({ capturedAt, camera, features: recordedFeatures! })) : undefined;
+            .map(({ capturedAt, vision, recordedFeatures }) => ({ capturedAt, vision, features: recordedFeatures! })) : undefined;
         if (!this.last || observation.capturedAt > this.last.capturedAt) {
             const features = observation.features;
             const sizes = drivingFeatureSizes(this.config);
@@ -97,12 +97,12 @@ export class DrivingMemory {
                 groups[name] = features.slice(offset, offset + sizes[name]);
                 offset += sizes[name];
             });
-            this.frames.push({ capturedAt: observation.capturedAt, camera,
+            this.frames.push({ capturedAt: observation.capturedAt, vision,
                 features: this.config.memory.features.flatMap((name) => groups[name]),
                 ...(this.recordedTraining && { recordedFeatures: features.slice() }) });
             this.last = observation;
         }
-        return { features: [...history, ...observation.features], cameras: [...cameras, camera],
+        return { features: [...history, ...observation.features], vision: [...visionHistory, vision],
             ...(recordedHistory && { recordedHistory }),
             recurrent: { episode: this.episode, capturedAt: observation.capturedAt, historyTimes } };
     }

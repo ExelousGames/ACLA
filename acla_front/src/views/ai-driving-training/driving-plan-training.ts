@@ -90,10 +90,10 @@ export class DrivingPlanTraining {
             }
         }
         if (input && this.weights[category] > 0) {
-            const cameras = input.cameras.slice();
-            // Consecutive recorded history already owns the images used for these passes.
-            if (input.recordedHistory) cameras.fill(null, 0, cameras.length - 1);
-            this.pending.push({ input: { ...input, features: input.features.slice(), cameras },
+            const vision = input.vision.slice();
+            // Consecutive recorded history already owns the vision features used for these passes.
+            if (input.recordedHistory) vision.fill(null, 0, vision.length - 1);
+            this.pending.push({ input: { ...input, features: input.features.slice(), vision },
                 appliedAt, nextStep: 1, targets: [{ step: 0, ...target }], category, clipId });
         }
         this.completePlans(policy.planTimes.length);

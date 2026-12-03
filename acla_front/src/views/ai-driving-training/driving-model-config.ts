@@ -1,6 +1,5 @@
 import trainingLabels from 'data/recorded-training-labels.json';
 import defaults from './driving-model-defaults.json';
-import { POLICY_CAMERA_HEIGHT, POLICY_CAMERA_WIDTH } from 'views/live-session/live-session-recording/policy-camera';
 
 export const UNLABELED_RECORDED_SAMPLING_CATEGORY = 'Unlabeled';
 export const RECORDED_SAMPLING_CATEGORIES: readonly string[] = [...trainingLabels, UNLABELED_RECORDED_SAMPLING_CATEGORY];
@@ -124,6 +123,10 @@ export function readDrivingConfig(value: unknown): DrivingModelConfig {
     if (Array.isArray(outputs) && outputs.length === defaults.actions.outputs.length - 2 && outputs.includes('gear-1-logit')) {
         throw new Error('This checkpoint uses only forward gear outputs. Create a new model file to train with neutral and reverse.');
     }
+    const saved = value as { observation?: { cameraEncoding?: unknown }; network?: { type?: unknown } } | null;
+    if (saved?.observation?.cameraEncoding === 'rgb-bytes-cnn' || saved?.network?.type === 'cnn-gru') {
+        throw new Error('This checkpoint uses the retired camera CNN. Create a new model file to train with Track Vision segmentation and depth.');
+    }
     if (value && typeof value === 'object' && !Array.isArray(value)) {
         if ('recordedBatchCount' in value) {
             throw new Error('This checkpoint uses fixed recorded batches. Create a new model file to train with recorded epochs.');
@@ -186,41 +189,22 @@ export function isReservedPositionFeature(name: string): boolean {
     return reservedPositionFeatures.has(name);
 }
 
-/** Scalar feature sizes; camera bytes travel separately until learned convolution.
+/** Scalar feature sizes; Track Vision features travel separately until projection.
  * Feature names, order and preprocessing are part of the saved model, not a version number. */
 export function drivingFeatureSizes(config = DEFAULT_DRIVING_CONFIG): Record<string, number> {
     const o = config.observation;
     return { localVelocity: 3, speed: 1, game: o.categoryBits, car: o.categoryBits, map: o.categoryBits,
         position: 2, controls: 3, gear: 1, rpm: 1, yawRate: 1, gForce: 3,
-        camera: 0, centerline: o.centerlineStepsPerSide * 2 * 3, aggression: 1, referenceSpeed: 1, targetSpeed: 1 };
+        vision: 0, centerline: o.centerlineStepsPerSide * 2 * 3, aggression: 1, referenceSpeed: 1, targetSpeed: 1 };
 }
 
 export function drivingCameraInputs(config = DEFAULT_DRIVING_CONFIG): number {
     return config.network.cameraProjectionUnits;
 }
 
-/** Row-major (y, x, channel) grid retained by the learned linear projection. */
-export function drivingCameraPooledInputs(config = DEFAULT_DRIVING_CONFIG): number {
-    const layers = drivingCameraLayers(config), last = layers[layers.length - 1];
-    return config.network.cameraPooling.width * config.network.cameraPooling.height * last.channels;
-}
-
-/** Overlapping convolutions with symmetric zero padding, including odd input sizes. */
-export function drivingCameraLayers(config = DEFAULT_DRIVING_CONFIG) {
-    let width = config.observation.cameraWidth, height = config.observation.cameraHeight, channels = 3;
-    return config.network.cameraLayers.map((layer) => {
-        const inputWidth = width, inputHeight = height, inputChannels = channels;
-        width = Math.floor((width + 2 * layer.padding - layer.kernelSize) / layer.stride) + 1;
-        height = Math.floor((height + 2 * layer.padding - layer.kernelSize) / layer.stride) + 1;
-        channels = layer.channels;
-        return { ...layer, inputWidth, inputHeight, inputChannels, width, height,
-            columns: layer.kernelSize ** 2 * inputChannels + 1 };
-    });
-}
-
 /** A single GRU timestep, including presence and normalized age. */
 export function drivingPolicyInputs(config = DEFAULT_DRIVING_CONFIG): number {
-    const sizes: Record<string, number> = { ...drivingFeatureSizes(config), camera: drivingCameraInputs(config) };
+    const sizes: Record<string, number> = { ...drivingFeatureSizes(config), vision: drivingCameraInputs(config) };
     return 2 + config.observation.features.reduce((sum, name) => sum + sizes[name], 0);
 }
 
@@ -237,9 +221,6 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
             if (!Array.isArray(actual) || !actual.length) return invalid();
             if (path === 'observation.features' || path === 'memory.features') {
                 if (actual.some((name) => !defaults.observation.features.includes(name)) || new Set(actual).size !== actual.length) invalid();
-            } else if (path === 'network.cameraLayers') {
-                if (actual.length !== expected.length) return invalid();
-                actual.forEach((layer, i) => shape(layer, expected[i], `${path}.${i}`));
             } else if (path === 'actions.planTimesSeconds') {
                 if (actual.length > MAX_DRIVING_PLAN_STEPS || actual[0] !== 0 || actual.some((n, i) => typeof n !== 'number'
                     || !Number.isFinite(n) || n < 0 || n > 30 || (i > 0 && n <= actual[i - 1]))) invalid();
@@ -261,20 +242,14 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
     shape(value, DEFAULT_DRIVING_CONFIG);
     const c = value as DrivingModelConfig, o = c.observation, l = c.learning;
     const integer = (n: number, min: number, max: number) => Number.isSafeInteger(n) && n >= min && n <= max;
-    if (c.network.cameraLayers.some((layer, i) => layer.kernelSize !== defaults.network.cameraLayers[i].kernelSize
-        || layer.stride !== defaults.network.cameraLayers[i].stride
-        || layer.padding !== defaults.network.cameraLayers[i].padding || !integer(layer.channels, 1, 64))) return invalid();
-    if (c.network.cameraPooling.width !== defaults.network.cameraPooling.width
-        || c.network.cameraPooling.height !== defaults.network.cameraPooling.height
-        || !integer(c.network.cameraProjectionUnits, 1, 256)
+    if (!integer(c.network.cameraProjectionUnits, 1, 256)
         || c.network.layerNormEpsilon < 1e-9 || c.network.layerNormEpsilon > 0.01) return invalid();
     if (!validRecordedBatchSize(c.recordedBatchSize) || !validRecordedBatchesPerEpoch(c.recordedBatchesPerEpoch)
         || !validRecordedEpochCount(c.recordedEpochCount)
         || !validRecordedSamplingWeights(c.recordedSamplingWeights)
         || !integer(c.network.hiddenUnits, 1, 256) || !integer(o.categoryBits, 1, 32)
-        || o.cameraWidth !== POLICY_CAMERA_WIDTH || o.cameraHeight !== POLICY_CAMERA_HEIGHT
         || DRIVING_GRU_GATES * c.network.hiddenUnits * (drivingPolicyInputs(c) + c.network.hiddenUnits + 1) > 2000000
-        || !o.features.includes('camera') || !o.features.includes('centerline')
+        || !o.features.includes('vision') || !o.features.includes('centerline')
         || o.centerlineStepsPerSide !== defaults.observation.centerlineStepsPerSide
         || ![o.velocityScale, o.speedScale, o.gearScale, o.rpmScale, o.yawRateScale, o.gForceScale, o.centerlineScale,
             l.discountIntervalSeconds, l.weightLimit, l.criticGradientLimit, l.policyGradientLimit,

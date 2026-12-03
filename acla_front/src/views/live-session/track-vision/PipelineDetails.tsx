@@ -1,6 +1,6 @@
 import React from 'react';
 import type { AmodalMask } from './amodal-masks';
-import { labelDepthRange, labelDepths, PipelineStep } from './pipeline-visuals';
+import { countLabelsWithDepth, PipelineStep } from './pipeline-visuals';
 import type { TrackVisionFrame } from './track-vision-types';
 import { createDepthMap, formatDepth } from './depth-map';
 
@@ -16,16 +16,12 @@ export default function PipelineDetails({ step, frame, masks, classNames, filter
     const segment = frame?.detections.segment;
     const depth = frame?.detections.depth;
     const scale = depth?.task === 'depth' ? depth.scale : undefined;
-    const relative = scale === 'relative';
     const reading = (value: number | null) => formatDepth(value, scale);
     const instances = segment?.task === 'segment' ? segment.instances : [];
-    const rows = labelDepths(masks);
-    const measured = rows.filter((row) => row.samples);
-    const { near, far } = labelDepthRange(masks);
-    if (!segmentEnabled && ['segmentation', 'filtering', 'depth', 'scene', 'birds-eye'].includes(step)) return <p className="track-vision__hint">
+    if (!segmentEnabled && ['segmentation', 'filtering', 'scene', 'birds-eye'].includes(step)) return <p className="track-vision__hint">
         Segmentation model is disabled. Enable it in Settings to view masks and reconstructed track boundaries.
     </p>;
-    if (!depthEnabled && (step === 'depth-map' || step === 'depth')) return <p className="track-vision__hint">
+    if (!depthEnabled && step === 'depth-map') return <p className="track-vision__hint">
         Depth model is disabled. Enable it in Settings to view depth.
     </p>;
     if (step === 'segmentation') return <div className="track-vision__legend" aria-label="Segmentation label legend">
@@ -39,7 +35,7 @@ export default function PipelineDetails({ step, frame, masks, classNames, filter
         <dl className="track-vision__metrics">
             <div><dt>Detected masks</dt><dd>{frame ? instances.length : '—'}</dd></div>
             <div><dt>Retained masks</dt><dd>{frame ? masks.length : '—'}</dd></div>
-            <div><dt>Labels with depth</dt><dd>{frame ? new Set(measured.map((row) => row.classId)).size : '—'}</dd></div>
+            <div><dt>Labels with depth</dt><dd>{frame ? countLabelsWithDepth(masks) : '—'}</dd></div>
         </dl>
         <ul className="track-vision__filter-list" aria-label="Applied filters">
             <li><strong>Confidence ≥ {Math.round(filterConfidence * 100)}%</strong></li>
@@ -57,22 +53,5 @@ export default function PipelineDetails({ step, frame, masks, classNames, filter
         {depthMap && depthMap.near === null && (!depthMap.depth.gpu || depthMap.depth.gpu.rangeValues)
             && <p className="track-vision__hint">No valid depth in this frame.</p>}
     </div>;
-    if (step !== 'depth') return null;
-    return <div className="track-vision__depth-details">
-        <div className="track-vision__depth-scale" aria-label="Label depth color scale">
-            <span>Near {reading(near)}</span><i style={{ background: `linear-gradient(90deg, ${VISION_DEPTH_COLORS.join(', ')})` }} /><span>Far {reading(far)}</span>
-        </div>
-        <div className="track-vision__table-wrap">
-            <table className="track-vision__depth-table">
-                <caption>Depth per mask after filtering · {relative ? 'relative depth (unitless)' : 'estimated camera-axis distance'}</caption>
-                <thead><tr><th scope="col">Mask</th><th scope="col">Median</th><th scope="col">Near / far</th><th scope="col">Depth pixels</th></tr></thead>
-                <tbody>{rows.map((row) => <tr key={row.maskIndex}>
-                    <th scope="row">{row.label} #{row.instance}</th><td>{reading(row.median)}</td>
-                    <td>{row.samples ? `${reading(row.near)} / ${reading(row.far)}` : 'No valid depth'}</td><td>{row.samples.toLocaleString()}</td>
-                </tr>)}</tbody>
-            </table>
-        </div>
-        {!rows.length && <p className="track-vision__hint">No retained masks yet.</p>}
-        {!frame?.detections.depth && <p className="track-vision__hint">Waiting for depth.</p>}
-    </div>;
+    return null;
 }

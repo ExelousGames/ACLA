@@ -14,7 +14,7 @@ it.each(['v1', 'v2'] as const)('saves and restores position model %s', (position
     expect(readTrackVisionSettings().positionModelVersion).toBe(positionModelVersion);
 });
 
-describe.each(['segmentEnabled', 'depthEnabled'] as const)('%s', (setting) => {
+describe.each(['segmentEnabled', 'depthEnabled', 'positionEnabled'] as const)('%s', (setting) => {
     it.each([undefined, null, 'false', 0, true])('keeps the model enabled for legacy or invalid settings: %s', (value) => {
         window.localStorage.setItem(TRACK_VISION_SETTINGS_KEY, JSON.stringify({ version: 1, [setting]: value }));
         expect(readTrackVisionSettings()[setting]).toBe(true);

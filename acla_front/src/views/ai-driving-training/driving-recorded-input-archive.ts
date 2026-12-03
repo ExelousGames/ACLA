@@ -1,8 +1,7 @@
-import type { PolicyCameraImage } from 'views/live-session/live-session-recording/policy-camera';
 import type { DrivingPolicyInput } from './driving-memory';
+import type { DrivingVisionFrame } from './driving-vision';
 
-type ArchivedCamera = { width: number; height: number; pixels: Blob };
-export type RecordedInputReads = Map<ArchivedCamera, Promise<PolicyCameraImage>>;
+export type RecordedInputReads = Map<Blob, Promise<DrivingVisionFrame>>;
 export type ArchivedRecordedInput = (reads: RecordedInputReads) => Promise<DrivingPolicyInput>;
 
 function readTrainingBytes(blob: Blob): Promise<ArrayBuffer> {
@@ -14,40 +13,39 @@ function readTrainingBytes(blob: Blob): Promise<ArrayBuffer> {
     });
 }
 
-function restoreCamera(camera: ArchivedCamera, reads: RecordedInputReads): Promise<PolicyCameraImage> {
-    const cached = reads.get(camera);
+function restoreVision(vision: Blob, reads: RecordedInputReads): Promise<DrivingVisionFrame> {
+    const cached = reads.get(vision);
     if (cached) return cached;
-    const read = readTrainingBytes(camera.pixels).then(bytes =>
-        ({ width: camera.width, height: camera.height, rgb: new Uint8Array(bytes) }));
-    reads.set(camera, read);
+    const read = readTrainingBytes(vision).then(bytes => ({ features: new Float32Array(bytes) }));
+    reads.set(vision, read);
     return read;
 }
 
-/** Share archived history images and let the browser page stored pixels to disk. */
+/** Store each frame's vision features once across current observations and their histories. */
 export class RecordedInputArchive {
-    private cameras = new WeakMap<PolicyCameraImage, ArchivedCamera>();
+    private frames = new WeakMap<DrivingVisionFrame, Blob>();
 
-    private archiveCamera(image: PolicyCameraImage): ArchivedCamera {
-        let camera = this.cameras.get(image);
-        if (!camera) {
-            camera = { width: image.width, height: image.height, pixels: new Blob([image.rgb]) };
-            this.cameras.set(image, camera);
+    private archiveVision(frame: DrivingVisionFrame): Blob {
+        let archived = this.frames.get(frame);
+        if (!archived) {
+            archived = new Blob([frame.features]);
+            this.frames.set(frame, archived);
         }
-        return camera;
+        return archived;
     }
 
-    archive({ features, cameras, recordedHistory, recurrent }: DrivingPolicyInput): ArchivedRecordedInput {
+    archive({ features, vision, recordedHistory, recurrent }: DrivingPolicyInput): ArchivedRecordedInput {
         const archivedFeatures = new Blob([Float64Array.from(features)]);
-        const archivedCameras = cameras.map(image => image && this.archiveCamera(image));
-        const archivedHistory = recordedHistory?.map(({ camera, ...frame }) => ({ ...frame, camera: this.archiveCamera(camera) }));
+        const archivedVision = vision.map(frame => frame && this.archiveVision(frame));
+        const archivedHistory = recordedHistory?.map(({ vision, ...frame }) => ({ ...frame, vision: this.archiveVision(vision) }));
         return async (reads) => {
-            const [featureBytes, cameras, recordedHistory] = await Promise.all([
+            const [featureBytes, vision, recordedHistory] = await Promise.all([
                 readTrainingBytes(archivedFeatures),
-                Promise.all(archivedCameras.map(camera => camera && restoreCamera(camera, reads))),
-                archivedHistory && Promise.all(archivedHistory.map(async ({ camera, ...frame }) =>
-                    ({ ...frame, camera: await restoreCamera(camera, reads) }))),
+                Promise.all(archivedVision.map(frame => frame && restoreVision(frame, reads))),
+                archivedHistory && Promise.all(archivedHistory.map(async ({ vision, ...frame }) =>
+                    ({ ...frame, vision: await restoreVision(vision, reads) }))),
             ]);
-            return { features: Array.from(new Float64Array(featureBytes)), cameras, recurrent,
+            return { features: Array.from(new Float64Array(featureBytes)), vision, recurrent,
                 ...(recordedHistory && { recordedHistory }) };
         };
     }

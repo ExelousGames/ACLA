@@ -14,7 +14,6 @@ function setup(draw: number | (() => number) = 0.7, learning: Partial<ReturnType
     const { observation } = trainingFixture(), config = cloneConfig();
     Object.assign(config.learning, { explorationMode: 'random' }, learning);
     config.network.hiddenUnits = 3;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 2; });
     return { observation, input: new DrivingMemory(config).encode(observation),
         policy: new DrivingPolicy(observation.context, observation.features.length, typeof draw === 'number' ? () => draw : draw, config) };
 }
@@ -109,17 +108,6 @@ it('uploads initialized weights once and releases the CPU seed after GPU initial
     expect(policy).toHaveProperty('initialWeights', undefined);
     expect(() => policy.checkpoint()).toThrow(/awaited/);
     expect(await policy.checkpointAsync()).toEqual(seed);
-});
-
-it('initializes camera inspection on demand without changing model weights or training steps', async () => {
-    const { policy, observation } = setup(), seed = policy.checkpoint();
-    const inspection = await policy.inspectCameraAsync(observation.camera);
-    const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
-    expect(gpu.inspectCamera).toHaveBeenCalledWith(observation.camera);
-    expect(inspection.layers).toHaveLength(policy.configuration.network.cameraLayers.length);
-    expect(await policy.checkpointAsync()).toEqual(seed);
-    policy.dispose();
-    await expect(policy.inspectCameraAsync(observation.camera)).rejects.toThrow(/released/);
 });
 
 it('decodes held-out predictions without changing training weights, steps or exploration', async () => {

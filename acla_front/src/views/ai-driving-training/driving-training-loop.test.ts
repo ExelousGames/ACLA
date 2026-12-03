@@ -16,8 +16,7 @@ import { DrivingImpactMonitor } from './driving-impact-monitor';
 jest.mock('./driving-model-defaults.json', () => {
     const config = jest.requireActual('./driving-model-defaults.json');
     return { ...config, learning: { ...config.learning, sequenceSeconds: 0.001, explorationPlanIntervalSeconds: 0.1 },
-        network: { ...config.network, hiddenUnits: 3, cameraProjectionUnits: 8,
-            cameraLayers: config.network.cameraLayers.map((layer: object) => ({ ...layer, channels: 2 })) } };
+        network: { ...config.network, hiddenUnits: 3, cameraProjectionUnits: 8 } };
 });
 
 const flush = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
@@ -1809,7 +1808,7 @@ it.each([true, false])('scores progress once per fresh frame without reference-l
         episodeReward += run.loop.state.reward!.total;
         expect(run.loop.state.episodeReward).toBeCloseTo(episodeReward);
         expect(learn.mock.calls.slice(-1)).toEqual(train ? [[expect.anything(), run.loop.state.reward!.total,
-            expect.objectContaining({ features: expect.any(Array), cameras: expect.any(Array) }), 0.2, expect.any(Array)]] : []);
+            expect.objectContaining({ features: expect.any(Array), vision: expect.any(Array) }), 0.2, expect.any(Array)]] : []);
         const reward = run.loop.state.reward;
         jest.advanceTimersByTime(100); await flush();
         expect(run.loop.state.reward).toBe(reward); // Repeated images do not count reward again.
@@ -2301,7 +2300,7 @@ it.each((['ai', 'manual'] as const).flatMap((source) =>
     if (fault === 'capture') next.vision.capturedAt = 1299;
     if (fault === 'range') next.vision.telemetry = { ...next.vision.telemetry!,
         currentTelemetry: { ...next.vision.telemetry!.currentTelemetry, Physics_gas: 2 } };
-    if (fault === 'camera') delete next.vision.camera;
+    if (fault === 'camera') delete next.vision.vision;
     const input = readDrivingObservation(next.live, next.vision, next.referenceLap, 50, 2800, undefined, circuitMapFixture(next.referenceLap));
     if (fault === 'context') input.observation!.context = { ...input.observation!.context, car: 'different' };
     if (fault === 'features') input.observation!.features[0] = NaN;
@@ -2313,7 +2312,7 @@ it.each((['ai', 'manual'] as const).flatMap((source) =>
     expect(run.loop.state.status).toContain(source === 'ai' ? 'retrying' : 'learning off');
     expect(run.controller.apply).toHaveBeenLastCalledWith(expectedAction);
     expect(() => run.loop.setControlSource('ai')).toThrow();
-    expect(run.loop.state.status).toMatch(/session changed|reference changed|changed during this episode|fresh, running live telemetry|fresh image|valid ranges|camera pixels|camera observations|matching model inputs|Invalid policy observation/);
+    expect(run.loop.state.status).toMatch(/session changed|reference changed|changed during this episode|fresh, running live telemetry|fresh Track Vision|valid ranges|segmentation and (relative )?depth|vision observation|matching model inputs|Invalid policy observation/);
     run.input({ observation: { ...run.fixture.observation, capturedAt: 3000 } }, 3000);
     jest.advanceTimersByTime(50); await flush();
     expect(run.loop.state).toMatchObject({ mode: 'training', source });
@@ -2483,7 +2482,7 @@ it.each([true, false].flatMap((train) => [0.248, 0.25].map((normalizedPosition) 
     expect(reward.total).toBeCloseTo(reward.progress + reward.timing + reward.steeringChange + reward.throttleChange + reward.brakeChange);
     expect(run.loop.state.episodeReward).toBe(reward.total);
     expect(learn.mock.calls.slice(-1)).toEqual(train ? [[expect.anything(), reward.total,
-        expect.objectContaining({ features: expect.any(Array), cameras: expect.any(Array) }), 0.2, expect.any(Array)]] : []);
+        expect.objectContaining({ features: expect.any(Array), vision: expect.any(Array) }), 0.2, expect.any(Array)]] : []);
     await run.loop.stop();
 });
 
@@ -2513,7 +2512,7 @@ it.each([true, false].flatMap((train) => [40, 160].map((speed) => ({ train, spee
         episodeReward += reward.total;
         expect(run.loop.state.episodeReward).toBeCloseTo(episodeReward);
         expect(learn.mock.calls.slice(-1)).toEqual(train ? [[expect.anything(), reward.total,
-            expect.objectContaining({ features: expect.any(Array), cameras: expect.any(Array) }), 0.2, expect.any(Array)]] : []);
+            expect.objectContaining({ features: expect.any(Array), vision: expect.any(Array) }), 0.2, expect.any(Array)]] : []);
     }
     expect(learn).toHaveBeenCalledTimes(train ? throttles.length : 0);
     await run.loop.stop();

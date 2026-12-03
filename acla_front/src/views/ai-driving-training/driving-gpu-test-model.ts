@@ -1,14 +1,12 @@
 import { DrivingGpuModel, GpuPolicyPass } from './driving-gpu-model';
 import type { PolicyWeights } from './driving-policy';
-import { drivingCameraLayers } from './driving-model-config';
 
 /** GPU boundary stub for UI/coordination tests in jsdom. Returns preset output
- * biases and a persistence sentinel; it implements no CNN, GRU or learning math.
+ * biases and a persistence sentinel without running any model math.
  * Actual numerical behavior is tested in scripts/check-driving-gpu.cjs. */
 export function mockDrivingGpu() {
     return jest.spyOn(DrivingGpuModel, 'create').mockImplementation(async (config, state) => {
         const weights = {
-            cameraWeights: state.cameraWeights,
             cameraProjectionWeights: state.cameraProjectionWeights,
             ...(state.cameraNormWeights && { cameraNormWeights: state.cameraNormWeights }),
             ...(state.gruNormWeights && { gruNormWeights: state.gruNormWeights }),
@@ -23,8 +21,6 @@ export function mockDrivingGpu() {
             else weights.gruWeights[0][0] += 0.00001;
         };
         return {
-            inspectCamera: jest.fn(async () => ({ layers: drivingCameraLayers(config).map(({ width, height, channels }, index) =>
-                ({ index, width, height, channels, values: new Float32Array(width * height * channels) })) })),
             forward: jest.fn(async () => ({ pass: { released: false } as GpuPolicyPass,
                 outputs: weights.outputWeights.map((row) => row[config.network.hiddenUnits]), logStds: weights.sac.logStds.slice() })),
             predictRecorded: jest.fn(async () => Float32Array.from(weights.outputWeights, (row) => row[config.network.hiddenUnits])),

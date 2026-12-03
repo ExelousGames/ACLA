@@ -33,13 +33,6 @@
 .track-vision__filter-list strong { font-size: 11px; font-weight: 500; }
 .track-vision__depth-scale { display: flex; align-items: center; gap: 10px; color: var(--lp-gray, #a4adbb); font-size: 11px; }
 .track-vision__depth-scale i { flex: 1; height: 6px; border-radius: 3px; }
-.track-vision__table-wrap { overflow-x: auto; }
-.track-vision__depth-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 11px; font-variant-numeric: tabular-nums; }
-.track-vision__depth-table caption { text-align: left; margin-bottom: 10px; color: var(--lp-gray, #a4adbb); }
-.track-vision__depth-table th, .track-vision__depth-table td { padding: 9px 8px; border-bottom: 1px solid var(--lp-border, #343b46); white-space: nowrap; }
-.track-vision__depth-table thead th { color: var(--lp-gray, #a4adbb); font-weight: 400; }
-.track-vision__depth-table tbody th { font-weight: 500; }
-.track-vision__depth-table td:nth-child(2) { color: #37efac; }
 .track-vision__settings { flex-shrink: 0; border: 1px solid var(--lp-border, #343b46); border-radius: 8px; padding: 10px; }
 .track-vision__settings summary { cursor: pointer; font-weight: 500; }
 .track-vision__settings summary span { margin-left: 8px; color: var(--lp-gray, #a4adbb); font-size: 10px; font-weight: 400; }

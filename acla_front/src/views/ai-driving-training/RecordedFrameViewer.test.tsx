@@ -5,7 +5,7 @@ import trainingLabels from 'data/recorded-training-labels.json';
 import { encodeVideoTelemetryStart } from 'data/session-video-timing';
 import RecordedFrameViewer, { RecordedFrameViewerHandle, type RecordedReplayFrame } from './RecordedFrameViewer';
 import { cloneConfig } from './driving-model-config';
-import type { DrivingPolicy } from './driving-policy';
+import { DRIVING_VISION_INPUTS, DRIVING_VISION_LABELS, RecordedDrivingVision, type DrivingVisionFrame } from './driving-vision';
 import { findRecordedTelemetry, parseRecordedDrivingSessionStream, type RecordedDrivingRow, type RecordedDrivingSession } from './recorded-driving-session';
 import type { TrainingAnnotation, TrainingSelection } from './RecordedTrainingRanges';
 
@@ -13,7 +13,15 @@ jest.mock('./recorded-driving-session', () => ({
     ...jest.requireActual('./recorded-driving-session'),
     parseRecordedDrivingSessionStream: jest.fn(),
 }));
+jest.mock('./driving-vision', () => ({
+    ...jest.requireActual('./driving-vision-frame'),
+    RecordedDrivingVision: { create: jest.fn() },
+}));
 const parse = jest.mocked(parseRecordedDrivingSessionStream);
+const createVision = jest.mocked(RecordedDrivingVision.create);
+const detect = jest.fn<Promise<DrivingVisionFrame>, [HTMLCanvasElement]>();
+const dispose = jest.fn(async () => undefined);
+const visionFrame = { features: new Float32Array(DRIVING_VISION_INPUTS).fill(0.25) };
 const telemetryStream = (name: string) => ({ name } as unknown as ReadableStream<Uint8Array>);
 const recordedRow = (index: number, timeSeconds: number, throttle: number, brake: number, gear: number): RecordedDrivingRow => ({
     index, timeSeconds, segment: 0, sample: { Physics_gas: throttle, Physics_brake: brake, Physics_gear: gear },
@@ -22,8 +30,6 @@ const recording: RecordedDrivingSession = { id: 'local-1', game: 'acc',
     rows: [recordedRow(0, 0, 0.2, 0.6, 2), recordedRow(1, 0.125, 0.45, 0.3, 3),
         recordedRow(2, 0.25, 0.7, 0.15, 4), recordedRow(3, 0.3, 0.8, 0.1, 4)],
     startTimeSeconds: 100, durationSeconds: 0.3, timestampField: 'Graphics_analyst_session_time' };
-const result = (peak: number) => ({ layers: [{ index: 0, width: 2, height: 1, channels: 2,
-    values: new Float32Array([peak, 0, peak / 2, -0.1]) }] });
 const originalFetch = window.fetch;
 const configuredLabels = [...trainingLabels];
 function enableShiftLabels() {
@@ -34,6 +40,9 @@ function enableShiftLabels() {
 
 beforeEach(() => {
     parse.mockReset().mockResolvedValue(recording);
+    detect.mockReset().mockResolvedValue(visionFrame);
+    dispose.mockClear();
+    createVision.mockReset().mockResolvedValue({ detect, dispose } as unknown as RecordedDrivingVision);
     Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: jest.fn(() => 'blob:recorded-video') });
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: jest.fn() });
     jest.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => undefined);
@@ -130,7 +139,7 @@ async function loadAnnotationPreview(duration: number) {
 
 it('uses manual alignment for local video with embedded timing and revokes its video URL', async () => {
     const onFrame = jest.fn();
-    const view = render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={onFrame} />);
+    const view = render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={onFrame} />);
     const timing = encodeVideoTelemetryStart(100.125);
     const file = new File(['video', timing], 'drive.mp4', { type: 'video/mp4' });
     const readTail = jest.spyOn(file, 'slice').mockReturnValue({ arrayBuffer: async () => timing.buffer } as Blob);
@@ -138,8 +147,9 @@ it('uses manual alignment for local video with embedded timing and revokes its v
     await loadTelemetry();
     expect(parse).toHaveBeenCalledWith(telemetryStream('drive.jsonl'), 'acc', expect.any(AbortSignal));
     expect(readTail).not.toHaveBeenCalled();
-    expect(onFrame).toHaveBeenLastCalledWith(expect.objectContaining({ session: recording, videoSeconds: 0, telemetrySeconds: 100,
-        camera: expect.objectContaining({ width: 384, height: 216, rgb: expect.any(Uint8Array) }) }));
+    await waitFor(() => expect(onFrame).toHaveBeenLastCalledWith(expect.objectContaining({
+        session: recording, videoSeconds: 0, telemetrySeconds: 100, vision: visionFrame })));
+    expect(detect).toHaveBeenLastCalledWith(expect.objectContaining({ width: 16, height: 9 }));
     const timeline = within(screen.getByRole('region', { name: 'Recorded telemetry timeline' }));
     expect(timeline.getByLabelText('Throttle at playhead')).toHaveTextContent('20%');
     expect(timeline.getByLabelText('Brake at playhead')).toHaveTextContent('60%');
@@ -155,10 +165,31 @@ it('uses manual alignment for local video with embedded timing and revokes its v
     expect(onFrame).toHaveBeenLastCalledWith(expect.objectContaining({ telemetrySeconds: 100.25 }));
     expect(timeline.getByLabelText('Throttle at playhead')).toHaveTextContent('70%');
     expect(timeline.getByLabelText('Gear at playhead')).toHaveTextContent('3');
-    expect(screen.getByRole('button', { name: 'Inspect current frame' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Inspect current frame' })).toBeEnabled();
     view.unmount();
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:recorded-video');
     expect(onFrame).toHaveBeenLastCalledWith(null);
+    await waitFor(() => expect(dispose).toHaveBeenCalledTimes(1));
+});
+
+it('publishes only the latest playhead observation after vision inference completes', async () => {
+    const onFrame = jest.fn();
+    let finish!: (frame: DrivingVisionFrame) => void;
+    detect.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={onFrame} />);
+    const video = await loadVideo();
+    await loadTelemetry();
+    await waitFor(() => expect(detect).toHaveBeenCalledTimes(1));
+
+    await act(async () => { video.currentTime = 0.125; });
+    expect(onFrame).toHaveBeenLastCalledWith(expect.objectContaining({ videoSeconds: 0.125 }));
+    expect(detect).toHaveBeenCalledTimes(1);
+
+    const earlierVision = { features: new Float32Array(DRIVING_VISION_INPUTS).fill(0.75) };
+    await act(async () => { finish(earlierVision); });
+    expect(detect).toHaveBeenCalledTimes(2);
+    expect(onFrame).not.toHaveBeenCalledWith(expect.objectContaining({ vision: earlierVision }));
+    expect(onFrame).toHaveBeenLastCalledWith(expect.objectContaining({ videoSeconds: 0.125, vision: visionFrame }));
 });
 
 it('shows the formatted lap time from streamed telemetry while scrubbing and playing', async () => {
@@ -175,7 +206,7 @@ it('shows the formatted lap time from streamed telemetry while scrubbing and pla
         controller.enqueue(new TextEncoder().encode(rows.map((row) => JSON.stringify(row)).join('\n')));
         controller.close();
     } }) });
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
     const player = await loadVideo();
     fireEvent.change(screen.getByLabelText('Telemetry JSONL'), { target: { files: [telemetry] } });
 
@@ -196,7 +227,7 @@ it('shows the formatted lap time from streamed telemetry while scrubbing and pla
 
 it('changes recorded video playback speed without moving the playhead and keeps it across videos', async () => {
     jest.mocked(URL.createObjectURL).mockImplementation((file) => `blob:${(file as File).name}`);
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
     const video = await loadVideo();
     const slider = screen.getByRole('slider', { name: 'Playback speed' });
     expect(slider).toHaveAttribute('min', '0.25');
@@ -226,7 +257,7 @@ it('changes recorded video playback speed without moving the playhead and keeps 
 });
 
 it('still seeks across the recording on a quick press, a regular drag or a slider value change', async () => {
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
     const video = await loadVideo(600);
     const timeline = mockTimeline();
 
@@ -253,7 +284,7 @@ it('keeps the telemetry plot, full recording progress and video in sync while zo
         recordedRow(0, 0, 0, 1, 2), recordedRow(1, 0.125, 0.1, 0.9, 3),
         recordedRow(2, 225, 0.8, 0.2, 4), recordedRow(3, 300, 0.4, 0.6, 3), recordedRow(4, 599, 1, 0, 5),
     ] });
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
     const video = await loadVideo(600);
     await loadTelemetry();
     const timeline = within(screen.getByRole('region', { name: 'Recorded telemetry timeline' }));
@@ -318,7 +349,7 @@ it('keeps the telemetry plot, full recording progress and video in sync while zo
 });
 
 it.each(['pointerup', 'pointercancel'])('fine-tunes the playhead after a hold and exits on %s', async (end) => {
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
     const video = await loadVideo(600);
     const timeline = mockTimeline();
     expect(timeline).toHaveAccessibleDescription('Hold the progress bar, then drag to fine-tune.');
@@ -349,7 +380,7 @@ it.each(['pointerup', 'pointercancel'])('fine-tunes the playhead after a hold an
 });
 
 it.each([[108, 88, 0], [1092, 1112, 599.999]])('keeps a fine adjustment from %s px within the recording', async (startX, outsideX, limit) => {
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
     const video = await loadVideo(600);
     const timeline = mockTimeline();
 
@@ -378,7 +409,7 @@ it('previews, saves and replays an edited offset for a timed annotation and supp
     }));
     const onFrame = jest.fn();
     const ref = React.createRef<RecordedFrameViewerHandle>();
-    render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} policy={null} disabled={false} onFrame={onFrame} />);
+    render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} disabled={false} onFrame={onFrame} />);
     pickAnnotations(annotation.name);
     const video = await loadAnnotationPreview(2.5);
     await act(async () => { video.currentTime = 0.2; });
@@ -415,7 +446,7 @@ it('previews, saves and replays an edited offset for a timed annotation and supp
 it('allows negative manual alignment with legacy telemetry using the game clock', async () => {
     const onFrame = jest.fn();
     parse.mockResolvedValue({ ...recording, timestampField: 'Graphics_game_time' });
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={onFrame} />);
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={onFrame} />);
     const video = await loadVideo();
     await loadTelemetry();
     await act(async () => { video.currentTime = 0.1; });
@@ -430,7 +461,7 @@ it('does not apply a saved or manually edited offset to replacement telemetry', 
         savedAnnotation('drive.json', video.name, telemetry.name, draft.offsetSeconds, null));
     window.recordedTrainingRanges = { read: jest.fn(async () => first.selection), write, update: jest.fn(), open: jest.fn(), scan: jest.fn() };
     const onFrame = jest.fn();
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={onFrame} />);
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={onFrame} />);
     const video = await loadVideo();
     await loadTelemetry();
     await act(async () => { video.currentTime = 0.2; });
@@ -448,7 +479,7 @@ it('does not apply a saved or manually edited offset to replacement telemetry', 
 });
 
 it('requires explicit file choices when a folder contains multiple recordings', () => {
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={() => undefined} />);
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={() => undefined} />);
     openEditor();
     fireEvent.change(screen.getByLabelText('Working folder'), { target: { files: [
         new File(['a'], 'a.mp4'), new File(['b'], 'b.mp4'), new File(['a'], 'a.jsonl'), new File(['b'], 'b.jsonl'),
@@ -460,7 +491,7 @@ it('requires explicit file choices when a folder contains multiple recordings', 
 });
 
 it('keeps missing-folder-file errors visible after loading the video and clears them when the pair is complete', async () => {
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={() => undefined} />);
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={() => undefined} />);
     openEditor();
     fireEvent.change(screen.getByLabelText('Working folder'), { target: { files: [new File(['video'], 'drive.mp4')] } });
     await screen.findByLabelText('Original recorded video');
@@ -484,7 +515,7 @@ it('discovers pairs from the working folder before opening an editor and updates
     const readTelemetry = jest.fn(() => telemetryStream(telemetry.name));
     Object.defineProperty(telemetry, 'stream', { value: readTelemetry });
     const onReplayReadyChange = jest.fn();
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false}
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false}
         onFrame={jest.fn()} onReplayReadyChange={onReplayReadyChange} />);
     const folder = screen.getByLabelText('Working folder');
     expect(folder).toHaveAttribute('webkitdirectory');
@@ -520,7 +551,7 @@ it('removes a folder video from the add-new picker as soon as its annotation is 
     jest.mocked(bridge.write).mockResolvedValue(savedAnnotation('drive.mp4.training-ranges.json', 'drive.mp4', 'drive.jsonl', 0, null));
     const telemetry = folderFile('practice/drive.jsonl');
     Object.defineProperty(telemetry, 'stream', { value: () => telemetryStream(telemetry.name) });
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
     fireEvent.change(screen.getByLabelText('Working folder'), { target: { files: [folderFile('practice/drive.mp4'), telemetry] } });
     await screen.findByText('practice · 0 annotated recording pairs found');
     openEditor();
@@ -534,26 +565,16 @@ it('removes a folder video from the add-new picker as soon as its annotation is 
     expect(screen.getByText('All videos in the working folder already have training annotations.')).toBeVisible();
 });
 
-it('shows actual feature-map values and ranks real sampled frames for every channel', async () => {
-    const inspect = jest.fn().mockResolvedValueOnce(result(2)).mockResolvedValueOnce(result(1))
-        .mockResolvedValueOnce(result(3)).mockResolvedValueOnce(result(2));
-    const model = { steps: 20, inspectCameraAsync: inspect } as unknown as DrivingPolicy;
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={model} disabled={false} onFrame={() => undefined} />);
+it('inspects the segmentation and depth grids without a driving policy', async () => {
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={() => undefined} />);
     await loadVideo();
     fireEvent.click(screen.getByRole('button', { name: 'Inspect current frame' }));
-    await screen.findByLabelText('Layer 1, channel 1 activation map');
-    expect(screen.getByText(/Mean 1.50000 · Peak 2.00000/)).toBeInTheDocument();
+    await screen.findByLabelText('Track observation grid');
     expect(screen.getByAltText('Original recorded frame at 0:00.00')).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText('Feature channel'), { target: { value: '1' } });
-    expect(screen.getByLabelText('Layer 1, channel 2 activation map')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Find strongest examples' }));
-    await screen.findByText(/Scan complete · Layer 1 · 3 frames sampled every 1 seconds/);
-    const strongest = within(screen.getByLabelText('Strongest examples for channel 1')).getAllByRole('button');
-    expect(strongest.map((button) => button.textContent)).toEqual(['0:01.00 · 3.00000', '0:02.00 · 2.00000', '0:00.00 · 1.00000']);
-    expect(within(screen.getByLabelText('Strongest examples for channel 2')).getByText('No positive activation in sampled frames.')).toBeInTheDocument();
-    expect(inspect).toHaveBeenCalledTimes(4);
+    fireEvent.change(screen.getByLabelText('Vision channel'), { target: { value: String(DRIVING_VISION_LABELS.length - 1) } });
+    expect(screen.getByLabelText('Relative depth observation grid')).toBeInTheDocument();
+    expect(detect).toHaveBeenCalledTimes(1);
     await loadTelemetry();
-    expect(screen.queryByLabelText('Strongest examples for channel 1')).not.toBeInTheDocument();
     expect(screen.queryByAltText('Original recorded frame at 0:00.00')).not.toBeInTheDocument();
 });
 
@@ -563,7 +584,7 @@ it('replays only the overlap, awaits each training consumer, and stops on cancel
         selection: { ...annotation.selection, fullRecordingLabel: 'Warmup' } }]);
     const ref = React.createRef<RecordedFrameViewerHandle>();
     const onBusyChange = jest.fn();
-    render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} policy={null} disabled={false}
+    render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} disabled={false}
         onFrame={() => undefined} onBusyChange={onBusyChange} />);
     pickAnnotations('drive.json');
     await loadAnnotationPreview(2.5);
@@ -575,7 +596,7 @@ it('replays only the overlap, awaits each training consumer, and stops on cancel
     await act(async () => { pending = ref.current!.replay(consume, abort.signal, onProgress); await Promise.resolve(); });
     expect(consume).toHaveBeenCalledTimes(1);
     expect(consume).toHaveBeenCalledWith(expect.objectContaining({ videoSeconds: 0.5, telemetrySeconds: 100,
-        recordingId: annotation.id, clipLabel: 'Warmup' }));
+        recordingId: annotation.id, clipLabel: 'Warmup', vision: visionFrame }));
     expect(onBusyChange).toHaveBeenLastCalledWith(true);
     await act(async () => {
         abort.abort(); finish();
@@ -594,7 +615,7 @@ it('marks, edits and removes saved ranges on the timeline, and restores each vid
         return stored;
     });
     window.recordedTrainingRanges = { read: jest.fn(async () => stored?.selection ?? null), write, update: jest.fn(), open: jest.fn(), scan: jest.fn() };
-    const props = { configuration: cloneConfig(), policy: null, disabled: false, onFrame: jest.fn() };
+    const props = { configuration: cloneConfig(), disabled: false, onFrame: jest.fn() };
     const view = render(<RecordedFrameViewer {...props} />);
     const video = await loadVideo();
     await loadTelemetry();
@@ -679,7 +700,7 @@ it.each([
     parse.mockResolvedValue({ ...recording, rows, durationSeconds: 2.375 });
     const configuration = cloneConfig();
     configuration.runtime.controlIntervalMs = 125;
-    render(<RecordedFrameViewer configuration={configuration} policy={null} disabled={false} onFrame={jest.fn()} />);
+    render(<RecordedFrameViewer configuration={configuration} disabled={false} onFrame={jest.fn()} />);
     pickAnnotations(annotation.name);
     const video = await loadAnnotationPreview(3);
     const timeline = within(screen.getByRole('region', { name: 'Label timeline' }));
@@ -726,7 +747,7 @@ it('quick shift labels stop at saved shift clips and manual ranges can still ove
     parse.mockResolvedValue({ ...recording, rows, startTimeSeconds: 0, durationSeconds: 1.875 });
     const configuration = cloneConfig();
     configuration.runtime.controlIntervalMs = 125;
-    render(<RecordedFrameViewer configuration={configuration} policy={null} disabled={false} onFrame={jest.fn()} />);
+    render(<RecordedFrameViewer configuration={configuration} disabled={false} onFrame={jest.fn()} />);
     pickAnnotations(annotation.name);
     const video = await loadAnnotationPreview(2);
     const timeline = within(screen.getByRole('region', { name: 'Label timeline' }));
@@ -765,7 +786,7 @@ it('replays the new gear when the shift is at the end of the aligned recording',
     const ref = React.createRef<RecordedFrameViewerHandle>();
     const configuration = cloneConfig();
     configuration.runtime.controlIntervalMs = 120;
-    render(<RecordedFrameViewer ref={ref} configuration={configuration} policy={null} disabled={false} onFrame={jest.fn()} />);
+    render(<RecordedFrameViewer ref={ref} configuration={configuration} disabled={false} onFrame={jest.fn()} />);
     pickAnnotations(annotation.name);
     await loadAnnotationPreview(2.5);
     expect(screen.queryByRole('button', { name: 'Add shift down' })).not.toBeInTheDocument();
@@ -791,7 +812,7 @@ it('groups clips by label while keeping identical ranges independently selectabl
         { start: 1.1, end: 1.4, label: 'Hairpin' },
     ]);
     mockAnnotationPicker([annotation]);
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
     pickAnnotations(annotation.name);
     await loadAnnotationPreview(2.5);
     const timeline = within(screen.getByRole('region', { name: 'Label timeline' }));
@@ -831,7 +852,7 @@ it('drag-selects clips across label lanes and removes them as one annotation cha
     const update = jest.mocked(window.recordedTrainingRanges!.update).mockResolvedValue({
         ...annotation, selection: { ...annotation.selection, ranges: [chicane] },
     });
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
     pickAnnotations(annotation.name);
     const video = await loadAnnotationPreview(2.5);
     const timeline = within(screen.getByRole('region', { name: 'Label timeline' }));
@@ -898,7 +919,7 @@ it('zooms and fits the clip timeline without changing clip times', async () => {
         { start: 0.5, end: 1, label: 'Hairpin' },
     ]);
     mockAnnotationPicker([annotation]);
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
     pickAnnotations(annotation.name);
     await loadAnnotationPreview(2.5);
     const timeline = within(screen.getByRole('region', { name: 'Label timeline' }));
@@ -952,7 +973,7 @@ it('updates a clip label in a saved annotation and preserves its training checkb
     const edited = { ...second, selection: { ...second.selection, ranges: [{ start: 0.2, end: 0.5, label: 'Switch lane left' }] } };
     mockAnnotationPicker([first, second]);
     const update = jest.mocked(window.recordedTrainingRanges!.update).mockResolvedValueOnce(resized).mockResolvedValueOnce(edited);
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
     pickAnnotations(first.name, second.name);
     await loadAnnotationPreview(2.5);
     const secondCheckbox = screen.getByRole('checkbox', { name: /^second\.json/ });
@@ -992,7 +1013,7 @@ it('selects and clears a fixed label for the full recording', async () => {
     const labeled = { ...annotation, selection: { ...annotation.selection, fullRecordingLabel: 'Warmup' } };
     mockAnnotationPicker([annotation]);
     const update = jest.mocked(window.recordedTrainingRanges!.update).mockResolvedValueOnce(labeled).mockResolvedValueOnce(annotation);
-    render(<RecordedFrameViewer configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
     pickAnnotations(annotation.name);
     await loadAnnotationPreview(2.5);
     const label = screen.getByRole('combobox', { name: 'Full recording label (optional)' });
@@ -1020,7 +1041,7 @@ it('uses the saved simulator for renamed telemetry and allows restoring automati
     const update = jest.mocked(window.recordedTrainingRanges!.update).mockResolvedValueOnce(addedGame).mockResolvedValueOnce(annotation);
     parse.mockImplementation(async (_, game) => ({ ...recording, game }));
     const ref = React.createRef<RecordedFrameViewerHandle>();
-    render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
+    render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
     pickAnnotations(annotation.name);
     await loadAnnotationPreview(2.5);
     const game = screen.getByLabelText('Game for JSONL without game metadata');
@@ -1072,7 +1093,7 @@ it('counts and replays every clip from the checked annotation files, including o
     function View() {
         const [container, setContainer] = React.useState<HTMLDivElement | null>(null);
         return <>
-            <RecordedFrameViewer ref={ref} configuration={config} policy={null} disabled={false}
+            <RecordedFrameViewer ref={ref} configuration={config} disabled={false}
                 trainingPickerContainer={container} onFrame={jest.fn()} onReplayReadyChange={onReplayReadyChange}
                 onReplaySelectionChange={onReplaySelectionChange} />
             <section aria-label="AI driver"><div ref={setContainer} /></section>
@@ -1124,12 +1145,16 @@ it('counts and replays every clip from the checked annotation files, including o
         positions.push([frame.recordingId, frame.clipLabel, Number(frame.videoSeconds.toFixed(3)),
             Number(frame.telemetrySeconds.toFixed(3)), frame.startsRange]);
     }, new AbortController().signal, undefined, 100));
+    expect(createVision).not.toHaveBeenCalled();
     const frames: typeof positions = [];
     const onProgress = jest.fn();
     await act(async () => ref.current!.replay(async (frame) => {
+        expect(frame.vision).toBe(visionFrame);
         frames.push([frame.recordingId, frame.clipLabel, Number(frame.videoSeconds.toFixed(3)),
             Number(frame.telemetrySeconds.toFixed(3)), frame.startsRange]);
     }, new AbortController().signal, onProgress, 100));
+    expect(createVision).toHaveBeenCalledTimes(1);
+    expect(detect).toHaveBeenCalledTimes(7);
     expect(frames).toEqual([
         ['first.json', 'Traffic', 0.1, 100, true], ['first.json', 'Traffic', 0.2, 100.1, false], ['first.json', 'Traffic', 0.3, 100.2, false],
         ['first.json', 'Hairpin', 0.2, 100.1, true], ['first.json', 'Hairpin', 0.3, 100.2, false], ['first.json', 'Hairpin', 0.4, 100.3, false],
@@ -1161,7 +1186,7 @@ it('keeps clip IDs stable across measurement and replay and distinguishes same-l
     ]);
     mockAnnotationPicker([annotation]);
     const ref = React.createRef<RecordedFrameViewerHandle>();
-    render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} policy={null} disabled={false} onFrame={jest.fn()} />);
+    render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
     pickAnnotations(annotation.name);
     await loadAnnotationPreview(2.5);
 
@@ -1179,18 +1204,23 @@ it('keeps clip IDs stable across measurement and replay and distinguishes same-l
     expect(replayed.map(({ clipId }) => clipId)).toEqual(clipIds);
     expect([...measured, ...replayed].every(({ sourceId, telemetrySourceId }) =>
         sourceId === annotation.videoUrl && telemetrySourceId === annotation.telemetryUrl)).toBe(true);
+
+    detect.mockClear();
+    await act(async () => ref.current!.replay(async (frame) => {
+        expect(frame.vision).toBeUndefined();
+    }, signal, undefined, 100, { includeVision: false }));
+    expect(detect).not.toHaveBeenCalled();
 });
 
-it('ignores an in-flight inspection after the selected model changes', async () => {
-    let finish!: (value: ReturnType<typeof result>) => void;
-    const first = { steps: 20, inspectCameraAsync: jest.fn(() => new Promise((resolve) => { finish = resolve; })) } as unknown as DrivingPolicy;
-    const second = { steps: 40, inspectCameraAsync: jest.fn() } as unknown as DrivingPolicy;
-    const props = { configuration: cloneConfig(), disabled: false, onFrame: () => undefined };
-    const view = render(<RecordedFrameViewer {...props} policy={first} />);
+it('ignores an in-flight inspection after cancellation', async () => {
+    let finish!: (value: DrivingVisionFrame) => void;
+    detect.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={() => undefined} />);
     await loadVideo();
     fireEvent.click(screen.getByRole('button', { name: 'Inspect current frame' }));
-    view.rerender(<RecordedFrameViewer {...props} policy={second} />);
-    await act(async () => { finish(result(2)); });
-    expect(screen.queryByLabelText('Layer 1, channel 1 activation map')).not.toBeInTheDocument();
+    await waitFor(() => expect(detect).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel inspection' }));
+    await act(async () => { finish(visionFrame); });
+    expect(screen.queryByLabelText('Track observation grid')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Inspect current frame' })).toBeEnabled();
 });

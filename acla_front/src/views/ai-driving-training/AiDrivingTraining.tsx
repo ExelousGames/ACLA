@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { OPERATION_COMPONENT_NAMES, useOptionalOperationComponentRefDirectory } from 'contexts/OperationComponentRefContext';
+import { useOptionalOperationComponentRefDirectory } from 'contexts/OperationComponentRefContext';
 import { getVisualizationComponentName } from 'views/session-shared/visualization/visualization-component-names';
 import { liveTelemetryStore } from 'views/live-session/live-telemetry-store';
-import type { LiveSessionHandle } from 'views/live-session/LiveSessionView';
-import { SessionScreenFrameReader } from 'views/live-session/live-session-recording/session-screen-frame';
 import type { LiveTrajectoryMapHandle } from 'views/live-session/LiveTrajectoryMap';
-import { NEUTRAL, ObservationResult, readDrivingObservation, readDrivingTelemetry, type DrivingObservation } from './driving-observation';
+import type { TrackVisionHandle } from 'views/live-session/track-vision/LiveTrackVision';
+import { LiveDrivingVisionReader } from './live-driving-vision';
+import { DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH } from './driving-vision-frame';
+import { NEUTRAL, ObservationResult, readDrivingObservation, readDrivingTelemetry, type DrivingObservationMetadata } from './driving-observation';
 import { DRIVING_CENTERLINE_LOOKAHEAD_SECONDS } from './driving-centerline';
 import { DRIVING_MPC_WARMUP_SAMPLES } from './driving-mpc';
 import { DrivingPolicy, DrivingTrainingDocument, emptyTrainingDocument, type DrivingTrainingTarget } from './driving-policy';
@@ -28,7 +29,7 @@ import { RecordedDrivingBalance, recordedSamplingCategory } from './recorded-dri
 import { splitRecordedEpochs, type MeasuredRecordedEpochFrame, type RecordedEpochPartition } from './driving-recorded-epochs';
 import type { RecordedValidationMetrics } from './driving-recorded-evaluation';
 import { RecordedCriticPretraining, type RecordedCriticPretrainingProgress } from './driving-recorded-critic-pretraining';
-import { findRecordedTelemetry, readRecordedDrivingObservation, type RecordedObservationResult } from './recorded-driving-session';
+import { findRecordedTelemetry, readRecordedDrivingObservation, type RecordedObservationMetadataResult, type RecordedObservationResult } from './recorded-driving-session';
 import { loadRecordedDrivingReferences, RecordedDrivingReferences, recordedTrackKey } from './recorded-driving-reference';
 import { isConsecutiveRecordedObservation, RecordedDrivingReplay, type RecordedEpochProgress, type RecordedReplayProgress } from './recorded-driving-replay';
 import { selectLiveMapReference } from 'views/live-session/live-map-reference';
@@ -171,7 +172,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     const [testAction, setTestAction] = useState<ControllerAction>(NEUTRAL);
     const [inputSource, setInputSource] = useState<'live' | 'recorded'>('live');
     const inputSourceRef = useRef(inputSource);
-    const [screenFrames] = useState(() => new SessionScreenFrameReader());
+    const [liveVision] = useState(() => new LiveDrivingVisionReader());
     const recordedViewer = useRef<RecordedFrameViewerHandle>(null);
     const [trainingPickerContainer, setTrainingPickerContainer] = useState<HTMLDivElement | null>(null);
     const recordedFrame = useRef<RecordedDrivingFrame | null>(null);
@@ -232,7 +233,10 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         trackDrivingModelSave(destination, task);
         return task;
     };
-    const readRecorded = (frame: RecordedDrivingFrame | null, references = recordedReferences.current): RecordedObservationResult => {
+    function readRecorded(frame: RecordedDrivingFrame | null, references?: RecordingReferences | null): RecordedObservationResult;
+    function readRecorded(frame: RecordedDrivingFrame | null, references: RecordingReferences | null, requireVision: false): RecordedObservationMetadataResult;
+    function readRecorded(frame: RecordedDrivingFrame | null, references = recordedReferences.current,
+        requireVision = true): RecordedObservationResult | RecordedObservationMetadataResult {
         if (!frame) return { error: 'Waiting for a frame from replay or the annotation editor.' };
         if (!references || references.sessionId !== frame.session.id || !references.data) {
             return { error: references?.sessionId === frame.session.id && references.error
@@ -246,16 +250,18 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             ? references.data.maps.get(recordedTrackKey(frame.session.game, sample.Static_track)) ?? null : null;
         if (row && !lap) return { error: 'No reference lap matches this recording’s game, car and circuit.' };
         if (row && !map) return { error: 'No saved circuit map matches this recording. Save a matching map in Circuit Maps.' };
-        return readRecordedDrivingObservation(frame.session, frame.telemetrySeconds, frame.camera, lap,
+        if (!requireVision) return readRecordedDrivingObservation(frame.session, frame.telemetrySeconds, undefined, lap,
+            aggressionRef.current, configuration.current, map, { requireVision: false });
+        return readRecordedDrivingObservation(frame.session, frame.telemetrySeconds, frame.vision, lap,
             aggressionRef.current, configuration.current, map);
-    };
+    }
     const readLive = (): ObservationResult => {
-        const session = directoryRef.current?.findComponentRef<LiveSessionHandle>(OPERATION_COMPONENT_NAMES.LIVE_SESSION)?.current;
+        const source = directoryRef.current?.findComponentRef<TrackVisionHandle>(getVisualizationComponentName('track-vision'))?.current ?? null;
         const map = directoryRef.current?.findComponentRef<LiveTrajectoryMapHandle>(getVisualizationComponentName('live-trajectory-map'))?.current;
-        const frame = screenFrames.read(session?.getScreenCaptureStream() ?? null);
+        const started = profilingEnabledRef.current ? performance.now() : undefined;
+        const frame = liveVision.read(source);
         const live = liveTelemetryStore.getSnapshot();
         const checkedAt = Date.now();
-        const started = profilingEnabledRef.current ? performance.now() : undefined;
         const result = readDrivingObservation(live, frame,
             map?.getReferenceLap() ?? null, aggressionRef.current, checkedAt, configuration.current, map?.getCircuitMap?.() ?? null);
         if (started !== undefined) {
@@ -263,9 +269,10 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             sampledInputTiming.current = {
                 telemetryReceivedAt: live.receivedAt,
                 capturedAt: frame?.capturedAt,
-                pairedTelemetryReceivedAt: frame?.telemetry.receivedAt,
-                captureMs: frame?.timing?.processingMs,
-                publishedAt: frame?.timing?.publishedAt,
+                pairedTelemetryReceivedAt: frame?.telemetry?.receivedAt,
+                captureMs: frame?.timing?.stages.capture,
+                visionMs: frame?.timing?.totalMs,
+                publishedAt: frame?.timing?.finishedAt,
                 captureIntervalMs: frame?.timing?.captureIntervalMs,
                 observationMs,
                 observationReady: Boolean(result.observation),
@@ -291,7 +298,6 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     };
     const changeProfiling = (enabled: boolean) => {
         profilingEnabledRef.current = enabled;
-        screenFrames.setProfilingEnabled(enabled);
         loop.current?.setProfilingEnabled(enabled);
         setProfilingEnabled(enabled);
         if (enabled) refreshInputs();
@@ -474,7 +480,6 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         return () => {
             cancelled = true;
             replayAbort.current?.abort();
-            screenFrames.stop();
             unsubscribeImpact();
             mounted.current = false;
             // This ref is a cancellation counter, not a DOM node.
@@ -615,7 +620,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 referencesByRecording.set(key, references);
                 return references;
             };
-            const prepareRecordedPolicy = async (observation?: DrivingObservation) => {
+            const prepareRecordedPolicy = async (observation?: DrivingObservationMetadata) => {
                 if (!observation || (policy.current && !policy.current.matches(observation))) return null;
                 const current = policy.current ?? new DrivingPolicy(observation.context,
                     observation.features.length, Math.random, configuration.current);
@@ -638,9 +643,12 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     if (!active()) return;
                     const references = await getReferences(frame);
                     if (!active()) return;
-                    const result = readRecorded(frame, references);
-                    sampledInputs.current = result;
-                    setInputs(result);
+                    const visionResult = dynamicsOnly ? undefined : readRecorded(frame, references);
+                    const result = visionResult ?? readRecorded(frame, references, false);
+                    if (visionResult) {
+                        sampledInputs.current = visionResult;
+                        setInputs(visionResult);
+                    }
                     if (!pretraining) {
                         const current = await prepareRecordedPolicy(result.observation);
                         if (!active()) return;
@@ -659,7 +667,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     previousRecording = recording;
                     previousClip = frame.clipId;
                     pretraining.consume(result, active);
-                }, abort.signal, (position) => { if (active()) setCriticProgress(position); }, controlIntervalMs);
+                }, abort.signal, (position) => { if (active()) setCriticProgress(position); }, controlIntervalMs, { includeVision: !dynamicsOnly });
                 if (!active()) return;
                 if (!pretraining || !policy.current) {
                     throw new Error(lastError || 'No consecutive aligned human samples were available to score.');
@@ -697,11 +705,8 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             let replayedFrames = 0;
             const reportProgress = (position: RecordedReplayPosition) => { if (active()) setAnnotationProgress(position); };
             if (balance) {
-                const { cameraWidth: width, cameraHeight: height } = config.observation;
-                // Only the image shape is needed to check that an aligned origin can train.
-                const camera = { width, height, rgb: new Uint8Array(width * height * 3) };
                 let lastCountError: string | undefined;
-                let previousObservation: DrivingObservation | undefined;
+                let previousObservation: DrivingObservationMetadata | undefined;
                 setReplayStatus('Counting aligned samples by driving category…');
                 await viewer.measure(async (frame) => {
                     if (!active()) return;
@@ -709,7 +714,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     if (!active()) return;
                     const { startsRange, clipLabel, clipId, telemetrySeconds, videoSeconds, telemetrySourceId } = frame;
                     const recordingId = frame.recordingId ?? frame.session.id;
-                    const result = readRecorded({ ...frame, camera }, references);
+                    const result = readRecorded(frame, references, false);
                     const observation = result.observation && (!policy.current || policy.current.matches(result.observation))
                         ? result.observation : undefined;
                     if (!observation) lastCountError = result.error || 'Recorded inputs do not match this model.';
@@ -872,7 +877,6 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         if (running || replayAbort.current || viewerBusy || initializingGpu || testTimer.current) return;
         inputSourceRef.current = source;
         if (source === 'recorded') {
-            screenFrames.stop();
             sampledInputTiming.current = undefined;
             setInputDelays(undefined);
         }
@@ -1015,7 +1019,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         <header className="driving-training-header">
             <div><span className="driving-eyebrow">SIMULATOR LAB</span><h1>AI Self-Driving Training</h1>
                 <p>{inputSource === 'live' ? 'Two drivers. One virtual wheel. Choose who controls the car.'
-                    : 'Learn from recorded driving and inspect what the camera model responds to.'}</p></div>
+                    : 'Learn from recorded driving using dedicated segmentation and depth models.'}</p></div>
             <button onClick={onOpenLiveSession}>Open Live Session</button>
         </header>
         <section className="driving-card driving-source-picker" aria-label="Observation input source">
@@ -1055,7 +1059,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         </section>}
         <div className="driving-grid">
             {inputSource === 'recorded' && <RecordedFrameViewer ref={recordedViewer} configuration={config}
-                policy={policy.current} disabled={replaying || initializingGpu || fileBusy} trainingPickerContainer={trainingPickerContainer}
+                disabled={replaying || initializingGpu || fileBusy} trainingPickerContainer={trainingPickerContainer}
                 onFrame={updateRecordedFrame} onBusyChange={setViewerBusy} onReplayReadyChange={setReplayReady}
                 onReplaySelectionChange={clearReplaySelectionResults} />}
             {inputSource === 'live' && <ManualDrivingControls ref={manualControls} connected={connected} running={running} source={state.source}
@@ -1406,10 +1410,10 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                         ? `${observation.gearAvailable === false ? '—' : observation.gear < 0 ? 'R' : observation.gear === 0 ? 'N' : observation.gear} / ${observation.rpm}`
                         : '—'}</dd>
                     <dt>Lap position</dt><dd>{lapPosition == null ? '—' : `${(lapPosition * 100).toFixed(1)}%`}</dd>
-                    <dt>Camera image</dt><dd>{config.observation.cameraWidth} × {config.observation.cameraHeight} RGB{observation ? '' : ' · Waiting'}</dd>
-                    <dt>Model compute</dt><dd>{initializingGpu ? 'Preparing GPU…' : 'WebGPU · CNN, GRU and training'}</dd>
+                    <dt>Driving vision</dt><dd>{DRIVING_VISION_WIDTH} × {DRIVING_VISION_HEIGHT} segmentation and relative depth{observation ? '' : ' · Waiting'}</dd>
+                    <dt>Model compute</dt><dd>{initializingGpu ? 'Preparing GPU…' : 'WebGPU · vision projection, GRU and training'}</dd>
                 </dl>
-                <p className="driving-note">The policy uses car-local velocity XYZ, g-force XYZ, yaw rate, speed, gear, RPM, game, car, map, current controls, camera pixels, aggression and relative centerline XYZ when available. Centerline lookahead scales with speed at capture, and samples wrap at start/finish. When lap position is available, the reference and target speeds help score progress. Targets follow the Live Phrases calculation up to aggression 50, then increase linearly up to 50% above reference speed at aggression 100.</p>
+                <p className="driving-note">The policy uses a history of same-frame segmentation and relative depth along with telemetry, controls, aggression and relative map centerline samples when available. Car position coordinates and Track Vision’s position prediction are not policy inputs. Lap progress helps align the map centerline and score against the reference and target speeds.</p>
             </section>
             {inputSource === 'live' && <section className="driving-card" aria-label="Reward signal">
                 <h2>Reward signal</h2>
@@ -1443,9 +1447,8 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     </div>
                     <div><dt>Forward/backward blocking penalty</dt>
                         <dd aria-label={state.reward ? undefined : 'Waiting for a scored transition'}>{state.reward?.blockedMotion.vertical ?? '—'}</dd>
-                        <p>Under throttle, blocking can start at 5 km/h or below. Recovery takes 500 ms of continuously increasing speed
-                            with the expected longitudinal G-force sign (negative in a forward gear, positive in reverse).
-                            A shift between forward and reverse allows time to move in the newly selected direction.</p>
+                        <p>Blocking can start below 5 km/h when throttle exceeds 5%. The penalty clears after 500 ms of continuous movement
+                            in the measured gear’s direction. Shifting between forward and reverse gives the car 500 ms of grace.</p>
                     </div>
                     <div><dt>Horizontal blocking penalty</dt><dd>{state.reward?.blockedMotion.horizontal ?? 0}</dd>
                         <p>Penalizes repeated rebounds in averaged velocity along the car’s side-to-side axis.</p>

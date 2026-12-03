@@ -1,6 +1,6 @@
-import type { PolicyCameraImage } from 'views/live-session/live-session-recording/policy-camera';
+import { DRIVING_VISION_INPUTS, type DrivingVisionFrame } from './driving-vision-frame';
 import { RECORDED_BPTT_STEPS, type DrivingPolicyInput } from './driving-memory';
-import { DRIVING_ANALOG_AXES, DRIVING_DEMONSTRATION_BACKLOG, DRIVING_GEAR_COUNT, DRIVING_GRU_GATES, DrivingModelConfig, drivingCameraInputs, drivingCameraLayers, drivingCameraPooledInputs, drivingGearIndex, drivingMemorySlots, drivingPolicyInputs } from './driving-model-config';
+import { DRIVING_ANALOG_AXES, DRIVING_DEMONSTRATION_BACKLOG, DRIVING_GEAR_COUNT, DRIVING_GRU_GATES, DrivingModelConfig, drivingCameraInputs, drivingGearIndex, drivingMemorySlots, drivingPolicyInputs } from './driving-model-config';
 import { drivingGruDeltaWidth, drivingGruShaders, drivingGruStateWidth } from './driving-gru-shaders';
 import { drivingCameraShaders } from './driving-camera-shaders';
 import { drivingDemonstrationTargetStride, drivingLearningShaders } from './driving-learning-shaders';
@@ -9,8 +9,9 @@ import { drivingNormalizationShaders } from './driving-normalization-shaders';
 import { drivingUpdateShaders } from './driving-update-shaders';
 import type { DrivingImitationObjective, GearAvailability, PlannedActionTarget, PlanStepCredit, PolicyModelState, PolicyWeights, RecordedCriticTransition } from './driving-policy';
 import { assembleDrivingInput } from './driving-policy-input';
-import type { DrivingCameraInspection } from './driving-camera-inspection';
 import type { DrivingAction } from './driving-observation';
+
+type VisionProjection = { input: GPUBuffer; output: GPUBuffer; normalizationCache?: GPUBuffer };
 
 export interface GpuPolicyPass {
     features: GPUBuffer;
@@ -18,7 +19,7 @@ export interface GpuPolicyPass {
     count: GPUBuffer;
     outputs: GPUBuffer;
     gateCache?: GPUBuffer;
-    cameras: { offset: GPUBuffer; activations: GPUBuffer[] }[];
+    vision: { offset: GPUBuffer; projection: VisionProjection }[];
     steps: number;
     released: boolean;
 }
@@ -27,7 +28,7 @@ type GpuWorkspace = Map<string, GPUBuffer>;
 type RecurrentPoint = Pick<NonNullable<DrivingPolicyInput['recurrent']>, 'episode' | 'capturedAt'>;
 type GradientBatchMode = 'live' | 'recorded-imitation' | 'recorded-critics';
 
-/** GPU-resident CNN/GRU inference and backpropagation through each replayed sequence. */
+/** GPU projection of Track Vision features and GRU backpropagation through replayed sequences. */
 export class DrivingGpuModel {
     private pipelines: Record<string, GPUComputePipeline> = {};
     private buffers = new Set<GPUBuffer>();
@@ -50,33 +51,27 @@ export class DrivingGpuModel {
     private disposed = false;
     private gruWeights: GPUBuffer;
     private outputWeights: GPUBuffer;
-    private cameraWeights: GPUBuffer[];
     private cameraProjectionWeights: GPUBuffer;
     private cameraNormWeights?: GPUBuffer;
     private gruNormWeights?: GPUBuffer;
     private logStds: GPUBuffer;
     private criticWeights: GPUBuffer;
     private targetCriticWeights: GPUBuffer;
-    private targetEncoder: { cameraWeights: GPUBuffer[]; cameraProjectionWeights: GPUBuffer;
+    private targetEncoder: { cameraProjectionWeights: GPUBuffer;
         gruWeights: GPUBuffer; cameraNormWeights?: GPUBuffer; gruNormWeights?: GPUBuffer };
-    private layers;
     private times: GPUBuffer[];
     private readonly inputs: number;
     private readonly hidden: number;
     private readonly outputs: number;
     private readonly cameraInputs: number;
-    private readonly pooledInputs: number;
 
     private constructor(private device: GPUDevice, private config: DrivingModelConfig, state: PolicyModelState) {
         this.inputs = drivingPolicyInputs(config);
         this.hidden = config.network.hiddenUnits;
         this.outputs = config.actions.planTimesSeconds.length * config.actions.outputs.length + 1;
         this.cameraInputs = drivingCameraInputs(config);
-        this.pooledInputs = drivingCameraPooledInputs(config);
         // Include the demonstration backlog, replay transitions and the history bins.
         this.recurrentSnapshots = new Array(DRIVING_DEMONSTRATION_BACKLOG + config.learning.replayCapacity + drivingMemorySlots(config));
-        this.layers = drivingCameraLayers(config);
-        this.cameraWeights = state.cameraWeights.map((rows) => this.upload(rows.flat()));
         this.cameraProjectionWeights = this.upload(state.cameraProjectionWeights.flat());
         this.gruWeights = this.upload(state.gruWeights.flat());
         this.outputWeights = this.upload(state.outputWeights.flat());
@@ -86,8 +81,7 @@ export class DrivingGpuModel {
         this.criticWeights = this.upload(state.sac.criticWeights.flat());
         this.targetCriticWeights = this.upload(state.sac.targetCriticWeights.flat());
         const target = state.sac.targetEncoder;
-        this.targetEncoder = { cameraWeights: target.cameraWeights.map((rows) => this.upload(rows.flat())),
-            cameraProjectionWeights: this.upload(target.cameraProjectionWeights.flat()),
+        this.targetEncoder = { cameraProjectionWeights: this.upload(target.cameraProjectionWeights.flat()),
             gruWeights: this.upload(target.gruWeights.flat()),
             ...(target.cameraNormWeights && { cameraNormWeights: this.upload(target.cameraNormWeights.flat()) }),
             ...(target.gruNormWeights && { gruNormWeights: this.upload(target.gruNormWeights.flat()) }) };
@@ -100,7 +94,7 @@ export class DrivingGpuModel {
     static async create(config: DrivingModelConfig, state: PolicyModelState): Promise<DrivingGpuModel> {
         const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
         if (!adapter || adapter.info?.isFallbackAdapter) {
-            throw new Error('AI driving requires a hardware WebGPU device for camera encoding and training. Enable GPU acceleration and restart the desktop app.');
+            throw new Error('AI driving requires a hardware WebGPU device for policy inference and training. Enable GPU acceleration and restart the desktop app.');
         }
         const device = await adapter.requestDevice();
         let model: DrivingGpuModel | undefined;
@@ -182,60 +176,20 @@ export class DrivingGpuModel {
         }));
     }
 
-    private encode(image: PolicyCameraImage, commands: GPUCommandEncoder, workspace: GpuWorkspace, index: number, target = false) {
-        const weights = target ? this.targetEncoder : { cameraWeights: this.cameraWeights,
-            cameraProjectionWeights: this.cameraProjectionWeights, cameraNormWeights: this.cameraNormWeights };
-        const buffer = (name: string, size: number) => this.scratch(workspace, `camera${index}/${name}`, size);
-        const pixels = buffer('pixels', image.rgb.byteLength), activations = [pixels];
-        this.device.queue.writeBuffer(pixels, 0, image.rgb);
-        this.layers.forEach((layer, l) => {
-            const count = layer.width * layer.height * layer.channels, output = buffer(`layer${l}`, count * 4);
-            this.dispatch(commands, `cameraForward${l}`, [activations[l], weights.cameraWeights[l], output], Math.ceil(count / 64));
-            activations.push(output);
-        });
-        const pooled = buffer('pooled', this.pooledInputs * 4), projected = buffer('projected', this.cameraInputs * 4);
-        this.dispatch(commands, 'cameraPool', [activations[activations.length - 1], pooled], Math.ceil(this.pooledInputs / 64));
-        this.dispatch(commands, 'cameraProject', [pooled, weights.cameraProjectionWeights, projected], this.cameraInputs);
-        activations.push(pooled, projected);
-        if (weights.cameraNormWeights) {
-            const cache = buffer('normalizationCache', (this.cameraInputs + 1) * 4);
-            const normalized = buffer('normalized', this.cameraInputs * 4);
-            this.dispatch(commands, 'cameraNormalize', [projected, weights.cameraNormWeights, normalized, cache], 1);
-            activations.push(cache, normalized);
-        }
-        return activations;
-    }
-
-    /** Read the same CNN activations used by the policy without updating any model weights. */
-    async inspectCamera(image: PolicyCameraImage): Promise<DrivingCameraInspection> {
-        this.assertReady();
-        const { cameraWidth, cameraHeight } = this.config.observation;
-        if (!image || image.width !== cameraWidth || image.height !== cameraHeight
-            || !(image.rgb instanceof Uint8Array) || image.rgb.length !== cameraWidth * cameraHeight * 3) {
-            throw new Error(`Camera inspection requires ${cameraWidth} × ${cameraHeight} RGB pixels.`);
-        }
-        const workspace = this.idlePasses.pop() ?? new Map<string, GPUBuffer>();
-        let reusable = false;
-        try {
-            const commands = this.device.createCommandEncoder();
-            const activations = this.encode(image, commands, workspace, 0);
-            this.device.queue.submit([commands.finish()]);
-            const values = await this.download(activations.slice(1, this.layers.length + 1));
-            if (!values.every(Number.isFinite)) throw new Error('The training GPU produced invalid camera activations.');
-            let offset = 0;
-            const layers = this.layers.map(({ width, height, channels }, index) => {
-                const count = width * height * channels;
-                const layer = { index, width, height, channels, values: values.subarray(offset, offset + count) };
-                offset += count;
-                return layer;
-            });
-            reusable = true;
-            return { layers };
-        } finally {
-            // Concurrent inspections and retained policy decisions own separate workspaces.
-            if (reusable) this.recycle(workspace);
-            else workspace.forEach((buffer) => this.destroy(buffer));
-        }
+    private projectVision(frame: DrivingVisionFrame, commands: GPUCommandEncoder,
+        workspace: GpuWorkspace, index: number, target: boolean): VisionProjection {
+        const weights = target ? this.targetEncoder : { cameraProjectionWeights: this.cameraProjectionWeights,
+            cameraNormWeights: this.cameraNormWeights };
+        const buffer = (name: string, size: number) => this.scratch(workspace, `vision${index}/${name}`, size);
+        const input = buffer('input', frame.features.byteLength);
+        const projected = buffer('projected', this.cameraInputs * 4);
+        this.device.queue.writeBuffer(input, 0, frame.features);
+        this.dispatch(commands, 'cameraProject', [input, weights.cameraProjectionWeights, projected], this.cameraInputs);
+        if (!weights.cameraNormWeights) return { input, output: projected };
+        const normalizationCache = buffer('normalizationCache', (this.cameraInputs + 1) * 4);
+        const output = buffer('normalized', this.cameraInputs * 4);
+        this.dispatch(commands, 'cameraNormalize', [projected, weights.cameraNormWeights, output, normalizationCache], 1);
+        return { input, output, normalizationCache };
     }
 
     forward(input: DrivingPolicyInput): Promise<{ pass: GpuPolicyPass; outputs: number[]; logStds: number[] }> {
@@ -322,24 +276,23 @@ export class DrivingGpuModel {
             const pass: GpuPolicyPass = { features: this.scratch(workspace, 'features', capacity * this.inputs * 4),
                 states: this.scratch(workspace, 'states', (capacity + 1) * drivingGruStateWidth * this.hidden * 4),
                 count: this.scratch(workspace, 'count', 4), steps: assembled.steps, released: false,
-                outputs: this.scratch(workspace, 'outputs', this.outputs * 4), cameras: [] };
+                outputs: this.scratch(workspace, 'outputs', this.outputs * 4), vision: [] };
             if (this.gruNormWeights) pass.gateCache = this.scratch(workspace, 'gateCache', capacity * DRIVING_GRU_GATES * (this.hidden + 1) * 4);
             if (pass.steps) this.device.queue.writeBuffer(pass.features, 0, new Float32Array(assembled.features));
             this.device.queue.writeBuffer(pass.count, 0, new Uint32Array([assembled.steps]));
             const width = this.hidden * 4;
             if (seed) commands.copyBufferToBuffer(this.recurrentStates!, seed.slot * width, pass.states, 0, width);
             else commands.clearBuffer(pass.states, 0, width);
-            // Share repeated captures only inside this pass. A later forward must
-            // use the latest CNN weights, and pending decisions own their activations.
-            const encoded = new Map<PolicyCameraImage, GPUBuffer[]>();
-            for (let index = 0; index < assembled.cameras.length; index++) {
-                const { offset, image } = assembled.cameras[index];
-                const activations = encoded.get(image) ?? this.encode(image, commands, workspace, encoded.size, target);
-                encoded.set(image, activations);
+            // Project each capture with the weights for this pass, including historical frames.
+            const projected = new Map<DrivingVisionFrame, VisionProjection>();
+            for (let index = 0; index < assembled.visionFrames.length; index++) {
+                const { offset, frame } = assembled.visionFrames[index];
+                const projection = projected.get(frame) ?? this.projectVision(frame, commands, workspace, projected.size, target);
+                projected.set(frame, projection);
                 const location = this.scratch(workspace, `offset${index}`, 4);
                 this.device.queue.writeBuffer(location, 0, new Uint32Array([offset]));
-                pass.cameras.push({ offset: location, activations });
-                commands.copyBufferToBuffer(activations[activations.length - 1], 0, pass.features, offset * 4, this.cameraInputs * 4);
+                pass.vision.push({ offset: location, projection });
+                commands.copyBufferToBuffer(projection.output, 0, pass.features, offset * 4, this.cameraInputs * 4);
             }
             for (let t = 0; t < pass.steps; t++) {
                 if (weights.gruNormWeights) {
@@ -356,7 +309,7 @@ export class DrivingGpuModel {
         } catch (error) { workspace.forEach((buffer) => this.destroy(buffer)); throw error; }
     }
 
-    /** Replay stored inputs without retaining a rollout's CNN activations. */
+    /** Rebuild the policy projection and recurrent state from stored observations. */
     replay(input: DrivingPolicyInput) { return this.forwardPass(input); }
 
     beginSequence(_next?: DrivingPolicyInput) {
@@ -395,7 +348,6 @@ export class DrivingGpuModel {
     private parameters(mode: GradientBatchMode = 'live') {
         const critic: [string, GPUBuffer, boolean] = ['criticGradient', this.criticWeights, false];
         const entries: [string, GPUBuffer, boolean][] = mode === 'recorded-critics' ? [critic] : [
-            ...this.cameraWeights.map((weights, i): [string, GPUBuffer, boolean] => [`cameraGradient${i}`, weights, false]),
             ['projectionGradient', this.cameraProjectionWeights, false],
             ['gruGradient', this.gruWeights, false], ['headGradient', this.outputWeights, false],
             critic, ['logStdGradient', this.logStds, false],
@@ -458,7 +410,6 @@ export class DrivingGpuModel {
             return;
         }
         const targets: [GPUBuffer, GPUBuffer][] = [
-            ...this.cameraWeights.map((weights, index): [GPUBuffer, GPUBuffer] => [weights, this.targetEncoder.cameraWeights[index]]),
             [this.cameraProjectionWeights, this.targetEncoder.cameraProjectionWeights],
             [this.gruWeights, this.targetEncoder.gruWeights],
         ];
@@ -649,10 +600,8 @@ export class DrivingGpuModel {
         const deltas = buffer('deltas', this.times.length * drivingGruDeltaWidth * this.hidden * 4);
         const normWeights = this.gruNormWeights;
         const normGradient = normWeights && buffer('gruNormGradient', normWeights.size);
-        const cameraGradients = this.layers.map((layer, l) => buffer(`cameraGradient${l}`, layer.channels * layer.columns * 4));
-        const cameraDeltas = this.layers.map((layer, l) => buffer(`cameraDelta${l}`, layer.width * layer.height * layer.channels * 4));
-        const projectionGradient = buffer('projectionGradient', this.cameraInputs * (this.pooledInputs + 1) * 4);
-        const projectionDelta = buffer('projectionDelta', this.cameraInputs * 4), pooledDelta = buffer('pooledDelta', this.pooledInputs * 4);
+        const projectionGradient = buffer('projectionGradient', this.cameraProjectionWeights.size);
+        const projectionDelta = buffer('projectionDelta', this.cameraInputs * 4);
         if (!this.sequence) this.parameters().forEach(({ gradient }) => commands.clearBuffer(gradient));
         const criticHidden = buffer('criticHidden', this.hidden * 4);
         if (sac) {
@@ -672,28 +621,14 @@ export class DrivingGpuModel {
             if (normBuffers) this.dispatch(commands, 'gateNormBackward', normBuffers, 2);
             if (t > 0) this.dispatch(commands, 'recurrentGradient', [this.gruWeights, deltas, upstream, time], hiddenGroups);
         }
-        for (const camera of pass.cameras) {
-            this.dispatch(commands, 'cameraGradient', [this.gruWeights, deltas, camera.offset, projectionDelta],
+        for (const { offset, projection } of pass.vision) {
+            this.dispatch(commands, 'cameraGradient', [this.gruWeights, deltas, offset, projectionDelta],
                 Math.ceil(this.cameraInputs / 64));
-            if (this.cameraNormWeights) this.dispatch(commands, 'cameraNormalizeBackward',
-                [camera.activations[this.layers.length + 3], this.cameraNormWeights, projectionDelta,
+            if (this.cameraNormWeights && projection.normalizationCache) this.dispatch(commands, 'cameraNormalizeBackward',
+                [projection.normalizationCache, this.cameraNormWeights, projectionDelta,
                     buffer('cameraNormGradient', this.cameraNormWeights.size)], 1);
-            this.dispatch(commands, 'cameraProjectionBackward', [this.cameraProjectionWeights, projectionDelta, pooledDelta],
-                Math.ceil(this.pooledInputs / 64));
-            this.dispatch(commands, 'cameraProjectionWeightGradient', [camera.activations[this.layers.length + 1], projectionDelta, projectionGradient],
-                Math.ceil(this.cameraInputs * (this.pooledInputs + 1) / 64));
-            const last = this.layers[this.layers.length - 1];
-            this.dispatch(commands, 'cameraPoolBackward', [pooledDelta, cameraDeltas[cameraDeltas.length - 1]],
-                Math.ceil(last.width * last.height * last.channels / 64));
-            for (let l = this.layers.length - 1; l >= 0; l--) {
-                const layer = this.layers[l];
-                this.dispatch(commands, `cameraDelta${l}`, [camera.activations[l + 1], cameraDeltas[l]],
-                    Math.ceil(layer.width * layer.height * layer.channels / 64));
-                if (l) this.dispatch(commands, `cameraBackward${l}`, [this.cameraWeights[l], cameraDeltas[l], cameraDeltas[l - 1]],
-                    Math.ceil(layer.inputWidth * layer.inputHeight * layer.inputChannels / 64));
-                this.dispatch(commands, `cameraWeightGradient${l}`, [camera.activations[l], cameraDeltas[l], cameraGradients[l]],
-                    layer.channels * layer.columns);
-            }
+            this.dispatch(commands, 'cameraProjectionWeightGradient', [projection.input, projectionDelta, projectionGradient],
+                Math.ceil(projectionGradient.size / (4 * 64)));
         }
         // History sums follow BPTT's chain rule. Replay samples accumulate into
         // a mean gradient, clipped only when the entire batch is committed.
@@ -755,10 +690,10 @@ export class DrivingGpuModel {
 
     async weights(): Promise<PolicyWeights> {
         const target = this.targetEncoder;
-        const values = await this.download([...this.cameraWeights, this.cameraProjectionWeights, this.gruWeights, this.outputWeights,
+        const values = await this.download([this.cameraProjectionWeights, this.gruWeights, this.outputWeights,
             ...(this.cameraNormWeights ? [this.cameraNormWeights] : []), ...(this.gruNormWeights ? [this.gruNormWeights] : []),
             this.logStds, this.criticWeights, this.targetCriticWeights,
-            ...target.cameraWeights, target.cameraProjectionWeights, target.gruWeights,
+            target.cameraProjectionWeights, target.gruWeights,
             ...(target.cameraNormWeights ? [target.cameraNormWeights] : []), ...(target.gruNormWeights ? [target.gruNormWeights] : [])]);
         if (!values.every(Number.isFinite)) throw new Error('Invalid GPU model weights; the checkpoint was not saved.');
         let offset = 0;
@@ -766,8 +701,7 @@ export class DrivingGpuModel {
             const row = Array.from(values.subarray(offset, offset + columns), (value) => Math.max(-limit, Math.min(limit, value)));
             offset += columns; return row;
         });
-        const encoder = { cameraWeights: this.layers.map((layer) => matrix(layer.channels, layer.columns)),
-            cameraProjectionWeights: matrix(this.cameraInputs, this.pooledInputs + 1),
+        const encoder = { cameraProjectionWeights: matrix(this.cameraInputs, DRIVING_VISION_INPUTS + 1),
             gruWeights: matrix(DRIVING_GRU_GATES * this.hidden, this.inputs + this.hidden + 1),
             outputWeights: matrix(this.outputs, this.hidden + 1),
             ...(this.cameraNormWeights ? { cameraNormWeights: matrix(2, this.cameraInputs, Math.max(1, this.config.learning.weightLimit)) } : {}),
@@ -775,8 +709,7 @@ export class DrivingGpuModel {
         const logStds = Array.from(values.subarray(offset, offset + this.logStds.size / 4)); offset += logStds.length;
         const criticSize = this.criticWeights.size / 8;
         return { ...encoder, sac: { logStds, criticWeights: matrix(2, criticSize), targetCriticWeights: matrix(2, criticSize),
-            targetEncoder: { cameraWeights: this.layers.map((layer) => matrix(layer.channels, layer.columns)),
-                cameraProjectionWeights: matrix(this.cameraInputs, this.pooledInputs + 1),
+            targetEncoder: { cameraProjectionWeights: matrix(this.cameraInputs, DRIVING_VISION_INPUTS + 1),
                 gruWeights: matrix(DRIVING_GRU_GATES * this.hidden, this.inputs + this.hidden + 1),
                 ...(target.cameraNormWeights ? { cameraNormWeights: matrix(2, this.cameraInputs, Math.max(1, this.config.learning.weightLimit)) } : {}),
                 ...(target.gruNormWeights ? { gruNormWeights: matrix(2, DRIVING_GRU_GATES * this.hidden, Math.max(1, this.config.learning.weightLimit)) } : {}) } } };

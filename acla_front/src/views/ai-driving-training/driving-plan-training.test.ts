@@ -10,7 +10,7 @@ const policy = {
 const steadyTarget = { action: { pedal: 0, steering: 0, gear: 3 } };
 
 function frame(marker = 0): DrivingPolicyInput {
-    return { features: [marker], cameras: [{ width: 1, height: 1, rgb: Uint8Array.of(10, 20, 30) }] };
+    return { features: [marker], vision: [{ features: Float32Array.of(0.1, 0.2, 0.3) }] };
 }
 
 async function collect<T>(source: AsyncIterable<T>) {
@@ -84,32 +84,32 @@ it('flushes partial plans and keeps targets inside their original ranges', async
     expect(training.size).toBe(2);
 });
 
-it('preserves archived camera and feature bytes when plans are read in later epochs', async () => {
+it('preserves archived vision and feature bytes when plans are read in later epochs', async () => {
     const training = new DrivingPlanTraining();
-    const current = frame(42).cameras[0]!;
-    const previous = frame().cameras[0]!;
+    const current = frame(42).vision[0]!;
+    const previous = frame().vision[0]!;
     const recurrent = { episode: {}, capturedAt: 1000, historyTimes: [900] };
-    const original: DrivingPolicyInput = { features: [42], cameras: [previous, current],
-        recordedHistory: [{ capturedAt: 900, features: [17], camera: previous }], recurrent };
+    const original: DrivingPolicyInput = { features: [42], vision: [previous, current],
+        recordedHistory: [{ capturedAt: 900, features: [17], vision: previous }], recurrent };
     training.record(policy, original, steadyTarget, 1000);
     training.completeRange();
     original.features[0] = 0;
-    current.rgb[0] = 0;
-    previous.rgb[0] = 0;
+    current.features[0] = 0;
+    previous.features[0] = 0;
 
     const [first] = await readValidation(training);
     const input = first.plans[0].input;
     expect(input.features).toEqual([42]);
-    expect(input.cameras).toEqual([null, frame().cameras[0]]);
-    expect(input.recordedHistory).toEqual([{ capturedAt: 900, features: [17], camera: frame().cameras[0] }]);
+    expect(input.vision).toEqual([null, frame().vision[0]]);
+    expect(input.recordedHistory).toEqual([{ capturedAt: 900, features: [17], vision: frame().vision[0] }]);
     expect(input.recurrent).toBe(recurrent);
     input.features[0] = 99;
-    input.cameras[1]!.rgb[0] = 99;
-    input.recordedHistory![0].camera.rgb[0] = 99;
+    input.vision[1]!.features[0] = 99;
+    input.recordedHistory![0].vision.features[0] = 99;
 
     const [second] = await readValidation(training);
-    expect(second.plans[0].input).toEqual({ features: [42], cameras: [null, frame().cameras[0]],
-        recordedHistory: [{ capturedAt: 900, features: [17], camera: frame().cameras[0] }], recurrent });
+    expect(second.plans[0].input).toEqual({ features: [42], vision: [null, frame().vision[0]],
+        recordedHistory: [{ capturedAt: 900, features: [17], vision: frame().vision[0] }], recurrent });
 });
 
 it('uses the same ordered validation examples once each with a short final batch', async () => {
@@ -248,10 +248,10 @@ it('counts a re-observed timestamp once per clip without merging separate clips'
 it('retains all origins with and without clip identities beyond the old sampling window', async () => {
     const training = new DrivingPlanTraining(undefined, () => 0.25);
     const markers = Array.from({ length: 600 }, (_, index) => index);
-    const { cameras } = frame();
+    const { vision } = frame();
     for (const marker of markers) {
         const clip = marker < 300 ? undefined : `clip-${marker}`;
-        training.record(policy, { features: [marker], cameras }, steadyTarget, 1000 + marker * 100, 'Unlabeled', clip);
+        training.record(policy, { features: [marker], vision }, steadyTarget, 1000 + marker * 100, 'Unlabeled', clip);
         if (clip) training.completeRange();
     }
 

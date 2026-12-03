@@ -9,6 +9,7 @@ export interface TrackVisionSettings {
     inputSizes: Record<DetectionTask, number>;
     segmentEnabled: boolean;
     depthEnabled: boolean;
+    positionEnabled: boolean;
     positionModelVersion: PositionModelVersion;
     confidence: number;
     filterConfidence: number;
@@ -22,6 +23,7 @@ const defaults: TrackVisionSettings = {
     inputSizes: { segment: VISION_INPUT_SIZE, depth: DEPTH_INPUT_SIZE },
     segmentEnabled: true,
     depthEnabled: true,
+    positionEnabled: true,
     positionModelVersion: 'v1',
     confidence: 0.5,
     filterConfidence: VISION_CONFIDENCE,
@@ -39,6 +41,7 @@ export function readTrackVisionSettings(): TrackVisionSettings {
         return {
             segmentEnabled: saved.segmentEnabled !== false,
             depthEnabled: saved.depthEnabled !== false,
+            positionEnabled: saved.positionEnabled !== false,
             positionModelVersion: saved.positionModelVersion === 'v2' ? 'v2' : defaults.positionModelVersion,
             inputSizes: {
                 segment: MODEL_INPUT_RESOLUTIONS.segment.some(({ size }) => size === saved.inputSizes?.segment)

@@ -143,7 +143,8 @@ export class TrackVisionModel {
                 timing.inputMs += performance.now() - inputStarted;
                 return this.run(tensor, threshold, geometry, timing);
             });
-            return { ...result, inferenceMs: performance.now() - started, inferenceTiming: timing, classNames: this.classNames };
+            return { ...result, inferenceMs: performance.now() - started, inferenceTiming: timing, classNames: this.classNames,
+                imageRect: geometry.rect };
         })();
         this.pending = operation;
         try { return await operation; } finally { this.busy = false; }

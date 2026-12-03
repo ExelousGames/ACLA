@@ -4,7 +4,7 @@ import type { PolicyDecision } from './driving-policy';
 import { drivingSequenceTargets } from './driving-rollout';
 import { cloneConfig } from './driving-model-config';
 
-const input: DrivingPolicyInput = { features: [1], cameras: [] };
+const input: DrivingPolicyInput = { features: [1], vision: [] };
 const interval = (startedAt: number, endedAt: number, reward = 1) => ({
     startedAt, endedAt, reward,
     samples: [{ decision: { input: { features: [startedAt] } } as PolicyDecision, credits: [], rewardShare: 1 }],
@@ -40,7 +40,7 @@ it('uses later rewards within each rolling three-second window', () => {
 it('uses the last observed endpoint within the horizon when telemetry crosses its limit', () => {
     const buffer = new DrivingConsequenceBuffer(0.4);
     buffer.add(interval(1000, 1150), input);
-    const endpoint = { features: [2], cameras: [] };
+    const endpoint = { features: [2], vision: [] };
     buffer.add(interval(1150, 1399), endpoint);
     expect(buffer.take()).toBeUndefined();
     buffer.add(interval(1399, 1450), input);
@@ -56,8 +56,8 @@ it('uses the last observed endpoint within the horizon when telemetry crosses it
 it('includes fifth-second rewards and bootstraps from the default horizon endpoint', () => {
     const learning = { ...cloneConfig().learning, discount: 0.5, discountIntervalSeconds: 1 };
     const buffer = new DrivingConsequenceBuffer(learning.sequenceSeconds);
-    const start = { features: [0], cameras: [] }, successor = { features: [1], cameras: [] };
-    const horizon = { features: [5], cameras: [] };
+    const start = { features: [0], vision: [] }, successor = { features: [1], vision: [] };
+    const horizon = { features: [5], vision: [] };
     const origin = { ...interval(0, 1000, 2), input: start, next: successor, nextGears: { max: 6 } };
     buffer.add(origin, successor);
     buffer.add(interval(1000, 2000, -5), input);

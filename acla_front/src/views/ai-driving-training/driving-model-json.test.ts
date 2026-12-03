@@ -1,9 +1,10 @@
 import trainingLabels from 'data/recorded-training-labels.json';
 import { mockDrivingGpu } from './driving-gpu-test-model';
-import { cloneConfig, DEFAULT_DRIVING_CONFIG, DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, DRIVING_MAX_GEAR, drivingCameraInputs, drivingCameraLayers,
-    drivingCameraPooledInputs, drivingGearIndex, drivingObservationInputs, drivingPolicyInputs, emptyRecordedSamplingWeights,
+import { cloneConfig, DEFAULT_DRIVING_CONFIG, DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, DRIVING_MAX_GEAR, drivingCameraInputs,
+    drivingGearIndex, drivingObservationInputs, drivingPolicyInputs, emptyRecordedSamplingWeights,
     RECORDED_SAMPLING_CATEGORIES, validateDrivingConfig } from './driving-model-config';
 import { DrivingMemory, drivingMemoryInputs } from './driving-memory';
+import { DRIVING_VISION_INPUTS } from './driving-vision-frame';
 import { DrivingPolicy, emptyTrainingDocument, readTrainingDocument } from './driving-policy';
 import { drivingReward, readDrivingObservation, NEUTRAL } from './driving-observation';
 import { DrivingPlanTraining } from './driving-plan-training';
@@ -41,7 +42,6 @@ it.each([-0.01, 2.01, '0.4', NaN])('rejects an invalid plan difference tolerance
 it.each([false, true])('rejects old actor-critic documents instead of migrating weights (trained=%s)', (trained) => {
     const config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     const { observation } = trainingFixture();
     const document: any = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
@@ -52,7 +52,6 @@ it.each([false, true])('rejects old actor-critic documents instead of migrating 
 it.each([false, true])('loads older model files with default sampling weights (trained=%s)', (trained) => {
     const config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     const { observation } = trainingFixture();
     const document = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
@@ -78,7 +77,6 @@ it.each([false, true])('loads older model files with default sampling weights (t
 it.each([false, true])('loads older model files with a recorded batch size of 8 (trained=%s)', (trained) => {
     const config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     const { observation } = trainingFixture();
     const document = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
@@ -205,7 +203,6 @@ it.each([
 ])('requires complete valid SAC online and target weights %#', (change) => {
     const config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     const { observation } = trainingFixture();
     const document = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     change(document);
@@ -227,25 +224,23 @@ it.each([
     expect(() => validateDrivingConfig(config)).toThrow(/configuration/);
 });
 
-it('keeps a widescreen spatial grid and projects it to 256 visual GRU inputs', () => {
+it('keeps the segmentation and depth grid and projects it to 256 visual GRU inputs', () => {
     const config = cloneConfig();
     expect(() => validateDrivingConfig(config)).not.toThrow();
-    expect(drivingCameraLayers(config).map(({ width, height, channels }) => [width, height, channels]))
-        .toEqual([[192, 108, 16], [96, 54, 32], [48, 27, 64], [24, 14, 64]]);
-    expect(drivingCameraPooledInputs(config)).toBe(8 * 4 * 64);
     expect(drivingCameraInputs(config)).toBe(256);
     expect(drivingPolicyInputs(config)).toBe(drivingObservationInputs(config) + 256 + 2);
     const { observation } = trainingFixture();
     const saved = new DrivingPolicy(observation.context, observation.features.length).checkpoint();
+    expect(saved.model).not.toHaveProperty('cameraWeights');
+    expect(saved.model.sac.targetEncoder).not.toHaveProperty('cameraWeights');
     expect(saved.model.cameraProjectionWeights).toHaveLength(256);
-    expect(saved.model.cameraProjectionWeights.every((row) => row.length === 2049)).toBe(true);
+    expect(saved.model.cameraProjectionWeights.every((row) => row.length === DRIVING_VISION_INPUTS + 1)).toBe(true);
 });
 
 it('starts fresh normalization parameters and round-trips their learned values', async () => {
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
     config.network.cameraProjectionUnits = 4;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     const { observation } = trainingFixture();
     const policy = new DrivingPolicy(observation.context, observation.features.length, () => 0.6, config);
     const initial = policy.checkpoint();
@@ -269,7 +264,6 @@ it('rejects legacy checkpoints missing normalization settings without changing t
     config.network.gruLayerNorm = false;
     config.network.hiddenUnits = 3;
     config.network.cameraProjectionUnits = 4;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     const { observation } = trainingFixture();
     const legacy: any = new DrivingPolicy(observation.context, observation.features.length, () => 0.6, config).checkpoint();
     delete legacy.configuration.network.cameraLayerNorm;
@@ -292,7 +286,6 @@ it.each([
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
     config.network.cameraProjectionUnits = 4;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     const { observation } = trainingFixture();
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     change(checkpoint);
@@ -317,10 +310,10 @@ it('rebuilds the whole observation, memory, network and plan from a non-default 
     config.observation.features.reverse();
     config.observation.velocityScale = 50;
     config.observation.categoryBits = 8;
-    config.network.cameraLayers[2].channels = 8;
+    config.network.cameraProjectionUnits = 8;
     config.memory.windowMs = 600;
     config.memory.intervalMs = 300;
-    config.memory.features = ['speed', 'localVelocity', 'camera'];
+    config.memory.features = ['speed', 'localVelocity', 'vision'];
     config.network.hiddenUnits = 7;
     config.actions.planTimesSeconds = [0, 0.3, 1.2];
     config.aggression = 75;
@@ -393,7 +386,7 @@ it('uses configured reward coefficients and freshness instead of current default
     const changed = drivingReward(before, after, config);
     expect(normal.timing).not.toBe(0);
     expect(changed.timing).toBeCloseTo(normal.timing * 3);
-    expect(readDrivingObservation(fixture.live, fixture.vision, fixture.referenceLap, 50, 1100, config, circuitMapFixture(fixture.referenceLap)).error).toMatch(/fresh image/);
+    expect(readDrivingObservation(fixture.live, fixture.vision, fixture.referenceLap, 50, 1100, config, circuitMapFixture(fixture.referenceLap)).error).toMatch(/fresh Track Vision/);
     expect(readDrivingObservation(fixture.live, fixture.vision, fixture.referenceLap, 50, 1100, undefined, circuitMapFixture(fixture.referenceLap)).observation).toBeDefined();
 });
 
@@ -451,7 +444,6 @@ it.each([0, -1, 30.1, Infinity, NaN, '4', null])('rejects an invalid sequence du
 it.each([false, true])('rejects shared exploration from older models without migration (trained=%s)', (trained) => {
     const { observation } = trainingFixture(), config = cloneConfig();
     config.network.hiddenUnits = 3;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     config.network.cameraProjectionUnits = 2;
     const legacy: any = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
@@ -510,7 +502,6 @@ it.each(['pedalExplorationSigma', 'steeringExplorationSigma', 'explorationSigma'
 it.each([false, true])('rejects old shared exploration frequencies instead of filling defaults (trained=%s)', (trained) => {
     const { observation } = trainingFixture(), config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     const document: any = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
     frequencyKeys.forEach((key) => { delete document.configuration.learning[key]; });
@@ -552,7 +543,6 @@ it('rejects old pedal-target models even though the number of inputs is unchange
 it.each([false, true])('rejects legacy steering penalty settings without changing weights (trained=%s)', (trained) => {
     const { observation } = trainingFixture(), config = cloneConfig();
     config.network.hiddenUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     config.network.cameraProjectionUnits = 2;
     const legacy: any = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
@@ -579,7 +569,6 @@ it.each([-1, 1.01, Infinity, NaN, '0.05', null])('rejects an invalid steering-ch
 it.each([false, true])('updates previous speed reward settings without changing checkpoint weights (trained=%s)', (trained) => {
     const { observation } = trainingFixture(), config = cloneConfig();
     config.network.hiddenUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     config.network.cameraProjectionUnits = 2;
     const legacy: any = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
@@ -608,7 +597,6 @@ it.each(['throttleChangeWeight', 'brakeChangeWeight'] as const)('requires a vali
 it.each([false, true])('loads a model saved before the throttle exploration speed limit (trained=%s)', (trained) => {
     const { observation } = trainingFixture(), config = cloneConfig();
     config.network.hiddenUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     config.network.cameraProjectionUnits = 2;
     const checkpoint = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
@@ -628,7 +616,6 @@ it.each([-1, 120.5, 401, '120', null])('rejects an invalid throttle exploration 
 it.each([false, true])('defaults to unlimited when an older model has no exploration gear limit (trained=%s)', (trained) => {
     const { observation } = trainingFixture(), config = cloneConfig();
     config.network.hiddenUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     config.network.cameraProjectionUnits = 2;
     config.learning.throttleExplorationSpeedLimitKmh = 120;
     const checkpoint = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
@@ -649,7 +636,6 @@ it.each([-1, 2.5, 11, '3', null])('rejects an invalid maximum exploration gear %
 it.each([false, true])('removes retired exploration settings while preserving random exploration settings and weights (trained=%s)', (trained) => {
     const { observation } = trainingFixture(), config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     config.learning.randomExplorationEnabled = false;
     config.learning.explorationPlanIntervalSeconds = 0.75;
     const checkpoint = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
@@ -664,7 +650,6 @@ it.each([false, true])('removes retired exploration settings while preserving ra
 it.each([false, true])('loads exploration defaults into older model files without changing weights (trained=%s)', (trained) => {
     const { observation } = trainingFixture(), config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     const checkpoint = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
     const learning: Partial<typeof config.learning> = { ...checkpoint.configuration.learning };
@@ -684,7 +669,6 @@ it.each([
 ] as const)('loads legacy %s exploration with random exploration %s without changing the actor', (explorationMode, randomExplorationEnabled) => {
     const { observation } = trainingFixture(), config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     const learning = { ...checkpoint.configuration.learning, explorationMode, randomExplorationEnabled };
     const restored = readTrainingDocument({ ...checkpoint, configuration: { ...checkpoint.configuration, learning } });
@@ -739,7 +723,6 @@ it.each([false, true])('rejects separate-pedal model layouts without migration (
     const { observation } = trainingFixture(), config = cloneConfig();
     config.network.hiddenUnits = 3;
     config.network.cameraProjectionUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     const document = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
     document.configuration.actions.outputs = ['throttle-tanh', 'brake-tanh', 'steering-tanh', 'hold-logit', 'up-logit', 'down-logit'];
@@ -753,7 +736,6 @@ it.each([false, true])('rejects legacy shift cooldown settings (trained=%s)', (t
     const { observation } = trainingFixture(), config = cloneConfig();
     config.network.hiddenUnits = 3;
     config.network.cameraProjectionUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     const document = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
     Object.assign(document.configuration.actions, { shiftCooldownMs: 300 });
@@ -805,25 +787,12 @@ it.each([
     (c: any) => { c.observation.categoryEncoding = 'unknown'; },
     (c: any) => { c.observation.features[0] = 'unknown'; },
     (c: any) => { c.observation.features[0] = c.observation.features[1]; },
-    (c: any) => { c.observation.cameraWidth = 8; },
     (c: any) => { c.observation.gForceScale = 0; },
     (c: any) => { c.network.type = 'lstm'; },
-    (c: any) => { c.network.cameraLayers.pop(); },
-    (c: any) => { c.network.cameraLayers[0].kernelSize = 4; },
-    (c: any) => { c.network.cameraActivation = 'relu'; },
-    (c: any) => { c.network.cameraLayers[0].channels = 0; },
-    (c: any) => { c.network.cameraLayers[0].channels = 1.5; },
-    (c: any) => { c.network.cameraLayers[0].stride = 5; },
-    (c: any) => { c.network.cameraLayers[0].channels = 65; },
-    (c: any) => { c.network.cameraLayers[0].padding = 0; },
-    (c: any) => { c.network.cameraPooling.width = 1; },
-    (c: any) => { c.network.cameraPooling.height = 1; },
-    (c: any) => { c.network.cameraPooling.type = 'global-average'; },
     (c: any) => { c.network.cameraProjectionUnits = 0; },
     (c: any) => { c.network.cameraProjectionUnits = 257; },
     (c: any) => { c.network.cameraProjectionUnits = 1.5; },
-    (c: any) => { c.observation.cameraResize = 'stretch'; },
-    (c: any) => { c.observation.cameraEncoding = 'rgb-bytes-convolution'; },
+    (c: any) => { c.observation.visionEncoding = 'unsupported'; },
     (c: any) => { c.network.hiddenUnits = 0; },
     (c: any) => { c.memory.windowMs = 0; },
     (c: any) => { c.memory.intervalMs = 0; },
@@ -848,7 +817,7 @@ it.each([
 it('rejects weights that do not match the declared layout without relying on a version', () => {
     const { observation } = trainingFixture();
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length).checkpoint();
-    checkpoint.configuration.network.cameraLayers[2].channels = 8;
+    checkpoint.configuration.network.cameraProjectionUnits = 8;
     expect(() => validateDrivingConfig(checkpoint.configuration)).not.toThrow();
     expect(() => DrivingPolicy.restore(checkpoint)).toThrow(/checkpoint/);
     expect(() => DrivingPolicy.restore({ version: 13, ...checkpoint.model })).toThrow(/checkpoint/);

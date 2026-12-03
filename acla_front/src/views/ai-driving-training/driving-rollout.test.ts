@@ -49,8 +49,8 @@ it('keeps the full multi-step return when identical controls have multiple ackno
 });
 
 it('includes the terminal reward and retains the original input and executed controls', () => {
-    const oldInput = { features: [0], cameras: [] }, input = { features: [1], cameras: [] };
-    const next = { features: [2], cameras: [] }, terminal = { features: [3], cameras: [] };
+    const oldInput = { features: [0], vision: [] }, input = { features: [1], vision: [] };
+    const next = { features: [2], vision: [] }, terminal = { features: [3], vision: [] };
     const decision = { input: oldInput, plan: [{ latent: [0, 0, 0] }] } as unknown as PolicyDecision;
     const action = { pedal: 0.4, steering: 0.3, gear: 4 };
     const credits = [{ step: 0, weight: 1, action, gear: 4, gears: { max: 10 } }];
@@ -71,7 +71,7 @@ it('includes the terminal reward and retains the original input and executed con
 });
 
 it('stops accumulating at a missing interval and bootstraps from the last contiguous observation', () => {
-    const next = { features: [1], cameras: [] }, finalInput = { features: [2], cameras: [] };
+    const next = { features: [1], vision: [] }, finalInput = { features: [2], vision: [] };
     const samples = [{ decision: {} as PolicyDecision, credits: [], rewardShare: 1 }];
     const targets = drivingSequenceTargets([
         { startedAt: 1000, endedAt: 1200, reward: 1, next, samples },
@@ -86,7 +86,6 @@ function setup(sequenceSeconds = 4) {
     config.learning.sequenceSeconds = sequenceSeconds;
     config.network.hiddenUnits = 2;
     config.network.cameraProjectionUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     const policy = new DrivingPolicy(fixture.observation.context, fixture.observation.features.length, () => 0.1, config);
     let now = 1000, input: ObservationResult = { observation: fixture.observation };
     const controller = { apply: jest.fn().mockResolvedValue(undefined), connect: jest.fn(), disconnect: jest.fn() };

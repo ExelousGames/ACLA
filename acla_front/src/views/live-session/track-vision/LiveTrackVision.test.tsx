@@ -122,7 +122,7 @@ it('rejects a frame when deferred GPU mask validation fails after depth submissi
     expect(depthModel.dispose).not.toHaveBeenCalled();
 });
 
-it('keeps capture and depth-map display on the GPU, then reads depth only for a CPU consumer', async () => {
+it('keeps capture and depth-map display on the GPU and shares the Filtering readback with CPU consumers', async () => {
     const frame = gpuDepthFixture();
     depthModel.detect.mockResolvedValue(frame.result);
     const ref = React.createRef<TrackVisionHandle>();
@@ -133,7 +133,7 @@ it('keeps capture and depth-map display on the GPU, then reads depth only for a 
     expect(frame.gpu.draw).toHaveBeenCalled();
     expect(frame.gpu.readRange).toHaveBeenCalledTimes(1);
     expect(frame.gpu.read).not.toHaveBeenCalled();
-    selectStep('Label depths'); await flush();
+    selectStep('Filtering'); await flush();
     expect(frame.gpu.read).toHaveBeenCalledTimes(1);
     expect(ref.current!.getLatestDetection()?.detections.depth).toHaveProperty('values');
     await act(async () => { await ref.current!.requestDepthValues(); });
@@ -438,7 +438,7 @@ it('discards pending detections and superseded model loads after rapid resolutio
     expect(track.stop).not.toHaveBeenCalled();
 });
 
-it('shows all masks in one depth preview with matching per-mask table names and refreshes them with capture', async () => {
+it('counts distinct labels with depth in Filtering and refreshes the mask counts with capture', async () => {
     const instances = [
         { ...detection.instances[0], mask: new Uint8Array([1, 0, 1, 0]) },
         { ...detection.instances[0], mask: new Uint8Array([0, 1, 0, 1]) },
@@ -449,32 +449,18 @@ it('shows all masks in one depth preview with matching per-mask table names and 
     render(<LiveTrackVision name="vision" />);
     await flush();
     await startCapture();
-    selectStep('Label depths');
-    const preview = screen.getByLabelText('Captured game frame with vision detections') as HTMLCanvasElement;
-    expect(preview).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Expand capture' })).toBeVisible();
-    expect(screen.queryByRole('list', { name: 'Individual mask depths' })).not.toBeInTheDocument();
-    const captions = preview.getContext('2d')!.fillText as jest.Mock;
-    expect(captions).toHaveBeenCalledWith('track #1 · 15.0 m', expect.any(Number), expect.any(Number));
-    expect(captions).toHaveBeenCalledWith('track #2 · 35.0 m', expect.any(Number), expect.any(Number));
-    const rows = within(screen.getByRole('table')).getAllByRole('row');
-    expect(rows).toHaveLength(3);
-    expect(rows[1]).toHaveTextContent('track #1');
-    expect(rows[1]).toHaveTextContent('15.0 m');
-    expect(rows[2]).toHaveTextContent('track #2');
-    expect(rows[2]).toHaveTextContent('35.0 m');
     selectStep('Filtering');
-    expect(within(screen.getByRole('tabpanel', { name: 'Filtering' })).getAllByRole('definition')[2]).toHaveTextContent('1');
-    selectStep('Label depths');
-    captions.mockClear();
+    const preview = screen.getByLabelText('Captured game frame with vision detections');
+    expect(preview).toBeVisible();
+    const counts = () => within(screen.getByRole('tabpanel', { name: 'Filtering' }))
+        .getAllByRole('definition').map((element) => element.textContent);
+    expect(counts()).toEqual(['2', '2', '1']);
     model.detect.mockResolvedValue({ ...detection, instances: [instances[1]] });
     await act(async () => { jest.advanceTimersByTime(200); });
-    expect(within(screen.getByRole('table')).getAllByRole('row')).toHaveLength(2);
-    expect(captions).toHaveBeenCalledTimes(1);
-    expect(captions).toHaveBeenCalledWith('track #1 · 35.0 m', expect.any(Number), expect.any(Number));
+    expect(counts()).toEqual(['1', '1', '1']);
     fireEvent.click(screen.getByRole('button', { name: 'Stop capture' }));
     expect(preview).not.toBeVisible();
-    expect(within(screen.getByRole('table')).getAllByRole('row')).toHaveLength(1);
+    expect(counts()).toEqual(['—', '—', '—']);
 });
 
 it('walks the visual pipeline without restarting capture, reloading models or changing published detections', async () => {
@@ -482,7 +468,7 @@ it('walks the visual pipeline without restarting capture, reloading models or ch
     render(<LiveTrackVision ref={ref} name="vision" />);
     await flush();
     expect(screen.getAllByRole('tab').map((tab) => tab.textContent?.slice(2))).toEqual([
-        'Capture', 'Camera position', 'Segmentation', 'Filtering', 'Depth map', 'Label depths', 'Reconstructed scene',
+        'Capture', 'Camera position', 'Segmentation', 'Filtering', 'Depth map', 'Reconstructed scene',
         "Bird's-eye view",
     ]);
     expect(screen.getByRole('tabpanel', { name: 'Capture' })).toBeVisible();
@@ -499,9 +485,6 @@ it('walks the visual pipeline without restarting capture, reloading models or ch
     selectStep('Depth map');
     expect(screen.getByLabelText('Depth map color scale')).toBeVisible();
     expect(screen.queryByRole('table')).not.toBeInTheDocument();
-    selectStep('Label depths');
-    expect(screen.getByRole('table')).toHaveTextContent('track');
-    expect(screen.getByLabelText('Label depth color scale')).toBeVisible();
     selectStep('Reconstructed scene');
     expect(screen.getByLabelText('2D reconstructed scene')).toBeVisible();
     expect(canvas).not.toBeVisible();
@@ -512,7 +495,7 @@ it('walks the visual pipeline without restarting capture, reloading models or ch
     expect(result).not.toHaveProperty('analysis');
     selectStep("Bird's-eye view");
     expect(screen.getByRole('tabpanel', { name: "Bird's-eye view" })).toBeVisible();
-    expect(screen.getByText('STEP 08 / 08')).toBeVisible();
+    expect(screen.getByText('STEP 07 / 07')).toBeVisible();
     expect(screen.getByLabelText("Bird's-eye view status")).toHaveTextContent('Set and apply the camera position');
     expect(screen.getByLabelText('2D reconstructed scene')).not.toBeVisible();
     expect(canvas).not.toBeVisible();
@@ -553,7 +536,7 @@ it('inspects full-map depths at the mouse, refreshes stationary hover and clears
     fireEvent.mouseLeave(canvas);
     expect(screen.queryByLabelText('Depth at mouse')).not.toBeInTheDocument();
     fireEvent.mouseMove(canvas, { clientX: 330, clientY: 260 });
-    selectStep('Label depths');
+    selectStep('Capture');
     expect(screen.queryByLabelText('Depth at mouse')).not.toBeInTheDocument();
     selectStep('Depth map');
     expect(screen.queryByLabelText('Depth at mouse')).not.toBeInTheDocument();
@@ -566,7 +549,7 @@ it('inspects full-map depths at the mouse, refreshes stationary hover and clears
     expect(canvas).not.toBeVisible();
 });
 
-it('shows relative depth in the hover, legend, table and mask captions without meter units', async () => {
+it('shows relative depth in the depth-map hover and legend without meter units', async () => {
     depthModel.detect.mockResolvedValue({ task: 'depth', scale: 'relative', width: 2, height: 2,
         values: new Float32Array(4).fill(0.02), classNames: [], inferenceMs: 1 });
     render(<LiveTrackVision name="vision" />);
@@ -579,10 +562,6 @@ it('shows relative depth in the hover, legend, table and mask captions without m
     fireEvent.mouseMove(canvas, { clientX: 320, clientY: 180 });
     expect(screen.getByLabelText('Depth at mouse')).toHaveTextContent('0.0200 rel');
     expect(screen.getByLabelText('Depth map color scale')).toHaveTextContent('Near 0.0200 rel');
-    selectStep('Label depths');
-    expect(screen.getByRole('table')).toHaveTextContent('relative depth (unitless)');
-    expect(screen.getByRole('table')).toHaveTextContent('0.0200 rel');
-    expect(canvas.getContext('2d')!.fillText).toHaveBeenCalledWith('track #1 · 0.0200 rel', expect.any(Number), expect.any(Number));
 });
 
 it('keeps the captured window background synchronized with completed scene frames', async () => {
@@ -1338,7 +1317,7 @@ it('restores disabled segmentation without loading it and keeps the depth map av
     expect(result.geometry).toBeNull();
     expect(screen.getByRole('status')).toHaveTextContent('Depth ·');
     expect(screen.getByRole('status')).not.toHaveTextContent('Segmentation');
-    for (const step of ['Segmentation', 'Filtering', 'Label depths', 'Reconstructed scene', "Bird's-eye view"]) {
+    for (const step of ['Segmentation', 'Filtering', 'Reconstructed scene', "Bird's-eye view"]) {
         selectStep(step);
         expect(screen.getByRole('tabpanel')).toHaveTextContent('Segmentation model is disabled. Enable it in Settings');
         expect(screen.queryByText('Waiting for segmentation.')).not.toBeInTheDocument();
@@ -1464,11 +1443,9 @@ it('restores disabled depth without loading it and publishes segmentation, scene
     selectStep('Filtering');
     expect(screen.getByLabelText('Applied filters')).toHaveTextContent('Overlaps resolved by mask size');
     expect(screen.getByLabelText('Applied filters')).not.toHaveTextContent('Valid depth only');
-    for (const step of ['Depth map', 'Label depths']) {
-        selectStep(step);
-        expect(screen.getByRole('tabpanel')).toHaveTextContent('Depth model is disabled. Enable it in Settings to view depth.');
-        expect(screen.queryByText('Waiting for depth.')).not.toBeInTheDocument();
-    }
+    selectStep('Depth map');
+    expect(screen.getByRole('tabpanel')).toHaveTextContent('Depth model is disabled. Enable it in Settings to view depth.');
+    expect(screen.queryByText('Waiting for depth.')).not.toBeInTheDocument();
     await act(async () => { jest.advanceTimersByTime(200); });
     expect(model.detect).toHaveBeenCalledTimes(2);
     expect(depthModel.detect).not.toHaveBeenCalled();
@@ -1813,6 +1790,80 @@ describe('separate segmentation and position models', () => {
         jest.spyOn(operationComponents, 'useOptionalOperationComponentRefDirectory').mockReturnValue({
             findComponentRef: (name: string) => name === 'visualization:live-trajectory-map' ? { current: mapHandle } : null,
         } as any);
+    });
+
+    it('restores a disabled position model and loads the saved version when enabled', async () => {
+        window.localStorage.setItem(TRACK_VISION_SETTINGS_KEY, JSON.stringify({ version: 1, positionEnabled: false, positionModelVersion: 'v2' }));
+        const v2 = { ...positionModel, name: 'position_model_v2' };
+        (TrackPositionModel.load as jest.Mock).mockResolvedValue(v2);
+        const ref = React.createRef<TrackVisionHandle>();
+        render(<LiveTrackVision ref={ref} name="vision" />);
+        await flush(); telemetry(); await startCapture();
+
+        const toggle = screen.getByRole('checkbox', { name: 'Enable position model' });
+        const selector = screen.getByRole('combobox', { name: 'Position model version' });
+        expect(toggle).not.toBeChecked();
+        expect(selector).toBeDisabled();
+        expect(selector).toHaveValue('v2');
+        expect(screen.getByText(/Position: disabled/)).toBeVisible();
+        expect(TrackPositionModel.load).not.toHaveBeenCalled();
+        expect(mapHandle.getPositionReferences).not.toHaveBeenCalled();
+        expect(ref.current!.getLatestDetection()?.detections).toEqual({ segment: detection, depth: vision(0).detections.depth });
+
+        fireEvent.click(toggle);
+        await flush();
+        expect(selector).toBeEnabled();
+        expect(TrackPositionModel.load).toHaveBeenCalledTimes(1);
+        expect(TrackPositionModel.load).toHaveBeenCalledWith('v2');
+        await act(async () => { jest.advanceTimersByTime(200); });
+        expect(ref.current!.getLatestDetection()?.position).toMatchObject(prediction);
+        expect(JSON.parse(window.localStorage.getItem(TRACK_VISION_SETTINGS_KEY)!)).toMatchObject({ positionEnabled: true, positionModelVersion: 'v2' });
+    });
+
+    it('disables position during capture and discards an in-flight position prediction', async () => {
+        const ref = React.createRef<TrackVisionHandle>();
+        render(<LiveTrackVision ref={ref} name="vision" />);
+        await flush(); telemetry(); await startCapture();
+        selectStep("Bird's-eye view");
+        expect(screen.getByLabelText('Reference lap position marker')).toBeVisible();
+
+        const pending = deferred<typeof prediction>();
+        positionModel.detect.mockReturnValueOnce(pending.promise);
+        await act(async () => { jest.advanceTimersByTime(200); });
+        expect(positionModel.detect).toHaveBeenCalledTimes(2);
+
+        const toggle = screen.getByRole('checkbox', { name: 'Enable position model' });
+        expect(toggle).toBeChecked();
+        fireEvent.click(toggle);
+        await flush();
+        expect(positionModel.dispose).toHaveBeenCalledTimes(1);
+        expect(screen.queryByLabelText('Position add-on result')).not.toBeInTheDocument();
+        expect(JSON.parse(window.localStorage.getItem(TRACK_VISION_SETTINGS_KEY)!)).toMatchObject({ positionEnabled: false });
+
+        await act(async () => { pending.resolve(prediction); });
+        expect(ref.current!.getLatestDetection()?.position).toBeUndefined();
+        await act(async () => { jest.advanceTimersByTime(200); });
+        expect(ref.current!.getLatestDetection()?.detections).toEqual({ segment: detection, depth: vision(0).detections.depth });
+        expect(ref.current!.getLatestDetection()?.position).toBeUndefined();
+        expect(positionModel.detect).toHaveBeenCalledTimes(2);
+        expect(TrackVisionModel.loadBackend).toHaveBeenCalledTimes(1);
+        expect(TrackVisionModel.loadBuiltin).toHaveBeenCalledTimes(1);
+        expect(getDisplayMedia).toHaveBeenCalledTimes(1);
+        expect(track.stop).not.toHaveBeenCalled();
+    });
+
+    it('disposes a position model that finishes loading after it is disabled', async () => {
+        const pending = deferred<typeof positionModel>();
+        (TrackPositionModel.load as jest.Mock).mockReturnValueOnce(pending.promise);
+        render(<LiveTrackVision name="vision" />);
+        await flush();
+        expect(TrackPositionModel.load).toHaveBeenCalledTimes(1);
+
+        fireEvent.click(screen.getByRole('checkbox', { name: 'Enable position model' }));
+        await act(async () => { pending.resolve(positionModel); });
+        expect(positionModel.dispose).toHaveBeenCalledTimes(1);
+        expect(TrackPositionModel.load).toHaveBeenCalledTimes(1);
+        expect(screen.getByText(/Position: disabled/)).toBeVisible();
     });
 
     it('switches position versions during capture, saves the choice and reloads only position', async () => {

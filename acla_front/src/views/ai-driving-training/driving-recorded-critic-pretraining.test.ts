@@ -1,7 +1,7 @@
 import { DrivingBlockedMotionMonitor } from './driving-blocked-motion';
 import { DrivingControlChanges } from './driving-control-changes';
 import { cloneConfig } from './driving-model-config';
-import { drivingReward, readDrivingObservation, type DrivingObservation } from './driving-observation';
+import { drivingReward, readDrivingObservationMetadata, type DrivingObservation } from './driving-observation';
 import { assembleDrivingInput } from './driving-policy-input';
 import { DrivingPolicy, type RecordedCriticTransition } from './driving-policy';
 import { RecordedCriticPretraining } from './driving-recorded-critic-pretraining';
@@ -59,6 +59,7 @@ it('pairs the driving reward with human controls and uses the next human action 
     expect(initial.next).toMatchObject({ action: { pedal: 0.5, steering: -0.1, gear: 3 } });
     expect(initial.next?.input).toBe(terminal.input);
     expect(terminal.input.recordedHistory).toEqual([expect.objectContaining({ capturedAt: 1000 })]);
+    expect(terminal.input.recordedHistory?.[0].vision).toBe(initial.input.vision.at(-1));
     expect(terminal).toMatchObject({ elapsedSeconds: 0.09, action: initial.next?.action, reward: secondReward });
     expect(terminal.next).toBeUndefined();
 });
@@ -79,10 +80,9 @@ it('ends bootstrap at clip boundaries, missing gear and telemetry gaps', async (
 });
 
 it('fits recorded shifts with both measured gears without training the SAC critics', async () => {
-    const { observation, live, vision, referenceLap, circuitMap } = trainingFixture();
+    const { observation, live, referenceLap, circuitMap } = trainingFixture();
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 2; });
     config.recordedBatchSize = 2;
     config.recordedBatchesPerEpoch = config.recordedEpochCount = 1;
     const policy = new DrivingPolicy(observation.context, observation.features.length, () => 0.5, config);
@@ -93,7 +93,7 @@ it('fits recorded shifts with both measured gears without training the SAC criti
     const consume = (at: number, gear?: number) => {
         const telemetry = { ...live, receivedAt: at,
             currentTelemetry: { ...live.currentTelemetry, Physics_gear: gear === undefined ? undefined : gear + 1 } };
-        replay.consume(readDrivingObservation(telemetry, { ...vision, capturedAt: at, telemetry }, referenceLap, 50, at, config, circuitMap));
+        replay.consume(readDrivingObservationMetadata(telemetry, { capturedAt: at, telemetry }, referenceLap, 50, at, config, circuitMap));
     };
     consume(1000, 1);
     consume(1100, 2);
@@ -123,7 +123,7 @@ it('scores and trains on identical data when only the recorded car XYZ changes',
             Graphics_analyst_session_time: time, Graphics_car_coordinates: Array(60).fill({ x, y, z }),
         })).join('\n'), 'acc');
         for (const time of times) {
-            replay.consume(readRecordedDrivingObservation(session, time, observation.camera, referenceLap, 50, config, circuitMap));
+            replay.consume(readRecordedDrivingObservation(session, time, observation.vision, referenceLap, 50, config, circuitMap));
         }
         await replay.finish();
         const features = (input: RecordedCriticTransition['input']) =>

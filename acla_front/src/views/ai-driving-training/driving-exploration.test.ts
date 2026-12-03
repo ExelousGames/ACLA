@@ -10,7 +10,7 @@ function setup() {
     let seed = 42;
     const random = jest.fn(() => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; });
     const sampler = new DrivingExploration(config, random);
-    const input = (values = [0, 0, 0, 0, 0]) => ({ features: [...new Array(drivingMemoryInputs(config)).fill(0), ...values], cameras: [] });
+    const input = (values = [0, 0, 0, 0, 0]) => ({ features: [...new Array(drivingMemoryInputs(config)).fill(0), ...values], vision: [] });
     return { config, sampler, input, random };
 }
 

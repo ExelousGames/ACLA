@@ -23,15 +23,16 @@ jest.mock('./recorded-driving-reference', () => ({
 jest.mock('./RecordedFrameViewer', () => {
     const React = require('react');
     return { __esModule: true, default: React.forwardRef((props: any, ref: any) => {
-        const replay: RecordedFrameViewerHandle['replay'] = async (consume, signal, onProgress) => {
+        const replay: RecordedFrameViewerHandle['replay'] = async (consume, signal, onProgress, _interval, options) => {
             mockDecodedReplays++;
             const totalFrames = mockFrames.length;
             let processedFrames = 0;
             onProgress?.({ recordingNumber: 1, recordingCount: 1, processedFrames, totalFrames });
-            for (const frame of mockFrames) {
+            for (const { vision, ...frame } of mockFrames) {
                 if (signal.aborted) return;
                 const session = frame.recordingId ? { ...frame.session, id: `${frame.session.id}-replay` } : frame.session;
-                await consume({ ...frame, session, telemetrySeconds: frame.telemetrySeconds + mockReplayTimeOffset });
+                await consume({ ...frame, session, telemetrySeconds: frame.telemetrySeconds + mockReplayTimeOffset,
+                    ...(options?.includeVision !== false && { vision }) });
                 processedFrames++;
                 onProgress?.({ recordingNumber: 1, recordingCount: 1, processedFrames, totalFrames });
             }
@@ -39,7 +40,7 @@ jest.mock('./RecordedFrameViewer', () => {
         };
         const measure: RecordedFrameViewerHandle['measure'] = async (consume, signal) => {
             mockFrameMeasurements++;
-            for (const { camera: _camera, ...frame } of mockFrames) {
+            for (const { vision: _vision, ...frame } of mockFrames) {
                 if (signal.aborted) return;
                 await consume(frame);
             }
@@ -67,12 +68,12 @@ beforeEach(() => {
     const session = parseRecordedDrivingSession(Array.from({ length: 6 }, (_, index) => JSON.stringify({ ...fixture.live.currentTelemetry,
         Graphics_analyst_session_time: index / 10, Graphics_status: 2 })).join('\n'), 'acc');
     mockFrames = session.rows.map((row) => ({ session, videoSeconds: row.timeSeconds,
-        telemetrySeconds: session.startTimeSeconds + row.timeSeconds, camera: fixture.observation.camera }));
+        telemetrySeconds: session.startTimeSeconds + row.timeSeconds, vision: fixture.observation.vision }));
     (loadRecordedDrivingReferences as jest.Mock).mockResolvedValue({ laps: [fixture.referenceLap], maps: new Map([['monza', fixture.circuitMap]]) });
     const config = cloneConfig(); config.network.hiddenUnits = 2; config.network.cameraProjectionUnits = 2;
     config.recordedBatchesPerEpoch = 1;
     config.recordedEpochCount = 1;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
+
     savedJson = JSON.stringify(emptyTrainingDocument(config));
     window.drivingModelFiles = { current: jest.fn(async () => 'C:/models/test.json'), choose: jest.fn(), select: jest.fn(),
         read: jest.fn(async () => savedJson), write: jest.fn(async (_path, json) => { savedJson = json; }) };
@@ -409,13 +410,13 @@ it('trains one model across recordings and clears imitation history between clos
 });
 
 it('saves a fixed sampling mix, trains on tagged origins, and evaluates every aligned pair', async () => {
-    const { session: source, camera } = mockFrames[0];
+    const { session: source, vision } = mockFrames[0];
     const session = parseRecordedDrivingSession(Array.from({ length: 12 }, (_, index) => JSON.stringify({
         ...source.rows[0].sample, Graphics_analyst_session_time: index / 10,
         Physics_gear: index < 4 ? 4 : 5, Physics_steer_angle: index >= 2 && index < 6 ? 0.3 : 0,
     })).join('\n'), 'acc');
     mockFrames = session.rows.map((row, index) => ({ session, videoSeconds: row.timeSeconds, telemetrySeconds: row.timeSeconds,
-        camera, startsRange: [0, 5, 8, 10].includes(index),
+        vision, startsRange: [0, 5, 8, 10].includes(index),
         clipLabel: index < 5 ? 'Warmup' : index < 8 ? 'Recover off track' : index < 10 ? 'Hairpin' : 'Shift up' }));
     await loadRecording();
     const weights = within(screen.getByRole('group', { name: 'Recorded training settings' }));
@@ -548,12 +549,12 @@ it('defaults to ten recorded epochs and only saves a valid whole count', async (
 });
 
 it('runs the configured full batches per epoch, saves the best checkpoint, and reopens with all settings', async () => {
-    const { session: source, camera } = mockFrames[0];
+    const { session: source, vision } = mockFrames[0];
     const session = parseRecordedDrivingSession(Array.from({ length: 12 }, (_, index) => JSON.stringify({
         ...source.rows[0].sample, Graphics_analyst_session_time: index / 10,
     })).join('\n'), 'acc');
     mockFrames = session.rows.map(({ timeSeconds }) => ({
-        session, videoSeconds: timeSeconds, telemetrySeconds: timeSeconds, camera,
+        session, videoSeconds: timeSeconds, telemetrySeconds: timeSeconds, vision,
     }));
     jest.spyOn(DrivingPolicy.prototype, 'predictRecordedPlanAsync').mockImplementation(async function (this: DrivingPolicy) {
         return this.configuration.actions.planTimesSeconds.map((timeSeconds) => ({ timeSeconds,
@@ -632,7 +633,7 @@ it('uses the same telemetry times when counting samples and replaying decoded fr
         ...fixture.live.currentTelemetry, Graphics_analyst_session_time: index / 10, Graphics_normalized_car_position: position,
     })).join('\n'), 'acc');
     mockFrames = session.rows.map(({ timeSeconds }) => ({ session, videoSeconds: timeSeconds, telemetrySeconds: timeSeconds,
-        camera: fixture.observation.camera, clipLabel: 'Warmup' }));
+        vision: fixture.observation.vision, clipLabel: 'Warmup' }));
     mockReplayTimeOffset = -0.015;
 
     await loadRecording();
@@ -660,7 +661,7 @@ it('samples across simulators and tracks and reuses the measured recording refer
             ...fixture.live.currentTelemetry, Static_track: track, Graphics_analyst_session_time: index / 10,
         })).join('\n'), game);
         return session.rows.map(({ timeSeconds }, index) => ({ session, recordingId: session.id, startsRange: index === 0,
-            videoSeconds: timeSeconds, telemetrySeconds: timeSeconds, camera: fixture.observation.camera, clipLabel: 'Warmup' }));
+            videoSeconds: timeSeconds, telemetrySeconds: timeSeconds, vision: fixture.observation.vision, clipLabel: 'Warmup' }));
     });
 
     await loadRecording();

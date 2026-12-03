@@ -17,7 +17,7 @@ function recordedGruGainShader(config: DrivingModelConfig): string {
             if (matching) matching.push(offset + index);
             else columns.set(gain, [offset + index]);
         });
-        offset += name === 'camera' ? drivingCameraInputs(config) : sizes[name];
+        offset += name === 'vision' ? drivingCameraInputs(config) : sizes[name];
     }
     const stride = drivingPolicyInputs(config) + config.network.hiddenUnits + 1;
     const cases = Array.from(columns, ([gain, indices]) =>

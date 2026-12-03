@@ -10,7 +10,8 @@ import { DrivingGpuModel } from './driving-gpu-model';
 import { DrivingTrainingLoop } from './driving-training-loop';
 import { cloneConfig, DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, DRIVING_MAX_GEAR, drivingGearIndex } from './driving-model-config';
 import { liveTelemetryStore } from 'views/live-session/live-telemetry-store';
-import { SessionScreenFrameReader } from 'views/live-session/live-session-recording/session-screen-frame';
+import { LiveDrivingVisionReader } from './live-driving-vision';
+import type { TrackVisionDetection } from 'views/live-session/track-vision/track-vision-types';
 import type { CircuitMapDto } from 'views/circuit-maps/circuit-map-types';
 
 let mockInput: ObservationResult;
@@ -30,7 +31,8 @@ const getDefinition = (label: string) => screen.getAllByRole('definition')[
     screen.getAllByRole('term').findIndex((term) => term.textContent === label)];
 const flush = async () => { await act(async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); }); };
 const screenFrame = ({ vision }: ReturnType<typeof trainingFixture>) => ({ capturedAt: vision.capturedAt,
-    camera: vision.camera!, telemetry: vision.telemetry!, timing: { processingMs: 5, publishedAt: vision.capturedAt + 5 } });
+    vision: vision.vision!, telemetry: vision.telemetry!, timing: { capturedAt: vision.capturedAt,
+        stages: { capture: 5 }, totalMs: 5, currentStage: null, finishedAt: vision.capturedAt + 5, state: 'complete' as const } });
 const MODEL_PATH = 'C:/models/driving.json';
 const files = new Map<string, string>();
 let selectedFile: string | null;
@@ -120,7 +122,7 @@ it('passes the Live Map and boundaries to observations and displays centerline a
     const referenceLap = referenceLapFixture();
     let fixture = trainingFixture(Date.now(), 50, referenceLap);
     const map = { getReferenceLap: () => referenceLap, getCircuitMap: () => circuitMap };
-    jest.spyOn(SessionScreenFrameReader.prototype, 'read').mockImplementation(() => screenFrame(fixture));
+    jest.spyOn(LiveDrivingVisionReader.prototype, 'read').mockImplementation(() => screenFrame(fixture));
     mockFindComponentRef.mockImplementation((name) => name === 'visualization:live-trajectory-map' ? { current: map } : null);
     jest.spyOn(liveTelemetryStore, 'getSnapshot').mockImplementation(() => fixture.live);
     mockRead.mockImplementation((...args) => jest.requireActual('./driving-observation').readDrivingObservation(...args));
@@ -178,7 +180,7 @@ it('shows each control-change penalty and sends the combined reward to learning'
     config.learning.sequenceSeconds = 0.001;
     config.network.hiddenUnits = 2;
     config.network.cameraProjectionUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
+
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, () => 0.5, config).checkpoint();
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation };
@@ -286,21 +288,21 @@ it.each([20, 80])('shows a brief %s km/h impact from live telemetry between slow
 });
 
 it.each([
-    { motion: 'wrong G-force while gaining forward speed', blocking: null,
-        forward: 12, longitudinalGForce: 0.8, longitudinalAcceleration: 3, steering: 0.3, gear: 3, pedal: 0.8,
-        yawRate: 0.2, sampleCount: 6 },
-    { motion: 'wrong G-force while gaining reverse speed', blocking: null,
-        forward: -12, longitudinalGForce: -0.8, longitudinalAcceleration: -3, gear: -1, pedal: 0.8 },
-    { motion: 'steady speed without longitudinal G-force', blocking: null,
-        forward: 12, gear: 3, pedal: 0.8 },
+    { motion: 'wrong G-force while gaining forward speed below the blocking threshold', blocking: null,
+        forward: 0.1, longitudinalGForce: 0.8, longitudinalAcceleration: 0.3, gear: 3, pedal: 0.8 },
+    { motion: 'wrong G-force while slowing in reverse below the blocking threshold', blocking: null,
+        forward: -1.1, longitudinalGForce: -0.8, longitudinalAcceleration: 0.4, gear: -1, pedal: 0.8 },
+    { motion: 'motion against the selected gear above the blocking threshold', blocking: null,
+        forward: 12, gear: -1, pedal: 0.8 },
     { motion: 'repeated wall bumps at 90% throttle', blocking: 'Forward/backward',
         forward: 0, longitudinalVelocityCycle: [0, 0.1, 0.4, 0.8, 1.1, 0.65, 0.3, 0.05],
         longitudinalForceCycle: [-1.15, -0.45, 0.3, 0.32, 0.34, 0.36, 0.34, 0.3],
         sampleIntervalMs: 30, sampleCount: 36, gear: 1, pedal: 0.9 },
     { motion: 'weak repeated wall bumps while crawling at high throttle', blocking: 'Forward/backward',
-        forward: 0.1, longitudinalForceCycle: [-0.07, -0.052, 0.018, 0.028, 0.031, 0.025, 0.02],
+        forward: 0.1, longitudinalVelocityCycle: [0.1, 0.16, 0.12, 0, -0.04, 0, 0.06, 0.1],
+        longitudinalForceCycle: [-0.07, -0.052, 0.018, 0.028, 0.031, 0.025, 0.02],
         sampleIntervalMs: 30, sampleCount: 36, gear: 1, pedal: 0.95 },
-    { motion: 'sustained throttle just above zero speed without longitudinal G-force', blocking: 'Forward/backward',
+    { motion: 'steady forward crawl without longitudinal G-force', blocking: null,
         forward: 0.02, gear: 1, pedal: 0.4 },
     { motion: 'sustained throttle at a standstill without longitudinal G-force', blocking: 'Forward/backward',
         forward: 0, gear: 1, pedal: 0.4 },
@@ -321,7 +323,7 @@ it.each([
     { motion: 'sustained force under brake only', blocking: null,
         forward: 0, longitudinalGForce: -0.8, gear: 3, pedal: -0.8 },
 ])('scores the expected blocking penalties for $motion', async ({
-    blocking, forward, longitudinalGForce = 0, longitudinalAcceleration = 0, lateralRebound = 0, steering = 0, gear, pedal, yawRate = 0,
+    blocking, forward, longitudinalGForce = 0, longitudinalAcceleration = 0, lateralRebound = 0, steering = 0, gear, pedal,
     longitudinalForceCycle, longitudinalVelocityCycle, sampleIntervalMs = 50, sampleCount = 28,
 }) => {
     const startedAt = Date.now();
@@ -338,14 +340,14 @@ it.each([
             committedSequence: sequence, committedCount: sequence, sample: { ...fixture.live.currentTelemetry,
                 Physics_local_velocity_x: lateral, Physics_local_velocity_y: longitudinal, Physics_g_force_y: force,
                 Physics_speed_kmh: Math.hypot(lateral, longitudinal) * 3.6,
-                Physics_local_angular_vel_z: yawRate, Physics_steer_angle: steering, Physics_gas: throttle, Physics_brake: brake,
+                Physics_local_angular_vel_z: 0, Physics_steer_angle: steering, Physics_gas: throttle, Physics_brake: brake,
                 Physics_gear: gear + 1 } });
     };
     act(() => publish());
     const live = liveTelemetryStore.getSnapshot();
     const initial = { ...fixture.observation, speed: Math.abs(forward) * 3.6, localVelocity: [0, forward, 0] as [number, number, number],
         gForce: [0, longitudinalGForce, 1] as [number, number, number],
-        yawRate, gear, controls: { throttle, brake, steering },
+        yawRate: 0, gear, controls: { throttle, brake, steering },
         session: JSON.stringify([live.sessionGeneration, live.streamGeneration, 'acc', 'GT3', 'monza']) };
     mockInput = { observation: initial };
     await renderTraining();
@@ -445,7 +447,7 @@ it('keeps the longitudinal blocking penalty through live and scored rebound moti
 it.each([
     { maneuver: 'forward to reverse through neutral', direction: 1, throughNeutral: true },
     { maneuver: 'reverse to forward', direction: -1, throughNeutral: false },
-])('does not score longitudinal blocking when changing from $maneuver', async ({ direction, throughNeutral }) => {
+])('scores longitudinal blocking after the fixed grace period when changing from $maneuver', async ({ direction, throughNeutral }) => {
     const fixture = trainingFixture(Date.now());
     act(() => liveTelemetryStore.resetSession());
     let sequence = 0;
@@ -477,10 +479,22 @@ it.each([
     await advance();
     await scoreMotion(2 * direction, direction, 0.3);
     if (throughNeutral) await scoreMotion(1.6 * direction, 0, 0);
-    for (const velocity of [0.85, 0.25, 0, -0.3, -0.65]) {
+    for (const velocity of [0.85, 0.75, 0.65, 0.55, 0.45, 0.35, 0.25]) {
         await scoreMotion(velocity * direction, -direction, 0.7);
         expect(getDefinition('Forward/backward blocking penalty')).toHaveTextContent(/^0$/);
     }
+    await scoreMotion(0.15 * direction, -direction, 0.7);
+    await scoreMotion(0.05 * direction, -direction, 0.7);
+    const blockingPenalty = () => Number(getDefinition('Forward/backward blocking penalty').textContent);
+    expect(blockingPenalty()).toBeLessThan(0);
+
+    for (let sample = 0; sample < 7; sample++) {
+        await scoreMotion(-0.3 * direction, -direction, 0.7);
+        expect(blockingPenalty()).toBeLessThan(0);
+    }
+    await scoreMotion(-0.3 * direction, -direction, 0.7);
+    await scoreMotion(-0.3 * direction, -direction, 0.7);
+    expect(blockingPenalty()).toBe(0);
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
 });
 
@@ -520,12 +534,12 @@ it.each(['Start training', 'Run trained model'])('waits for fresh telemetry afte
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
     config.network.cameraProjectionUnits = 8;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 2; });
+
     const checkpoint = new DrivingPolicy(fixture.observation.context, fixture.observation.features.length, Math.random, config).checkpoint();
     checkpoint.model.steps = 10;
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     const map = { getReferenceLap: () => fixture.referenceLap, getCircuitMap: () => fixture.circuitMap };
-    jest.spyOn(SessionScreenFrameReader.prototype, 'read').mockImplementation(() => screenFrame(fixture));
+    jest.spyOn(LiveDrivingVisionReader.prototype, 'read').mockImplementation(() => screenFrame(fixture));
     mockFindComponentRef.mockImplementation((name) => name === 'visualization:live-trajectory-map' ? { current: map } : null);
     jest.spyOn(liveTelemetryStore, 'getSnapshot').mockImplementation(() => fixture.live);
     mockRead.mockImplementation((...args) => jest.requireActual('./driving-observation').readDrivingObservation(...args));
@@ -557,7 +571,7 @@ it.each(['Start training', 'Run trained model'])('allows %s with a saved model f
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
     config.network.cameraProjectionUnits = 8;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 2; });
+
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     checkpoint.model.steps = 10;
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
@@ -612,7 +626,7 @@ it('displays the complete action plan in one table and clears it on Stop', async
     const { observation } = trainingFixture(Date.now());
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 2; });
+
     config.network.cameraProjectionUnits = 8;
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     checkpoint.model.steps = 10;
@@ -632,67 +646,39 @@ it('displays the complete action plan in one table and clears it on Stop', async
     expect(within(table).getByText('Waiting for AI control and fresh inputs.')).toBeInTheDocument();
 });
 
-it('uses pixels from the recording stream with Track Vision closed and clears them when sharing stops', async () => {
+it('waits for same-frame live segmentation and depth and drops the observation when sharing stops', async () => {
     const fixture = trainingFixture(Date.now());
-    const track = { readyState: 'live', stop: jest.fn() };
-    const stream = { getVideoTracks: () => [track] };
-    const getScreenCaptureStream = jest.fn((): typeof stream | null => stream);
+    const depth = fixture.vision.detections.depth!;
+    if (depth.task !== 'depth') throw new Error('Expected a depth fixture.');
+    const withDepth = depth.values;
+    delete depth.values;
+    const getLatestDetection = jest.fn((): TrackVisionDetection | null => fixture.vision);
+    const requestDepthValues = jest.fn(async () => undefined);
     const map = { getReferenceLap: () => fixture.referenceLap, getCircuitMap: () => fixture.circuitMap };
-    mockFindComponentRef.mockImplementation((name) => name === 'live-session' ? { current: { getScreenCaptureStream } }
+    mockFindComponentRef.mockImplementation((name) => name === 'visualization:track-vision' ? { current: { getLatestDetection, requestDepthValues } }
         : name === 'visualization:live-trajectory-map' ? { current: map } : null);
     const telemetry = jest.spyOn(liveTelemetryStore, 'getSnapshot').mockReturnValue(fixture.live);
     mockRead.mockImplementation((...args) => jest.requireActual('./driving-observation').readDrivingObservation(...args));
-    const video = document.createElement('video');
-    const emitFrame = jest.fn();
-    const cancelFrame = jest.fn();
-    Object.defineProperties(video, {
-        videoWidth: { value: 1440 }, videoHeight: { value: 1080 }, readyState: { value: 2 },
-        play: { value: jest.fn().mockResolvedValue(undefined) }, pause: { value: jest.fn() },
-        requestVideoFrameCallback: { value: emitFrame.mockReturnValue(1) }, cancelVideoFrameCallback: { value: cancelFrame },
-    });
-    const dom: { createElement(tag: string, options?: ElementCreationOptions): HTMLElement } = document;
-    const createElement = dom.createElement.bind(dom);
-    jest.spyOn(dom, 'createElement').mockImplementation((tag, options) => tag === 'video' ? video : createElement(tag, options));
-    const rgba = new Uint8ClampedArray(384 * 216 * 4);
-    rgba.set([12, 34, 56, 255]);
-    const drawImage = jest.fn();
-    jest.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
-        drawImage, fillRect: jest.fn(), getImageData: () => ({ data: rgba }),
-    } as any);
     await renderTraining();
-    expect(video.srcObject).toBe(stream);
-    expect(screen.getByText(/A fresh image is required/)).toBeInTheDocument();
-    act(() => { jest.advanceTimersByTime(250); });
-    emitFrame.mock.calls[0][0]();
+    expect(screen.getByText('Waiting for segmentation and relative depth from the same capture.')).toBeInTheDocument();
+    expect(requestDepthValues).toHaveBeenCalled();
+
+    depth.values = withDepth;
     const latest = { ...fixture.live, receivedAt: Date.now(), currentTelemetry: { ...fixture.live.currentTelemetry, Physics_speed_kmh: 150 } };
     telemetry.mockReturnValue(latest);
     act(() => { jest.advanceTimersByTime(250); });
     const frame = mockRead.mock.calls[mockRead.mock.calls.length - 1][1];
-    expect(drawImage).toHaveBeenCalledWith(video, 48, 0, 288, 216);
-    rgba.fill(0);
-    expect(Array.from(frame.camera.rgb.slice(0, 3))).toEqual([12, 34, 56]);
-    expect(frame.telemetry).toBe(fixture.live);
-    expect(frame.timing).toBeUndefined();
+    expect(frame.vision).toEqual(fixture.observation.vision);
+    expect(frame.telemetry).toBe(fixture.vision.telemetry);
+    expect(frame).not.toHaveProperty('position');
+    expect(frame).not.toHaveProperty('camera');
     expect(getDefinition('Speed')).toHaveTextContent('108.0 km/h');
-    expect(mockFindComponentRef).not.toHaveBeenCalledWith('visualization:track-vision');
+    expect(mockFindComponentRef).toHaveBeenCalledWith('visualization:track-vision');
 
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Enable profiling' }));
-    expect(getDefinition('Screen frame copy and RGB conversion')).toHaveTextContent('Unavailable');
-    act(() => { jest.advanceTimersByTime(250); });
-    emitFrame.mock.calls[1][0]();
-    act(() => { jest.advanceTimersByTime(250); });
-    expect(getDefinition('Screen frame copy and RGB conversion')).toHaveTextContent('0 ms');
-    expect(getDefinition('Capture interval')).toHaveTextContent('500 ms');
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Enable profiling' }));
-    expect(screen.queryByRole('table', { name: 'Driving model processing' })).not.toBeInTheDocument();
-    expect(video.srcObject).toBe(stream);
-    getScreenCaptureStream.mockReturnValue(null);
+    getLatestDetection.mockReturnValue(null);
     telemetry.mockReturnValue({ ...latest, receivedAt: Date.now() });
     act(() => { jest.advanceTimersByTime(250); });
-    expect(screen.getByText(/A fresh image is required/)).toBeInTheDocument();
-    expect(cancelFrame).toHaveBeenCalledWith(1);
-    expect(video.srcObject).toBeNull();
-    expect(track.stop).not.toHaveBeenCalled();
+    expect(screen.getByText(/Waiting for fresh Track Vision/)).toBeInTheDocument();
 });
 
 it('shows direct observation inputs without summary metadata', async () => {
@@ -702,16 +688,15 @@ it('shows direct observation inputs without summary metadata', async () => {
     ['Current observation', 'Observation history', 'Total policy inputs'].forEach((label) => {
         expect(screen.queryByText(label)).not.toBeInTheDocument();
     });
-    expect(getDefinition('Camera image')).toHaveTextContent('384 × 216 RGB');
-    expect(getDefinition('Camera image')).not.toHaveTextContent(/history/);
+    expect(getDefinition('Driving vision')).toHaveTextContent('12 × 6 segmentation and relative depth');
+    expect(getDefinition('Driving vision')).not.toHaveTextContent(/Waiting/);
     for (const label of ['Reconstructed scene', 'Depth model', 'Segmentation labels']) {
         expect(screen.queryByText(label)).not.toBeInTheDocument();
     }
-    expect(screen.queryByText(/segmentation|depth|mask readback/i)).not.toBeInTheDocument();
-    mockInput = { error: 'Screen capture camera pixels must be 384 × 216 RGB.' };
+    mockInput = { error: 'Invalid segmentation and depth features.' };
     act(() => { jest.advanceTimersByTime(250); });
-    expect(getDefinition('Camera image')).toHaveTextContent('384 × 216 RGB · Waiting');
-    expect(screen.getByText('Screen capture camera pixels must be 384 × 216 RGB.')).toBeInTheDocument();
+    expect(getDefinition('Driving vision')).toHaveTextContent('12 × 6 segmentation and relative depth · Waiting');
+    expect(screen.getByText('Invalid segmentation and depth features.')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Start training' })).toBeDisabled();
 });
 
@@ -719,7 +704,7 @@ it.each([true, false])('displays the live consumer sample without independently 
     const { observation } = trainingFixture(Date.now()), config = cloneConfig();
     config.network.hiddenUnits = 3;
     config.network.cameraProjectionUnits = 8;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 2; });
+
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     checkpoint.model.steps = 10;
     setCheckpointTargetGear(checkpoint, observation.gear);
@@ -780,7 +765,7 @@ it('keeps all input delays visible across stale frames and recovery using the sa
     let fixture = trainingFixture(Date.now() - 900);
     jest.spyOn(liveTelemetryStore, 'getSnapshot').mockImplementation(() => ({ ...fixture.live, receivedAt: Date.now() - 40 }));
     const frame = screenFrame(fixture);
-    const reader = jest.spyOn(SessionScreenFrameReader.prototype, 'read')
+    const reader = jest.spyOn(LiveDrivingVisionReader.prototype, 'read')
         .mockReturnValue({ ...frame, timing: { ...frame.timing, captureIntervalMs: 67 } });
     mockInput = { observation: fixture.observation };
     await renderTraining();
@@ -791,8 +776,8 @@ it('keeps all input delays visible across stale frames and recovery using the sa
     expect(getDefinition('Live telemetry age')).toHaveTextContent('40 ms / 300 ms limit · Fresh');
     expect(getDefinition('Image age for AI')).toHaveTextContent('900 ms / 1000 ms limit · Fresh');
     expect(getDefinition('Telemetry age at image capture')).toHaveTextContent('0 ms / 300 ms limit · Fresh');
-    expect(screen.queryByText(/segmentation|depth|mask readback|position model/i)).not.toBeInTheDocument();
-    expect(getDefinition('Screen frame copy and RGB conversion')).toHaveTextContent('5 ms');
+    expect(getDefinition('Screen frame copy')).toHaveTextContent('5 ms');
+    expect(getDefinition('Track Vision processing')).toHaveTextContent('5 ms');
     expect(getDefinition('Capture interval')).toHaveTextContent('67 ms');
     expect(getDefinition('Time since frame published')).toHaveTextContent('895 ms');
 
@@ -803,7 +788,6 @@ it('keeps all input delays visible across stale frames and recovery using the sa
     expect(getDefinition('Paired telemetry age now')).toHaveTextContent('1150 ms');
     expect(getDefinition('Time since frame published')).toHaveTextContent('1145 ms');
     expect(getDefinition('Observation validation / assembly')).toHaveTextContent('Inputs invalid');
-    expect(screen.queryByText(/segmentation|depth|mask readback/i)).not.toBeInTheDocument();
 
     fixture = trainingFixture(Date.now());
     reader.mockReturnValue(screenFrame(fixture));
@@ -815,14 +799,13 @@ it('keeps all input delays visible across stale frames and recovery using the sa
     act(() => { jest.advanceTimersByTime(250); });
     expect(getDefinition('Image age for AI')).toHaveTextContent('Unavailable');
     expect(getDefinition('Time since frame published')).toHaveTextContent('Unavailable');
-    expect(screen.queryByText(/segmentation|depth|mask readback/i)).not.toBeInTheDocument();
 });
 
 it('shows completed driving model timings without running timers and retains the last cycle when inputs become invalid or driving stops', async () => {
     const { observation } = trainingFixture(Date.now());
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 2; });
+
     config.network.cameraProjectionUnits = 8;
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     checkpoint.model.steps = 10;
@@ -959,7 +942,7 @@ it.each([true, false])('keeps the session active through invalid inputs and resu
     const observation = trainingFixture(Date.now()).observation;
     // UI recovery uses the GPU stub; keep repeated checkpoint serialization small.
     const config = cloneConfig();
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 2; });
+
     config.network.cameraProjectionUnits = 8;
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     checkpoint.model.steps = 10;
@@ -1025,7 +1008,7 @@ it.each([
     const { observation } = trainingFixture(Date.now());
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 2; });
+
     config.network.cameraProjectionUnits = 8;
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     checkpoint.model.steps = 10;
@@ -1497,7 +1480,7 @@ it.each([true, false])('loads exploration into the GPU and locks it for the run 
     const { observation } = trainingFixture(Date.now()), config = cloneConfig();
     config.network.hiddenUnits = 2;
     config.network.cameraProjectionUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
+
     config.learning.explorationMode = 'random';
     config.learning.pedalExplorationSigma = 0.12;
     config.learning.steeringExplorationSigma = 0.14;
@@ -1584,7 +1567,7 @@ it('plays later MPC training steps before the selected new-plan interval', async
     const { observation } = trainingFixture(Date.now());
     const config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
+
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation };
@@ -1617,7 +1600,7 @@ it('plays later MPC training steps before the selected new-plan interval', async
 it('saves the plan difference tolerance and uses it when running the trained model', async () => {
     const { observation } = trainingFixture(Date.now()), config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
+
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     checkpoint.model.steps = 7;
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
@@ -1673,12 +1656,12 @@ it.each([true, false])('uses Live Map’s speed targets and applies slider chang
     const referenceLap = referenceLapFixture();
     let fixture = trainingFixture(Date.now(), 50, referenceLap);
     const map = { getReferenceLap: () => referenceLap };
-    jest.spyOn(SessionScreenFrameReader.prototype, 'read').mockImplementation(() => screenFrame(fixture));
+    jest.spyOn(LiveDrivingVisionReader.prototype, 'read').mockImplementation(() => screenFrame(fixture));
     mockFindComponentRef.mockImplementation((name) => name === 'visualization:live-trajectory-map' ? { current: map } : null);
     mockRead.mockImplementation((_live, detected, lap, aggression) =>
         jest.requireActual('./driving-observation').readDrivingObservation(fixture.live, detected, lap, aggression, Date.now(), undefined, fixture.circuitMap));
     const config = cloneConfig();
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 2; });
+
     config.network.cameraProjectionUnits = 8;
     const checkpoint = new DrivingPolicy(fixture.observation.context, fixture.observation.features.length, Math.random, config).checkpoint();
     checkpoint.model.steps = 10;
@@ -1871,7 +1854,7 @@ it('discards browser models and requires a chosen file before training', async (
     const { observation } = trainingFixture(Date.now());
     const legacyConfig = cloneConfig();
     legacyConfig.network.hiddenUnits = 32;
-    legacyConfig.network.cameraLayers.forEach((layer) => { layer.channels = 2; });
+
     legacyConfig.network.cameraProjectionUnits = 8;
     const oldModel = new DrivingPolicy(observation.context, observation.features.length, Math.random, legacyConfig).checkpoint();
     oldModel.model.steps = 321;
@@ -1960,7 +1943,7 @@ it.each([0, 49])('automatically saves when a completed consequence window reache
     jest.spyOn(Math, 'random').mockReturnValue(0.1);
     const observation = trainingFixture(Date.now()).observation;
     const config = cloneConfig();
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 2; });
+
     config.network.cameraProjectionUnits = 8;
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     checkpoint.model.steps = initialSteps;
@@ -1993,7 +1976,7 @@ it('autosaves live dynamics-only training with the SAC checkpoint frozen', async
     const { observation } = trainingFixture(Date.now());
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
+
     config.network.cameraProjectionUnits = 2;
     config.runtime.saveEverySteps = 1;
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
@@ -2025,7 +2008,7 @@ it.each([false, true])('saves the final partial training window after Stop relea
     const { observation } = trainingFixture(Date.now());
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 2; });
+
     config.network.cameraProjectionUnits = 8;
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
@@ -2062,7 +2045,7 @@ it('waits for a departing page’s GPU checkpoint before reopening the file', as
     const { observation } = trainingFixture();
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 2; });
+
     config.network.cameraProjectionUnits = 8;
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     checkpoint.model.steps = 10;

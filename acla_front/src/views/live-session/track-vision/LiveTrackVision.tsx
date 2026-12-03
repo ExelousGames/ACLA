@@ -19,7 +19,7 @@ import { reconstructScene } from './reconstructed-scene';
 import { projectBirdsEyeScene } from './birds-eye-scene';
 import { readVisionMotion, TrackHistory, VisionMotion } from './track-history';
 import { liveTelemetryStore } from '../live-telemetry-store';
-import { drawLabelDepths, filteredFrame, filteredMasks, PIPELINE_STEPS, PipelineStep } from './pipeline-visuals';
+import { filteredFrame, filteredMasks, PIPELINE_STEPS, PipelineStep } from './pipeline-visuals';
 import PipelineDetails from './PipelineDetails';
 import { createDepthMap, depthAtMouse, drawDepthMap, formatDepth } from './depth-map';
 import { readDepthValues } from './vision-gpu-depth';
@@ -29,7 +29,7 @@ import './LiveTrackVision.css';
 
 export interface TrackVisionHandle extends NamedOperationComponentHandle {
     getLatestDetection(): TrackVisionDetection | null;
-    /** Camera and position can be consumed without segmentation, depth or scene output. */
+    /** Timing of the current Track Vision capture, including any in-flight work. */
     getTimingSnapshot(): VisionTimingSnapshot | null;
     subscribeDetection(listener: () => void): () => void;
     /** Request CPU depth for the current capture and while the consumer keeps polling. */
@@ -80,11 +80,17 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
     const [inputSizes, setInputSizes] = useState(savedSettings.inputSizes);
     const [segmentEnabled, setSegmentEnabled] = useState(savedSettings.segmentEnabled);
     const [depthEnabled, setDepthEnabled] = useState(savedSettings.depthEnabled);
+    const [positionEnabled, setPositionEnabled] = useState(savedSettings.positionEnabled);
     const [positionModelVersion, setPositionModelVersion] = useState(savedSettings.positionModelVersion);
+    const modelToggles = {
+        segment: { checked: segmentEnabled, setEnabled: setSegmentEnabled },
+        depth: { checked: depthEnabled, setEnabled: setDepthEnabled },
+        position: { checked: positionEnabled, setEnabled: setPositionEnabled },
+    };
     const [detectors, setDetectors] = useState<Record<ModelTask, DetectorState>>({
         segment: { status: savedSettings.segmentEnabled ? 'loading' : 'disabled' },
         depth: { status: savedSettings.depthEnabled ? 'loading' : 'disabled' },
-        position: { status: 'loading' },
+        position: { status: savedSettings.positionEnabled ? 'loading' : 'disabled' },
     });
     const [captureState, setCaptureState] = useState<'idle' | 'starting' | 'active'>('idle');
     const [error, setError] = useState('');
@@ -107,12 +113,12 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
     const depthRect = depthMap && depthPointer ? canvasRef.current?.getBoundingClientRect() : null;
     const hoveredDepth = depthMap && depthPointer && depthRect
         ? depthAtMouse(depthMap, depthRect, depthPointer.clientX, depthPointer.clientY) : null;
-    const showFilteredMasks = step === 'filtering' || step === 'depth';
+    const showFilteredMasks = step === 'filtering';
     const masks = useMemo(() => showFilteredMasks ? filteredMasks(previewResult) : [], [previewResult, showFilteredMasks]);
     const previewWidth = previewFrameRef.current?.width ?? 0, previewHeight = previewFrameRef.current?.height ?? 0;
     const previewCamera = useMemo(() => ({ ...cameraDraft, imageWidth: previewWidth, imageHeight: previewHeight }),
         [cameraDraft, previewWidth, previewHeight]);
-    const needsCpuDepth = step === 'filtering' || step === 'depth' || (step === 'depth-map' && Boolean(depthPointer));
+    const needsCpuDepth = showFilteredMasks || (step === 'depth-map' && Boolean(depthPointer));
     const options = useRef({ confidence, filterConfidence, segmentEnabled, depthEnabled, needsCpuDepth });
     options.current = { confidence, filterConfidence, segmentEnabled, depthEnabled, needsCpuDepth };
 
@@ -131,9 +137,11 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
 
     useEffect(() => {
         if (window.screenCapture) saveTrackVisionSettings({
-            inputSizes, segmentEnabled, depthEnabled, positionModelVersion, confidence, filterConfidence, displayLabel, cameraDraft, calibration, showCalibrationOnCapture,
+            inputSizes, segmentEnabled, depthEnabled, positionEnabled, positionModelVersion, confidence, filterConfidence, displayLabel,
+            cameraDraft, calibration, showCalibrationOnCapture,
         });
-    }, [inputSizes, segmentEnabled, depthEnabled, positionModelVersion, confidence, filterConfidence, displayLabel, cameraDraft, calibration, showCalibrationOnCapture]);
+    }, [inputSizes, segmentEnabled, depthEnabled, positionEnabled, positionModelVersion, confidence, filterConfidence,
+        displayLabel, cameraDraft, calibration, showCalibrationOnCapture]);
 
     const togglePreviewSize = () => {
         const preview = previewRef.current;
@@ -158,8 +166,7 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
         if (step === 'segmentation') drawVisionOverlay(preview, previewResult, displayLabel);
         if (step === 'filtering') drawVisionOverlay(preview, filteredFrame(previewResult, masks));
         if (step === 'depth-map' && depthMap) drawDepthMap(preview, depthMap);
-        if (step === 'depth' && depthEnabled) drawLabelDepths(preview, previewResult, masks);
-    }, [previewResult, previewCapturedAt, step, displayLabel, masks, depthMap, depthEnabled]);
+    }, [previewResult, previewCapturedAt, step, displayLabel, masks, depthMap]);
 
     useEffect(() => { setDepthPointer(null); }, [step, previewExpanded]);
 
@@ -285,10 +292,10 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
         if (!window.screenCapture) return;
         const version = ++modelVersion.current;
         publish(null);
-        const enabled = { segment: segmentEnabled, depth: depthEnabled, position: true };
+        const enabled = { segment: segmentEnabled, depth: depthEnabled, position: positionEnabled };
         const disposals: Promise<void>[] = [];
         const position = models.current.position;
-        if (position && position.name !== POSITION_MODEL_NAMES[positionModelVersion]) {
+        if (position && (!positionEnabled || position.name !== POSITION_MODEL_NAMES[positionModelVersion])) {
             delete models.current.position;
             disposals.push(position.dispose().catch(() => undefined));
         }
@@ -332,7 +339,7 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
             }
         });
         // Retrying increments the version above; unmount cleanup invalidates it too.
-    }, [retry, publish, inputSizes, segmentEnabled, depthEnabled, positionModelVersion]);
+    }, [retry, publish, inputSizes, segmentEnabled, depthEnabled, positionEnabled, positionModelVersion]);
 
     useEffect(() => {
         const active = Object.values(detectors);
@@ -361,7 +368,7 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
                 if (version !== captureVersion.current) return;
                 setCaptureState('active');
                 const frame = document.createElement('canvas');
-                let previousMap = getLiveMap();
+                let previousMap = models.current.position ? getLiveMap() : null;
                 let previousCircuit = previousMap?.getCircuitMap();
                 let previousReferenceLap = previousMap?.getReferenceLap();
                 const tick = async () => {
@@ -371,6 +378,7 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
                     try {
                         if (video.readyState >= 2 && video.videoWidth && video.videoHeight) {
                             const capturedAt = Date.now();
+                            const captureTelemetry = liveTelemetryStore.getSnapshot();
                             const previousCapture = frameTimer.current?.capturedAt;
                             const timing = new VisionFrameTimer(capturedAt, previousCapture);
                             frameTimer.current = timing;
@@ -384,20 +392,20 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
                             const frameConfidence = options.current.confidence;
                             const frameTasks = DETECTION_TASKS.filter(({ id }) => id === 'segment'
                                 ? options.current.segmentEnabled : options.current.depthEnabled);
-                            const result: TrackVisionFrame = { capturedAt: Date.now(), motion: motion.current,
-                                telemetry: liveTelemetryStore.getSnapshot(),
+                            const result: TrackVisionFrame = { capturedAt, motion: motion.current,
+                                telemetry: captureTelemetry,
                                 width: frame.width, height: frame.height, detections: {} };
                             unpublished = result;
                             timing.capturedAt = result.capturedAt;
-                            timing.start('references');
+                            const positionModel = models.current.position;
+                            if (positionModel) timing.start('references');
                             const telemetry = positionTelemetry.current;
                             const positionVersion = positionGeneration.current;
-                            const liveMap = getLiveMap();
+                            const liveMap = positionModel ? getLiveMap() : null;
                             const circuitMap = liveMap?.getCircuitMap();
                             const referenceLap = liveMap?.getReferenceLap();
                             const references = telemetry && result.capturedAt - telemetry.receivedAt <= 500
                                 ? liveMap?.getPositionReferences(telemetry.position) : null;
-                            const positionModel = models.current.position;
                             if (!references || previousMap !== liveMap || previousCircuit !== circuitMap || previousReferenceLap !== referenceLap) {
                                 positionModel?.resetHistory();
                             }
@@ -405,8 +413,8 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
                             previousCircuit = circuitMap;
                             previousReferenceLap = referenceLap;
                             const positionCurrent = () => positionVersion === positionGeneration.current
-                                && liveMap === getLiveMap() && circuitMap === liveMap?.getCircuitMap()
-                                && referenceLap === liveMap?.getReferenceLap() && positionModel === models.current.position;
+                                && positionModel === models.current.position && liveMap === getLiveMap()
+                                && circuitMap === liveMap?.getCircuitMap() && referenceLap === liveMap?.getReferenceLap();
                             const inference = (async () => {
                                 await (async () => {
                                     if (frameTasks.some(({ id }) => !models.current[id])) return;
@@ -483,8 +491,8 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
                                         setDetectors((current) => ({ ...current, position: { status: 'retrying', error: message(reason) } }));
                                     }
                                 }
-                                if (!positionCurrent()) {
-                                    positionModel?.resetHistory();
+                                if (positionModel && !positionCurrent()) {
+                                    positionModel.resetHistory();
                                     delete result.position;
                                 }
                             })();
@@ -657,17 +665,17 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
                             </select>
                         </label>}
                         {id === 'position' && <label className="track-vision__resolution">Model version
-                            <select aria-label="Position model version" value={positionModelVersion}
+                            <select aria-label="Position model version" value={positionModelVersion} disabled={!positionEnabled}
                                 onChange={(event) => setPositionModelVersion(event.target.value as PositionModelVersion)}>
                                 <option value="v1">V1</option>
                                 <option value="v2">V2</option>
                             </select>
                         </label>}
-                        {id !== 'position' && <label className="track-vision__model-toggle">
-                            <input type="checkbox" checked={id === 'segment' ? segmentEnabled : depthEnabled}
-                                onChange={(event) => (id === 'segment' ? setSegmentEnabled : setDepthEnabled)(event.target.checked)} />
-                            Enable {id === 'segment' ? 'segmentation' : 'depth'} model
-                        </label>}
+                        <label className="track-vision__model-toggle">
+                            <input type="checkbox" checked={modelToggles[id].checked}
+                                onChange={(event) => modelToggles[id].setEnabled(event.target.checked)} />
+                            Enable {label.toLowerCase()} model
+                        </label>
                         {!!detectors[id].classNames?.length && <div className="track-vision__hint" aria-label="Model labels">Labels: {detectors[id].classNames!.join(', ')}</div>}
                         {detectors[id].status === 'ready' && <div className="track-vision__hint" aria-label={`${label} inference device`}>GPU acceleration active</div>}
                         {detectors[id].error && <div className="track-vision__error" role="alert">

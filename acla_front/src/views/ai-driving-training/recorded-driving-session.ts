@@ -5,9 +5,9 @@ import type { TopLapReferenceEntry } from 'services/topLapReferenceService';
 import type { CircuitMapDto } from 'views/circuit-maps/circuit-map-types';
 import type { LiveTelemetrySnapshot } from 'views/live-session/live-telemetry-store';
 import type { StandardTelemetrySample } from 'views/live-session/live-session-types';
-import type { PolicyCameraImage } from 'views/live-session/live-session-recording/policy-camera';
 import { DEFAULT_DRIVING_CONFIG, type DrivingModelConfig } from './driving-model-config';
-import { readDrivingObservation, type ObservationResult } from './driving-observation';
+import { readDrivingObservation, readDrivingObservationMetadata, type ObservationMetadataResult, type ObservationResult } from './driving-observation';
+import type { DrivingVisionFrame } from './driving-vision';
 
 type RecordedClock = 'Graphics_analyst_session_time' | 'Graphics_game_time';
 export interface RecordedDrivingRow {
@@ -32,6 +32,7 @@ export interface RecordedGearShift {
     after: number;
 }
 export type RecordedObservationResult = ObservationResult;
+export type RecordedObservationMetadataResult = ObservationMetadataResult;
 
 let nextSessionId = 0;
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
@@ -193,10 +194,16 @@ export function findRecordedTelemetry(session: RecordedDrivingSession, telemetry
     return row && (time - row.timeSeconds) * 1000 <= maxAgeMs + 1e-6 ? row : null;
 }
 
-/** Uses the recording's clock and pixels without touching the live telemetry store. */
-export function readRecordedDrivingObservation(session: RecordedDrivingSession, telemetrySeconds: number, camera: PolicyCameraImage,
+/** Uses the recording's clock and vision features without touching the live telemetry store. */
+export function readRecordedDrivingObservation(session: RecordedDrivingSession, telemetrySeconds: number, vision: DrivingVisionFrame | undefined,
+    referenceLap: TopLapReferenceEntry | null, aggression: number, config: DrivingModelConfig, circuitMap: CircuitMapDto | null,
+    options: { requireVision: false }): RecordedObservationMetadataResult;
+export function readRecordedDrivingObservation(session: RecordedDrivingSession, telemetrySeconds: number, vision: DrivingVisionFrame | undefined,
+    referenceLap: TopLapReferenceEntry | null, aggression?: number, config?: DrivingModelConfig, circuitMap?: CircuitMapDto | null): RecordedObservationResult;
+export function readRecordedDrivingObservation(session: RecordedDrivingSession, telemetrySeconds: number, vision: DrivingVisionFrame | undefined,
     referenceLap: TopLapReferenceEntry | null, aggression = DEFAULT_DRIVING_CONFIG.aggression,
-    config: DrivingModelConfig = DEFAULT_DRIVING_CONFIG, circuitMap: CircuitMapDto | null = null): RecordedObservationResult {
+    config: DrivingModelConfig = DEFAULT_DRIVING_CONFIG, circuitMap: CircuitMapDto | null = null,
+    { requireVision = true } = {}): RecordedObservationMetadataResult {
     const row = findRecordedTelemetry(session, telemetrySeconds, config.runtime.telemetryMaxAgeMs);
     if (!row) return { error: 'No telemetry close enough to this recorded frame. Choose another frame.' };
     const sample = row.sample;
@@ -212,8 +219,9 @@ export function readRecordedDrivingObservation(session: RecordedDrivingSession, 
         sampleIndex: row.index, committedSampleCount: session.rows.length,
         telemetryStatus: ACC_STATUS.ACC_LIVE, sessionGeneration: row.segment, streamGeneration: 0,
     };
-    const result = readDrivingObservation(snapshot, { capturedAt, camera, telemetry: snapshot },
-        referenceLap, aggression, capturedAt, config, circuitMap);
+    const frame = { capturedAt, vision, telemetry: snapshot };
+    const readObservation = requireVision ? readDrivingObservation : readDrivingObservationMetadata;
+    const result = readObservation(snapshot, frame, referenceLap, aggression, capturedAt, config, circuitMap);
     if (!result.observation) return { error: result.error.replace(/Live Map/g, 'Reference map').replace(/in Live Session/g, 'for this recording') };
     return { ...result,
         observation: { ...result.observation,

@@ -4,7 +4,7 @@ import { DEFAULT_DRIVING_CONFIG, drivingFeatureEncoding, drivingFeatureSizes, is
 import type { TopLapReferenceEntry } from 'services/topLapReferenceService';
 import { selectLiveMapReference } from 'views/live-session/live-map-reference';
 import { DrivingReference, inspectDrivingReference, normalizedAggression, ReferenceSpeedTargets, referenceSpeedTargets } from './driving-reference';
-import type { PolicyCameraImage } from 'views/live-session/live-session-recording/policy-camera';
+import { isDrivingVisionFrame, type DrivingVisionFrame } from './driving-vision-frame';
 import { detectDrivingImpact, DrivingImpact, ImpactSample, IMPACT_PENALTY_WEIGHT } from './driving-impact';
 import type { CircuitMapDto } from 'views/circuit-maps/circuit-map-types';
 import { detectDrivingOffTrack, OFF_TRACK_PENALTY_PER_SECOND, ON_TRACK_REWARD_PER_SECOND } from './driving-off-track';
@@ -41,7 +41,7 @@ export interface DrivingObservation {
     context: { game: string; car: string; map: string };
     featureEncoding: string;
     features: number[];
-    camera: PolicyCameraImage;
+    vision: DrivingVisionFrame;
     centerlineAvailable?: boolean;
     /** Lap progress for reward and replay bookkeeping when supplied. */
     normalizedPosition: number | null;
@@ -65,19 +65,24 @@ export interface DrivingObservation {
 }
 export type DrivingTelemetrySample = Pick<DrivingObservation, 'measuredAt' | 'session' | 'context' | 'normalizedPosition'
     | 'speed' | 'localVelocity' | 'gForce' | 'yawRate' | 'gear' | 'gearAvailable' | 'rpm' | 'controls'> & { sampleIndex?: number };
-export interface DrivingCameraFrame {
+export type DrivingObservationMetadata = Omit<DrivingObservation, 'vision'>;
+
+export interface DrivingVisionObservationFrame {
     capturedAt: number;
     telemetry?: LiveTelemetrySnapshot;
-    camera?: PolicyCameraImage;
+    vision?: DrivingVisionFrame;
+    visionError?: string;
 }
-export type ObservationResult = ({
-    observation: DrivingObservation; error?: never;
+type ObservationReading<T> = ({
+    observation: T; error?: never;
 } | { error: string; observation?: never }) & {
-    /** Current telemetry is collected independently of the camera's capture-time pair. */
+    /** Current telemetry is collected independently of the vision frame's capture-time pair. */
     telemetry?: DrivingTelemetrySample;
     /** Startup may retry a delayed telemetry/camera delivery after loading model weights. */
     waitingForFreshInputs?: boolean;
 };
+export type ObservationResult = ObservationReading<DrivingObservation>;
+export type ObservationMetadataResult = ObservationReading<DrivingObservationMetadata>;
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 const lapProgress = (value: unknown): number | null => finite(value) && value >= 0 && value <= 1 ? value : null;
 const gearAvailable = (gear: number | undefined): boolean => gear !== undefined && Number.isInteger(gear) && gear >= 0;
@@ -89,11 +94,24 @@ function category(value: string, bits: number): number[] {
     return Array.from({ length: bits }, (_, i) => (hash >>> i) & 1);
 }
 
-export function readDrivingObservation(live: LiveTelemetrySnapshot, frame: DrivingCameraFrame | null,
+export function readDrivingObservation(live: LiveTelemetrySnapshot, frame: DrivingVisionObservationFrame | null,
     referenceLap: TopLapReferenceEntry | null, aggression = DEFAULT_DRIVING_CONFIG.aggression, now = Date.now(), config = DEFAULT_DRIVING_CONFIG,
     circuitMap: CircuitMapDto | null = null): ObservationResult {
+    const result = readDrivingObservationMetadata(live, frame, referenceLap, aggression, now, config, circuitMap);
+    if (!result.observation) return result;
+    if (frame?.visionError) return { error: frame.visionError, telemetry: result.telemetry };
+    if (!frame?.vision) return { error: 'Waiting for segmentation and relative depth from the same capture.',
+        waitingForFreshInputs: true, telemetry: result.telemetry };
+    if (!isDrivingVisionFrame(frame.vision)) return { error: 'Invalid segmentation and depth features.', telemetry: result.telemetry };
+    return { ...result, observation: { ...result.observation, vision: frame.vision } };
+}
+
+/** Count aligned recorded samples without decoding images or claiming a model input is ready. */
+export function readDrivingObservationMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisionObservationFrame, 'capturedAt' | 'telemetry'> | null,
+    referenceLap: TopLapReferenceEntry | null, aggression = DEFAULT_DRIVING_CONFIG.aggression, now = Date.now(), config = DEFAULT_DRIVING_CONFIG,
+    circuitMap: CircuitMapDto | null = null): ObservationMetadataResult {
     const telemetry = readDrivingTelemetry(live, now, config);
-    return { ...readCameraObservation(live, frame, referenceLap, aggression, now, config, circuitMap),
+    return { ...readPairedMetadata(live, frame, referenceLap, aggression, now, config, circuitMap),
         ...(telemetry && { telemetry }) };
 }
 
@@ -119,16 +137,16 @@ export function readDrivingTelemetry(live: LiveTelemetrySnapshot, now = Date.now
         controls: { throttle: throttle!, brake: brake!, steering: steering! } };
 }
 
-function readCameraObservation(live: LiveTelemetrySnapshot, frame: DrivingCameraFrame | null,
+function readPairedMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisionObservationFrame, 'capturedAt' | 'telemetry'> | null,
     referenceLap: TopLapReferenceEntry | null, aggression: number, now: number, config: typeof DEFAULT_DRIVING_CONFIG,
-    circuitMap: CircuitMapDto | null): ObservationResult {
+    circuitMap: CircuitMapDto | null): ObservationMetadataResult {
     const o = config.observation;
     if (live.telemetryStatus !== ACC_STATUS.ACC_LIVE) return { error: 'Waiting for fresh, running live telemetry.' };
     if (!finite(live.receivedAt) || now - live.receivedAt > config.runtime.telemetryMaxAgeMs || now < live.receivedAt) {
         return { error: 'Waiting for fresh, running live telemetry.', waitingForFreshInputs: true };
     }
     if (!frame || !finite(frame.capturedAt) || now - frame.capturedAt > config.runtime.visionMaxAgeMs || now < frame.capturedAt) {
-        return { error: 'Share the game screen from the Live Session recording bar. A fresh image is required.', waitingForFreshInputs: true };
+        return { error: 'Waiting for fresh Track Vision. Add Track Vision in Live Session, enable segmentation and depth, and share the game screen.', waitingForFreshInputs: true };
     }
     const paired = frame.telemetry;
     if (!paired || paired.telemetryStatus !== ACC_STATUS.ACC_LIVE || !finite(paired.receivedAt)
@@ -165,11 +183,6 @@ function readCameraObservation(live: LiveTelemetrySnapshot, frame: DrivingCamera
     const reference = prepared.reference;
     if (!finite(aggression) || aggression < 0 || aggression > 100) return { error: 'Driving aggression must be between 0 and 100.' };
     const speedTargets = position === null ? null : referenceSpeedTargets(reference, position, aggression);
-    const camera = frame.camera;
-    if (!camera || camera.width !== o.cameraWidth || camera.height !== o.cameraHeight
-        || !(camera.rgb instanceof Uint8Array) || camera.rgb.length !== camera.width * camera.height * 3) {
-        return { error: `Screen capture camera pixels must be ${o.cameraWidth} × ${o.cameraHeight} RGB.` };
-    }
     const action = { throttle: controls[0]!, brake: controls[1]!, steering: controls[2]! };
     const sizes = drivingFeatureSizes(config);
     const centerline = position === null || !o.features.includes('centerline') ? null
@@ -180,7 +193,7 @@ function readCameraObservation(live: LiveTelemetrySnapshot, frame: DrivingCamera
         controls: controls as number[],
         gear: [clamp((gear - 1) / o.gearScale)], rpm: [clamp(rpm / o.rpmScale, 0, 1)], yawRate: [clamp(yawRate! / o.yawRateScale)],
         gForce: (gForce as number[]).map((v) => clamp(v / o.gForceScale)),
-        camera: [],
+        vision: [],
         centerline: centerline ?? new Array<number>(sizes.centerline).fill(0),
         aggression: [normalizedAggression(aggression)],
     };
@@ -191,7 +204,6 @@ function readCameraObservation(live: LiveTelemetrySnapshot, frame: DrivingCamera
         context: { game, car, map },
         featureEncoding: drivingFeatureEncoding(config),
         features: o.features.flatMap((name) => isReservedPositionFeature(name) ? new Array<number>(sizes[name]).fill(0) : groups[name]),
-        camera,
         centerlineAvailable: centerline !== null,
         normalizedPosition: position,
         speed: speed!, gear: gear - 1, gearAvailable: gearAvailable(sample.Physics_gear), rpm, controls: action,
@@ -216,16 +228,16 @@ export interface DrivingReward {
         measuredAcceleration: number; referenceAcceleration: number; targetAcceleration: number } | null;
 }
 
-export function longitudinalVelocity({ context, localVelocity }: DrivingObservation): number {
+export function longitudinalVelocity({ context, localVelocity }: DrivingObservationMetadata): number {
     return localVelocity[context.game === 'iracing' ? 2 : 1];
 }
 
-function signedSpeed(observation: DrivingObservation): number {
+function signedSpeed(observation: DrivingObservationMetadata): number {
     const { speed, gear } = observation;
     return speed > 0 && (gear < 0 || longitudinalVelocity(observation) < 0) ? -speed : speed;
 }
 
-function compareReferenceSpeeds(previous: DrivingObservation, current: DrivingObservation,
+function compareReferenceSpeeds(previous: DrivingObservationMetadata, current: DrivingObservationMetadata,
     positionChange: number, measuredSeconds: number): DrivingReward['speedComparison'] {
     if (previous.normalizedPosition === null || current.normalizedPosition === null) return null;
     // Keep both ends of the speed profile on the settings that produced the action.
@@ -246,7 +258,7 @@ function compareReferenceSpeeds(previous: DrivingObservation, current: DrivingOb
         targetAcceleration: (speeds.target - start.target) / accelerationScale };
 }
 
-export function drivingReward(previous: DrivingObservation, current: DrivingObservation,
+export function drivingReward(previous: DrivingObservationMetadata, current: DrivingObservationMetadata,
     config = DEFAULT_DRIVING_CONFIG, telemetryImpact?: DrivingImpact,
     controlChanges?: ControlChanges, blockedMotion: BlockedMotionPenalties = { vertical: 0, horizontal: 0 }): DrivingReward {
     const r = config.reward;
@@ -275,7 +287,7 @@ export function drivingReward(previous: DrivingObservation, current: DrivingObse
     const speedComparison = compareReferenceSpeeds(previous, current, positionChange, measuredSeconds);
     const speedGapTime = speedComparison?.speedGapTime ?? 0;
     const timing = speedGapTime > 0 && r.timingWeight > 0 ? -r.timingWeight * speedGapTime / r.speedTolerance : 0;
-    const impactSample = (observation: DrivingObservation): ImpactSample => ({ measuredAt: observation.measuredAt,
+    const impactSample = (observation: DrivingObservationMetadata): ImpactSample => ({ measuredAt: observation.measuredAt,
         velocity: [observation.localVelocity[0], longitudinalVelocity(observation)],
         steering: observation.controls.steering, brake: observation.controls.brake });
     const impactEstimate = telemetryImpact ?? detectDrivingImpact(impactSample(previous), impactSample(current));

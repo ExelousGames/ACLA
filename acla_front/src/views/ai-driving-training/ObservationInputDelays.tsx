@@ -6,6 +6,7 @@ export interface ObservationInputTiming {
     capturedAt?: number;
     pairedTelemetryReceivedAt?: number;
     captureMs?: number;
+    visionMs?: number;
     publishedAt?: number;
     captureIntervalMs?: number;
     observationMs: number;
@@ -65,7 +66,8 @@ function TimingDetails({ snapshot, telemetryMaxAgeMs, visionMaxAgeMs }: TimingDe
                 limit={telemetryMaxAgeMs} />
             <dt>Paired telemetry age now</dt><dd>{milliseconds(age(now, observation?.pairedTelemetryReceivedAt))}</dd>
             <dt>Image age for AI</dt><Freshness value={age(now, observation?.capturedAt)} limit={visionMaxAgeMs} />
-            <dt>Screen frame copy and RGB conversion</dt><dd>{milliseconds(observation?.captureMs)}</dd>
+            <dt>Screen frame copy</dt><dd>{milliseconds(observation?.captureMs)}</dd>
+            <dt>Track Vision processing</dt><dd>{milliseconds(observation?.visionMs)}</dd>
             <dt>Time since frame published</dt><dd>{milliseconds(age(now, observation?.publishedAt))}</dd>
             <dt>Capture interval</dt><dd>{milliseconds(observation?.captureIntervalMs)}</dd>
             <dt>Observation validation / assembly</dt><dd>{milliseconds(observation?.observationMs)}
@@ -93,7 +95,7 @@ function TimingDetails({ snapshot, telemetryMaxAgeMs, visionMaxAgeMs }: TimingDe
             : 'Waiting for a driving model cycle on fresh inputs.'}</p>
         <p className="driving-note">Training CPU preparation / submission measures work through the last SAC learning submission.
             GPU completion wait measures the subsequent wait for queued work, including scheduling delays.
-            Inference includes camera encoding, policy evaluation and output readback.
+            Inference includes visual feature projection, policy evaluation and output readback.
             History length counts populated history bins before the current observation.</p>
     </>;
 }

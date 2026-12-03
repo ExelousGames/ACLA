@@ -18,7 +18,7 @@ function setup(train = true, batchSize = 2, epochCount = 1, batchesPerEpoch = 1)
     configuration.recordedBatchesPerEpoch = batchesPerEpoch;
     configuration.memory.windowMs = 300;
     configuration.memory.intervalMs = 100;
-    configuration.memory.features = ['speed', 'camera'];
+    configuration.memory.features = ['speed', 'vision'];
     configuration.actions.planTimesSeconds = [0, 0.1, 0.2, 0.3];
     const learnRecordedPlanAsync = jest.fn(async (_input: DrivingPolicyInput, _targets: PlannedActionTarget[]) => undefined);
     const fake = {
@@ -183,7 +183,7 @@ it('builds identical recorded model inputs when only the car’s XYZ coordinates
         })).join('\n'), 'acc');
         const memory = new DrivingMemory(config, true);
         const inputs = [0, 0.1].map(time => memory.encode(readRecordedDrivingObservation(session, time,
-            observation.camera, referenceLap, 50, config, circuitMap).observation!));
+            observation.vision, referenceLap, 50, config, circuitMap).observation!));
         return assembleDrivingInput(inputs[1], config, -Infinity, inputs[1].recordedHistory).features;
     };
     expect(featuresAt(500000, -375, 17)).toEqual(featuresAt(-123, 4, 98700));
@@ -231,12 +231,12 @@ it('learns next-sample controls and target gear from the earlier observation', a
     expect(secondInput.recurrent?.capturedAt).toBe(second.capturedAt);
     expect(firstInput.features.slice(0, 9)).toEqual(new Array(9).fill(0));
     expect(secondInput.features.slice(0, 3)).toEqual([1, 1 / 3, first.speed / fake.configuration.observation.speedScale]);
-    expect(firstInput.cameras.slice(0, 3)).toEqual([null, null, null]);
-    expect(secondInput.recordedHistory?.[0].camera).toEqual(first.camera);
-    expect(secondInput.recordedHistory?.[0].camera).not.toBe(first.camera);
+    expect(firstInput.vision.slice(0, 3)).toEqual([null, null, null]);
+    expect(secondInput.recordedHistory?.[0].vision).toEqual(first.vision);
+    expect(secondInput.recordedHistory?.[0].vision).not.toBe(first.vision);
     expect(firstInput.recordedHistory).toEqual([]);
-    expect(secondInput.recordedHistory).toEqual([{ capturedAt: first.capturedAt, features: first.features, camera: first.camera }]);
-    expect(secondInput.cameras[0]).toBeNull();
+    expect(secondInput.recordedHistory).toEqual([{ capturedAt: first.capturedAt, features: first.features, vision: first.vision }]);
+    expect(secondInput.vision[0]).toBeNull();
     const brake = { action: { pedal: -0.6, steering: -0.4, gear: 4 }, gearWeight: 1 };
     const accelerate = { action: { pedal: 0.15, steering: 0.25, gear: 3 }, gearWeight: 1 };
     expect(firstTargets).toEqual([{ step: 0, ...brake }, { step: 1, ...accelerate }]);
@@ -307,7 +307,7 @@ it.each([
         Graphics_analyst_session_time: times[index], Physics_gear: gear === undefined ? undefined : gear + 1 })).join('\n'), 'acc');
 
     for (let index = 0; index < gears.length; index++) {
-        const result = readRecordedDrivingObservation(session, times[index], fixture.observation.camera,
+        const result = readRecordedDrivingObservation(session, times[index], fixture.observation.vision,
             fixture.referenceLap, 50, fake.configuration, fixture.circuitMap);
         const gear = gears[index];
         expect(result.observation).toMatchObject({ gear: gear ?? 0, gearAvailable: gear !== undefined && gear >= -1 });
@@ -343,7 +343,7 @@ it.each(['gap', 'missing replay tick', 'session', 'reference', 'position', 'dupl
         await finish();
         expect(fake.learnRecordedPlanAsync).toHaveBeenCalledTimes(2);
         expect(fake.learnRecordedBatchAsync).toHaveBeenCalledTimes(1);
-        expect(learned()[1][0].cameras.slice(0, 3)).toEqual([null, null, null]);
+        expect(learned()[1][0].vision.slice(0, 3)).toEqual([null, null, null]);
         expect(learned().map(([, targets]) => targets.map(({ step }) => step))).toEqual([[0], [0]]);
     });
 

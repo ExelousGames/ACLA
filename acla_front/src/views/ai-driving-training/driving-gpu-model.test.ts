@@ -1,8 +1,9 @@
 import { DrivingGpuModel, GpuPolicyPass } from './driving-gpu-model';
 import { DrivingPolicy } from './driving-policy';
-import { cloneConfig, drivingCameraLayers, drivingMemorySlots, drivingObservationInputs } from './driving-model-config';
+import { cloneConfig, drivingPolicyInputs, drivingMemorySlots, drivingObservationInputs } from './driving-model-config';
 import { drivingMemoryInputs, drivingMemorySlotInputs } from './driving-memory';
 import { drivingDemonstrationTargetStride } from './driving-learning-shaders';
+import { DRIVING_VISION_INPUTS } from './driving-vision-frame';
 
 function deferred<T>() {
     let resolve!: (value: T) => void, reject!: (error: Error) => void;
@@ -39,9 +40,8 @@ async function setup() {
         value: { requestAdapter: async () => ({ requestDevice: async () => device }) } });
     const config = cloneConfig();
     config.network.hiddenUnits = 2;
-    config.network.cameraLayers.forEach((layer) => { layer.channels = 1; });
     config.network.cameraProjectionUnits = 32;
-    config.observation.features = ['camera', 'speed', 'centerline']; config.memory.features = ['camera', 'speed', 'centerline'];
+    config.observation.features = ['vision', 'speed', 'centerline']; config.memory.features = ['vision', 'speed', 'centerline'];
     config.memory.windowMs = 400;
     const state = new DrivingPolicy({ game: 'acc', car: 'GT3', map: 'monza' }, drivingObservationInputs(config), () => 0.6, config).checkpoint().model;
     const model = await DrivingGpuModel.create(config, state);
@@ -49,81 +49,35 @@ async function setup() {
     const input = (history = true, distinct = false) => {
         const bins = drivingMemorySlots(config), slot = drivingMemorySlotInputs(config);
         const features = new Array(drivingObservationInputs(config) + drivingMemoryInputs(config)).fill(0);
-        const camera = { width: 384, height: 216, rgb: new Uint8Array(384 * 216 * 3) };
-        const cameras = Array.from({ length: bins + 1 }, (_, i) => i < bins && !history ? null : distinct ? { ...camera } : camera);
+        const frame = { features: new Float32Array(DRIVING_VISION_INPUTS) };
+        const vision = Array.from({ length: bins + 1 }, (_, i) => i < bins && !history ? null
+            : distinct ? { features: frame.features.slice().fill((i + 1) / (bins + 1)) } : frame);
         for (let i = 0; i < bins; i++) { features[i * slot] = Number(history); features[i * slot + 1] = (i + 1) / bins; }
-        return { features, cameras };
+        return { features, vision };
     };
     const allocations = () => [device.createBuffer.mock.calls.length, device.createBindGroup.mock.calls.length];
     const buffers = () => device.createBuffer.mock.results.filter(({ type }) => type === 'return').map(({ value }) => value);
     return { model, device, config, input, allocations, buffers, mapping, lost, compute };
 }
 
-it('reads every convolution map with its real dimensions without running learning or writing model weights', async () => {
-    const { model, device, config, input, buffers } = await setup();
-    const camera = input().cameras[0]!;
-    const weights = buffers();
+it('projects each history frame in chronological order and never uploads RGB', async () => {
+    const { model, device, config, input, compute } = await setup();
+    const sample = input(true, true);
     device.queue.writeBuffer.mockClear();
-    device.createComputePipelineAsync.mockClear();
-    const inspection = await model.inspectCamera(camera);
-    expect(inspection.layers.map(({ values, ...shape }) => ({ ...shape, count: values.length }))).toEqual(
-        drivingCameraLayers(config).map(({ width, height, channels }, index) => ({ index, width, height, channels, count: width * height * channels })));
-    expect(device.queue.writeBuffer).toHaveBeenCalledTimes(1);
-    expect(device.queue.writeBuffer.mock.calls[0][2]).toBe(camera.rgb);
-    expect(device.queue.writeBuffer.mock.calls.some(([buffer]) => weights.includes(buffer))).toBe(false);
-    expect(device.createComputePipelineAsync).not.toHaveBeenCalled();
-    const bindings = device.createBindGroup.mock.calls.map(([descriptor]) => descriptor.entries.map((entry: GPUBindGroupEntry) => entry.binding));
-    expect(bindings).toHaveLength(config.network.cameraLayers.length + 3);
-    expect(bindings.slice(0, config.network.cameraLayers.length)).toEqual(config.network.cameraLayers.map(() => [0, 1, 2]));
-});
-
-it('preserves HWC map readback values and separates layers at their exact sizes', async () => {
-    const { model, config, input, mapping, buffers } = await setup();
-    mapping.mockImplementationOnce(async () => {
-        const staging = buffers().find((buffer) => buffer.usage & GPUBufferUsage.MAP_READ)!;
-        staging.getMappedRange.mockReturnValue(Float32Array.from({ length: staging.size / 4 }, (_, i) => i + 0.5).buffer);
-    });
-    const inspection = await model.inspectCamera(input().cameras[0]!);
-    let offset = 0;
-    drivingCameraLayers(config).forEach((layer, index) => {
-        const count = layer.width * layer.height * layer.channels;
-        expect(inspection.layers[index].values[0]).toBe(offset + 0.5);
-        expect(inspection.layers[index].values[count - 1]).toBe(offset + count - 0.5);
-        offset += count;
-    });
-});
-
-it('keeps overlapping inspections exclusive and reuses their resources after readback', async () => {
-    const { model, input, mapping, buffers, device, allocations } = await setup();
-    const firstMap = deferred<void>(), secondMap = deferred<void>();
-    mapping.mockImplementationOnce(() => firstMap.promise).mockImplementationOnce(() => secondMap.promise);
-    device.queue.writeBuffer.mockClear();
-    const first = model.inspectCamera(input().cameras[0]!), second = model.inspectCamera(input().cameras[0]!);
-    const writes = device.queue.writeBuffer.mock.calls;
-    expect(writes[0][0]).not.toBe(writes[1][0]);
-    expect(buffers().filter((buffer) => buffer.usage & GPUBufferUsage.MAP_READ)).toHaveLength(2);
-    secondMap.resolve(); await second;
-    firstMap.resolve(); await first;
-    // Retiring the excess readback drops cached bindings; warm them once again.
-    await model.inspectCamera(input().cameras[0]!);
-    const warmed = allocations();
-    await model.inspectCamera(input().cameras[0]!);
-    expect(allocations()).toEqual(warmed);
-});
-
-it('rejects incompatible images and retires resources after invalid activations', async () => {
-    const { model, input, mapping, buffers } = await setup();
-    const camera = input().cameras[0]!;
-    await expect(model.inspectCamera({ ...camera, width: 1 })).rejects.toThrow(/RGB pixels/);
-    await expect(model.inspectCamera({ ...camera, rgb: new Uint8Array(3) })).rejects.toThrow(/RGB pixels/);
-    mapping.mockImplementationOnce(async () => {
-        const staging = buffers().find((buffer) => buffer.usage & GPUBufferUsage.MAP_READ)!;
-        const values = new Float32Array(staging.size / 4); values[0] = NaN;
-        staging.getMappedRange.mockReturnValue(values.buffer);
-    });
-    await expect(model.inspectCamera(camera)).rejects.toThrow(/invalid camera activations/);
-    model.dispose();
-    expect(buffers().every((buffer) => buffer.destroy.mock.calls.length === 1)).toBe(true);
+    const { pass } = await model.forward(sample);
+    expect(pass.steps).toBe(3);
+    expect(pass.vision).toHaveLength(3);
+    const uploaded = device.queue.writeBuffer.mock.calls
+        .filter(([buffer]) => pass.vision.some(({ projection }) => projection.input === buffer))
+        .map(([, , values]) => values);
+    expect(uploaded).toEqual([sample.vision[1]!.features, sample.vision[0]!.features, sample.vision[2]!.features]);
+    const offsets = device.queue.writeBuffer.mock.calls
+        .filter(([buffer]) => pass.vision.some(({ offset }) => offset === buffer))
+        .map(([, , values]) => values[0]);
+    expect(offsets).toEqual([2, 2 + drivingPolicyInputs(config), 2 + 2 * drivingPolicyInputs(config)]);
+    expect(compute.setPipeline.mock.calls.map(([pipeline]) => pipeline.label).filter((label) => label.startsWith('Driving camera')))
+        .toEqual(Array.from({ length: 3 }, () => ['Driving cameraProject', 'Driving cameraNormalize']).flat());
+    model.release(pass);
 });
 
 const targets = [{ step: 0, action: { pedal: -0.1, steering: -0.3, gear: 4 } }];
@@ -166,7 +120,7 @@ it('evaluates recorded history from a fresh state without updating the recurrent
     model.release((await model.forward(first)).pass);
 
     const second = { ...input(), recurrent: { episode, capturedAt: 200, historyTimes: [100, 0] },
-        recordedHistory: [{ capturedAt: 100, features: first.features.slice(-drivingObservationInputs(config)), camera: first.cameras[2]! }] };
+        recordedHistory: [{ capturedAt: 100, features: first.features.slice(-drivingObservationInputs(config)), vision: first.vision[2]! }] };
     device.queue.writeBuffer.mockClear();
     await model.predictRecorded(second);
     const count = device.queue.writeBuffer.mock.calls.find(([, , values]) => values instanceof Uint32Array);
@@ -278,7 +232,7 @@ it('retains distinct interpolation actions instead of replacing them with a plan
     model.release(pass);
 });
 
-it('reuses buffers and bind groups across predictions, training, history lengths and camera sharing', async () => {
+it('reuses buffers and bind groups across predictions, training, history lengths and vision sharing', async () => {
     const { model, input, allocations, device } = await setup();
     const tick = async () => {
         const { pass } = await model.forward(input(true, true));
@@ -304,7 +258,7 @@ it('keeps retained decisions exclusive and ignores stale duplicate releases', as
     model.learnTargets(input(true, true), targets);
     const second = (await model.forward(input())).pass;
     const retained = [first.features, first.states, first.count, first.outputs,
-        ...first.cameras.flatMap(({ offset, activations }) => [offset, ...activations])];
+        ...first.vision.flatMap(({ offset, projection }) => [offset, ...Object.values(projection)])];
     expect(device.queue.writeBuffer.mock.calls.some(([buffer]) => retained.includes(buffer))).toBe(false);
     expect(second.features).not.toBe(first.features);
     model.release(first);

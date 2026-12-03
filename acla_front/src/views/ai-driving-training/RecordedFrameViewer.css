@@ -163,11 +163,4 @@
 .recorded-feature-images img, .recorded-feature-images canvas { width: 100%; aspect-ratio: 16 / 9; object-fit: contain; display: block; background: #07090d; border-radius: 6px; }
 .recorded-feature-images canvas { image-rendering: pixelated; }
 .recorded-feature-images figcaption { font-size: 12px; color: #a3adb7; margin-top: 8px; }
-.recorded-channel-gallery { display: grid; gap: 12px; margin-top: 14px; }
-.recorded-channel-gallery > section { padding: 12px; border: 1px solid #303441; border-radius: 8px; }
-.recorded-channel-gallery h4 { margin: 0 0 10px; font-size: 13px; }
-.recorded-example-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.driving-training .recorded-example-row button { display: flex; flex-direction: column; align-items: stretch; padding: 4px; gap: 6px; min-width: 0; text-align: left; font-variant-numeric: tabular-nums; }
-.recorded-example-row img { width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #07090d; }
-.recorded-example-row span { padding: 2px; font-size: 11px; overflow-wrap: anywhere; }
-@media (max-width: 650px) { .recorded-feature-images { grid-template-columns: 1fr; } .recorded-example-row { grid-template-columns: 1fr; } }
+@media (max-width: 650px) { .recorded-feature-images { grid-template-columns: 1fr; } }

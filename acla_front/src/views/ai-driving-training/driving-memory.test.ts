@@ -1,5 +1,6 @@
 import { DrivingMemory, drivingMemoryInputs, drivingMemorySlotInputs } from './driving-memory';
 import { trainingFixture } from './training-fixtures';
+import { DRIVING_VISION_INPUTS } from './driving-vision-frame';
 
 it('starts immediately with absent history and preserves all current inputs', () => {
     const { observation } = trainingFixture();
@@ -67,24 +68,22 @@ it('copies the entire historical observation so later mutations cannot alter a l
     expect(memory.encode({ ...observation, capturedAt: 1600 }).features.slice(0, drivingMemoryInputs()).every((v) => v === 0)).toBe(true);
 });
 
-it('retains full-resolution camera frames aligned to history and owns their pixels', () => {
+it('retains segmentation and depth history and owns the feature vectors', () => {
     const { observation } = trainingFixture();
     const memory = new DrivingMemory();
-    observation.camera.rgb.fill(255);
+    observation.vision.features.fill(1);
     const first = memory.encode(observation);
-    observation.camera.rgb.fill(0);
+    observation.vision.features.fill(0);
     const second = memory.encode({ ...observation, capturedAt: 1200,
-        camera: { ...observation.camera, rgb: observation.camera.rgb.slice() } });
-    expect(first.cameras).toHaveLength(18);
-    expect(first.cameras[17]!.width).toBe(384);
-    expect(first.cameras[17]!.height).toBe(216);
-    expect(first.cameras[17]!.rgb.length).toBe(384 * 216 * 3);
-    expect(first.cameras[17]!.rgb.every((value) => value === 255)).toBe(true);
-    expect(second.cameras[0]).toBe(first.cameras[17]);
-    expect(second.cameras[17]!.rgb.every((value) => value === 0)).toBe(true);
-    expect(second.cameras.slice(1, 17)).toEqual(new Array(16).fill(null));
+        vision: { features: observation.vision.features.slice() } });
+    expect(first.vision).toHaveLength(18);
+    expect(first.vision[17]!.features).toHaveLength(DRIVING_VISION_INPUTS);
+    expect(first.vision[17]!.features.every((value) => value === 1)).toBe(true);
+    expect(second.vision[0]).toBe(first.vision[17]);
+    expect(second.vision[17]!.features.every((value) => value === 0)).toBe(true);
+    expect(second.vision.slice(1, 17)).toEqual(new Array(16).fill(null));
     memory.reset();
-    expect(memory.encode({ ...observation, capturedAt: 1400 }).cameras.slice(0, 17))
+    expect(memory.encode({ ...observation, capturedAt: 1400 }).vision.slice(0, 17))
         .toEqual(new Array(17).fill(null));
 });
 

@@ -2,12 +2,12 @@ import { DrivingBlockedMotionMonitor } from './driving-blocked-motion';
 import { DrivingControlChanges } from './driving-control-changes';
 import { DrivingMemory, type DrivingPolicyInput } from './driving-memory';
 import { isDrivingGear } from './driving-model-config';
-import { drivingReward, encodeDrivingAction, type DrivingObservation } from './driving-observation';
+import { drivingReward, encodeDrivingAction, type DrivingObservationMetadata } from './driving-observation';
 import type { DrivingDynamicsObservation } from './driving-mpc';
 import type { DrivingPolicy, DrivingTrainingTarget, RecordedCriticTransition, RecordedDynamicsTransition } from './driving-policy';
 import { RecordedInputArchive, type ArchivedRecordedInput, type RecordedInputReads } from './driving-recorded-input-archive';
 import { isConsecutiveRecordedObservation } from './recorded-driving-replay';
-import type { RecordedObservationResult } from './recorded-driving-session';
+import type { RecordedObservationMetadataResult, RecordedObservationResult } from './recorded-driving-session';
 
 export interface RecordedCriticPretrainingProgress {
     epoch: number;
@@ -21,12 +21,12 @@ type ArchivedTransition = ArchivedStep & { reward: number; elapsedSeconds: numbe
 const READ_CHUNK_SIZE = 8;
 
 async function readBatch(batch: ArchivedTransition[], active: () => boolean): Promise<RecordedCriticTransition[]> {
-    const images: RecordedInputReads = new Map();
+    const vision: RecordedInputReads = new Map();
     const inputs = new Map<ArchivedRecordedInput, Promise<DrivingPolicyInput>>();
     const read = (input: ArchivedRecordedInput) => {
         let restored = inputs.get(input);
         if (!restored) {
-            restored = input(images);
+            restored = input(vision);
             inputs.set(input, restored);
         }
         return restored;
@@ -50,7 +50,7 @@ export class RecordedCriticPretraining {
     private readonly archive = new RecordedInputArchive();
     private readonly blockedMotion = new DrivingBlockedMotionMonitor();
     private controlChanges = new DrivingControlChanges();
-    private previous?: { observation: DrivingObservation; input?: ArchivedRecordedInput; dynamics?: DrivingDynamicsObservation };
+    private previous?: { observation: DrivingObservationMetadata; input?: ArchivedRecordedInput; dynamics?: DrivingDynamicsObservation };
     private pending?: ArchivedTransition;
     private readonly transitions: ArchivedTransition[] = [];
     private readonly dynamicsTransitions: RecordedDynamicsTransition[] = [];
@@ -79,11 +79,17 @@ export class RecordedCriticPretraining {
         this.progress.lastError = error;
     }
 
-    consume(result: RecordedObservationResult, active = () => true) {
+    consume(result: RecordedObservationResult | RecordedObservationMetadataResult, active = () => true) {
         if (!active()) return;
         const { observation } = result;
         if (!observation || !this.policy.matches(observation)) {
             this.skip(result.error || 'Recorded inputs do not match this model.');
+            this.startRange(active);
+            return;
+        }
+        const visualObservation = 'vision' in observation ? observation : undefined;
+        if (this.target === 'standard' && !visualObservation) {
+            this.skip('Recorded segmentation and depth are unavailable for this frame.');
             this.startRange(active);
             return;
         }
@@ -95,10 +101,10 @@ export class RecordedCriticPretraining {
         const previous = this.previous;
         const gear = observation.gearAvailable !== false && isDrivingGear(observation.gear) ? observation.gear : undefined;
         this.previous = { observation };
-        if (this.target === 'standard') {
-            const input = this.memory.encode(observation);
-            // Recorded forward passes reconstruct their camera state from consecutive history.
-            input.cameras.fill(null, 0, input.cameras.length - 1);
+        if (this.target === 'standard' && visualObservation) {
+            const input = this.memory.encode(visualObservation);
+            // Recorded forward passes reconstruct their visual state from consecutive history.
+            input.vision.fill(null, 0, input.vision.length - 1);
             this.previous.input = this.archive.archive(input);
         } else if (gear !== undefined) {
             this.previous.dynamics = this.policy.encodeDynamicsObservation(observation, gear);

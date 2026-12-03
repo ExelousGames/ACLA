@@ -209,8 +209,9 @@ during either human or AI driving.
 
 Once the simulator responds to the virtual wheel, start a
 practice session with manual gears configured and both shift buttons bound,
-position the car on track, and choose **New model** to select a save
-location (or **Open model** to resume a file). Then select **Start training**. The policy
+position the car on track, and share the game window in Live Session. Add the **Track Vision**
+visualization and enable segmentation and depth. Choose **New model** to select a save
+location (or **Open model** to resume a compatible model). Then select **Start training**. The policy
 outputs one continuous throttle/brake value from −1 (full brake), through 0 (both
 pedals released), to 1 (full throttle), plus steering and a target gear number.
 Reverse is −1, neutral is 0, and forward gears are 1 through 10.
@@ -299,8 +300,8 @@ no actor gradient.
 Training takes completed windows while collection fills the next window, including
 consequences of outgoing plans that keep driving during GPU work. Each batch replays
 saved inputs against one fixed set of current weights, retaining the actions actually
-executed; accumulated updates commit together. Older CNN activations are released,
-so retaining the sequence does not retain every decision's GPU workspace.
+executed; accumulated updates commit together. The retained sequence stores compact
+visual features rather than raw pixels or each decision's GPU workspace.
 The backlog retains up to two completed windows plus the window being collected;
 if training falls behind, the oldest complete window is dropped without shortening
 the requested batch duration. Evaluation continues collection and reward reporting
@@ -319,26 +320,21 @@ explore** limits the forward target gears. Neutral and reverse remain available.
 Each pulse releases automatically, including between camera frames.
 
 The observation includes car-local velocity XYZ (m/s), speed (km/h), game/car/map
-category encodings, cyclic normalized lap position,
+category encodings,
 yaw rate (rad/s, normalized by π and clamped to ±1), g-force XYZ
 (in g, divided by `gForceScale`, default 5, and clamped to ±1), current
-steering/pedals, current gear, engine RPM,
-and a **384 × 216 RGB camera image** from the same Track Vision capture.
+steering/pedals, current gear, engine RPM, map centerline offsets, aggression, and
+segmentation and relative depth from the same Track Vision capture.
 G-force retains the telemetry adapter's axis order, signs and gravity contribution,
 and is included in both the current observation and the five-second history.
-The camera is the only visual input: segmentation labels, depth grids, reconstructed
-track ribbons and traffic boxes are not policy inputs or checkpoint matching keys.
-Camera observations remain available if the segmentation, depth or position models are
-missing or fail; the driving page does not request CPU depth downloads.
-The camera is copied before asynchronous inference or overlays, preserving the full
-capture's aspect ratio with centered black letterboxing when it is not 16:9.
-A learned CNN uses four overlapping stride-2 convolutions: a 5 × 5 kernel with
-16 channels, then 3 × 3 kernels with 32, 64 and 64 channels. Symmetric zero padding
-is 2 pixels in the first layer and 1 in the others; each applies leaky ReLU (negative
-slope 0.01). The feature maps are 192 × 108, 96 × 54, 48 × 27 and 24 × 14.
-Adaptive average pooling retains an 8-column × 4-row × 64-channel grid, flattened
-in Y/X/channel order. A learned linear projection maps its 2,048 values to 256 visual
-features, with separate weights for each spatial position so left and right remain distinct.
+The visual input is a **12 × 6 grid** in capture coordinates. Each cell contains
+mask coverage for track, curb, runoff, traffic, barrier, cockpit and other objects,
+plus mean relative depth (unitless). The encoder excludes the models' letterbox
+padding before pooling each channel. A learned linear projection maps the resulting
+576 values to 256 visual features by default. There is no RGB CNN in the policy;
+the segmentation and depth networks run separately and are not updated by driving
+training. Live driving waits for fresh outputs from both models, and does not use
+reconstructed scenes, Track Vision's position model or the car's XYZ coordinates.
 A 128-unit GRU carries hidden state across predictions in an episode. Each prediction
 processes the current observation and any history bins captured after the last saved
 state. An episode starts with zero hidden state. The GRU sits between the combined
@@ -350,19 +346,17 @@ buffer, the warm-up starts from zero. The existing history bins supply the burn-
 following the study's use of stored state with recurrent warm-up.
 [GT7 training and ablation](https://arxiv.org/html/2504.09021#S4.SS2)
 Live actor–critic and recorded action-plan training both backpropagate
-through the complete sequence, updating convolution and projection weights/biases as
-well as GRU input weights, recurrent weights and gate biases. Visual gradients accumulate
-across all camera timesteps before updating the shared encoder.
-CNN and GRU inference, learning-gradient calculations, backpropagation and weight
+through the sequence, updating the learned visual projection as well as GRU input
+weights, recurrent weights and gate biases. Visual gradients accumulate across
+the timesteps that use the shared projection.
+Policy/GRU inference, learning-gradient calculations, backpropagation and weight
 updates run on a hardware WebGPU device. The CPU sends recorded plan targets or
 reward, elapsed time and the sampled actions with per-slot execution weights. The GPU calculates target transforms,
 masked gear probabilities, the TD advantage and clipped gradients without intermediate
 readbacks. Weights, activations and training predictions stay on the GPU. Control
 decisions read the small action/value output.
-Repeated images share convolution activations within a decision;
-each later decision re-encodes images with the current learned weights. Pending
-decisions retain their own activations while active; sequence training replays
-all decisions from their stored inputs using that batch's weights.
+Repeated perception frames share the projected activations within a decision.
+Sequence training replays stored feature grids using that batch's projection weights.
 Saving the model reads the current trained weights back after the entire training tick.
 SAC training and inference require WebGPU and report an error if it is unavailable.
 Human driving and recorded dynamics-only training are available without WebGPU.
@@ -374,21 +368,20 @@ One model can train and run across multiple games, cars and maps. Game/car/map v
 are observation features; the checkpoint's `model.context` records where the model was
 created and does not restrict reuse. Existing compatible model files keep their learned
 weights. Stop the current episode after switching combinations, prepare fresh telemetry,
-camera inputs and a matching Live Map reference lap, then restart training or evaluation
+Track Vision outputs and a matching Live Map reference lap, then restart training or evaluation
 with the same model file. Input layout and encoding must still match the saved configuration.
 
 New models receive up to five seconds of observations, including game/car/map, telemetry,
-controls, reference targets and full-resolution camera frames, in 17 elapsed-time bins
+controls and visual feature grids, in 17 elapsed-time bins
 of 300 ms (the oldest bin spans the final 200 ms), using the newest observation in each
 bin, followed by the current observation. Each history slot has presence and
-age inputs; missing bins are skipped when assembling the GRU sequence. Raw RGB bytes
-are stored separately from scalar telemetry and shared across pending samples. The same
-learned CNN processes current and historical frames. Saved configurations declare
+age inputs; missing bins are skipped when assembling the GRU sequence. The same
+visual encoding and learned projection are used for current and historical frames.
+Saved configurations declare
 the history features.
 History and recurrent state reset on start/stop, human/AI handover, invalid inputs, session/reference/context
-changes, backwards timestamps and gaps over 1.5 seconds. The observation panel shows the
-384 × 216 camera resolution. Create a new CNN–GRU model and train it from scratch.
-The loader rejects earlier LSTM configurations and checkpoints.
+changes, backwards timestamps and gaps over 1.5 seconds. Select **New model** and
+retrain from scratch; older RGB/CNN model files are not compatible.
 Heading, pitch and roll angles are not required for training or used as policy features.
 Telemetry is paired with the image before inference;
 stale or mismatched sessions are rejected. New policies have a 128-unit GRU,
@@ -405,7 +398,7 @@ between the original samples, including across start/finish. Lap and corner snap
 are retained for pending actions; changing the selected lap or map requires a fresh episode.
 The selected lap must contain raw XYZ coordinates, `expert_optimal_speed` (km/h),
 `expert_optimal_throttle` and `expert_optimal_brake` (both between 0 and 1).
-Aggression, reference speed and target speed are included in observations and memory.
+Aggression is a policy input. Reference and target speeds are used for reward scoring.
 The acceleration/deceleration term charges for the size of the speed gap and how long
 it lasts. At each end of a transition it compares signed speed with the target at
 that lap position, using the aggression that produced the action. Reverse gear or
@@ -458,15 +451,13 @@ at a constant rate below the existing progress cap. Camera processing delays do
 not affect the measured rate. The reward appears separately under **Reward signal**
 and contributes to the total used for learning.
 
-**Forward/backward blocking penalty** can start at 5 km/h or below when measured
-throttle exceeds 5%. A rebound can carry the car above 5 km/h while the penalty
-continues. Recovery requires 500 ms of increasing speed with the expected
-longitudinal G-force sign, negative in a forward gear and positive in reverse.
-Releasing the throttle also ends the penalty. A measured shift between forward
-and reverse gives the car 500 ms to make progress toward the new direction. As
-long as signed velocity keeps improving with matching G-force, time spent
-slowing through zero counts toward recovery. If progress stops before recovery,
-low-speed blockage can incur a penalty again.
+**Forward/backward blocking penalty** can start below 5 km/h when measured throttle
+exceeds 5%. Once active, it can continue through rebounds above 5 km/h. Recovery
+requires 500 ms of continuous longitudinal movement in the direction of the measured
+gear. Steady or decreasing speed qualifies while the car is moving in that direction.
+Releasing the throttle ends the penalty. Scoring pauses if gear telemetry is unavailable.
+A measured shift between forward and reverse gives the car 500 ms of grace before the
+penalty can start again.
 
 **Impact penalty** monitors live horizontal local velocity independently of camera
 and GPU processing. A bounded history checks telemetry intervals 20–500 ms apart
@@ -536,6 +527,13 @@ the saved **Recorded batch size**, **Batches per epoch**, and **Recorded epochs*
 New models default to 8 examples per batch, 100 batches per epoch, and 10 epochs.
 One full batch makes one optimizer update.
 
+Recorded training decodes the source video and runs its own segmentation and depth
+model instances. It does not need a Live Session, a screen share, or a Track Vision
+visualization. The recorded models use a 0.5 segmentation confidence threshold and
+518-pixel depth input, matching the Live Session defaults. Keep those live settings
+when evaluating a policy trained on recordings. Counting samples and training the
+telemetry-only MPC dynamics do not run either vision model.
+
 Kestrel applies GT Sophy's multi-table replay approach to recorded annotations.
 Each full batch draws a mix of plans from the driving labels
 according to their configured weights. Fractional allocations carry across batches.
@@ -587,14 +585,13 @@ Each model file contains `format`, `algorithm`, `configuration`, and `model`.
 The desktop dialogs label these files **Kestrel self driving model** and default to
 `kestrel-self-driving-model.json`. The `format` is `kestrel-self-driving-model`.
 `configuration` owns the ordered input features and their normalization/encodings,
-camera resolution/resizing, CNN layers/padding/activation, spatial pooling and projection size,
+the segmentation/depth feature encoding and projection size,
 history feature selection and timing, GRU size and layer normalization,
 action plan times, shift timing, exploration and learning parameters, reward
 parameters, input freshness limits, checkpoint frequency, and aggression.
 `model` owns the game/car/track, per-timestep input count, learning step count,
-convolution weights (`cameraWeights`: layers, output-channel rows, then flattened
-kernel Y/X/input-channel weights and a final bias), linear projection weights
-(`cameraProjectionWeights`: output rows, pooled Y/X/channel columns and a final bias),
+linear projection weights (`cameraProjectionWeights`: output rows, channel-major
+visual feature columns and a final bias),
 GRU weights (`gruWeights` with update, reset and candidate row blocks, each with
 input, previous hidden state and bias columns), optional GRU normalization scales and
 offsets (`gruNormWeights`), the actor output matrix (`outputWeights`),
