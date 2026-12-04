@@ -809,14 +809,14 @@ it('executes and learns a blocked-forward reverse plan before the next warmup pl
     reverseCandidate.explorationGearAt = () => 1;
     const decide = jest.spyOn(run.policy, 'decideAsync').mockResolvedValueOnce(first).mockResolvedValueOnce(reverseCandidate);
     const learn = collectedTransitions(run.policy);
-    const sample = (at: number, throttle: number) => ({
-        ...observation, capturedAt: at, measuredAt: at, gear: 1, speed: 0,
-        localVelocity: [0, 0, 0] as [number, number, number],
+    const sample = (at: number, throttle: number, speed = 4) => ({
+        ...observation, capturedAt: at, measuredAt: at, gear: 1, speed,
+        localVelocity: [0, speed / 3.6, 0] as [number, number, number],
         gForce: [0, 0, 0] as [number, number, number],
         controls: { throttle, brake: 0, steering: 0 },
     });
-    const tick = async (at: number, throttle = 0.3) => {
-        const telemetry = sample(at, throttle);
+    const tick = async (at: number, throttle = 0.3, speed?: number) => {
+        const telemetry = sample(at, throttle, speed);
         run.input({ observation: telemetry, telemetry }, at);
         run.loop.recordTelemetry(telemetry);
         jest.advanceTimersByTime(20); await flush();
@@ -824,11 +824,11 @@ it('executes and learns a blocked-forward reverse plan before the next warmup pl
     run.input({ observation: sample(1000, 0.3) }, 1000);
     await run.loop.start(run.policy, true); await flush();
     const generalPlan = run.loop.state.plan;
-    for (const at of [1100, 1200, 1300, 1400, 1500]) await tick(at);
+    for (const at of [1050, 1150, 1250, 1350, 1450, 1550]) await tick(at);
     expect(run.loop.state.plan).toBe(generalPlan);
     expect(run.loop.state.action.shiftDown).toBe(false);
 
-    await tick(1600);
+    await tick(1600, 0.3, 0);
     const reversePlan = run.loop.state.plan;
     const reverseAction = { gear: -1, pedal: 0.35, steering: 0.125 };
     expect(reversePlan).toEqual(run.policy.planTimes.map((timeSeconds) => ({ timeSeconds, action: reverseAction })));
@@ -849,6 +849,53 @@ it('executes and learns a blocked-forward reverse plan before the next warmup pl
     expect(run.loop.state.plan).not.toBe(reversePlan);
     expect(run.loop.state.plan?.[0].action.gear).toBe(1);
     expect(run.loop.state.action).toMatchObject({ brake: 0, shiftUp: false });
+    await run.loop.stop();
+});
+
+it.each([0, 0.03])('starts and ends reverse exploration from a live stop at %s km/h between camera frames', async (speed) => {
+    const run = setup();
+    const observation = { ...run.fixture.observation, capturedAt: 1000, gear: 1 };
+    Object.assign(run.policy.configuration.learning, {
+        randomExplorationEnabled: false, reverseExplorationEnabled: true, reverseExplorationDurationSeconds: 0.1,
+        explorationPlanIntervalSeconds: 0.5,
+    });
+    const first = await plannedDecision(run);
+    const next = await plannedDecision(run);
+    const resumed = await plannedDecision(run);
+    first.plan.forEach(({ action }) => { action.gear = 1; });
+    resumed.plan.forEach(({ action }) => { action.gear = 1; });
+    const decide = jest.spyOn(run.policy, 'decideAsync')
+        .mockResolvedValueOnce(first).mockResolvedValueOnce(next).mockResolvedValueOnce(resumed);
+    run.input({ observation }, 1000);
+    await run.loop.start(run.policy, true); await flush();
+    expect(run.loop.state.plan?.[0].action.gear).toBe(1);
+
+    const tick = async (at: number, measuredSpeed = speed) => {
+        const telemetry = { ...observation, measuredAt: at, speed: measuredSpeed,
+            localVelocity: [0, measuredSpeed / 3.6, 0] as [number, number, number],
+            controls: { throttle: 0.3, brake: 0, steering: 0 } };
+        run.input({ observation, telemetry }, at);
+        run.loop.recordTelemetry(telemetry);
+        jest.advanceTimersByTime(20); await flush();
+    };
+
+    await tick(1100);
+    expect(decide).toHaveBeenCalledTimes(2);
+    expect(run.loop.state.plan?.[0].action.gear).toBe(DRIVING_MIN_GEAR);
+    expect(run.loop.state.action.shiftDown).toBe(true);
+
+    await tick(1180);
+    expect(decide).toHaveBeenCalledTimes(2);
+    await tick(1200);
+    expect(decide).toHaveBeenCalledTimes(3);
+    expect(run.loop.state.plan?.[0].action.gear).toBe(1);
+    await tick(1220);
+    expect(decide).toHaveBeenCalledTimes(3);
+
+    // An ordinary plan must wait for a fresh image when its interval elapses.
+    await tick(1450, 4);
+    await tick(1700, 4);
+    expect(decide).toHaveBeenCalledTimes(3);
     await run.loop.stop();
 });
 

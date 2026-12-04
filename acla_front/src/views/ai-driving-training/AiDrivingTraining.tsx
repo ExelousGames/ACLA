@@ -7,7 +7,6 @@ import type { TrackVisionHandle } from 'views/live-session/track-vision/LiveTrac
 import { LiveDrivingVisionReader } from './live-driving-vision';
 import { DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH } from './driving-vision-frame';
 import { NEUTRAL, ObservationResult, readDrivingObservation, readDrivingTelemetry, type DrivingObservationMetadata } from './driving-observation';
-import { DRIVING_CENTERLINE_LOOKAHEAD_SECONDS } from './driving-centerline';
 import { DRIVING_MPC_WARMUP_SAMPLES } from './driving-mpc';
 import { DrivingPolicy, DrivingTrainingDocument, emptyTrainingDocument, type DrivingTrainingTarget } from './driving-policy';
 import { cloneConfig, DEFAULT_DRIVING_CONFIG, MAX_EXPLORATION_GEAR, MAX_EXPLORATION_PLAN_INTERVAL_SECONDS,
@@ -1133,7 +1132,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                             onClick={() => changeExploration({ ...exploration, reverseExplorationEnabled: !exploration.reverseExplorationEnabled })}>
                             Reverse exploration <span aria-hidden="true">· {exploration.reverseExplorationEnabled ? 'On' : 'Off'}</span>
                         </button></legend>
-                        <p id="driving-reverse-exploration-meaning">Blocked forward travel triggers a plan with throttle, sampled steering, and reverse as the target gear. The duration starts when the plan begins.</p>
+                        <p id="driving-reverse-exploration-meaning">A speed reading that rounds to 0.0 km/h in the last 500 ms can trigger a reverse plan in forward gear while speed stays below 5 km/h and throttle stays above 5%. Brake must be at or below 5%. The duration starts when the plan begins.</p>
                         <div className="driving-exploration-fields">
                             <DrivingNumberInput label="Reverse duration (s)" value={exploration.reverseExplorationDurationSeconds}
                                 min={MIN_REVERSE_EXPLORATION_DURATION_SECONDS} max={MAX_REVERSE_EXPLORATION_DURATION_SECONDS}
@@ -1398,7 +1397,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     <dt>Game / car</dt><dd>{observation ? `${observation.context.game} / ${observation.context.car}` : 'Waiting'}</dd>
                     <dt>Map</dt><dd>{observation?.context.map ?? 'Waiting'}</dd>
                     <dt>Centerline</dt><dd>{!observation ? 'Waiting' : observation.centerlineAvailable
-                        ? <>{centerlineSamples} samples behind · {centerlineSamples} samples ahead (~{DRIVING_CENTERLINE_LOOKAHEAD_SECONDS} s)</>
+                        ? <>{centerlineSamples} samples behind · {centerlineSamples} samples ahead</>
                         : 'Unavailable'}</dd>
                     <dt>Speed</dt><dd>{observation ? `${observation.speed.toFixed(1)} km/h` : '—'}</dd>
                     <dt>Reference speed</dt><dd>{speedTargets ? `${speedTargets.reference.toFixed(1)} km/h` : '—'}</dd>
@@ -1447,8 +1446,9 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     </div>
                     <div><dt>Forward/backward blocking penalty</dt>
                         <dd aria-label={state.reward ? undefined : 'Waiting for a scored transition'}>{state.reward?.blockedMotion.vertical ?? '—'}</dd>
-                        <p>Blocking can start below 5 km/h when throttle exceeds 5%. The penalty clears after 500 ms of continuous movement
-                            in the measured gear’s direction. Shifting between forward and reverse gives the car 500 ms of grace.</p>
+                        <p>Blocking can start while speed stays below 5 km/h and throttle stays above 5% if a speed reading in the last
+                            500 ms rounds to 0.0 km/h. The penalty clears after 500 ms of continuous movement in the measured gear’s
+                            direction. Shifting between forward and reverse gives the car 500 ms of grace.</p>
                     </div>
                     <div><dt>Horizontal blocking penalty</dt><dd>{state.reward?.blockedMotion.horizontal ?? 0}</dd>
                         <p>Penalizes repeated rebounds in averaged velocity along the car’s side-to-side axis.</p>

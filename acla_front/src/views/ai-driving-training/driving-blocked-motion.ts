@@ -13,9 +13,10 @@ const MIN_STEERING = 0.04;
 const MIN_THROTTLE = 0.05;
 const LONGITUDINAL_RECOVERY_MS = 500;
 const LONGITUDINAL_BLOCKED_SPEED_KMH = 5;
+// A speed below this threshold displays as 0.0 km/h in the training panel.
+const STOPPED_SPEED_KMH = 0.05;
+const LONGITUDINAL_STOP_WINDOW_MS = 500;
 const DIRECTION_CHANGE_GRACE_MS = 500;
-const FORWARD_BLOCKED_MS = 500;
-const MAX_FORWARD_BLOCKED_SPEED_KMH = 3;
 const MAX_FORWARD_BLOCKED_BRAKE = 0.05;
 const MIN_TURN_RATE_RAD_S = 0.05;
 const CONSISTENT_TURN_FRACTION = 0.75;
@@ -29,15 +30,13 @@ interface MotionSample {
     yawRate: number;
     steeringDirection: number;
     steeringSince: number;
-    driveDirection: number;
+    gearDirection: number;
     lastEngagedDirection: number;
     directionChangeUntil?: number;
-    speed: number;
-    explorationForceMatches: boolean;
-    explorationAcceleratingSince?: number;
+    lastStopAt?: number;
+    forwardWithLowBrake: boolean;
     movingInGearSince?: number;
     longitudinalBlockedSince?: number;
-    forwardBlockedSince?: number;
     lateralBlockedSince?: number;
 }
 
@@ -105,7 +104,7 @@ export class DrivingBlockedMotionMonitor {
 
     reset() { this.samples = []; }
 
-    observe({ measuredAt: at, sampleIndex, context, controls, localVelocity, gForce, speed, gear, gearAvailable, yawRate }: DrivingTelemetrySample) {
+    observe({ measuredAt: at, sampleIndex, context, controls, localVelocity, speed, gear, gearAvailable, yawRate }: DrivingTelemetrySample) {
         const last = this.samples[this.samples.length - 1];
         // Queued live frames can share a receipt time. Keep distinct frames in source order.
         if (last && (at < last.at || (at === last.at
@@ -115,11 +114,14 @@ export class DrivingBlockedMotionMonitor {
         const longitudinalVelocity = localVelocity[longitudinalAxis];
         const gearDirection = gearAvailable === false ? 0 : Math.sign(gear);
         const lastEngagedDirection = gearDirection || previous?.lastEngagedDirection || 0;
-        const checkThrottle = controls.throttle > MIN_THROTTLE;
-        const scoreLongitudinal = checkThrottle && gearAvailable !== false;
+        const scoreLongitudinal = controls.throttle > MIN_THROTTLE && gearAvailable !== false;
+        const lowSpeedWithThrottle = scoreLongitudinal && speed < LONGITUDINAL_BLOCKED_SPEED_KMH;
+        const stopped = speed < STOPPED_SPEED_KMH;
+        const lastStopAt = lowSpeedWithThrottle ? (stopped ? at : previous?.lastStopAt) : undefined;
+        const stoppedRecently = lastStopAt !== undefined && at - lastStopAt <= LONGITUDINAL_STOP_WINDOW_MS;
         let movingInGearSince: number | undefined;
-        if (scoreLongitudinal && gearDirection * longitudinalVelocity > 0) {
-            movingInGearSince = (previous?.driveDirection === gearDirection ? previous.movingInGearSince : undefined) ?? at;
+        if (scoreLongitudinal && !stopped && gearDirection * longitudinalVelocity > 0) {
+            movingInGearSince = (previous?.gearDirection === gearDirection ? previous.movingInGearSince : undefined) ?? at;
         }
         const longitudinalRecovered = movingInGearSince !== undefined && at - movingInGearSince >= LONGITUDINAL_RECOVERY_MS;
         // Remember the last engaged direction through neutral to recognize a reversal.
@@ -127,17 +129,7 @@ export class DrivingBlockedMotionMonitor {
         const directionChangeUntil = changedDirection ? at + DIRECTION_CHANGE_GRACE_MS : previous?.directionChangeUntil;
         const changingDirection = directionChangeUntil !== undefined && at < directionChangeUntil;
         const longitudinalBlocked = scoreLongitudinal && !longitudinalRecovered && !changingDirection
-            && (speed < LONGITUDINAL_BLOCKED_SPEED_KMH || previous?.longitudinalBlockedSince !== undefined);
-
-        // Automatic reverse exploration still checks for acceleration before reversing.
-        const driveDirection = gearAvailable === false ? Math.sign(longitudinalVelocity) : gearDirection;
-        const explorationForceMatches = checkThrottle && driveDirection * gForce[longitudinalAxis] < 0;
-        const explorationAcceleratingSince = explorationForceMatches && previous?.explorationForceMatches
-            && previous.driveDirection === driveDirection && speed > previous.speed
-            ? previous.explorationAcceleratingSince ?? previous.at : undefined;
-        const forwardBlocked = checkThrottle && gearDirection > 0
-            && speed <= MAX_FORWARD_BLOCKED_SPEED_KMH && controls.brake <= MAX_FORWARD_BLOCKED_BRAKE
-            && (explorationAcceleratingSince === undefined || at - explorationAcceleratingSince < FORWARD_BLOCKED_MS);
+            && (stoppedRecently || previous?.longitudinalBlockedSince !== undefined);
 
         const steeringDirection = Math.abs(controls.steering) >= MIN_STEERING ? Math.sign(controls.steering) : 0;
         let steeringSince = at;
@@ -149,10 +141,10 @@ export class DrivingBlockedMotionMonitor {
             steeringSince = previous.steeringSince;
         }
         const current: MotionSample = {
-            at, sampleIndex, lateralVelocity, yawRate, steeringDirection, steeringSince, driveDirection,
-            lastEngagedDirection, directionChangeUntil, speed, explorationForceMatches, explorationAcceleratingSince, movingInGearSince,
+            at, sampleIndex, lateralVelocity, yawRate, steeringDirection, steeringSince, gearDirection,
+            lastEngagedDirection, directionChangeUntil, lastStopAt, movingInGearSince,
+            forwardWithLowBrake: gearDirection > 0 && controls.brake <= MAX_FORWARD_BLOCKED_BRAKE,
             longitudinalBlockedSince: longitudinalBlocked ? previous?.longitudinalBlockedSince ?? at : undefined,
-            forwardBlockedSince: forwardBlocked ? previous?.forwardBlockedSince ?? at : undefined,
         };
         this.samples.push(current);
         if (this.samples.length > 512) this.samples.shift();
@@ -163,8 +155,8 @@ export class DrivingBlockedMotionMonitor {
 
     isForwardBlocked(now: number): boolean {
         const last = this.samples[this.samples.length - 1];
-        return last?.forwardBlockedSince !== undefined && last.explorationAcceleratingSince === undefined
-            && last.at - last.forwardBlockedSince >= FORWARD_BLOCKED_MS
+        return last?.lastStopAt !== undefined && last.forwardWithLowBrake
+            && now - last.lastStopAt <= LONGITUDINAL_STOP_WINDOW_MS
             && now >= last.at && now - last.at <= MAX_SAMPLE_GAP_MS;
     }
 

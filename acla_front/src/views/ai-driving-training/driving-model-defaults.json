@@ -23,7 +23,7 @@
     "yawRateScale": 3.141592653589793,
     "gForceScale": 5,
     "visionEncoding": "track-vision-segmentation-depth-12x6-v1",
-    "centerlineEncoding": "map-resolution-relative-xyz",
+    "centerlineEncoding": "fixed-map-resolution-relative-xyz",
     "centerlineStepsPerSide": 50,
     "centerlineScale": 100
   },

@@ -30,20 +30,51 @@ function setup(game = 'acc') {
     return { monitor, sample };
 }
 
-it.each([0, 2])('requires fresh, sustained low-speed blockage to signal reverse exploration at %i km/h', (speed) => {
+it('signals reverse exploration from a stop in the last 500 ms while below 5 km/h', () => {
     const { monitor, sample } = setup();
-    for (let at = 0; at < 500; at += 100) sample(at, speed / 3.6, 0.8);
-    sample(499, speed / 3.6, 0.8);
-    expect(monitor.isForwardBlocked(499)).toBe(false);
-    sample(500, speed / 3.6, 0.8);
-    expect(monitor.isForwardBlocked(500)).toBe(true);
-    expect(monitor.isForwardBlocked(751)).toBe(false);
-    sample(800, speed / 3.6, 0.8);
-    expect(monitor.isForwardBlocked(800)).toBe(false);
-    for (let at = 900; at <= 1300; at += 100) sample(at, speed / 3.6, 0.8);
-    expect(monitor.isForwardBlocked(1300)).toBe(true);
-    sample(1400, speed / 3.6, 0);
-    expect(monitor.isForwardBlocked(1400)).toBe(false);
+    for (let at = 0; at <= 600; at += 100) sample(at, 4.9 / 3.6, 0.8);
+    expect(monitor.isForwardBlocked(600)).toBe(false);
+
+    sample(700, 0, 0.8);
+    expect(monitor.isForwardBlocked(700)).toBe(true);
+    for (let at = 800; at <= 1200; at += 100) sample(at, 4.9 / 3.6, 0.8);
+    expect(monitor.isForwardBlocked(1200)).toBe(true);
+    expect(monitor.isForwardBlocked(1201)).toBe(false);
+});
+
+it.each([
+    { speed: 0.049, blocked: true },
+    { speed: 0.05, blocked: false },
+])('treats $speed km/h as blocked=$blocked with throttle', ({ speed, blocked }) => {
+    const { monitor, sample } = setup();
+    sample(0, speed / 3.6, 0.8, 0, { speed });
+    sample(100, speed / 3.6, 0.8, 0, { speed });
+    expect(monitor.isForwardBlocked(100)).toBe(blocked);
+    expect(monitor.penaltyBetween(0, 100).vertical < 0).toBe(blocked);
+});
+
+it('requires fresh telemetry and starts a new stop history after a telemetry gap', () => {
+    const { monitor, sample } = setup();
+    sample(0, 0, 0.8);
+    expect(monitor.isForwardBlocked(250)).toBe(true);
+    expect(monitor.isForwardBlocked(251)).toBe(false);
+
+    sample(251, 1, 0.8);
+    expect(monitor.isForwardBlocked(251)).toBe(false);
+    sample(300, 0, 0.8);
+    expect(monitor.isForwardBlocked(300)).toBe(true);
+});
+
+it.each([
+    { cause: 'reaching 5 km/h', speed: 5, throttle: 0.8 },
+    { cause: 'dropping to 5% throttle', speed: 4, throttle: 0.05 },
+])('clears the reverse exploration stop history after $cause', ({ speed, throttle }) => {
+    const { monitor, sample } = setup();
+    sample(0, 0, 0.8);
+    sample(100, speed / 3.6, throttle);
+    expect(monitor.isForwardBlocked(100)).toBe(false);
+    sample(200, 1, 0.8);
+    expect(monitor.isForwardBlocked(200)).toBe(false);
 });
 
 it.each([
@@ -58,13 +89,12 @@ it.each([
     expect(monitor.isForwardBlocked(700)).toBe(false);
 });
 
-it('stops signaling blocked forward motion when acceleration begins', () => {
+it('signals blocked forward motion with rising speed and longitudinal G-force after a stop', () => {
     const { monitor, sample } = setup();
-    for (let at = 0; at <= 500; at += 100) sample(at, 0, 0.8);
-    expect(monitor.isForwardBlocked(500)).toBe(true);
-    sample(600, 0.1, 0.8, 0, { longitudinalForce: -0.4 });
-    sample(700, 0.3, 0.8, 0, { longitudinalForce: -0.4 });
-    expect(monitor.isForwardBlocked(700)).toBe(false);
+    sample(0, 0, 0.8);
+    sample(100, 0.1, 0.8, 0, { longitudinalForce: -0.4 });
+    sample(200, 0.3, 0.8, 0, { longitudinalForce: -0.4 });
+    expect(monitor.isForwardBlocked(200)).toBe(true);
 });
 
 describe.each(['acc', 'iracing'])('%s blocked motion', (game) => {
@@ -76,12 +106,13 @@ describe.each(['acc', 'iracing'])('%s blocked motion', (game) => {
     ])('clears the penalty after 500 ms of $motion $direction motion',
         ({ gear, force, velocityLoss }) => {
             const { monitor, sample } = setup(game);
-            for (let at = 0; at <= 840; at += 120) {
+            sample(0, 0, 0.8, 0, { gear });
+            for (let at = 120; at <= 840; at += 120) {
                 const velocity = Math.sign(gear) * (1 - at * velocityLoss);
                 sample(at, velocity, 0.8, 0, { gear, longitudinalForce: force });
             }
-            expect(monitor.penaltyBetween(450, 500).vertical).toBeCloseTo(-0.1);
-            expect(monitor.penaltyBetween(500, 840).vertical).toBe(0);
+            expect(monitor.penaltyBetween(570, 620).vertical).toBeCloseTo(-0.1);
+            expect(monitor.penaltyBetween(620, 840).vertical).toBe(0);
         });
 
     it.each([1, -1])('gives a reversal from direction %i grace and starts recovery after crossing zero', (oldDirection) => {
@@ -97,8 +128,8 @@ describe.each(['acc', 'iracing'])('%s blocked motion', (game) => {
                 gear: at === 600 ? 0 : newDirection, gearAvailable: at !== 700,
             });
         }
-        expect(monitor.penaltyBetween(0, 800).vertical).toBe(0);
-        expect(monitor.penaltyBetween(800, 1100).vertical).toBeLessThan(0);
+        expect(monitor.penaltyBetween(0, 1000).vertical).toBe(0);
+        expect(monitor.penaltyBetween(1000, 1100).vertical).toBeLessThan(0);
         expect(monitor.penaltyBetween(1550, 1600).vertical).toBeLessThan(0);
         expect(monitor.penaltyBetween(1600, 2000).vertical).toBe(0);
     });
@@ -158,14 +189,37 @@ describe.each(['acc', 'iracing'])('%s blocked motion', (game) => {
     });
 });
 
-it('starts the penalty only after measured speed falls below 5 km/h', () => {
+it('starts the penalty when the car reaches 0 km/h with more than 5% throttle', () => {
     const { monitor, sample } = setup();
-    for (let at = 0; at <= 1200; at += 100) {
-        const speed = at < 400 ? 8 : at < 800 ? 5 : 4.9;
-        sample(at, -speed / 3.6, 0.8, 0, { gear: 1, speed });
+    sample(0, -5 / 3.6, 0.8);
+    sample(100, -4.9 / 3.6, 0.8);
+    sample(200, 0, 0.05);
+    sample(300, -0.02, 0.8);
+    sample(400, 0, 0.8);
+    sample(500, -4.9 / 3.6, 0.8);
+    expect(monitor.penaltyBetween(0, 400).vertical).toBe(0);
+    expect(monitor.penaltyBetween(400, 500).vertical).toBeCloseTo(-0.02222);
+});
+
+it('ends longitudinal recovery when measured speed is zero despite residual local velocity', () => {
+    const { monitor, sample } = setup();
+    for (let at = 0; at <= 500; at += 100) sample(at, 0.1, 0.8);
+    sample(600, 0.001, 0.8, 0, { speed: 0 });
+    sample(700, 0.001, 0.8);
+    expect(monitor.penaltyBetween(600, 700).vertical).toBeLessThan(0);
+});
+
+it.each([
+    { elapsed: 500, penalty: -0.02222 },
+    { elapsed: 501, penalty: 0 },
+])('scores $penalty when the first sample after shift grace is $elapsed ms after a stop', ({ elapsed, penalty }) => {
+    const { monitor, sample } = setup();
+    sample(0, 2, 0.8, 0, { gear: 1 });
+    sample(100, 0, 0.8, 0, { gear: -1 });
+    for (const at of [250, 400, 100 + elapsed, 200 + elapsed]) {
+        sample(at, 0.5, 0.8, 0, { gear: -1 });
     }
-    expect(monitor.penaltyBetween(0, 800).vertical).toBe(0);
-    expect(monitor.penaltyBetween(800, 1200).vertical).toBeLessThan(0);
+    expect(monitor.penaltyBetween(0, 200 + elapsed).vertical).toBeCloseTo(penalty);
 });
 
 it.each([
@@ -187,7 +241,7 @@ it.each([
 ])('restarts the recovery timer after $interruption', ({ velocity }) => {
     const { monitor, sample } = setup();
     for (let at = 0; at <= 1000; at += 50) {
-        sample(at, at === 300 ? velocity : 0.5, 0.8);
+        sample(at, at === 0 ? 0 : at === 300 ? velocity : 0.5, 0.8);
     }
     expect(monitor.penaltyBetween(750, 850).vertical).toBeCloseTo(-0.2);
     expect(monitor.penaltyBetween(850, 1000).vertical).toBe(0);
@@ -196,10 +250,10 @@ it.each([
 it('allows a slowing crawl after recovery and resumes the penalty when the car stops', () => {
     const { monitor, sample } = setup();
     for (let at = 0; at <= 1000; at += 50) {
-        sample(at, at <= 800 ? 1 - at / 1000 : 0, 0.8);
+        sample(at, at > 0 && at <= 800 ? 1 - at / 1000 : 0, 0.8);
     }
     expect(monitor.penaltyBetween(450, 500).vertical).toBeLessThan(0);
-    expect(monitor.penaltyBetween(500, 850).vertical).toBe(0);
+    expect(monitor.penaltyBetween(550, 850).vertical).toBe(0);
     expect(monitor.penaltyBetween(850, 1000).vertical).toBeLessThan(0);
 });
 
@@ -207,10 +261,10 @@ it('continues recovery through a forward upshift', () => {
     const { monitor, sample } = setup();
     for (let at = 0; at <= 650; at += 50) {
         const gear = at < 250 ? 1 : 2;
-        sample(at, 0.5, 0.8, 0, { gear });
+        sample(at, at === 0 ? 0 : 0.5, 0.8, 0, { gear });
     }
     expect(monitor.penaltyBetween(450, 500).vertical).toBeLessThan(0);
-    expect(monitor.penaltyBetween(500, 650).vertical).toBe(0);
+    expect(monitor.penaltyBetween(550, 650).vertical).toBe(0);
 });
 
 it('preserves prior blockage and re-arms after a failed reversal with repeated rebounds', () => {
@@ -228,18 +282,20 @@ it('preserves prior blockage and re-arms after a failed reversal with repeated r
 it('penalizes reversing wall rebounds without a gear change', () => {
     const { monitor, sample } = setup();
     for (let at = 0; at <= 1200; at += 50) {
-        sample(at, at % 200 < 100 ? 0.5 : -0.3, 0.8, 0, { gear: 1 });
+        sample(at, at === 0 ? 0 : at % 200 < 100 ? 0.5 : -0.3, 0.8, 0, { gear: 1 });
     }
     expect(monitor.penaltyBetween(600, 1200).vertical).toBeCloseTo(-1.2);
 });
 
-it('restarts recovery after a telemetry gap', () => {
+it('requires a new stop after a telemetry gap', () => {
     const { monitor, sample } = setup();
-    for (let at = 0; at <= 400; at += 50) sample(at, 0.5, 0.8);
+    for (let at = 0; at <= 400; at += 50) sample(at, at === 0 ? 0 : 0.5, 0.8);
     for (let at = 750; at <= 1350; at += 50) sample(at, 0.5, 0.8);
+    sample(1400, 0, 0.8);
+    sample(1450, 0.5, 0.8);
     expect(monitor.penaltyBetween(400, 750).vertical).toBe(0);
-    expect(monitor.penaltyBetween(1200, 1250).vertical).toBeLessThan(0);
-    expect(monitor.penaltyBetween(1250, 1350).vertical).toBe(0);
+    expect(monitor.penaltyBetween(750, 1400).vertical).toBe(0);
+    expect(monitor.penaltyBetween(1400, 1450).vertical).toBeLessThan(0);
 });
 
 it('counts distinct telemetry frames at the same time and ignores duplicate sequence numbers', () => {
@@ -254,16 +310,16 @@ it('counts distinct telemetry frames at the same time and ignores duplicate sequ
     expect(monitor.penaltyBetween(950, 1050).vertical).toBe(0);
 });
 
-it('stops penalizing at 5% throttle and requires a new recovery period when throttle increases', () => {
+it('stops penalizing at 5% throttle and requires a new stop when throttle increases', () => {
     const { monitor, sample } = setup();
     for (let at = 0; at <= 1450; at += 50) {
         const throttle = at < 500 || at >= 850 ? 0.8 : 0.05;
-        sample(at, 0.5, throttle);
+        sample(at, at === 0 || at === 900 ? 0 : 0.5, throttle);
     }
     expect(monitor.penaltyBetween(300, 450).vertical).toBeLessThan(0);
-    expect(monitor.penaltyBetween(500, 850).vertical).toBe(0);
-    expect(monitor.penaltyBetween(1300, 1350).vertical).toBeLessThan(0);
-    expect(monitor.penaltyBetween(1350, 1450).vertical).toBe(0);
+    expect(monitor.penaltyBetween(500, 900).vertical).toBe(0);
+    expect(monitor.penaltyBetween(900, 950).vertical).toBeLessThan(0);
+    expect(monitor.penaltyBetween(1400, 1450).vertical).toBeLessThan(0);
 });
 
 it('penalizes holding the throttle in neutral', () => {
@@ -272,15 +328,16 @@ it('penalizes holding the throttle in neutral', () => {
     expect(monitor.penaltyBetween(850, 1000).vertical).toBeCloseTo(-0.3);
 });
 
-it('pauses scoring and restarts recovery after missing gear telemetry', () => {
+it('waits for a new stop after missing gear telemetry', () => {
     const { monitor, sample } = setup();
     for (let at = 0; at <= 1150; at += 50) {
-        sample(at, 0.5, 0.8, 0, { gear: 1, gearAvailable: at < 300 || at >= 550 });
+        sample(at, at === 0 || at === 350 || at === 600 ? 0 : 0.5, 0.8, 0, {
+            gear: 1, gearAvailable: at < 300 || at >= 550,
+        });
     }
     expect(monitor.penaltyBetween(0, 300).vertical).toBeLessThan(0);
-    expect(monitor.penaltyBetween(300, 550).vertical).toBe(0);
-    expect(monitor.penaltyBetween(1000, 1050).vertical).toBeLessThan(0);
-    expect(monitor.penaltyBetween(1050, 1150).vertical).toBe(0);
+    expect(monitor.penaltyBetween(300, 600).vertical).toBe(0);
+    expect(monitor.penaltyBetween(600, 650).vertical).toBeLessThan(0);
 });
 
 it('requires continued steering in one direction and fresh bumps after a telemetry gap', () => {
@@ -300,7 +357,7 @@ it.each([10, 100, 200])('charges both penalties with sustained evidence sampled 
     const { monitor, sample } = setup();
     for (let at = 0; at <= 2600; at += interval) {
         const bounce = Math.cos(at * Math.PI / 200);
-        sample(at, 0, 0.8, 0.3, { lateral: bounce });
+        sample(at, 0, 0.8, 0.3, { lateral: at === 0 ? 0 : bounce });
     }
     const penalty = monitor.penaltyBetween(2000, 2600);
     expect(penalty.vertical).toBeCloseTo(-1.2);
@@ -311,7 +368,7 @@ it('tracks throttle and steering independently and clears evidence on reset', ()
     const { monitor, sample } = setup();
     const bump = (at: number, throttle: number, steering: number) => {
         const bounce = at % 400 < 200 ? 1 : -1;
-        sample(at, 0, throttle, steering, { lateral: bounce });
+        sample(at, 0, throttle, steering, { lateral: at === 0 ? 0 : bounce });
     };
     for (let at = 0; at <= 1600; at += 100) bump(at, 0.8, 0.3);
     for (let at = 1700; at <= 1900; at += 100) bump(at, 0.8, -0.3);

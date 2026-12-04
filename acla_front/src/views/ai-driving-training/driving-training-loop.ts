@@ -451,16 +451,22 @@ export class DrivingTrainingLoop {
                 return;
             }
             const training = this.state.mode === 'training';
-            const infer = Boolean(this.previous && this.previous.observation.capturedAt > this.lastInferenceFrame
-                && this.planRefreshDue(this.previous, training));
+            const sample = this.previous;
+            // A reverse plan can start or expire between camera frames. Reuse the
+            // last sample for those changes only while the input accepts its frame.
+            const frameStillValid = sample?.observation.capturedAt === observation.capturedAt;
+            const reversing = this.activePlan?.reverseIntervalSeconds !== undefined;
+            const startReverse = frameStillValid && !reversing && this.shouldExploreReverse(this.now());
+            const infer = sample !== undefined && (startReverse || ((sample.observation.capturedAt > this.lastInferenceFrame
+                || (frameStillValid && reversing)) && this.planRefreshDue(sample, training)));
             // Learning stays on its own schedule even when no new plan is due.
-            if (!this.previous || (!infer && !(training && this.consequences.hasReady))) {
+            if (!sample || (!infer && !(training && this.consequences.hasReady))) {
                 if (!this.activePlan && !await lease.apply(this.state.action)) return;
                 if (generation === this.generation) this.publish(this.state);
                 return;
             }
             if (!policy) return;
-            this.modelWork = this.updateModel(policy, this.previous, lease, infer);
+            this.modelWork = this.updateModel(policy, sample, lease, infer);
         } catch (error) {
             if (generation === this.generation && lease === this.lease) await this.stop(error instanceof Error ? error.message : 'Controller failed.');
         } finally { this.controlBusy = false; this.planWrite = undefined; }
@@ -474,10 +480,8 @@ export class DrivingTrainingLoop {
             const firstStepSeconds = Math.min(plan.decision.plan[1]?.timeSeconds ?? Infinity, DRIVING_MPC_STEP_SECONDS);
             return sample.observation.measuredAt - plan.startedAt >= firstStepSeconds * 1000;
         }
-        const now = this.now();
-        if (plan.reverseIntervalSeconds === undefined && this.shouldExploreReverse(now)) return true;
         const interval = plan.reverseIntervalSeconds ?? this.config.learning.explorationPlanIntervalSeconds;
-        return now - plan.startedAt >= interval * 1000;
+        return this.now() - plan.startedAt >= interval * 1000;
     }
 
     private shouldExploreReverse(now: number) {

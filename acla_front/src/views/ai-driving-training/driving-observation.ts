@@ -186,7 +186,7 @@ function readPairedMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisi
     const action = { throttle: controls[0]!, brake: controls[1]!, steering: controls[2]! };
     const sizes = drivingFeatureSizes(config);
     const centerline = position === null || !o.features.includes('centerline') ? null
-        : drivingCenterlineInput(circuitMap, game, map, position, speed!, config);
+        : drivingCenterlineInput(circuitMap, game, map, position, config);
     const groups: Record<string, number[]> = {
         localVelocity: (velocity as number[]).map((v) => clamp(v / o.velocityScale)), speed: [clamp(speed! / o.speedScale, 0, 1)],
         game: category(game, o.categoryBits), car: category(car, o.categoryBits), map: category(map, o.categoryBits),

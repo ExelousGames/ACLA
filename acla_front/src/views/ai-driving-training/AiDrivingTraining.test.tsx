@@ -128,7 +128,7 @@ it('passes the Live Map and boundaries to observations and displays centerline a
     mockRead.mockImplementation((...args) => jest.requireActual('./driving-observation').readDrivingObservation(...args));
     await renderTraining();
     expect(mockRead).toHaveBeenLastCalledWith(fixture.live, screenFrame(fixture), referenceLap, 50, expect.any(Number), expect.anything(), circuitMap);
-    expect(getDefinition('Centerline')).toHaveTextContent('50 samples behind · 50 samples ahead (~6 s)');
+    expect(getDefinition('Centerline')).toHaveTextContent(/^50 samples behind · 50 samples ahead$/);
     expect(screen.getByLabelText('Off-track detection')).toHaveTextContent('Waiting for a scored transition.');
     expect(getDefinition('On-track reward').textContent).toBe('0');
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
@@ -300,6 +300,14 @@ it.each([
         sampleIntervalMs: 30, sampleCount: 36, gear: 1, pedal: 0.9 },
     { motion: 'weak repeated wall bumps while crawling at high throttle', blocking: 'Forward/backward',
         forward: 0.1, longitudinalVelocityCycle: [0.1, 0.16, 0.12, 0, -0.04, 0, 0.06, 0.1],
+        longitudinalForceCycle: [-0.07, -0.052, 0.018, 0.028, 0.031, 0.025, 0.02],
+        sampleIntervalMs: 30, sampleCount: 36, gear: 1, pedal: 0.95 },
+    { motion: 'weak repeated wall bumps that display zero speed', blocking: 'Forward/backward',
+        forward: 0.1, longitudinalVelocityCycle: [0.1, 0.16, 0.12, 0.001, -0.04, 0.001, 0.06, 0.1],
+        longitudinalForceCycle: [-0.07, -0.052, 0.018, 0.028, 0.031, 0.025, 0.02],
+        sampleIntervalMs: 30, sampleCount: 36, gear: 1, pedal: 0.95 },
+    { motion: 'weak repeated wall bumps while displayed speed stays above zero', blocking: null,
+        forward: 0.1, longitudinalVelocityCycle: [0.1, 0.16, 0.12, 0.02, -0.04, 0.02, 0.06, 0.1],
         longitudinalForceCycle: [-0.07, -0.052, 0.018, 0.028, 0.031, 0.025, 0.02],
         sampleIntervalMs: 30, sampleCount: 36, gear: 1, pedal: 0.95 },
     { motion: 'steady forward crawl without longitudinal G-force', blocking: null,
@@ -479,7 +487,7 @@ it.each([
     await advance();
     await scoreMotion(2 * direction, direction, 0.3);
     if (throughNeutral) await scoreMotion(1.6 * direction, 0, 0);
-    for (const velocity of [0.85, 0.75, 0.65, 0.55, 0.45, 0.35, 0.25]) {
+    for (const velocity of [0.85, 0.75, 0.65, 0.55, 0.45, 0, 0.25]) {
         await scoreMotion(velocity * direction, -direction, 0.7);
         expect(getDefinition('Forward/backward blocking penalty')).toHaveTextContent(/^0$/);
     }

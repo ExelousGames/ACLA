@@ -123,9 +123,12 @@ export function readDrivingConfig(value: unknown): DrivingModelConfig {
     if (Array.isArray(outputs) && outputs.length === defaults.actions.outputs.length - 2 && outputs.includes('gear-1-logit')) {
         throw new Error('This checkpoint uses only forward gear outputs. Create a new model file to train with neutral and reverse.');
     }
-    const saved = value as { observation?: { cameraEncoding?: unknown }; network?: { type?: unknown } } | null;
+    const saved = value as { observation?: { cameraEncoding?: unknown; centerlineEncoding?: unknown }; network?: { type?: unknown } } | null;
     if (saved?.observation?.cameraEncoding === 'rgb-bytes-cnn' || saved?.network?.type === 'cnn-gru') {
         throw new Error('This checkpoint uses the retired camera CNN. Create a new model file to train with Track Vision segmentation and depth.');
+    }
+    if (saved?.observation?.centerlineEncoding === 'map-resolution-relative-xyz') {
+        throw new Error('This checkpoint uses the previous centerline encoding. Create a new model file to train with the fixed centerline window.');
     }
     if (value && typeof value === 'object' && !Array.isArray(value)) {
         if ('recordedBatchCount' in value) {

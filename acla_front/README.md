@@ -265,8 +265,10 @@ probabilities while its **Random exploration** toggle is on. Each control has it
 own exploration duration. **MPC** uses SAC's plan during warmup and evaluates
 alternatives once the dynamics model is ready. **New plan interval (s)** sets the
 earliest time a new plan can replace an acknowledged plan in either mode
-(default: 2 seconds). **Reverse exploration** controls
-blocked-forward recovery in either mode. **Run trained model** uses MPC when ready.
+(default: 2 seconds). **Reverse exploration** can request a new plan early in either
+mode. It looks for a speed that rounds to 0.0 km/h in the last 500 ms while measured
+speed stays below 5 km/h and throttle stays above 5%. The current gear must be forward
+and brake must be at or below 5%. **Run trained model** uses MPC when ready.
 
 **Start training** updates SAC and the dynamics model. **Train dynamics only**
 collects live transitions while freezing the SAC actor, critics and shared encoder.
@@ -325,6 +327,9 @@ yaw rate (rad/s, normalized by π and clamped to ±1), g-force XYZ
 (in g, divided by `gForceScale`, default 5, and clamped to ±1), current
 steering/pedals, current gear, engine RPM, map centerline offsets, aggression, and
 segmentation and relative depth from the same Track Vision capture.
+The centerline input uses 50 samples behind and 50 ahead of the capture-time lap
+progress. Points are spaced one map-resolution step apart and encoded as offsets
+from the map centerline at that lap progress.
 G-force retains the telemetry adapter's axis order, signs and gravity contribution,
 and is included in both the current observation and the five-second history.
 The visual input is a **12 × 6 grid** in capture coordinates. Each cell contains
@@ -451,8 +456,9 @@ at a constant rate below the existing progress cap. Camera processing delays do
 not affect the measured rate. The reward appears separately under **Reward signal**
 and contributes to the total used for learning.
 
-**Forward/backward blocking penalty** can start below 5 km/h when measured throttle
-exceeds 5%. Once active, it can continue through rebounds above 5 km/h. Recovery
+**Forward/backward blocking penalty** can start after a speed that rounds to 0.0 km/h
+in the last 500 ms while measured speed stays below 5 km/h and throttle stays above 5%.
+Once active, it can continue through rebounds above 5 km/h. Recovery
 requires 500 ms of continuous longitudinal movement in the direction of the measured
 gear. Steady or decreasing speed qualifies while the car is moving in that direction.
 Releasing the throttle ends the penalty. Scoring pauses if gear telemetry is unavailable.
@@ -610,6 +616,8 @@ The app remembers the selected path while it is running; after restarting, use
 **Open model** to select it again. Model files require the desktop app.
 Validation checks supported encodings, finite values, resource limits, timing,
 feature names/order and the matrix dimensions derived from the configuration.
+Checkpoints with speed-dependent centerline sampling require a new model file
+because their weights were trained on the old sampling geometry.
 Model files must specify `learning.sequenceSeconds`. Training uses the saved duration.
 
 Models are never saved in browser local storage. The old `acla.self-driving.model`,
