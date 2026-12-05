@@ -65,8 +65,4 @@
 .recorded-timer-part-header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 .recorded-timer-part-header strong { color: var(--timer-area-color); font-size: 13px; }
 .recorded-timer-part-header button[aria-pressed="true"] { border-color: var(--timer-area-color); }
-.recorded-timer-coordinates { margin: 8px 0 0; color: #c0cad5; font-size: 12px; }
-.recorded-timer-coordinates summary { width: fit-content; cursor: pointer; }
-.recorded-timer-coordinates summary:focus-visible { outline: 2px solid #00e676; outline-offset: 3px; }
-.recorded-timer-coordinates > div { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 70px), 1fr)); gap: 8px; margin: 8px 0; }
 .recorded-timer-alignment p.recorded-timer-status { margin: 8px 0 0; color: #c0cad5; font-variant-numeric: tabular-nums; }

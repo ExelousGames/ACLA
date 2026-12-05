@@ -47,38 +47,7 @@ const rectStyle = ({ x, y, width, height }: RecordedTimerRegion, unit: 'px' | '%
     return { left: distance(x), top: distance(y), width: distance(width), height: distance(height) };
 };
 
-const coordinates = ['Left (%)', 'Top (%)', 'Right (%)', 'Bottom (%)'];
 const timerPartLabels: Record<RecordedTimerPart, string> = { minutes: 'Minutes', seconds: 'Seconds', milliseconds: 'Milliseconds' };
-
-function regionEdges(region?: RecordedTimerRegion) {
-    const positions = region ? [region.x, region.y, region.x + region.width, region.y + region.height] : [0, 0, 1, 1];
-    return positions.map((position) => String(Number((position * 100).toFixed(3))));
-}
-
-function TimerRegionFields({ part, region, change }: {
-    part: RecordedTimerPart; region?: RecordedTimerRegion; change: (region: RecordedTimerRegion) => void;
-}) {
-    const [edges, setEdges] = useState(() => regionEdges(region));
-    useLayoutEffect(() => { setEdges(regionEdges(region)); }, [region]);
-    const ratios = edges.map((edge) => edge.trim() ? Number(edge) / 100 : NaN);
-    const [left, top, right, bottom] = ratios;
-    const valid = ratios.every((value) => value >= 0 && value <= 1) && right > left && bottom > top;
-    return <details className="recorded-timer-coordinates">
-        <summary>Enter {part} area coordinates</summary>
-        <div>
-            {coordinates.map((label, index) => <label key={label}>{label}
-                <input type="number" min="0" max="100" step="any" value={edges[index]} onChange={(event) => {
-                    const next = [...edges];
-                    next[index] = event.currentTarget.value;
-                    setEdges(next);
-                }} />
-            </label>)}
-        </div>
-        <button type="button" disabled={!valid} onClick={() => change({ x: left, y: top, width: right - left, height: bottom - top })}>
-            Apply {part} area
-        </button>
-    </details>;
-}
 
 export default function RecordedTimerAlignment({ videoRef, children, disabled, ready, value, fields, onChange, onPreview, status }: Props) {
     const container = useRef<HTMLDivElement>(null);
@@ -129,10 +98,6 @@ export default function RecordedTimerAlignment({ videoRef, children, disabled, r
         setDraftRegion(undefined);
         chooseButton.current?.focus({ preventScroll: true });
     };
-    const applyRegion = (part: RecordedTimerPart, region: RecordedTimerRegion) => {
-        if (value) onChange({ ...value, regions: { ...value.regions, [part]: region } });
-    };
-
     const point = (event: React.PointerEvent<HTMLDivElement>): Point => {
         const { left, top, width, height } = event.currentTarget.getBoundingClientRect();
         return { x: clamp((event.clientX - left) / width), y: clamp((event.clientY - top) / height) };
@@ -170,7 +135,7 @@ export default function RecordedTimerAlignment({ videoRef, children, disabled, r
                     const region = rectangle(gesture.current.point, point(event));
                     clearGesture(event);
                     if (region.width * bounds.width < 4 || region.height * bounds.height < 4) return;
-                    applyRegion(drawing, region);
+                    onChange({ ...value, regions: { ...value.regions, [drawing]: region } });
                     endDrawing();
                 }}
                 onPointerCancel={clearGesture} onLostPointerCapture={clearGesture}>
@@ -203,7 +168,7 @@ export default function RecordedTimerAlignment({ videoRef, children, disabled, r
                 </label>
                 <p className="driving-note" id={instruction}>{drawing
                     ? `Drag around the ${drawing} digits in the video. Escape cancels selection.`
-                    : 'Draw a separate box around each field’s digits. Keep separators outside the boxes.'}</p>
+                    : 'Select an area, then drag a box around its digits in the video. Keep separators outside the boxes.'}</p>
                 <div className="recorded-timer-parts">
                     {RECORDED_TIMER_PARTS.map((part) => {
                         const region = value.regions[part];
@@ -220,10 +185,6 @@ export default function RecordedTimerAlignment({ videoRef, children, disabled, r
                                     setChoosing(part);
                                 }}>{drawing === part ? `Cancel ${part} selection` : `${region ? 'Redraw' : 'Select'} ${part} area`}</button>
                             </div>
-                            <TimerRegionFields part={part} region={region} change={(next) => {
-                                applyRegion(part, next);
-                                if (drawing) endDrawing();
-                            }} />
                         </div>;
                     })}
                 </div>

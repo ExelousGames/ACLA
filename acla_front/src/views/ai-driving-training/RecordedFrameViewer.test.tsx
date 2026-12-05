@@ -1339,7 +1339,10 @@ it('requires three new areas for legacy annotations and then saves them with the
     render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} disabled={false} onFrame={jest.fn()}
         onReplayReadyChange={onReplayReadyChange} />);
     pickAnnotations(annotation.name);
-    await loadAnnotationPreview(1);
+    const video = await loadAnnotationPreview(1);
+    const frameBounds = { x: 0, y: 0, left: 0, top: 0, right: 160, bottom: 90, width: 160, height: 90, toJSON: () => ({}) };
+    jest.spyOn(video, 'getBoundingClientRect').mockReturnValue(frameBounds);
+    fireEvent.loadedMetadata(video);
 
     expect(screen.getByLabelText('Telemetry variable')).toHaveValue('Graphics_current_time');
     expect(screen.getByRole('button', { name: 'Test current frame' })).toBeDisabled();
@@ -1349,12 +1352,12 @@ it('requires three new areas for legacy annotations and then saves them with the
 
     const save = screen.getByRole('button', { name: 'Save training annotation' });
     expect(save).toBeDisabled();
-    for (const [part, left, right] of [['Minutes', '0', '25'], ['Seconds', '25', '50'], ['Milliseconds', '50', '100']]) {
-        const group = within(screen.getByRole('group', { name: part }));
-        fireEvent.click(group.getByText(`Enter ${part.toLowerCase()} area coordinates`));
-        fireEvent.change(group.getByLabelText('Left (%)'), { target: { value: left } });
-        fireEvent.change(group.getByLabelText('Right (%)'), { target: { value: right } });
-        fireEvent.click(group.getByRole('button', { name: `Apply ${part.toLowerCase()} area` }));
+    for (const [part, left, right] of [['Minutes', 0, 40], ['Seconds', 40, 80], ['Milliseconds', 80, 160]] as const) {
+        fireEvent.click(screen.getByRole('button', { name: `Select ${part.toLowerCase()} area` }));
+        const overlay = screen.getByRole('group', { name: `${part} area selection` });
+        jest.spyOn(overlay, 'getBoundingClientRect').mockReturnValue(frameBounds);
+        pointer(overlay, 'pointerdown', left, 'mouse', { clientY: 0 });
+        pointer(overlay, 'pointerup', right, 'mouse', { clientY: 90 });
         if (part !== 'Milliseconds') expect(save).toBeDisabled();
     }
     expect(save).toBeEnabled();
