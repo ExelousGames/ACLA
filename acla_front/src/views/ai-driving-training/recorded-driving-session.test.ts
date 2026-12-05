@@ -48,6 +48,30 @@ it('imports split UTF-8, BOM, CRLF, blank lines and an unterminated final line f
     expect(stream.locked).toBe(false);
 });
 
+it('keeps only the telemetry fields needed for driving replay', async () => {
+    const text = jsonl({
+        Graphics_game_time: 7,
+        Graphics_session_time_left: 64000,
+        Graphics_car_coordinates: Array.from({ length: 60 }, () => ({ x: 1, y: 2, z: 3 })),
+        Physics_fuel: 18.125,
+        Physics_ignition_on: true,
+        Physics_gear: 3,
+    });
+    const replay = await parseRecordedDrivingSessionStream(byteStream(text), 'acc');
+    expect(replay.rows[0].sample).toEqual({ Graphics_game_time: 7, Graphics_session_time_left: 64000, Physics_gear: 3 });
+});
+
+it('uses the exact OCR-matched row when multiple samples share a recording timestamp', () => {
+    const fixture = trainingFixture();
+    const session = parseRecordedDrivingSession(jsonl(sample(10, { Physics_gas: 0.2 }), sample(10, { Physics_gas: 0.8 })), 'acc');
+    const standard = readRecordedDrivingObservation(session, 10, undefined, fixture.referenceLap,
+        50, cloneConfig(), fixture.circuitMap, { requireVision: false });
+    const matched = readRecordedDrivingObservation(session, 10, undefined, fixture.referenceLap,
+        50, cloneConfig(), fixture.circuitMap, { requireVision: false, matchedRow: session.rows[0] });
+    expect(standard.observation?.controls.throttle).toBe(0.8);
+    expect(matched.observation?.controls.throttle).toBe(0.2);
+});
+
 it.each([
     ['\uFEFF\r\n\t', /no samples/],
     ['{"Graphics_game_time":0}\r\n\r\n{bad}', /line 3: invalid JSON/],

@@ -146,6 +146,54 @@ it('trains and evaluates local recording without connecting or writing virtual c
     expect(window.virtualController!.apply).not.toHaveBeenCalled();
 });
 
+it('does not train on timestamp-aligned rows when OCR found no pair', async () => {
+    mockFrames = mockFrames.map((frame) => ({ ...frame, timerPair: { error: 'No timer match on this frame.' } }));
+    const initializeGpu = jest.spyOn(DrivingPolicy.prototype, 'initializeGpu');
+    await loadRecording();
+    fireEvent.click(screen.getByRole('button', { name: 'Train from annotations' }));
+    await flush();
+    expect(screen.getAllByText('No timer match on this frame.').length).toBeGreaterThan(0);
+    expect(mockFrameMeasurements).toBe(1);
+    expect(mockDecodedReplays).toBe(0);
+    expect(initializeGpu).not.toHaveBeenCalled();
+    expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
+});
+
+it('shows full-plan agreement and signed control bias at each action step after evaluation', async () => {
+    const configuration = JSON.parse(savedJson).configuration;
+    configuration.actions.planTimesSeconds = [0, 0.1];
+    const { observation } = trainingFixture();
+    const initial = new DrivingPolicy(observation.context, observation.features.length, () => 0.25, configuration).checkpoint();
+    initial.model.steps = 10;
+    savedJson = JSON.stringify(initial);
+    mockFrames[0].session.rows.forEach((row, index) => {
+        row.sample = { ...row.sample, Physics_gas: index === 1 ? 0 : 0.5,
+            Physics_brake: index === 1 ? 0.5 : 0, Physics_steer_angle: index === 1 ? 0.2 : 0 };
+    });
+    jest.spyOn(DrivingPolicy.prototype, 'predictRecordedPlanAsync').mockResolvedValue([0, 0.1].map((timeSeconds) => ({
+        timeSeconds, action: { pedal: 0.5, steering: 0, gear: observation.gear },
+    })));
+    await loadRecording();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Evaluate annotations' })); await flush();
+
+    const diagnostics = within(screen.getByRole('region', { name: 'Recorded action-plan diagnostics' }));
+    expect(diagnostics.getByText('3 / 4 (75.0%)')).toBeInTheDocument();
+    expect(diagnostics.getByText('4 / 5', { selector: 'dd' })).toBeInTheDocument();
+    expect(diagnostics.getByText('1 / 1', { selector: 'dd' })).toBeInTheDocument();
+    const table = within(diagnostics.getByRole('table', { name: 'Recorded action-plan steps' }));
+    const rows = table.getAllByRole('row');
+    expect(rows).toHaveLength(3);
+    expect(within(rows[1]).getAllByRole('cell').map((cell) => cell.textContent))
+        .toEqual(['5', '+0.200', '0.200', '-0.040', '0.040', '5 / 5', '4 / 5', '1 / 1']);
+    expect(within(rows[2]).getAllByRole('cell').map((cell) => cell.textContent))
+        .toEqual(['4', '0.000', '0.000', '0.000', '0.000', '4 / 4', '4 / 4', '0 / 0']);
+    expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load test recording' }));
+    expect(screen.queryByRole('region', { name: 'Recorded action-plan diagnostics' })).not.toBeInTheDocument();
+});
+
 it('scores human driving and saves a critic-pretrained model through its own recorded action', async () => {
     const configuration = JSON.parse(savedJson).configuration;
     const fixture = trainingFixture();

@@ -1,9 +1,9 @@
 import { DrivingMemory, DrivingPolicyInput } from './driving-memory';
 import { DrivingObservation, type DrivingObservationMetadata, encodeDrivingAction } from './driving-observation';
-import { DrivingPlanTraining } from './driving-plan-training';
+import { DrivingPlanTraining, RecordedPlanAlignment } from './driving-plan-training';
 import { RecordedDrivingEvaluation, type RecordedValidationMetrics } from './driving-recorded-evaluation';
 import type { RecordedEpochPartition } from './driving-recorded-epochs';
-import { DrivingPolicy } from './driving-policy';
+import { DrivingPolicy, type PlannedAction } from './driving-policy';
 import { isDrivingGear, type DrivingModelConfig } from './driving-model-config';
 import type { RecordedDrivingBalance } from './recorded-driving-balance';
 import type { RecordedObservationResult } from './recorded-driving-session';
@@ -53,25 +53,39 @@ export class RecordedDrivingReplay {
     private memory: DrivingMemory;
     private plans: DrivingPlanTraining;
     private validation = new DrivingPlanTraining();
+    private evaluation?: { alignment: RecordedPlanAlignment<PlannedAction[]>; scorer: RecordedDrivingEvaluation };
     private partition: RecordedEpochPartition = 'train';
     private previous?: { observation: DrivingObservation; input: DrivingPolicyInput; clipLabel?: string; clipId?: string };
 
     constructor(private policy: DrivingPolicy, private train: boolean, private balance?: RecordedDrivingBalance) {
-        this.memory = new DrivingMemory(policy.configuration, train);
+        this.memory = new DrivingMemory(policy.configuration, true);
         this.plans = new DrivingPlanTraining(balance?.weights);
+        if (!train) {
+            this.evaluation = {
+                alignment: new RecordedPlanAlignment(),
+                scorer: new RecordedDrivingEvaluation(policy, policy.configuration.actions.planAgreementTolerance),
+            };
+        }
     }
+
+    get diagnostics() { return this.evaluation?.scorer.diagnostics; }
 
     startRange(active = () => true) {
         if (!active()) return;
         this.plans.completeRange();
         this.validation.completeRange();
+        if (this.evaluation) {
+            const { alignment, scorer } = this.evaluation;
+            for (const { origin, targets } of alignment.completeRange()) scorer.scorePlan(origin, targets);
+        }
         this.memory.reset();
         this.previous = undefined;
     }
 
     async finish(active = () => true, { onProgress, onBestCheckpoint }: RecordedEpochCallbacks = {}) {
-        if (!this.train || !active()) return;
+        if (!active()) return;
         this.startRange(active);
+        if (!this.train) return;
         if (!this.plans.size || !this.validation.size) {
             throw new Error('Recorded training needs separate consecutive samples for training and validation. Select more recorded driving footage.');
         }
@@ -147,7 +161,8 @@ export class RecordedDrivingReplay {
             this.startRange(active);
             return;
         }
-        if (this.previous && !isConsecutiveRecordedObservation(this.previous.observation, observation, this.policy.configuration)) {
+        if (this.previous && ((this.evaluation && this.previous.clipId !== clipId)
+            || !isConsecutiveRecordedObservation(this.previous.observation, observation, this.policy.configuration))) {
             this.startRange(active);
         }
         const input = this.memory.encode(observation);
@@ -159,20 +174,22 @@ export class RecordedDrivingReplay {
         // the next sample's controls and measured gear, including neutral and reverse.
         const knownGear = observation.gearAvailable !== false && isDrivingGear(observation.gear);
         const action = encodeDrivingAction(observation.controls, knownGear ? observation.gear : 1);
-        if (this.train) {
-            const plans = partition === 'train' ? this.plans : this.validation;
-            plans.record(this.policy, pending.input, { action, gearWeight: knownGear ? 1 : 0 }, pending.observation.capturedAt,
-                partition === 'train' ? this.balance?.select(pending.clipLabel) : undefined, pending.clipId);
+        const target = { action, gearWeight: knownGear ? 1 : 0 };
+        if (this.evaluation) {
+            const plan = await this.policy.predictRecordedPlanAsync(pending.input);
+            if (!active()) return;
+            const { alignment, scorer } = this.evaluation;
+            for (const { origin, targets } of alignment.record(this.policy, plan, target, observation.capturedAt)) {
+                scorer.scorePlan(origin, targets);
+            }
+            const predicted = plan[0].action;
+            const count = this.progress.samples + 1;
+            this.progress.pedalError += (Math.abs(predicted.pedal - action.pedal) - this.progress.pedalError) / count;
+            this.progress.steeringError += (Math.abs(predicted.steering - action.steering) - this.progress.steeringError) / count;
         } else {
-            const decision = await this.policy.decideAsync(pending.input, false);
-            try {
-                if (!active()) return;
-                const predicted = decision.plan[0].action;
-                const count = this.progress.samples + 1;
-                const pedalError = Math.abs(predicted.pedal - action.pedal);
-                this.progress.pedalError += (pedalError - this.progress.pedalError) / count;
-                this.progress.steeringError += (Math.abs(predicted.steering - action.steering) - this.progress.steeringError) / count;
-            } finally { this.policy.releaseDecision(decision); }
+            const plans = partition === 'train' ? this.plans : this.validation;
+            plans.record(this.policy, pending.input, target, observation.capturedAt,
+                partition === 'train' ? this.balance?.select(pending.clipLabel) : undefined, pending.clipId);
         }
         if (active()) this.progress.samples++;
     }

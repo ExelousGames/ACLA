@@ -12,6 +12,9 @@ const MAX_SIDECAR_BYTES = 256 * 1024;
 const TRAINING_LABELS = new Map(trainingLabels.map((label) => [label.trim().toLowerCase(), label]));
 const TRAINING_MEDIA_SCHEME = 'acla-training-media';
 const RANGE_SUFFIX = '.training-ranges.json';
+const OCR_CLOCK_FIELDS = new Set(['Graphics_current_time', 'Graphics_game_time',
+  'Graphics_analyst_session_time', 'Graphics_session_time_left']);
+const OCR_TIMER_PARTS = ['minutes', 'seconds', 'milliseconds'];
 const VIDEO_TYPES = {
   mp4: 'video/mp4', webm: 'video/webm', mkv: 'video/x-matroska', mov: 'video/quicktime',
   m4v: 'video/mp4', avi: 'video/x-msvideo', ogv: 'video/ogg', mpg: 'video/mpeg',
@@ -28,8 +31,23 @@ function trainingLabel(label) {
   return TRAINING_LABELS.get(label?.trim().toLowerCase());
 }
 
-function trainingSelection(document) {
-  const { version, offsetSeconds, ranges, videoFileName, telemetryFileName, game } = document ?? {};
+function trainingTimerRegion(region, label) {
+  const { x, y, width, height } = region ?? {};
+  if (![x, y, width, height].every(Number.isFinite) || x < 0 || y < 0 || width <= 0 || height <= 0
+    || x + width > 1 + 1e-9 || y + height > 1 + 1e-9) {
+    throw new Error(`Invalid OCR timer alignment. The ${label} area must be inside the video.`);
+  }
+  return { x, y, width, height };
+}
+
+function trainingTimerAlignment({ field, region, regions }, allowLegacy) {
+  if (!OCR_CLOCK_FIELDS.has(field)) throw new Error('Invalid OCR timer alignment. Select a supported telemetry clock.');
+  if (regions === undefined && allowLegacy) return { field, region: trainingTimerRegion(region, 'timer') };
+  return { field, regions: Object.fromEntries(OCR_TIMER_PARTS.map((part) => [part, trainingTimerRegion(regions?.[part], part)])) };
+}
+
+function trainingSelection(document, allowLegacyTimerAlignment = true) {
+  const { version, offsetSeconds, ranges, videoFileName, telemetryFileName, game, timerAlignment } = document ?? {};
   if ((version !== 1 && version !== 2) || (offsetSeconds !== undefined && !Number.isFinite(offsetSeconds))
     || (version === 2 && (!fileName(videoFileName) || !videoType(videoFileName)
       || !fileName(telemetryFileName) || extension(telemetryFileName) !== 'jsonl'))
@@ -51,6 +69,7 @@ function trainingSelection(document) {
   const fullRecordingLabel = ranges === null ? trainingLabel(document.fullRecordingLabel) : undefined;
   const fullRecording = fullRecordingLabel ? { fullRecordingLabel } : {};
   const metadata = { ...(offsetSeconds === undefined ? {} : { offsetSeconds }), ...(game === undefined ? {} : { game }) };
+  if (timerAlignment != null) metadata.timerAlignment = trainingTimerAlignment(timerAlignment, allowLegacyTimerAlignment);
   return version === 1 ? { version, ...metadata, ranges: validated, ...fullRecording }
     : { version, videoFileName, telemetryFileName, ...metadata, ranges: validated, ...fullRecording };
 }
@@ -274,8 +293,10 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     const source = annotations.get(id);
     if (source?.sender !== event.sender) throw new Error('Open the training annotation before editing it.');
     const { selection, video, telemetry } = await readAnnotation(source.filePath);
-    const { ranges, fullRecordingLabel, game = selection.game, offsetSeconds = selection.offsetSeconds } = draft ?? {};
-    const updated = trainingSelection({ ...selection, ranges, fullRecordingLabel, game: game ?? undefined, offsetSeconds });
+    const { ranges, fullRecordingLabel, game = selection.game, offsetSeconds = selection.offsetSeconds,
+      timerAlignment = selection.timerAlignment } = draft ?? {};
+    const updated = trainingSelection({ ...selection, ranges, fullRecordingLabel, game: game ?? undefined, offsetSeconds, timerAlignment },
+      draft?.timerAlignment === undefined);
     await writeTrainingSelection(source.filePath, updated);
     return describeAnnotation(event, source.filePath, updated, video, telemetry);
   });
@@ -296,9 +317,9 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     const samePair = sameVideo && (previous.version === 1 ? inferredTelemetry(videoFileName) === telemetryFileName
       : previous.telemetryFileName === telemetryFileName);
     const { ranges, fullRecordingLabel, game = samePair ? previous.game : undefined,
-      offsetSeconds = samePair ? previous.offsetSeconds : undefined } = draft ?? {};
+      offsetSeconds = samePair ? previous.offsetSeconds : undefined, timerAlignment = samePair ? previous.timerAlignment : undefined } = draft ?? {};
     const selection = trainingSelection({ version: 2, videoFileName, telemetryFileName, ranges, fullRecordingLabel, game: game ?? undefined,
-      offsetSeconds });
+      offsetSeconds, timerAlignment }, draft?.timerAlignment === undefined);
     await writeTrainingSelection(sidecar, selection);
     return describeAnnotation(event, sidecar, selection, video, telemetry);
   });

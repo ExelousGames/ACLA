@@ -67,6 +67,16 @@
 .driving-details { display: grid; grid-template-columns: auto 1fr; gap: 12px 18px; font-size: 13px; margin-top: 22px; }
 .driving-details dt { color: #a3adb7; }
 .driving-details dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+.driving-plan-diagnostics { margin-top: 22px; }
+.driving-plan-diagnostics h3 { margin: 0; font-size: 14px; }
+.driving-plan-diagnostics .driving-details { grid-template-columns: minmax(0, 1fr) auto; margin: 12px 0; font-variant-numeric: tabular-nums; }
+.driving-plan-diagnostics-scroll { overflow: auto; max-height: 24rem; margin-top: 12px; }
+.driving-plan-diagnostics-scroll:focus-visible { outline: 2px solid #00e676; outline-offset: 3px; }
+.driving-plan-diagnostics table { width: 100%; border-spacing: 0; font-size: 12px; font-variant-numeric: tabular-nums; }
+.driving-plan-diagnostics th, .driving-plan-diagnostics td { padding: 8px; border-bottom: 1px solid #ffffff0d; text-align: right; white-space: nowrap; }
+.driving-plan-diagnostics th { font-weight: 500; }
+.driving-plan-diagnostics thead th { position: sticky; top: 0; background: #232934; }
+.driving-plan-diagnostics th:first-child { text-align: left; }
 .driving-input-delays { grid-column: 1 / -1; }
 .driving-profiling-toggle { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .driving-profiling-toggle input { margin: 0; accent-color: var(--lp-green, #00e676); }

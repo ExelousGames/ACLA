@@ -1,17 +1,25 @@
-import React, { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { DesktopGame } from 'contexts/DesktopGameContext';
 import trainingLabels from 'data/recorded-training-labels.json';
 import type { RecordedGearShift } from './recorded-driving-session';
+import type { RecordedOcrTelemetryField, RecordedTimerPart } from './recorded-ocr-timing';
 
 export interface TrainingRange { start: number; end: number; label?: string }
+/** Crop bounds relative to the decoded video image, not the preview element. */
+export interface RecordedTimerRegion { x: number; y: number; width: number; height: number }
+export type RecordedTimerRegions = Record<RecordedTimerPart, RecordedTimerRegion>;
+export interface RecordedTimerAlignmentSettings { field: RecordedOcrTelemetryField; regions: RecordedTimerRegions }
+interface LegacyRecordedTimerAlignment { field: RecordedOcrTelemetryField; region: RecordedTimerRegion }
 export interface TrainingRangeDraft {
     /** Null uses the full overlap. An empty list selects no footage. */
     ranges: TrainingRange[] | null;
     fullRecordingLabel?: string;
     /** Null clears a saved simulator override. */
     game?: DesktopGame | null;
-    /** Manual alignment relative to the first telemetry sample. */
+    /** Legacy saved alignment relative to the first telemetry sample. */
     offsetSeconds?: number;
+    /** Null clears saved OCR alignment. */
+    timerAlignment?: RecordedTimerAlignmentSettings | LegacyRecordedTimerAlignment | null;
 }
 interface SavedTrainingSelection extends TrainingRangeDraft {
     version: 2;
@@ -228,12 +236,11 @@ interface Props {
     playhead(): number;
     seek(seconds: number): void;
     change(draft: TrainingRangeDraft): void;
-    changeOffset?(offsetSeconds: number): void;
     save(): void;
 }
 
 export default function RecordedTrainingRanges({ selection, duration, time, step, overlap, gearShifts, shiftVideoOffset, disabled, dirty, canSave,
-    playhead, seek, change, changeOffset, save }: Props) {
+    playhead, seek, change, save }: Props) {
     const ranges = selection.ranges ?? [];
     const [start, setStart] = useState('');
     const [end, setEnd] = useState('');
@@ -243,9 +250,6 @@ export default function RecordedTrainingRanges({ selection, duration, time, step
     const selectedIndex = selectedIndices.size === 1 ? Array.from(selectedIndices)[0] : null;
     const selected = selectedIndex === null ? undefined : ranges[selectedIndex];
     const [error, setError] = useState('');
-    const [offsetInput, setOffsetInput] = useState<string>();
-    const offsetHelpId = useId();
-    const savedOffsetMs = selection.offsetSeconds === undefined ? '' : selection.offsetSeconds * 1000;
     const quickShifts = (['up', 'down'] as const).flatMap((direction) => {
         const label = trainingLabels.find((name) => name.trim().toLowerCase() === `shift ${direction}`);
         return label === undefined ? [] : [{ direction, label }];
@@ -366,16 +370,6 @@ export default function RecordedTrainingRanges({ selection, duration, time, step
                 : ranges.length ? `${ranges.length} selected ${ranges.length === 1 ? 'range' : 'ranges'} · ${timestamp(ranges.reduce((total, range) => total + range.end - range.start, 0))} of footage`
                     : 'No footage selected.'}
         </p>
-        {changeOffset && <>
-            <label className="recorded-setting">Telemetry offset (ms)
-                <input type="number" step="any" placeholder="0" value={offsetInput ?? savedOffsetMs} disabled={disabled}
-                    aria-describedby={offsetHelpId} onChange={({ currentTarget }) => {
-                        setOffsetInput(currentTarget.value);
-                        if (Number.isFinite(currentTarget.valueAsNumber)) changeOffset(currentTarget.valueAsNumber / 1000);
-                    }} onBlur={() => setOffsetInput(undefined)} />
-            </label>
-            <p className="driving-note" id={offsetHelpId}>Positive values read earlier telemetry.</p>
-        </>}
         {selection.ranges === null && <label className="recorded-setting">Full recording label (optional)
             <select value={selection.fullRecordingLabel ?? ''} disabled={disabled}
                 onChange={(event) => change({ ranges: null, fullRecordingLabel: event.target.value })}>

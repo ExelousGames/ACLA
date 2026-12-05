@@ -1,7 +1,7 @@
 import { RecordedDrivingReplay, type RecordedEpochProgress } from './recorded-driving-replay';
 import { RecordedDrivingBalance } from './recorded-driving-balance';
 import { cloneConfig, emptyRecordedSamplingWeights } from './driving-model-config';
-import type { DrivingPolicy, PlannedActionTarget, PolicyDecision, RecordedPlanTarget } from './driving-policy';
+import type { DrivingPolicy, PlannedAction, PlannedActionTarget, RecordedPlanTarget } from './driving-policy';
 import type { DrivingObservation } from './driving-observation';
 import { DrivingMemory, type DrivingPolicyInput } from './driving-memory';
 import { assembleDrivingInput } from './driving-policy-input';
@@ -34,10 +34,7 @@ function setup(train = true, batchSize = 2, epochCount = 1, batchesPerEpoch = 1)
         }),
         predictRecordedPlanAsync: jest.fn(async (_input: DrivingPolicyInput) => configuration.actions.planTimesSeconds.map(timeSeconds =>
             ({ timeSeconds, action: { pedal: 0.5, steering: 0.2, gear: 3 } }))),
-        decideAsync: jest.fn(async (_input: DrivingPolicyInput, _explore: boolean) => ({
-            plan: [{ action: { pedal: 0.5, steering: 0.2, gear: 3 } }],
-        } as PolicyDecision)),
-        releaseDecision: jest.fn(),
+        decideAsync: jest.fn(),
     };
     const replay = new RecordedDrivingReplay(fake as unknown as DrivingPolicy, train);
     const lap = referenceLapFixture();
@@ -378,7 +375,7 @@ it('counts invalid inputs and incompatible samples as skipped and does not bridg
     expect(fake.learnRecordedPlanAsync).toHaveBeenCalledTimes(2);
 });
 
-it('measures mean absolute error against next-sample controls and releases each decision', async () => {
+it('uses next-sample controls for first-action progress and retains partial plans', async () => {
     const { fake, replay, frame } = setup(false);
     await replay.consume({ observation: frame(1000, { gear: 3, controls: { throttle: 0.3, brake: 0, steering: 0 } }) });
     await replay.consume({ observation: frame(1100, { gear: 4, controls: { throttle: 0, brake: 0.5, steering: -0.4 } }) });
@@ -386,36 +383,55 @@ it('measures mean absolute error against next-sample controls and releases each 
     expect(replay.progress.samples).toBe(2);
     expect(replay.progress.pedalError).toBeCloseTo(0.7);
     expect(replay.progress.steeringError).toBeCloseTo(0.35);
-    expect(fake.decideAsync.mock.calls.map(([input]) => input.recurrent?.capturedAt)).toEqual([1000, 1100]);
-    expect(fake.decideAsync.mock.calls.map(([, explore]) => explore)).toEqual([false, false]);
-    expect(fake.releaseDecision).toHaveBeenCalledTimes(2);
+    expect(fake.predictRecordedPlanAsync.mock.calls.map(([input]) => input.recurrent?.capturedAt)).toEqual([1000, 1100]);
+    expect(fake.decideAsync).not.toHaveBeenCalled();
     expect(fake.trainBatchAsync).not.toHaveBeenCalled();
     await replay.finish();
     expect(fake.learnRecordedPlanAsync).not.toHaveBeenCalled();
+    expect(replay.diagnostics).toMatchObject({ totalPlans: 2, completePlans: 0, matchingPlans: 0,
+        byStep: [{ actionTargets: 2 }, { actionTargets: 1 }, { actionTargets: 0 }, { actionTargets: 0 }] });
+});
+
+it('reports later action errors and keeps complete plans within their labeled clip', async () => {
+    const { replay, frame } = setup(false);
+    for (let index = 0; index < 8; index++) {
+        const clipId = index < 5 ? 'first' : 'second';
+        const controls = index === 3 ? { throttle: 0, brake: 0.5, steering: 0.2 } : { throttle: 0.5, brake: 0, steering: 0.2 };
+        await replay.consume({ observation: frame(1000 + index * 100, { controls, gear: 3 }) }, undefined, 'Chicane', clipId);
+    }
+    await replay.finish();
+    await replay.finish();
+
+    expect(replay.diagnostics).toMatchObject({ totalPlans: 6, completePlans: 1, matchingPlans: 0,
+        byStep: [
+            { actionTargets: 6, throttleOnBrake: 1 },
+            { actionTargets: 4, throttleOnBrake: 1 },
+            { actionTargets: 2, throttleOnBrake: 1, pedalBias: 0.5 },
+            { actionTargets: 1, throttleOnBrake: 0, matchedActions: 1 },
+        ] });
 });
 
 it('measures the full distance between opposite signed commands', async () => {
     const { fake, replay, frame } = setup(false);
-    fake.decideAsync.mockResolvedValueOnce({ plan: [{ action: { pedal: -0.8, steering: 0 } }] } as PolicyDecision);
+    fake.predictRecordedPlanAsync.mockResolvedValueOnce([{ timeSeconds: 0, action: { pedal: -0.8, steering: 0, gear: 3 } }]);
     await replay.consume({ observation: frame(1000, { controls: { throttle: 0.1, brake: 0, steering: 0 } }) });
     await replay.consume({ observation: frame(1100, { controls: { throttle: 0.5, brake: 0, steering: 0 } }) });
     expect(replay.progress.pedalError).toBeCloseTo(1.3);
     expect(replay.progress.steeringError).toBe(0);
 });
 
-it('releases an inference that completes after cancellation without publishing metrics', async () => {
+it('ignores an inference that completes after cancellation', async () => {
     const { fake, replay, frame } = setup(false);
-    let finish!: (value: PolicyDecision) => void;
-    fake.decideAsync.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    let finish!: (value: PlannedAction[]) => void;
+    fake.predictRecordedPlanAsync.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     let active = true;
     await replay.consume({ observation: frame(1000) });
     const work = replay.consume({ observation: frame(1100) }, () => active);
     active = false;
-    const decision = { plan: [{ action: { pedal: 1, steering: 1 } }] } as PolicyDecision;
-    finish(decision);
+    finish([{ timeSeconds: 0, action: { pedal: 1, steering: 1, gear: 2 } }]);
     await work;
-    expect(fake.releaseDecision).toHaveBeenCalledWith(decision);
     expect(replay.progress).toEqual({ samples: 0, skipped: 0, pedalError: 0, steeringError: 0 });
+    expect(replay.diagnostics).toMatchObject({ totalPlans: 0, completePlans: 0, matchingPlans: 0 });
 });
 
 it('rejects missing held-out samples before making any optimizer updates', async () => {

@@ -5,11 +5,47 @@ import type { DrivingPolicyInput } from './driving-memory';
 import { RecordedInputArchive, type RecordedInputReads } from './driving-recorded-input-archive';
 
 type ObservedAction = Omit<PlannedActionTarget, 'step'>;
-type PendingPlan = { input: DrivingPolicyInput; appliedAt: number; nextStep: number;
-    targets: PlannedActionTarget[]; category: RecordedSamplingCategory; clipId?: string };
+type PendingPlan<Origin> = { origin: Origin; appliedAt: number; nextStep: number; targets: PlannedActionTarget[] };
+type TrainingOrigin = { input: DrivingPolicyInput; category: RecordedSamplingCategory; clipId?: string };
 type RetainedPlan = { category: RecordedSamplingCategory; clipId?: string;
     read: (reads: RecordedInputReads) => Promise<RecordedPlanTarget> };
 const RECORDED_PLAN_READ_CHUNK = 8;
+
+/** Match plan slots to the first recorded action within their timestamp tolerance. */
+export class RecordedPlanAlignment<Origin> {
+    private pending: PendingPlan<Origin>[] = [];
+
+    record(policy: DrivingPolicy, origin: Origin | undefined, target: ObservedAction, appliedAt: number) {
+        const { planTimes, configuration } = policy;
+        for (const plan of this.pending) {
+            while (plan.nextStep < planTimes.length) {
+                const due = plan.appliedAt + planTimes[plan.nextStep] * 1000;
+                const delay = appliedAt - due;
+                // Frame and slot timestamps reach the same time through different arithmetic.
+                const roundoff = 4 * Number.EPSILON * Math.max(Math.abs(appliedAt), Math.abs(due));
+                if (delay < -roundoff) break;
+                if (delay <= configuration.learning.planTargetToleranceMs + roundoff) {
+                    plan.targets.push({ step: plan.nextStep, ...target });
+                }
+                plan.nextStep++;
+            }
+        }
+        if (origin !== undefined) {
+            this.pending.push({ origin, appliedAt, nextStep: 1, targets: [{ step: 0, ...target }] });
+        }
+        return this.takeCompleted(planTimes.length);
+    }
+
+    completeRange() { return this.takeCompleted(0); }
+
+    private takeCompleted(slots: number) {
+        const completed: PendingPlan<Origin>[] = [];
+        while (this.pending.length && this.pending[0].nextStep >= slots) {
+            completed.push(this.pending.shift()!);
+        }
+        return completed;
+    }
+}
 
 async function readBatch(batch: RetainedPlan[], active: () => boolean) {
     const reads: RecordedInputReads = new Map();
@@ -63,7 +99,7 @@ function samplingQuotas(weights: number[], batchSize: number, minimum: number): 
 
 /** Align labels over each contiguous range and archive the plans for repeated passes. */
 export class DrivingPlanTraining {
-    private pending: PendingPlan[] = [];
+    private alignment = new RecordedPlanAlignment<TrainingOrigin>();
     private retained: RetainedPlan[] = [];
     private clipOrigins = new Map<RecordedSamplingCategory, Map<string, Set<number>>>();
     private archive = new RecordedInputArchive();
@@ -76,36 +112,20 @@ export class DrivingPlanTraining {
 
     record(policy: DrivingPolicy, input: DrivingPolicyInput | undefined, target: ObservedAction,
         appliedAt: number, category: RecordedSamplingCategory = UNLABELED_RECORDED_SAMPLING_CATEGORY, clipId?: string) {
-        for (const plan of this.pending) {
-            while (plan.nextStep < policy.planTimes.length) {
-                const due = plan.appliedAt + policy.planTimes[plan.nextStep] * 1000;
-                const delay = appliedAt - due;
-                // Frame and slot timestamps reach the same time through different arithmetic.
-                const roundoff = 4 * Number.EPSILON * Math.max(Math.abs(appliedAt), Math.abs(due));
-                if (delay < -roundoff) break;
-                if (delay <= policy.configuration.learning.planTargetToleranceMs + roundoff) {
-                    plan.targets.push({ step: plan.nextStep, ...target });
-                }
-                plan.nextStep++;
-            }
-        }
+        let origin: TrainingOrigin | undefined;
         if (input && this.weights[category] > 0) {
             const vision = input.vision.slice();
             // Consecutive recorded history already owns the vision features used for these passes.
             if (input.recordedHistory) vision.fill(null, 0, vision.length - 1);
-            this.pending.push({ input: { ...input, features: input.features.slice(), vision },
-                appliedAt, nextStep: 1, targets: [{ step: 0, ...target }], category, clipId });
+            origin = { input: { ...input, features: input.features.slice(), vision }, category, clipId };
         }
-        this.completePlans(policy.planTimes.length);
+        this.retain(this.alignment.record(policy, origin, target, appliedAt));
     }
 
-    completeRange() { this.completePlans(0); }
+    completeRange() { this.retain(this.alignment.completeRange()); }
 
-    private completePlans(slots: number) {
-        while (this.pending.length) {
-            const { input, targets, nextStep, appliedAt, category, clipId } = this.pending[0];
-            if (nextStep < slots) break;
-            this.pending.shift();
+    private retain(completed: PendingPlan<TrainingOrigin>[]) {
+        for (const { origin: { input, category, clipId }, targets, appliedAt } of completed) {
             if (clipId !== undefined) {
                 let clips = this.clipOrigins.get(category);
                 if (!clips) this.clipOrigins.set(category, clips = new Map());

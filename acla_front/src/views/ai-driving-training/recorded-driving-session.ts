@@ -40,7 +40,8 @@ const object = (value: unknown): value is Record<string, unknown> => Boolean(val
 
 // Keep replay inputs and the lap clock used by the timeline.
 const REPLAY_TELEMETRY_FIELDS = [
-    'Graphics_analyst_session_time', 'Graphics_game_time', 'Graphics_current_time', 'Graphics_status', 'Graphics_normalized_car_position',
+    'Graphics_analyst_session_time', 'Graphics_game_time', 'Graphics_current_time', 'Graphics_session_time_left',
+    'Graphics_status', 'Graphics_normalized_car_position',
     'Graphics_track_grip_status', 'Graphics_player_track_surface', 'Static_car_model', 'Static_track', 'Static_number_of_session',
     'Physics_gas', 'Physics_brake', 'Physics_steer_angle', 'Physics_gear', 'Physics_rpm', 'Physics_speed_kmh',
     'Physics_local_velocity_x', 'Physics_local_velocity_y', 'Physics_local_velocity_z',
@@ -197,14 +198,15 @@ export function findRecordedTelemetry(session: RecordedDrivingSession, telemetry
 /** Uses the recording's clock and vision features without touching the live telemetry store. */
 export function readRecordedDrivingObservation(session: RecordedDrivingSession, telemetrySeconds: number, vision: DrivingVisionFrame | undefined,
     referenceLap: TopLapReferenceEntry | null, aggression: number, config: DrivingModelConfig, circuitMap: CircuitMapDto | null,
-    options: { requireVision: false }): RecordedObservationMetadataResult;
+    options: { requireVision: false; matchedRow?: RecordedDrivingRow }): RecordedObservationMetadataResult;
 export function readRecordedDrivingObservation(session: RecordedDrivingSession, telemetrySeconds: number, vision: DrivingVisionFrame | undefined,
-    referenceLap: TopLapReferenceEntry | null, aggression?: number, config?: DrivingModelConfig, circuitMap?: CircuitMapDto | null): RecordedObservationResult;
+    referenceLap: TopLapReferenceEntry | null, aggression?: number, config?: DrivingModelConfig, circuitMap?: CircuitMapDto | null,
+    options?: { requireVision?: true; matchedRow?: RecordedDrivingRow }): RecordedObservationResult;
 export function readRecordedDrivingObservation(session: RecordedDrivingSession, telemetrySeconds: number, vision: DrivingVisionFrame | undefined,
     referenceLap: TopLapReferenceEntry | null, aggression = DEFAULT_DRIVING_CONFIG.aggression,
     config: DrivingModelConfig = DEFAULT_DRIVING_CONFIG, circuitMap: CircuitMapDto | null = null,
-    { requireVision = true } = {}): RecordedObservationMetadataResult {
-    const row = findRecordedTelemetry(session, telemetrySeconds, config.runtime.telemetryMaxAgeMs);
+    { requireVision = true, matchedRow }: { requireVision?: boolean; matchedRow?: RecordedDrivingRow } = {}): RecordedObservationMetadataResult {
+    const row = matchedRow ?? findRecordedTelemetry(session, telemetrySeconds, config.runtime.telemetryMaxAgeMs);
     if (!row) return { error: 'No telemetry close enough to this recorded frame. Choose another frame.' };
     const sample = row.sample;
     if (sample.Graphics_status !== ACC_STATUS.ACC_LIVE) {

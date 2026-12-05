@@ -7,7 +7,7 @@
 .recorded-frame-viewer input:focus-visible, .recorded-frame-viewer select:focus-visible, .recorded-training-picker input:focus-visible { outline: 2px solid #00e676; outline-offset: 3px; }
 .recorded-frame-viewer input[type="file"], .recorded-training-picker input[type="file"] { font-size: 11px; }
 .recorded-setting { margin: 12px 0; max-width: 420px; }
-.recorded-video { display: block; width: 100%; max-height: 480px; background: #07090d; border-radius: 8px; margin-top: 16px; }
+.recorded-video { display: block; width: 100%; max-height: 480px; object-fit: contain; object-position: center; background: #07090d; border-radius: 8px; margin-top: 16px; }
 .recorded-timeline { margin: 12px 0; border: 1px solid #3a414d; border-radius: 8px; background: #171c25; font-variant-numeric: tabular-nums; }
 .recorded-timeline-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 12px; padding: 10px 12px; }
 .recorded-timeline-toolbar h4 { margin: 0; font-size: 13px; }

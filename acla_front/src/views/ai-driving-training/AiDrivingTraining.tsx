@@ -24,9 +24,10 @@ import type { AccControlPreset, ControllerAction, VirtualController } from './vi
 import ManualDrivingControls, { ManualDrivingControlsHandle } from './ManualDrivingControls';
 import ObservationInputDelays, { type ObservationDelaySnapshot, type ObservationInputTiming } from './ObservationInputDelays';
 import RecordedFrameViewer, { RecordedDrivingFrame, RecordedFrameViewerHandle, RecordedReplayFrame, RecordedReplayPosition } from './RecordedFrameViewer';
+import RecordedPlanDiagnosticsPanel from './RecordedPlanDiagnosticsPanel';
 import { RecordedDrivingBalance, recordedSamplingCategory } from './recorded-driving-balance';
 import { splitRecordedEpochs, type MeasuredRecordedEpochFrame, type RecordedEpochPartition } from './driving-recorded-epochs';
-import type { RecordedValidationMetrics } from './driving-recorded-evaluation';
+import type { RecordedPlanDiagnostics, RecordedValidationMetrics } from './driving-recorded-evaluation';
 import { RecordedCriticPretraining, type RecordedCriticPretrainingProgress } from './driving-recorded-critic-pretraining';
 import { findRecordedTelemetry, readRecordedDrivingObservation, type RecordedObservationMetadataResult, type RecordedObservationResult } from './recorded-driving-session';
 import { loadRecordedDrivingReferences, RecordedDrivingReferences, recordedTrackKey } from './recorded-driving-reference';
@@ -187,9 +188,11 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     const [rewardTrainingMode, setRewardTrainingMode] = useState<RecordedRewardTrainingMode | null>(null);
     const [criticProgress, setCriticProgress] = useState<RecordedCriticProgress | null>(null);
     const [criticReward, setCriticReward] = useState<CriticRewardSummary | null>(null);
+    const [recordedPlanDiagnostics, setRecordedPlanDiagnostics] = useState<RecordedPlanDiagnostics>();
     const clearReplaySelectionResults = useCallback(() => {
         setTrainingClipCount(null);
         setCriticReward(null);
+        setRecordedPlanDiagnostics(undefined);
     }, []);
     const [recordedEvaluation, setRecordedEvaluation] = useState<RecordedEpochResult | null>(null);
     const [bestRecordedCheckpoint, setBestRecordedCheckpoint] = useState<RecordedEpochResult | null>(null);
@@ -237,11 +240,14 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     function readRecorded(frame: RecordedDrivingFrame | null, references = recordedReferences.current,
         requireVision = true): RecordedObservationResult | RecordedObservationMetadataResult {
         if (!frame) return { error: 'Waiting for a frame from replay or the annotation editor.' };
+        if (frame.timerPair && 'error' in frame.timerPair) return { error: frame.timerPair.error };
         if (!references || references.sessionId !== frame.session.id || !references.data) {
             return { error: references?.sessionId === frame.session.id && references.error
                 ? references.error : 'Loading matching circuit maps and reference laps for this recording…' };
         }
-        const row = findRecordedTelemetry(frame.session, frame.telemetrySeconds, configuration.current.runtime.telemetryMaxAgeMs);
+        const matchedRow = frame.timerPair ? frame.session.rows[frame.timerPair.rowIndex] : undefined;
+        if (frame.timerPair && !matchedRow) return { error: 'The OCR-matched telemetry sample is no longer available.' };
+        const row = matchedRow ?? findRecordedTelemetry(frame.session, frame.telemetrySeconds, configuration.current.runtime.telemetryMaxAgeMs);
         const sample = row?.sample;
         const lap = selectLiveMapReference(references.data.laps, frame.session.game, sample?.Static_track,
             sample?.Static_car_model, sample?.Graphics_track_grip_status);
@@ -250,9 +256,9 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         if (row && !lap) return { error: 'No reference lap matches this recording’s game, car and circuit.' };
         if (row && !map) return { error: 'No saved circuit map matches this recording. Save a matching map in Circuit Maps.' };
         if (!requireVision) return readRecordedDrivingObservation(frame.session, frame.telemetrySeconds, undefined, lap,
-            aggressionRef.current, configuration.current, map, { requireVision: false });
+            aggressionRef.current, configuration.current, map, { requireVision: false, matchedRow });
         return readRecordedDrivingObservation(frame.session, frame.telemetrySeconds, frame.vision, lap,
-            aggressionRef.current, configuration.current, map);
+            aggressionRef.current, configuration.current, map, { matchedRow });
     }
     const readLive = (): ObservationResult => {
         const source = directoryRef.current?.findComponentRef<TrackVisionHandle>(getVisualizationComponentName('track-vision'))?.current ?? null;
@@ -323,6 +329,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         configuration.current.aggression = value;
         aggressionRef.current = value;
         setAggression(value);
+        setRecordedPlanDiagnostics(undefined);
         refreshInputs();
         save();
     };
@@ -585,6 +592,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         let latestEpoch: RecordedEpochProgress | undefined;
         let finishedWithSavedPolicy = false;
         setReplaying(true); setInitializingGpu(true); setError(''); setReplayStatus('Preparing recorded replay…');
+        setRecordedPlanDiagnostics(undefined);
         if (train) {
             setAnnotationProgress('preparing');
             setRecordedEvaluation(null);
@@ -696,7 +704,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 return;
             }
             const balance = train ? new RecordedDrivingBalance(config) : null;
-            const measuredFrames: (Pick<RecordedReplayFrame, 'recordingId' | 'startsRange' | 'clipLabel' | 'clipId' | 'telemetrySeconds'>
+            const measuredFrames: (Pick<RecordedReplayFrame, 'recordingId' | 'startsRange' | 'clipLabel' | 'clipId' | 'telemetrySeconds' | 'timerPair'>
                 & MeasuredRecordedEpochFrame)[] = [];
             let partitions: ReturnType<typeof splitRecordedEpochs> = [];
             const decodedPartitions = new Map<string, Map<number, RecordedEpochPartition>>();
@@ -721,7 +729,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     const consecutive = Boolean(!startsRange && previousObservation && observation
                         && isConsecutiveRecordedObservation(previousObservation, observation, config));
                     const trainable = consecutive && config.recordedSamplingWeights[recordedSamplingCategory(previousFrame?.clipLabel)] > 0;
-                    measuredFrames.push({ recordingId, startsRange, clipLabel, clipId, telemetrySeconds, videoSeconds,
+                    measuredFrames.push({ recordingId, startsRange, clipLabel, clipId, telemetrySeconds, videoSeconds, timerPair: frame.timerPair,
                         sourceId: frame.sourceId ?? recordingId, telemetrySourceId, telemetrySampleTime: observation?.measuredAt, consecutive, trainable });
                     previousObservation = observation;
                 }, abort.signal, reportProgress, controlIntervalMs);
@@ -766,11 +774,19 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     decodedTimes.set(frame.videoSeconds, partition);
                     decodedPartitions.set(measured.sourceId, decodedTimes);
                 }
-                // The same seek can report a different video frame callback time.
-                const telemetrySeconds = measured?.telemetrySeconds ?? frame.telemetrySeconds;
+                // For OCR, never re-use the telemetry label of a different decoded image or row.
+                const measuredPair = measured?.timerPair;
+                const replayPair = frame.timerPair;
+                const changedOcrPair = measured && (measuredPair || replayPair) && (!measuredPair || 'error' in measuredPair
+                    || !replayPair || 'error' in replayPair || measuredPair.rowIndex !== replayPair.rowIndex
+                    || Math.abs(measured.telemetrySeconds - frame.telemetrySeconds) > 1e-6);
+                // Without OCR, the same seek can report a different video frame callback time.
+                const telemetrySeconds = replayPair ? frame.telemetrySeconds : measured?.telemetrySeconds ?? frame.telemetrySeconds;
                 const references = await getReferences(frame);
                 if (!active()) return;
-                const result = readRecorded({ ...frame, telemetrySeconds }, references);
+                const result = changedOcrPair
+                    ? { error: replayPair && 'error' in replayPair ? replayPair.error : 'The OCR telemetry pairing changed after counting samples.' }
+                    : readRecorded({ ...frame, telemetrySeconds }, references);
                 sampledInputs.current = result;
                 setInputs(result);
                 const observation = result.observation;
@@ -837,6 +853,10 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     }
                     finishedWithSavedPolicy = latestEpoch.best?.epoch === latestEpoch.epoch;
                     summary = ` · ${recordedEpochCount.toLocaleString()} ${recordedEpochCount === 1 ? 'epoch' : 'epochs'} completed`;
+                } else {
+                    await replay.finish(active);
+                    if (!active()) return;
+                    setRecordedPlanDiagnostics(replay.diagnostics);
                 }
                 setReplayStatus(`Completed. ${train ? 'Learning from' : 'Evaluating'} recording${replayDetails}${summary}`);
             }
@@ -907,6 +927,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             activateDocument(document); setSaved(true);
             setRecordedEvaluation(null); setBestRecordedCheckpoint(null);
             setCriticReward(null);
+            setRecordedPlanDiagnostics(undefined);
             saveTask.current = null;
         } catch (reason) { if (mounted.current) setError(errorMessage(reason)); }
         finally { if (mounted.current) setFileBusy(false); }
@@ -1293,6 +1314,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                         {bestRecordedCheckpoint && <><dt>Best checkpoint saved ({checkpointName(bestRecordedCheckpoint.epoch)})</dt>
                             <dd>{validationMetricsText(bestRecordedCheckpoint.evaluation)}</dd></>}
                     </dl>}
+                    {recordedPlanDiagnostics && <RecordedPlanDiagnosticsPanel diagnostics={recordedPlanDiagnostics} />}
                 </>}
                 {annotationProgress !== null && <div className="driving-annotation-progress">
                     <progress aria-label="Annotation training progress" aria-valuetext={trainingProgressText}
@@ -1314,7 +1336,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     {inputSource === 'live' ? `The complete model saves to the selected file every ${config.runtime.saveEverySteps} SAC steps or dynamics samples and when stopped.`
                         : 'Annotation training saves the best validation checkpoint. Critic and dynamics training save on completion.'}</p>
                 {inputSource === 'live' ? <p className="driving-note">Training explores controls; use a practice session and reposition the car between episodes. A new policy starts untrained.</p>
-                    : <p className="driving-note">Replay samples every {Math.max(100, config.runtime.controlIntervalMs)} ms of video. Epoch validation compares full action plans with held-out controls and gears. Evaluate annotations reports mean absolute error (MAE) for the next pedal and steering commands across the selected footage.</p>}
+                    : <p className="driving-note">Replay samples every {Math.max(100, config.runtime.controlIntervalMs)} ms of video. Epoch validation compares action plans with held-out controls and gears. Evaluate annotations shows full-plan agreement and step-by-step errors from each aligned starting point in the selected footage.</p>}
             </section>
             {inputSource === 'live' && <section className="driving-card driving-shared-output" aria-label="Shared vJoy output">
                 <div className="driving-card-title"><h2>Steering wheel (vJoy)</h2><span>{connected ? 'Connected' : 'Disconnected'}</span></div>

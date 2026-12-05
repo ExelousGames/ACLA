@@ -540,6 +540,18 @@ visualization. The recorded models use a 0.5 segmentation confidence threshold a
 when evaluating a policy trained on recordings. Counting samples and training the
 telemetry-only MPC dynamics do not run either vision model.
 
+For footage with a visible timer, open its annotation and enable **Video timer
+alignment**. Select the telemetry clock shown in the video (for example, **Current
+lap time**), then pause on a clear frame. Draw one area around each set of digits
+for **Minutes**, **Seconds**, and **Milliseconds**, leaving the punctuation out of
+the boxes. Use **Test current frame** to check the recognized time and its closest
+telemetry sample, then save the annotation. The local digit model reads the three
+areas independently on each sampled frame. Training and evaluation combine the
+readings to find a matching telemetry row and skip any unreadable or unmatched
+frame. When a lap timer repeats, the recording timeline helps identify the
+correct lap. Update existing single-area timer annotations with the three areas
+before using them for training.
+
 Kestrel applies GT Sophy's multi-table replay approach to recorded annotations.
 Each full batch draws a mix of plans from the driving labels
 according to their configured weights. Fractional allocations carry across batches.
