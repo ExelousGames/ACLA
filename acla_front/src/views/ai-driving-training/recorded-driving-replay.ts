@@ -4,8 +4,8 @@ import { DrivingPlanTraining, RecordedPlanAlignment } from './driving-plan-train
 import { RecordedDrivingEvaluation, type RecordedValidationMetrics } from './driving-recorded-evaluation';
 import type { RecordedEpochPartition } from './driving-recorded-epochs';
 import { DrivingPolicy, type PlannedAction } from './driving-policy';
-import { isDrivingGear, type DrivingModelConfig } from './driving-model-config';
-import type { RecordedDrivingBalance } from './recorded-driving-balance';
+import { isDrivingGear, type DrivingModelConfig, type RecordedSamplingWeights } from './driving-model-config';
+import { recordedSamplingCategory } from './recorded-driving-balance';
 import type { RecordedObservationResult } from './recorded-driving-session';
 
 export interface RecordedReplayProgress {
@@ -57,9 +57,9 @@ export class RecordedDrivingReplay {
     private partition: RecordedEpochPartition = 'train';
     private previous?: { observation: DrivingObservation; input: DrivingPolicyInput; clipLabel?: string; clipId?: string };
 
-    constructor(private policy: DrivingPolicy, private train: boolean, private balance?: RecordedDrivingBalance) {
+    constructor(private policy: DrivingPolicy, private train: boolean, private samplingWeights?: RecordedSamplingWeights) {
         this.memory = new DrivingMemory(policy.configuration, true);
-        this.plans = new DrivingPlanTraining(balance?.weights);
+        this.plans = new DrivingPlanTraining(samplingWeights);
         if (!train) {
             this.evaluation = {
                 alignment: new RecordedPlanAlignment(),
@@ -188,8 +188,8 @@ export class RecordedDrivingReplay {
             this.progress.steeringError += (Math.abs(predicted.steering - action.steering) - this.progress.steeringError) / count;
         } else {
             const plans = partition === 'train' ? this.plans : this.validation;
-            plans.record(this.policy, pending.input, target, observation.capturedAt,
-                partition === 'train' ? this.balance?.select(pending.clipLabel) : undefined, pending.clipId);
+            const category = partition === 'train' && this.samplingWeights ? recordedSamplingCategory(pending.clipLabel) : undefined;
+            plans.record(this.policy, pending.input, target, observation.capturedAt, category, pending.clipId);
         }
         if (active()) this.progress.samples++;
     }

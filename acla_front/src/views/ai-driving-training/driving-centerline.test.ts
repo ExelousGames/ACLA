@@ -110,11 +110,11 @@ it('uses capture-time lap progress and carries centerline inputs through chronol
 it('uses the same centerline window at different recorded speeds', () => {
     const { live, observation, referenceLap, circuitMap } = trainingFixture();
     const rows = [0, 72].map((speed, i) => JSON.stringify({ ...live.currentTelemetry,
-        Physics_speed_kmh: speed, Graphics_analyst_session_time: 10 + i }));
+        Physics_speed_kmh: speed, Graphics_analyst_session_time: i }));
     const recording = parseRecordedDrivingSession(rows.join('\n'), 'acc');
-    const read = (seconds: number) => readRecordedDrivingObservation(recording, seconds, observation.vision,
+    const read = (index: number) => readRecordedDrivingObservation(recording, recording.rows[index], observation.vision,
         referenceLap, 50, cloneConfig(), circuitMap).observation!;
-    const stopped = read(10.1), moving = read(11.1);
+    const stopped = read(0), moving = read(1);
     expect(stopped.speed).toBe(0);
     expect(moving.speed).toBe(72);
     expect(stopped.features.slice(63, 363)).toEqual(observation.features.slice(63, 363));

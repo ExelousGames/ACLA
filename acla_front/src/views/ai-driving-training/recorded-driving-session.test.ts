@@ -1,6 +1,7 @@
 import { ReadableStream as NodeReadableStream } from 'stream/web';
 import { liveTelemetryStore } from 'views/live-session/live-telemetry-store';
-import { parseRecordedDrivingSession, parseRecordedDrivingSessionStream, findRecordedGearShifts, findRecordedTelemetry, readRecordedDrivingObservation } from './recorded-driving-session';
+import { findRecordedFrameTelemetry, findRecordedGearShifts, findRecordedTelemetryAtTime, parseRecordedDrivingSession,
+    parseRecordedDrivingSessionStream, readRecordedDrivingObservation } from './recorded-driving-session';
 import { cloneConfig } from './driving-model-config';
 import { trainingFixture } from './training-fixtures';
 
@@ -8,20 +9,17 @@ const jsonl = (...rows: object[]) => rows.map((row) => JSON.stringify(row)).join
 const sample = (time: number, overrides = {}) => ({ ...trainingFixture().live.currentTelemetry,
     Graphics_analyst_session_time: time, ...overrides });
 
-it('reads desktop JSONL with BOM and blank lines, using recording seconds instead of wall time', () => {
-    const session = parseRecordedDrivingSession(`\uFEFF${jsonl(sample(20), sample(20.1))}\r\n\r\n`, 'acc');
+it('reads paired video timestamps from desktop JSONL with a BOM and blank lines', () => {
+    const session = parseRecordedDrivingSession(`\uFEFF${jsonl(sample(0), sample(0.1))}\r\n\r\n`, 'acc');
     expect(session.game).toBe('acc');
-    expect(session.timestampField).toBe('Graphics_analyst_session_time');
-    expect(session.startTimeSeconds).toBe(20);
-    expect(session.durationSeconds).toBeCloseTo(0.1);
-    expect(session.rows[0].timeSeconds).toBe(0);
+    expect(session.durationSeconds).toBe(0.1);
+    expect(session.rows.map(({ timeSeconds }) => timeSeconds)).toEqual([0, 0.1]);
 });
 
-it('uses game time for older recordings and infers the simulator from source frame envelopes', () => {
-    const session = parseRecordedDrivingSession(jsonl({ game: 'iracing', sample: { Graphics_game_time: 4 } },
-        { game: 'iracing', sample: { Graphics_game_time: 5 } }), 'acc');
+it('infers the simulator from source frame envelopes and uses the paired video clock', () => {
+    const session = parseRecordedDrivingSession(jsonl({ game: 'iracing', sample: { Graphics_analyst_session_time: 0, Graphics_game_time: 4 } },
+        { game: 'iracing', sample: { Graphics_analyst_session_time: 1, Graphics_game_time: 4.9 } }), 'acc');
     expect(session.game).toBe('iracing');
-    expect(session.timestampField).toBe('Graphics_game_time');
     expect(session.durationSeconds).toBe(1);
 });
 
@@ -38,10 +36,9 @@ it('imports split UTF-8, BOM, CRLF, blank lines and an unterminated final line f
     const car = 'Porschè 🏁';
     const row = (time: number, gear: number) => JSON.stringify({ game: 'acc',
         sample: sample(time, { Static_car_model: car, Physics_gear: gear }) });
-    const stream = byteStream(`\uFEFF${row(20, 2)}\r\n\r\n${row(20.1, 1)}\r\n${row(20.2, 3)}`);
+    const stream = byteStream(`\uFEFF${row(0, 2)}\r\n\r\n${row(0.1, 1)}\r\n${row(0.2, 3)}`);
     const session = await parseRecordedDrivingSessionStream(stream, 'ac');
-    expect(session).toMatchObject({ game: 'acc', timestampField: 'Graphics_analyst_session_time', startTimeSeconds: 20 });
-    expect(session.durationSeconds).toBeCloseTo(0.2);
+    expect(session).toMatchObject({ game: 'acc', durationSeconds: 0.2 });
     expect(session.rows.map(({ sample: entry }) => [entry.Static_car_model, entry.Physics_gear])).toEqual([
         [car, 2], [car, 1], [car, 3],
     ]);
@@ -50,6 +47,7 @@ it('imports split UTF-8, BOM, CRLF, blank lines and an unterminated final line f
 
 it('keeps only the telemetry fields needed for driving replay', async () => {
     const text = jsonl({
+        Graphics_analyst_session_time: 0,
         Graphics_game_time: 7,
         Graphics_session_time_left: 64000,
         Graphics_car_coordinates: Array.from({ length: 60 }, () => ({ x: 1, y: 2, z: 3 })),
@@ -58,25 +56,14 @@ it('keeps only the telemetry fields needed for driving replay', async () => {
         Physics_gear: 3,
     });
     const replay = await parseRecordedDrivingSessionStream(byteStream(text), 'acc');
-    expect(replay.rows[0].sample).toEqual({ Graphics_game_time: 7, Graphics_session_time_left: 64000, Physics_gear: 3 });
-});
-
-it('uses the exact OCR-matched row when multiple samples share a recording timestamp', () => {
-    const fixture = trainingFixture();
-    const session = parseRecordedDrivingSession(jsonl(sample(10, { Physics_gas: 0.2 }), sample(10, { Physics_gas: 0.8 })), 'acc');
-    const standard = readRecordedDrivingObservation(session, 10, undefined, fixture.referenceLap,
-        50, cloneConfig(), fixture.circuitMap, { requireVision: false });
-    const matched = readRecordedDrivingObservation(session, 10, undefined, fixture.referenceLap,
-        50, cloneConfig(), fixture.circuitMap, { requireVision: false, matchedRow: session.rows[0] });
-    expect(standard.observation?.controls.throttle).toBe(0.8);
-    expect(matched.observation?.controls.throttle).toBe(0.2);
+    expect(replay.rows[0].sample).toEqual({ Graphics_session_time_left: 64000, Physics_gear: 3 });
 });
 
 it.each([
     ['\uFEFF\r\n\t', /no samples/],
-    ['{"Graphics_game_time":0}\r\n\r\n{bad}', /line 3: invalid JSON/],
-    ['{"Graphics_game_time":0,"Physics_heading":"invalid"}', /line 1: Invalid value.*Physics_heading/],
-    ['{"Graphics_game_time":1}\n{"Graphics_game_time":0}', /line 2: timestamps move backwards/],
+    ['{"Graphics_analyst_session_time":0}\r\n\r\n{bad}', /line 3: invalid JSON/],
+    ['{"Graphics_analyst_session_time":0,"Physics_heading":"invalid"}', /line 1: Invalid value.*Physics_heading/],
+    ['{"Graphics_analyst_session_time":0}\n{"Graphics_analyst_session_time":0}', /line 2: paired video timestamps must strictly increase/],
 ])('keeps JSONL diagnostics for streamed input %s', async (value, error) => {
     const stream = byteStream(value);
     await expect(parseRecordedDrivingSessionStream(stream, 'acc')).rejects.toThrow(error);
@@ -103,35 +90,46 @@ it.each([
     ['{bad}', /line 1: invalid JSON/],
     ['[]', /telemetry object/],
     [jsonl({ Physics_speed_kmh: 80 }), /timestamp in seconds is required/],
-    [jsonl({ Graphics_game_time: -1 }), /non-negative/],
-    [jsonl({ Graphics_game_time: 0, Physics_speed_kmh: '80' }), /Invalid value/],
-    [jsonl({ Graphics_game_time: 0, random_field: 1 }), /Unknown live telemetry/],
-    [jsonl(sample(1), sample(0)), /timestamps move backwards/],
-    [jsonl(sample(1), { Graphics_game_time: 2 }), /Graphics_analyst_session_time/],
-    [jsonl({ game: 'invalid', Graphics_game_time: 0 }), /unknown simulator/],
-    [jsonl({ game: 'acc', Graphics_game_time: 0 }, { game: 'iracing', Graphics_game_time: 1 }), /simulator changed/],
+    [jsonl({ Graphics_game_time: 0 }), /Graphics_analyst_session_time video timestamp/],
+    [jsonl(sample(-1)), /non-negative/],
+    [jsonl(sample(0, { Physics_speed_kmh: '80' })), /Invalid value/],
+    [jsonl(sample(0, { random_field: 1 })), /Unknown live telemetry/],
+    [jsonl(sample(1)), /first paired video timestamp must be zero/],
+    [jsonl(sample(0), sample(1), sample(0)), /paired video timestamps must strictly increase/],
+    [jsonl(sample(0), { Graphics_game_time: 2 }), /Graphics_analyst_session_time/],
+    [jsonl(sample(0, { game: 'invalid' })), /unknown simulator/],
+    [jsonl(sample(0, { game: 'acc' }), sample(1, { game: 'iracing' })), /simulator changed/],
 ])('rejects unusable recorded telemetry (%s)', (text, error) => {
     expect(() => parseRecordedDrivingSession(text, 'acc')).toThrow(error);
 });
 
-it('pairs causally, selects the latest duplicate, and rejects stale gaps and out-of-range times', () => {
-    const session = parseRecordedDrivingSession(jsonl(sample(0), sample(0.2), sample(0.2, { Physics_speed_kmh: 90 }), sample(2)), 'acc');
-    expect(findRecordedTelemetry(session, 0.19)?.sample.Physics_speed_kmh).toBe(108);
-    expect(findRecordedTelemetry(session, 0.2)?.sample.Physics_speed_kmh).toBe(90);
-    expect(findRecordedTelemetry(session, 0.7)).toBe(session.rows[2]);
-    expect(findRecordedTelemetry(session, 0.701)).toBeNull();
-    expect(findRecordedTelemetry(session, 1.9)).toBeNull();
-    expect(findRecordedTelemetry(session, 3)).toBeNull();
-    expect(findRecordedTelemetry(session, -1)).toBeNull();
-    expect(findRecordedTelemetry(session, NaN)).toBeNull();
-    expect(findRecordedTelemetry(session, 1, Infinity)).toBeNull();
+it('matches only the decoded frame timestamp, allowing for MP4 clock rounding', () => {
+    const session = parseRecordedDrivingSession(jsonl(sample(0), sample(0.033333), sample(2)), 'acc');
+    expect(findRecordedFrameTelemetry(session, 0)).toBe(session.rows[0]);
+    expect(findRecordedFrameTelemetry(session, 1 / 30)).toBe(session.rows[1]);
+    expect(findRecordedFrameTelemetry(session, 0.033332)).toBe(session.rows[1]);
+    expect(findRecordedFrameTelemetry(session, 0.033335)).toBeNull();
+    expect(findRecordedFrameTelemetry(session, 0.1)).toBeNull();
+    expect(findRecordedFrameTelemetry(session, 2)).toBe(session.rows[2]);
+    expect(findRecordedFrameTelemetry(session, -1)).toBeNull();
+    expect(findRecordedFrameTelemetry(session, NaN)).toBeNull();
+});
+
+it('finds the frame covering a playhead position, including the last frame', () => {
+    const session = parseRecordedDrivingSession(jsonl(sample(0), sample(0.2), sample(2)), 'acc');
+    expect(findRecordedTelemetryAtTime(session, 0.19)).toBe(session.rows[0]);
+    expect(findRecordedTelemetryAtTime(session, 0.2)).toBe(session.rows[1]);
+    expect(findRecordedTelemetryAtTime(session, 1.9)).toBe(session.rows[1]);
+    expect(findRecordedTelemetryAtTime(session, 2.01)).toBe(session.rows[2]);
+    expect(findRecordedTelemetryAtTime(session, -1)).toBeNull();
+    expect(findRecordedTelemetryAtTime(session, NaN)).toBeNull();
 });
 
 it('detects single gear changes through brief neutral and ignores discontinuities', () => {
     const gear = (time: number, value: number, overrides = {}) => sample(time, { Physics_gear: value, ...overrides });
     const session = parseRecordedDrivingSession(jsonl(
         gear(0, 3), gear(0.0625, 1), gear(0.125, 4), gear(0.25, 3),
-        gear(0.3125, 1), gear(0.375, 4), gear(0.375, 3), // A same-gear return at a duplicate timestamp.
+        gear(0.3125, 1), gear(0.375, 3), // A same-gear return after neutral.
         gear(0.4375, 6), // Multiple gears in one sample.
         gear(0.5, 5, { Static_track: 'spa' }), gear(1.125, 4, { Static_track: 'spa' }), // New segment, then a long gap.
         gear(1.1875, 4, { Static_track: 'spa', Graphics_status: 1 }), gear(1.25, 3, { Static_track: 'spa' }),
@@ -143,44 +141,29 @@ it('detects single gear changes through brief neutral and ignores discontinuitie
     ]);
 });
 
-it('matches a frame by telemetry clock time even when the video starts after the first row', () => {
-    const session = parseRecordedDrivingSession(jsonl(sample(10), sample(11)), 'acc');
-    expect(findRecordedTelemetry(session, 10)).toBe(session.rows[0]);
-    expect(findRecordedTelemetry(session, 9.9)).toBeNull();
-    expect(findRecordedTelemetry(session, 11)).toBe(session.rows[1]);
-});
-
-it('does not select the previous sample because of timestamp subtraction rounding', () => {
-    const session = parseRecordedDrivingSession(jsonl(sample(100), sample(100.1)), 'acc');
-    expect(findRecordedTelemetry(session, 100.05 + 0.05)).toBe(session.rows[1]);
+it('builds an observation at the paired presentation timestamp and leaves live data untouched', async () => {
     const fixture = trainingFixture();
-    expect(readRecordedDrivingObservation(session, 100.1, fixture.observation.vision, fixture.referenceLap,
-        50, cloneConfig(), fixture.circuitMap).observation?.measuredAt).toBe(100100);
-});
-
-it('builds the same observation features with streamed recording clocks and leaves live data untouched', async () => {
-    const fixture = trainingFixture();
-    const session = await parseRecordedDrivingSessionStream(byteStream(jsonl(sample(10), sample(10.2))), 'acc');
+    const session = await parseRecordedDrivingSessionStream(byteStream(jsonl(sample(0), sample(0.2))), 'acc');
     const before = liveTelemetryStore.getSnapshot();
-    const result = readRecordedDrivingObservation(session, 10.25, fixture.observation.vision,
+    const result = readRecordedDrivingObservation(session, session.rows[1], fixture.observation.vision,
         fixture.referenceLap, 50, cloneConfig(), fixture.circuitMap);
     expect(result.observation?.features).toEqual(fixture.observation.features);
     expect(result.observation?.vision).toBe(fixture.observation.vision);
-    expect(result.observation?.capturedAt).toBe(10250);
-    expect(result.observation?.measuredAt).toBe(10200);
+    expect(result.observation?.capturedAt).toBe(200);
+    expect(result.observation?.measuredAt).toBe(200);
     expect(result.observation?.session).toContain(session.id);
     expect(liveTelemetryStore.getSnapshot()).toBe(before);
-    expect(readRecordedDrivingObservation(session, 1, fixture.observation.vision, fixture.referenceLap).error).toMatch(/No telemetry/);
+    expect(readRecordedDrivingObservation(session, null, fixture.observation.vision, fixture.referenceLap).error).toMatch(/No telemetry is paired/);
 });
 
 it('collects aligned telemetry metadata without needing segmentation or depth', () => {
     const fixture = trainingFixture();
     const session = parseRecordedDrivingSession(jsonl(sample(0)), 'acc');
-    const metadata = readRecordedDrivingObservation(session, 0, undefined, fixture.referenceLap,
+    const metadata = readRecordedDrivingObservation(session, session.rows[0], undefined, fixture.referenceLap,
         50, cloneConfig(), fixture.circuitMap, { requireVision: false });
     expect(metadata.observation).toBeDefined();
     expect(metadata.observation).not.toHaveProperty('vision');
-    const standard = readRecordedDrivingObservation(session, 0, undefined, fixture.referenceLap,
+    const standard = readRecordedDrivingObservation(session, session.rows[0], undefined, fixture.referenceLap,
         50, cloneConfig(), fixture.circuitMap);
     expect(standard.observation).toBeUndefined();
     expect(standard.error).toMatch(/segmentation.*depth/i);
@@ -192,17 +175,17 @@ it('separates imported sessions and context changes so replay learning cannot cr
     expect(session.rows.map((row) => row.segment)).toEqual([0, 1, 2]);
     expect(parseRecordedDrivingSession(rows, 'acc').id).not.toBe(session.id);
     const fixture = trainingFixture();
-    const first = readRecordedDrivingObservation(session, 0, fixture.observation.vision, fixture.referenceLap, 50, cloneConfig(), fixture.circuitMap);
-    const second = readRecordedDrivingObservation(session, 0.1, fixture.observation.vision, fixture.referenceLap, 50, cloneConfig(), fixture.circuitMap);
+    const first = readRecordedDrivingObservation(session, session.rows[0], fixture.observation.vision, fixture.referenceLap, 50, cloneConfig(), fixture.circuitMap);
+    const second = readRecordedDrivingObservation(session, session.rows[1], fixture.observation.vision, fixture.referenceLap, 50, cloneConfig(), fixture.circuitMap);
     expect(first.observation?.session).not.toBe(second.observation?.session);
 });
 
 it('preserves paused, missing-data and mismatched-reference validation for recorded observations', () => {
     const fixture = trainingFixture();
     const paused = parseRecordedDrivingSession(jsonl(sample(0, { Graphics_status: 3 })), 'acc');
-    expect(readRecordedDrivingObservation(paused, 0, fixture.observation.vision, fixture.referenceLap).error).toMatch(/not marked as running/);
-    const missing = parseRecordedDrivingSession(jsonl({ Graphics_game_time: 0, Graphics_status: 2 }), 'acc');
-    expect(readRecordedDrivingObservation(missing, 0, fixture.observation.vision, fixture.referenceLap).error).toMatch(/Game, car and map/);
+    expect(readRecordedDrivingObservation(paused, paused.rows[0], fixture.observation.vision, fixture.referenceLap).error).toMatch(/not marked as running/);
+    const missing = parseRecordedDrivingSession(jsonl({ Graphics_analyst_session_time: 0, Graphics_status: 2 }), 'acc');
+    expect(readRecordedDrivingObservation(missing, missing.rows[0], fixture.observation.vision, fixture.referenceLap).error).toMatch(/Game, car and map/);
     const valid = parseRecordedDrivingSession(jsonl(sample(0)), 'acc');
-    expect(readRecordedDrivingObservation(valid, 0, fixture.observation.vision, { ...fixture.referenceLap, track: 'spa' }).error).toMatch(/does not match/);
+    expect(readRecordedDrivingObservation(valid, valid.rows[0], fixture.observation.vision, { ...fixture.referenceLap, track: 'spa' }).error).toMatch(/does not match/);
 });

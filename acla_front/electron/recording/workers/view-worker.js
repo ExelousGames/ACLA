@@ -30,6 +30,7 @@ class RecordingView {
       type: 'frame',
       game: this.game,
       sample: frame.sample,
+      ...(frame.capturedAtUs === undefined ? {} : { capturedAtUs: frame.capturedAtUs }),
       sequence: this.receivedSequence,
       committedSequence: this.committedSequence,
       committedCount: this.committedCount,

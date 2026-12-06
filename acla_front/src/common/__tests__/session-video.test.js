@@ -5,7 +5,6 @@ const path = require('path');
 const { EventEmitter } = require('events');
 const { runInThisContext } = require('vm');
 const { registerSessionVideo } = require('../../../electron/session-video');
-const { encodeVideoTelemetryStart } = require('../../data/session-video-timing');
 
 jest.mock('../../data/recorded-training-labels.json', () => [
     'Warmup', 'Configured corner', 'Switch lane left', 'Switch lane right', 'Decreasing radius corner',
@@ -78,7 +77,11 @@ it('persists ordered bytes and discovers clips again for the same telemetry file
 });
 
 it('publishes the paired video only after its telemetry rows commit', async () => {
-    const { filePath } = await call('create', telemetry, true);
+    const beforeCreateUs = Number(process.hrtime.bigint() / 1000n);
+    const { filePath, captureClockUs } = await call('create', telemetry, true);
+    expect(Number.isSafeInteger(captureClockUs)).toBe(true);
+    expect(captureClockUs).toBeGreaterThanOrEqual(beforeCreateUs);
+    expect(captureClockUs).toBeLessThanOrEqual(Number(process.hrtime.bigint() / 1000n));
     const sample = { Graphics_status: 2, Physics_speed_kmh: 70 };
     const appending = call('append', filePath, Uint8Array.from([1, 2, 3]));
     await expect(call('finish', filePath, true)).rejects.toThrow('Unknown video recording');
@@ -130,28 +133,6 @@ it('leaves a paired video undiscoverable when its renderer exits', async () => {
     await expect(call('append', filePath, Uint8Array.from([2]))).rejects.toThrow('Invalid video write');
 });
 
-it.each([NaN, 0, -1, 0.37125])('ignores a legacy finish offset of %s and saves only video bytes', async (offset) => {
-    const { filePath } = await call('create', telemetry);
-    await call('append', filePath, Uint8Array.from([1, 2, 3, 4]));
-    const finishing = call('finish', filePath, offset);
-    await expect(call('read', filePath, 0)).rejects.toThrow('not ready');
-    await finishing;
-    expect(await call('read', filePath, 0)).toEqual({ data: 'AQIDBA==', bytesRead: 4 });
-    await call('delete', filePath);
-});
-
-it('reads timing from older MP4 files when opening a training annotation', async () => {
-    const filePath = `${telemetry}.video-1-abc.mp4`;
-    const timing = encodeVideoTelemetryStart(0.37125);
-    await fs.writeFile(filePath, Buffer.concat([Buffer.from([1, 2, 3, 4]), timing]));
-    await expect(call('training-write', filePath, telemetry, { ranges: null })).resolves.toMatchObject({
-        videoTelemetryStartSeconds: 0.37125,
-    });
-    await expect(call('training-open', `${filePath}.training-ranges.json`)).resolves.toMatchObject({
-        videoTelemetryStartSeconds: 0.37125,
-    });
-});
-
 it('only lists MP4 recordings and rejects WebM file operations', async () => {
     const legacyPath = `${telemetry}.video-1-abc.webm`;
     await fs.writeFile(legacyPath, Uint8Array.from([1, 2]));
@@ -187,7 +168,7 @@ it('saves and reloads independent annotations with both filenames', async () => 
     const first = path.join(directory, 'first.webm');
     const second = path.join(directory, 'second.mp4');
     await Promise.all([fs.writeFile(first, 'video one'), fs.writeFile(second, 'video two')]);
-    const selected = { version: 2, videoFileName: 'first.webm', telemetryFileName: 'acc.jsonl', game: 'acc', offsetSeconds: -0.25,
+    const selected = { version: 2, videoFileName: 'first.webm', telemetryFileName: 'acc.jsonl', game: 'acc',
         ranges: [{ start: 1, end: 3, label: 'Configured corner' }, { start: 1, end: 3 },
             { start: 2, end: 3.5, label: 'Switch lane left' }, { start: 3.5, end: 5, label: 'Switch lane right' },
             { start: 5, end: 6 }] };
@@ -200,8 +181,9 @@ it('saves and reloads independent annotations with both filenames', async () => 
     await call('training-write', second, telemetry, other);
     await expect(call('training-read', first)).resolves.toEqual(selected);
     await expect(call('training-read', second)).resolves.toEqual(other);
+    const withoutGame = { version: 2, videoFileName: 'second.mp4', telemetryFileName: 'acc.jsonl', ranges: [] };
     await call('training-write', second, telemetry, { ranges: [], game: null });
-    expect(await call('training-read', second)).not.toHaveProperty('game');
+    await expect(call('training-read', second)).resolves.toEqual(withoutGame);
     await expect(call('training-write', first, telemetry, { ...selected, ranges: [{ start: 2, end: 4 }, { start: 1, end: 3 }] }))
         .rejects.toThrow('sorted by start time');
     await expect(call('training-write', first, telemetry, { ranges: [{ start: 2, end: 2 }] }))
@@ -210,8 +192,6 @@ it('saves and reloads independent annotations with both filenames', async () => 
         .rejects.toThrow('Training range labels must be text');
     await expect(call('training-write', first, telemetry, { ...selected, game: 'unknown' }))
         .rejects.toThrow('Choose a recognized simulator');
-    await expect(call('training-write', first, telemetry, { ...selected, offsetSeconds: NaN }))
-        .rejects.toThrow('Invalid training range file');
     const largeRanges = Array.from({ length: 2000 }, () => ({
         start: 1.2345678901234567e-100, end: 2.3456789012345678e-100, label: 'Decreasing radius corner',
     }));
@@ -231,29 +211,28 @@ it('edits renamed annotations in place and streams byte ranges for video seeking
     const annotation = path.join(directory, 'turns.json');
     await fs.writeFile(video, '0123456789');
     await fs.writeFile(annotation, JSON.stringify({ version: 2, videoFileName: 'camera.webm', telemetryFileName: 'acc.jsonl',
-        game: 'iracing', offsetSeconds: 0.2, ranges: [{ start: 1, end: 2, label: 'Clean corner' }] }));
+        game: 'iracing', ranges: [{ start: 1, end: 2, label: 'Clean corner' }] }));
     const { id, videoUrl, telemetryUrl, selection, name } = await call('training-open', annotation);
     expect(name).toBe('turns.json');
-    expect(selection).toMatchObject({ videoFileName: 'camera.webm', telemetryFileName: 'acc.jsonl', game: 'iracing', offsetSeconds: 0.2,
+    expect(selection).toMatchObject({ videoFileName: 'camera.webm', telemetryFileName: 'acc.jsonl', game: 'iracing',
         ranges: [{ start: 1, end: 2 }] });
     expect(selection.ranges[0]).not.toHaveProperty('label');
     expect(JSON.parse(await fs.readFile(annotation, 'utf8')).ranges[0].label).toBe('Clean corner');
     const ranges = [{ start: 2, end: 3, label: 'Clean corner' }, { start: 2.5, end: 3.5 }];
-    const updated = { ...selection, ranges: [{ start: 2, end: 3 }, ranges[1]], offsetSeconds: 0.4 };
-    await expect(call('training-update', id, { ranges, offsetSeconds: 0.4 })).resolves.toMatchObject({ id, name, selection: updated });
+    const updated = { ...selection, ranges: [{ start: 2, end: 3 }, ranges[1]] };
+    await expect(call('training-update', id, { ranges })).resolves.toMatchObject({ id, name, selection: updated });
     expect(JSON.parse(await fs.readFile(annotation, 'utf8'))).toEqual(updated);
     await expect(call('training-open', annotation)).resolves.toMatchObject({ selection: updated });
     await call('training-update', id, { ranges, game: null });
     const withoutGame = (await call('training-open', annotation)).selection;
     expect(withoutGame).not.toHaveProperty('game');
-    expect(withoutGame.offsetSeconds).toBe(0.4);
-    await expect(call('training-update', id, { ranges, offsetSeconds: 0 })).resolves.toMatchObject({ selection: { offsetSeconds: 0 } });
     expect(await fs.readdir(directory)).toHaveLength(3);
     const request = (url, range) => ({ url, method: 'GET', headers: new Headers(range ? { range } : {}) });
     try {
         const part = await serveTrainingMedia(request(videoUrl, 'bytes=3-5'));
         expect(part.status).toBe(206);
         expect(part.headers.get('content-range')).toBe('bytes 3-5/10');
+        expect(part.headers.get('access-control-expose-headers')).toContain('Content-Range');
         expect(await part.text()).toBe('345');
         expect(await (await serveTrainingMedia(request(telemetryUrl))).text()).toBe('{}\n');
         expect((await serveTrainingMedia(request(videoUrl, 'bytes=12-'))).status).toBe(416);
@@ -281,60 +260,12 @@ it('persists a full recording label and clears it when clips are selected', asyn
     expect(await call('training-read', video)).not.toHaveProperty('fullRecordingLabel');
 });
 
-const timerAlignment = { field: 'Graphics_current_time', regions: {
-    minutes: { x: 0.5, y: 0.03, width: 0.05, height: 0.1 },
-    seconds: { x: 0.6, y: 0.03, width: 0.05, height: 0.1 },
-    milliseconds: { x: 0.7, y: 0.03, width: 0.15, height: 0.1 },
-} };
-
-it('persists the three timer areas and rejects incomplete, out-of-frame or non-clock settings', async () => {
-    const video = path.join(directory, 'timer.mp4');
-    await fs.writeFile(video, 'video');
-    const ranges = [{ start: 7, end: 8 }];
-    const { id, selection } = await call('training-write', video, telemetry, { ranges, timerAlignment });
-    expect(selection.timerAlignment).toEqual(timerAlignment);
-    await expect(call('training-open', `${video}.training-ranges.json`)).resolves.toMatchObject({ selection });
-    await expect(call('training-update', id, { ranges: null })).resolves.toMatchObject({ selection: { timerAlignment } });
-    await expect(call('training-update', id, { ranges, timerAlignment: { ...timerAlignment, field: 'Graphics_car_coordinates' } }))
-        .rejects.toThrow('Invalid OCR timer alignment');
-    const outOfBounds = { ...timerAlignment, regions: { ...timerAlignment.regions,
-        milliseconds: { ...timerAlignment.regions.milliseconds, x: 0.95 } } };
-    await expect(call('training-update', id, { ranges, timerAlignment: outOfBounds })).rejects.toThrow('milliseconds area must be inside the video');
-    const incomplete = { ...timerAlignment, regions: { minutes: timerAlignment.regions.minutes, seconds: timerAlignment.regions.seconds } };
-    await expect(call('training-update', id, { ranges, timerAlignment: incomplete })).rejects.toThrow('milliseconds area must be inside the video');
-    await expect(call('training-read', video)).resolves.toHaveProperty('timerAlignment', timerAlignment);
-    const cleared = await call('training-update', id, { ranges, timerAlignment: null });
-    expect(cleared.selection).not.toHaveProperty('timerAlignment');
-    const replacement = path.join(directory, 'replacement.jsonl');
-    await fs.writeFile(replacement, '{}\n');
-    await call('training-update', id, { ranges, timerAlignment });
-    const rebound = await call('training-write', video, replacement, { ranges });
-    expect(rebound.selection).not.toHaveProperty('timerAlignment');
-});
-
-it('preserves an existing single-area timer annotation until three areas replace it', async () => {
-    const video = path.join(directory, 'legacy-timer.mp4');
-    const sidecar = `${video}.training-ranges.json`;
-    const legacyTimer = { field: 'Graphics_current_time', region: { x: 0.5, y: 0.03, width: 0.35, height: 0.1 } };
-    const legacy = { version: 2, videoFileName: 'legacy-timer.mp4', telemetryFileName: 'acc.jsonl', ranges: null,
-        timerAlignment: legacyTimer };
-    await Promise.all([fs.writeFile(video, 'video'), fs.writeFile(sidecar, JSON.stringify(legacy))]);
-    const { id, selection } = await call('training-open', sidecar);
-    expect(selection).toEqual(legacy);
-    const ranges = [{ start: 7, end: 8 }];
-    await expect(call('training-update', id, { ranges })).resolves.toMatchObject({ selection: { ranges, timerAlignment: legacyTimer } });
-    await expect(call('training-write', video, telemetry, { ranges, timerAlignment: legacyTimer })).rejects.toThrow('Invalid OCR timer alignment');
-    await expect(call('training-update', id, { ranges, timerAlignment })).resolves.toMatchObject({ selection: { ranges, timerAlignment } });
-    await expect(call('training-read', video)).resolves.toHaveProperty('timerAlignment', timerAlignment);
-});
-
-it.each(['numericAlignment', 'numericTraining'])('keeps saved offsets and ranges when a sidecar contains %s', async (field) => {
+it('keeps training ranges when ignoring obsolete timing metadata', async () => {
     const video = path.join(directory, 'camera.webm');
     const annotation = `${video}.training-ranges.json`;
     const ranges = [{ start: 1, end: 2, label: 'Warmup' }];
-    const selection = { version: 2, videoFileName: 'camera.webm', telemetryFileName: 'acc.jsonl', offsetSeconds: -0.2, ranges };
-    const settings = { channel: 'Physics_speed_kmh', region: { x: 0.1, y: 0.3, width: 0.2, height: 0.15 } };
-    const legacy = { ...selection, [field]: settings };
+    const selection = { version: 2, videoFileName: 'camera.webm', telemetryFileName: 'acc.jsonl', ranges };
+    const legacy = { ...selection, offsetSeconds: -0.2, timerAlignment: { field: 'Graphics_current_time' } };
     await Promise.all([fs.writeFile(video, 'video'), fs.writeFile(annotation, JSON.stringify(legacy))]);
 
     await expect(call('training-read', video)).resolves.toEqual(selection);
@@ -342,14 +273,14 @@ it.each(['numericAlignment', 'numericTraining'])('keeps saved offsets and ranges
     expect(opened.selection).toEqual(selection);
     expect(JSON.parse(await fs.readFile(annotation, 'utf8'))).toEqual(legacy);
 
-    await expect(call('training-update', opened.id, { ranges })).resolves.toHaveProperty('selection', selection);
+    await expect(call('training-update', opened.id, legacy)).resolves.toHaveProperty('selection', selection);
     expect(JSON.parse(await fs.readFile(annotation, 'utf8'))).toEqual(selection);
 });
 
 it('retains legacy sidecars and rejects missing or out-of-folder media in imported JSON', async () => {
     const video = `${telemetry}.video-1-abc.mp4`;
     const annotation = `${video}.training-ranges.json`;
-    const legacy = { version: 1, offsetSeconds: 0.2, ranges: null };
+    const legacy = { version: 1, ranges: null };
     await fs.writeFile(video, 'video');
     await fs.writeFile(annotation, JSON.stringify({ ...legacy, fullRecordingLabel: 'Cornering' }));
     await expect(call('training-read', video)).resolves.toEqual(legacy);
@@ -382,9 +313,9 @@ it('finds legacy and renamed annotations in a folder selection and reports broke
     const missing = path.join(nested, 'missing.training-ranges.json');
     const malformed = path.join(nested, 'bad.training-ranges.json');
     const unrelated = path.join(directory, 'settings.json');
-    const legacy = { version: 1, offsetSeconds: 0, ranges: null };
+    const legacy = { version: 1, ranges: null };
     const selection = { version: 2, videoFileName: 'camera.mp4', telemetryFileName: 'inputs.jsonl',
-        offsetSeconds: 0.25, ranges: [{ start: 1, end: 2 }] };
+        ranges: [{ start: 1, end: 2 }] };
     await Promise.all([
         fs.writeFile(legacyVideo, 'video'),
         fs.writeFile(sidecar, JSON.stringify(legacy)),

@@ -108,9 +108,11 @@ const validateViewMessage = (message, state) => {
     if (!message || typeof message !== 'object' || message.game !== state.game) return false;
     if (message.type === 'frame') {
         const keys = Object.keys(message);
-        if (keys.length !== 6
+        const hasCaptureTime = keys.includes('capturedAtUs');
+        if (keys.length !== (hasCaptureTime ? 7 : 6)
             || !['type', 'game', 'sample', 'sequence', 'committedSequence', 'committedCount']
                 .every((key) => Object.prototype.hasOwnProperty.call(message, key))
+            || (hasCaptureTime && !isSafeCount(message.capturedAtUs))
             || !validateLiveTelemetryRow(message.sample).ok
             || !isSafeCount(message.sequence)
             || !isSafeCount(message.committedSequence)

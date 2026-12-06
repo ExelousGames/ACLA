@@ -106,7 +106,7 @@ export function readDrivingObservation(live: LiveTelemetrySnapshot, frame: Drivi
     return { ...result, observation: { ...result.observation, vision: frame.vision } };
 }
 
-/** Count aligned recorded samples without decoding images or claiming a model input is ready. */
+/** Read paired observation metadata independently of the vision features. */
 export function readDrivingObservationMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisionObservationFrame, 'capturedAt' | 'telemetry'> | null,
     referenceLap: TopLapReferenceEntry | null, aggression = DEFAULT_DRIVING_CONFIG.aggression, now = Date.now(), config = DEFAULT_DRIVING_CONFIG,
     circuitMap: CircuitMapDto | null = null): ObservationMetadataResult {

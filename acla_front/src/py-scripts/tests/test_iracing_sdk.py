@@ -8,6 +8,7 @@ import unittest
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+from capture_clock import capture_time_us
 from iracing_sdk import BUFFER, HEADER, VARIABLE, SnapshotReader, WindowsMemory, header_layout
 
 
@@ -50,7 +51,10 @@ class SnapshotTests(unittest.TestCase):
     def test_all_sdk_types_newest_buffer_arrays_and_nonfinite_values(self):
         content, names = sdk_fixture()
         reader = SnapshotReader(FixtureMemory(content), names)
+        before = capture_time_us()
         packet = reader.snapshot()
+        self.assertGreaterEqual(packet['capturedAtUs'], before)
+        self.assertLessEqual(packet['capturedAtUs'], capture_time_us())
         self.assertEqual(packet['tick'], 10)
         self.assertEqual(packet['values'], {
             'Name': 'car', 'IsOnTrack': True, 'Gear': -1, 'SessionFlags': 0x80000000,

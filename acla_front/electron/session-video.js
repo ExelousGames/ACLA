@@ -3,7 +3,6 @@ const path = require('path');
 const crypto = require('crypto');
 const { Readable } = require('stream');
 const trainingLabels = require('../src/data/recorded-training-labels.json');
-const { VIDEO_TIMING_BYTES, readVideoTelemetryStart } = require('../src/data/session-video-timing');
 const { DESKTOP_GAME_SET } = require('./recording/recording-protocol');
 
 const CHUNK_BYTES = 512 * 1024;
@@ -12,9 +11,6 @@ const MAX_SIDECAR_BYTES = 256 * 1024;
 const TRAINING_LABELS = new Map(trainingLabels.map((label) => [label.trim().toLowerCase(), label]));
 const TRAINING_MEDIA_SCHEME = 'acla-training-media';
 const RANGE_SUFFIX = '.training-ranges.json';
-const OCR_CLOCK_FIELDS = new Set(['Graphics_current_time', 'Graphics_game_time',
-  'Graphics_analyst_session_time', 'Graphics_session_time_left']);
-const OCR_TIMER_PARTS = ['minutes', 'seconds', 'milliseconds'];
 const VIDEO_TYPES = {
   mp4: 'video/mp4', webm: 'video/webm', mkv: 'video/x-matroska', mov: 'video/quicktime',
   m4v: 'video/mp4', avi: 'video/x-msvideo', ogv: 'video/ogg', mpg: 'video/mpeg',
@@ -31,24 +27,9 @@ function trainingLabel(label) {
   return TRAINING_LABELS.get(label?.trim().toLowerCase());
 }
 
-function trainingTimerRegion(region, label) {
-  const { x, y, width, height } = region ?? {};
-  if (![x, y, width, height].every(Number.isFinite) || x < 0 || y < 0 || width <= 0 || height <= 0
-    || x + width > 1 + 1e-9 || y + height > 1 + 1e-9) {
-    throw new Error(`Invalid OCR timer alignment. The ${label} area must be inside the video.`);
-  }
-  return { x, y, width, height };
-}
-
-function trainingTimerAlignment({ field, region, regions }, allowLegacy) {
-  if (!OCR_CLOCK_FIELDS.has(field)) throw new Error('Invalid OCR timer alignment. Select a supported telemetry clock.');
-  if (regions === undefined && allowLegacy) return { field, region: trainingTimerRegion(region, 'timer') };
-  return { field, regions: Object.fromEntries(OCR_TIMER_PARTS.map((part) => [part, trainingTimerRegion(regions?.[part], part)])) };
-}
-
-function trainingSelection(document, allowLegacyTimerAlignment = true) {
-  const { version, offsetSeconds, ranges, videoFileName, telemetryFileName, game, timerAlignment } = document ?? {};
-  if ((version !== 1 && version !== 2) || (offsetSeconds !== undefined && !Number.isFinite(offsetSeconds))
+function trainingSelection(document) {
+  const { version, ranges, videoFileName, telemetryFileName, game } = document ?? {};
+  if ((version !== 1 && version !== 2)
     || (version === 2 && (!fileName(videoFileName) || !videoType(videoFileName)
       || !fileName(telemetryFileName) || extension(telemetryFileName) !== 'jsonl'))
     || (ranges !== null && (!Array.isArray(ranges) || ranges.length > MAX_TRAINING_RANGES))) {
@@ -68,8 +49,7 @@ function trainingSelection(document, allowLegacyTimerAlignment = true) {
   }) ?? null;
   const fullRecordingLabel = ranges === null ? trainingLabel(document.fullRecordingLabel) : undefined;
   const fullRecording = fullRecordingLabel ? { fullRecordingLabel } : {};
-  const metadata = { ...(offsetSeconds === undefined ? {} : { offsetSeconds }), ...(game === undefined ? {} : { game }) };
-  if (timerAlignment != null) metadata.timerAlignment = trainingTimerAlignment(timerAlignment, allowLegacyTimerAlignment);
+  const metadata = game === undefined ? {} : { game };
   return version === 1 ? { version, ...metadata, ranges: validated, ...fullRecording }
     : { version, videoFileName, telemetryFileName, ...metadata, ranges: validated, ...fullRecording };
 }
@@ -117,22 +97,11 @@ async function regularFile(filePath) {
   return fs.realpath(filePath);
 }
 
-async function videoTelemetryStart(filePath) {
-  if (extension(filePath) !== 'mp4') return null;
-  const file = await fs.open(filePath, 'r');
-  try {
-    const { size } = await file.stat();
-    if (size < VIDEO_TIMING_BYTES) return null;
-    const tail = Buffer.alloc(VIDEO_TIMING_BYTES);
-    const { bytesRead } = await file.read(tail, 0, tail.length, size - tail.length);
-    return bytesRead === tail.length ? readVideoTelemetryStart(tail) : null;
-  } finally { await file.close(); }
-}
-
 async function streamTrainingMedia(request, filePath, type) {
   if (request.method !== 'GET' && request.method !== 'HEAD') return new Response(null, { status: 405 });
   const headers = new Headers({ 'Content-Type': type, 'X-Content-Type-Options': 'nosniff',
-    'Access-Control-Allow-Origin': '*', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' });
+    'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'Content-Range',
+    'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' });
   let file;
   try {
     if (await regularFile(filePath) !== filePath) return new Response(null, { status: 404, headers });
@@ -217,9 +186,7 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     if (typeof filePath !== 'string' || !videoType(filePath)) throw new Error('Choose a local video file.');
     return regularFile(filePath);
   };
-  const describeAnnotation = async (event, filePath, selection, videoPath, telemetryPath) => {
-    owner(event);
-    const videoTelemetryStartSeconds = await videoTelemetryStart(videoPath);
+  const describeAnnotation = (event, filePath, selection, videoPath, telemetryPath) => {
     owner(event);
     watchOwner(event.sender);
     const id = keyFor(filePath);
@@ -233,7 +200,6 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
       id, name: path.basename(filePath), selection,
       videoUrl: grant(videoPath, videoType(videoPath)),
       telemetryUrl: grant(telemetryPath, 'text/plain; charset=utf-8'),
-      ...(videoTelemetryStartSeconds === null ? {} : { videoTelemetryStartSeconds }),
     };
   };
   ipcMain.handle('session-video-training-read', async (event, filePath) => {
@@ -281,7 +247,7 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
       try {
         const annotation = await regularFile(filePath);
         const pair = await readAnnotation(annotation, true);
-        results.push(pair ? await describeAnnotation(event, annotation, pair.selection, pair.video, pair.telemetry) : null);
+        results.push(pair ? describeAnnotation(event, annotation, pair.selection, pair.video, pair.telemetry) : null);
       } catch (error) {
         results.push({ error: error.message });
       }
@@ -293,10 +259,8 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     const source = annotations.get(id);
     if (source?.sender !== event.sender) throw new Error('Open the training annotation before editing it.');
     const { selection, video, telemetry } = await readAnnotation(source.filePath);
-    const { ranges, fullRecordingLabel, game = selection.game, offsetSeconds = selection.offsetSeconds,
-      timerAlignment = selection.timerAlignment } = draft ?? {};
-    const updated = trainingSelection({ ...selection, ranges, fullRecordingLabel, game: game ?? undefined, offsetSeconds, timerAlignment },
-      draft?.timerAlignment === undefined);
+    const { ranges, fullRecordingLabel, game = selection.game } = draft ?? {};
+    const updated = trainingSelection({ ...selection, ranges, fullRecordingLabel, game: game ?? undefined });
     await writeTrainingSelection(source.filePath, updated);
     return describeAnnotation(event, source.filePath, updated, video, telemetry);
   });
@@ -316,10 +280,8 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     const sameVideo = previous?.version === 1 || previous?.videoFileName === videoFileName;
     const samePair = sameVideo && (previous.version === 1 ? inferredTelemetry(videoFileName) === telemetryFileName
       : previous.telemetryFileName === telemetryFileName);
-    const { ranges, fullRecordingLabel, game = samePair ? previous.game : undefined,
-      offsetSeconds = samePair ? previous.offsetSeconds : undefined, timerAlignment = samePair ? previous.timerAlignment : undefined } = draft ?? {};
-    const selection = trainingSelection({ version: 2, videoFileName, telemetryFileName, ranges, fullRecordingLabel, game: game ?? undefined,
-      offsetSeconds, timerAlignment }, draft?.timerAlignment === undefined);
+    const { ranges, fullRecordingLabel, game = samePair ? previous.game : undefined } = draft ?? {};
+    const selection = trainingSelection({ version: 2, videoFileName, telemetryFileName, ranges, fullRecordingLabel, game: game ?? undefined });
     await writeTrainingSelection(sidecar, selection);
     return describeAnnotation(event, sidecar, selection, video, telemetry);
   });
@@ -343,7 +305,8 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
       const storagePath = paired ? `${filePath}.partial` : filePath;
       await fs.writeFile(storagePath, Buffer.alloc(0), { flag: 'wx' });
       writers.set(filePath, { sender: event.sender, source, telemetryPath, storagePath, paired, frameCount: 0, finishing: false });
-      return { filePath, startedAt };
+      const captureClockUs = paired ? Number(process.hrtime.bigint() / 1000n) : undefined;
+      return { filePath, startedAt, ...(paired ? { captureClockUs } : {}) };
     } finally { creating.delete(source); }
   });
   ipcMain.handle('session-video-append', async (event, filePath, bytes) => {

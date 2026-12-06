@@ -286,7 +286,7 @@ class ACCExtractorBroadcastingTests(unittest.TestCase):
         self.recorder.asm.read_shared_memory.return_value = None if status is None else SimpleNamespace(
             Graphics=SimpleNamespace(status=status, normalized_car_position=0.4))
         output = io.StringIO()
-        with contextlib.redirect_stdout(output):
+        with patch('ACCMemoryExtractor.capture_time_us', return_value=1_234_567), contextlib.redirect_stdout(output):
             self.recorder.recordOnce(self.scheduler, None)
         return json.loads(output.getvalue())
 
@@ -294,6 +294,7 @@ class ACCExtractorBroadcastingTests(unittest.TestCase):
         self.recorder.broadcasting.poll.return_value = {'7': 0.25, '1052': 0.5}
         self.assertEqual(self.record(), {
             'type': 'sample',
+            'capturedAtUs': 1_234_567,
             'sharedMemory': {'Graphics': {'status': 2, 'normalized_car_position': 0.4}},
             'broadcasting': {'positions': {'7': 0.25, '1052': 0.5}, 'sessionTime': None},
         })
@@ -302,9 +303,36 @@ class ACCExtractorBroadcastingTests(unittest.TestCase):
         self.recorder.broadcasting.poll.return_value = None
         self.assertEqual(self.record(), {
             'type': 'sample',
+            'capturedAtUs': 1_234_567,
             'sharedMemory': {'Graphics': {'status': 2, 'normalized_car_position': 0.4}},
             'broadcasting': {'positions': None, 'sessionTime': None},
         })
+
+    def test_paired_video_reads_stable_physics_packets_with_unchanged_suspension(self):
+        self.recorder.paired_video = True
+        self.recorder.asm.physicSM.unpack_value.side_effect = [7, 8, 9, 10, 11, 13]
+        running_statuses = (ACC_STATUS.ACC_LIVE, ACC_STATUS.ACC_LIVE, ACC_STATUS.ACC_REPLAY, ACC_STATUS.ACC_PAUSE)
+        with patch('ACCMemoryExtractor.pyaccsharedmemory.read_physic_map') as read_physics, \
+                patch('ACCMemoryExtractor.pyaccsharedmemory.read_graphics_map') as read_graphics, \
+                patch('ACCMemoryExtractor.pyaccsharedmemory.read_static_map') as read_statics:
+            read_physics.side_effect = [SimpleNamespace(packed_id=packet_id, suspension_travel=0.0)
+                                        for packet_id in range(7, 13)]
+            read_graphics.side_effect = [SimpleNamespace(status=status)
+                                         for status in (*running_statuses, ACC_STATUS.ACC_OFF)]
+            read_statics.return_value = SimpleNamespace(track='spa')
+            for packet_id, status in enumerate(running_statuses, start=7):
+                row = self.record()
+                self.assertEqual(row['sharedMemory']['Physics']['packed_id'], packet_id)
+                self.assertEqual(row['sharedMemory']['Graphics']['status'], status.value)
+                self.assertEqual(row['sharedMemory']['Static']['track'], 'spa')
+                self.assertEqual(row['capturedAtUs'], 1_234_567)
+
+            off = self.record()
+            self.assertEqual(off['sharedMemory']['Graphics']['status'], ACC_STATUS.ACC_OFF.value)
+            self.assertNotIn('capturedAtUs', off)
+            self.assertEqual(self.record(), {'available': False})
+
+        self.recorder.asm.read_shared_memory.assert_not_called()
 
     def test_preserves_native_broadcast_session_time_in_milliseconds(self):
         client = ACCBroadcasting()

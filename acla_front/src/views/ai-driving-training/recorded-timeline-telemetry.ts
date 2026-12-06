@@ -1,5 +1,5 @@
 import { DEFAULT_DRIVING_CONFIG } from './driving-model-config';
-import { findRecordedTelemetry, type RecordedDrivingRow, type RecordedDrivingSession } from './recorded-driving-session';
+import { findRecordedTelemetryAtTime, type RecordedDrivingRow, type RecordedDrivingSession } from './recorded-driving-session';
 
 const VIEW_WIDTH = 1000;
 const CLOCK_EPSILON = 1e-9;
@@ -16,11 +16,8 @@ function channelValue(row: RecordedDrivingRow | undefined, channel: Channel): nu
 }
 
 /** Pedals are fractions, gear is -1 for reverse or 0 for neutral, and lap time is in milliseconds. */
-export function recordedTimelineValues(session: RecordedDrivingSession, telemetryAtStart: number, time: number) {
-    const telemetrySeconds = telemetryAtStart + time;
-    const elapsed = telemetrySeconds - session.startTimeSeconds;
-    const row = elapsed <= session.durationSeconds + CLOCK_EPSILON
-        ? findRecordedTelemetry(session, telemetrySeconds) ?? undefined : undefined;
+export function recordedTimelineValues(session: RecordedDrivingSession, time: number) {
+    const row = findRecordedTelemetryAtTime(session, time) ?? undefined;
     const lapTime = row?.sample.Graphics_current_time;
     return {
         throttle: channelValue(row, 'throttle'), brake: channelValue(row, 'brake'), gear: channelValue(row, 'gear'),
@@ -106,21 +103,18 @@ function plotChannel(rows: readonly RecordedDrivingRow[], first: number, last: n
 const gearScales = new WeakMap<RecordedDrivingSession, number>();
 
 /** Builds visible traces on the video clock. Each path is bounded by the chart resolution. */
-export function buildRecordedTimelinePaths(session: RecordedDrivingSession, telemetryAtStart: number, start: number, end: number) {
+export function buildRecordedTimelinePaths(session: RecordedDrivingSession, start: number, end: number) {
     const { rows } = session;
     const cachedMaxGear = gearScales.get(session);
     const maxGear = cachedMaxGear ?? rows.reduce((max, row) => Math.max(max, channelValue(row, 'gear') ?? 0), 1);
     if (cachedMaxGear === undefined) gearScales.set(session, maxGear);
 
-    const offset = telemetryAtStart - session.startTimeSeconds;
-    const from = start + offset;
-    const to = end + offset;
-    if (!(end > start) || to < -CLOCK_EPSILON || from > session.durationSeconds + CLOCK_EPSILON) {
+    if (!(end > start) || end < -CLOCK_EPSILON || start > session.durationSeconds + CLOCK_EPSILON) {
         return { throttle: '', brake: '', gear: '', maxGear };
     }
     // Include the rows just outside the viewport so a trace can continue through either edge.
-    const first = Math.max(0, firstRowAfter(rows, from) - 1);
-    const last = Math.min(rows.length - 1, firstRowAfter(rows, to));
-    const plot = (channel: Channel) => plotChannel(rows, first, last, from, end - start, channel, maxGear);
+    const first = Math.max(0, firstRowAfter(rows, start) - 1);
+    const last = Math.min(rows.length - 1, firstRowAfter(rows, end));
+    const plot = (channel: Channel) => plotChannel(rows, first, last, start, end - start, channel, maxGear);
     return { throttle: plot('throttle'), brake: plot('brake'), gear: plot('gear'), maxGear };
 }

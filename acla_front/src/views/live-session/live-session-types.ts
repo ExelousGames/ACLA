@@ -46,6 +46,8 @@ export interface RecordingViewUpdate {
     type: 'frame';
     game: DesktopGame;
     sample: StandardTelemetrySample;
+    /** Monotonic capture time in microseconds, using the system performance counter. */
+    capturedAtUs?: number;
     sequence: number;
     committedSequence: number;
     committedCount: number;

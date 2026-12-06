@@ -9,11 +9,10 @@ import { DEFAULT_DRIVING_CONFIG, type DrivingModelConfig } from './driving-model
 import { readDrivingObservation, readDrivingObservationMetadata, type ObservationMetadataResult, type ObservationResult } from './driving-observation';
 import type { DrivingVisionFrame } from './driving-vision';
 
-type RecordedClock = 'Graphics_analyst_session_time' | 'Graphics_game_time';
 export interface RecordedDrivingRow {
     sample: StandardTelemetrySample;
     index: number;
-    /** Seconds after the first telemetry row. */
+    /** Presentation timestamp of the paired video frame, in seconds. */
     timeSeconds: number;
     /** Changes when the car, circuit or simulator session changes. */
     segment: number;
@@ -22,9 +21,7 @@ export interface RecordedDrivingSession {
     id: string;
     game: DesktopGame;
     rows: RecordedDrivingRow[];
-    startTimeSeconds: number;
     durationSeconds: number;
-    timestampField: RecordedClock;
 }
 export interface RecordedGearShift {
     direction: 'up' | 'down';
@@ -40,7 +37,7 @@ const object = (value: unknown): value is Record<string, unknown> => Boolean(val
 
 // Keep replay inputs and the lap clock used by the timeline.
 const REPLAY_TELEMETRY_FIELDS = [
-    'Graphics_analyst_session_time', 'Graphics_game_time', 'Graphics_current_time', 'Graphics_session_time_left',
+    'Graphics_current_time', 'Graphics_session_time_left',
     'Graphics_status', 'Graphics_normalized_car_position',
     'Graphics_track_grip_status', 'Graphics_player_track_surface', 'Static_car_model', 'Static_track', 'Static_number_of_session',
     'Physics_gas', 'Physics_brake', 'Physics_steer_angle', 'Physics_gear', 'Physics_rpm', 'Physics_speed_kmh',
@@ -62,8 +59,7 @@ function createRecordedDrivingParser(fallbackGame: DesktopGame, projectSample?: 
     if (!isDesktopGame(fallbackGame)) throw new Error('Choose the simulator used for this recording.');
     const rows: RecordedDrivingRow[] = [];
     let game: DesktopGame | undefined;
-    let timestampField: RecordedClock | undefined;
-    let startTimeSeconds = 0, previousTime = -Infinity, segment = 0, previousContext: string | undefined;
+    let segment = 0, previousContext: string | undefined;
     let lineNumber = 0;
 
     const addLine = (line: string) => {
@@ -89,22 +85,18 @@ function createRecordedDrivingParser(fallbackGame: DesktopGame, projectSample?: 
         const validation = validateLiveTelemetryRow(flatSample);
         if (!validation.ok) return fail(validation.error!);
         const sample = flatSample as StandardTelemetrySample;
-        if (!timestampField) timestampField = finite(sample.Graphics_analyst_session_time)
-            ? 'Graphics_analyst_session_time' : 'Graphics_game_time';
-        const time = sample[timestampField];
-        if (!finite(time) || time < 0) return fail(`a non-negative ${timestampField} timestamp in seconds is required.`);
-        if (time < previousTime) return fail('timestamps move backwards; split recordings at clock resets.');
-        if (!rows.length) startTimeSeconds = time;
+        const time = sample.Graphics_analyst_session_time;
+        if (!finite(time) || time < 0) return fail('a non-negative Graphics_analyst_session_time video timestamp in seconds is required.');
+        if (!rows.length && time !== 0) return fail('the first paired video timestamp must be zero.');
+        if (rows.length && time <= rows[rows.length - 1].timeSeconds) return fail('paired video timestamps must strictly increase.');
         const context = JSON.stringify([sample.Static_car_model, sample.Static_track, sample.Static_number_of_session]);
         if (previousContext !== undefined && context !== previousContext) segment++;
-        rows.push({ sample: projectSample?.(sample) ?? sample, index: rows.length, timeSeconds: time - startTimeSeconds, segment });
-        previousTime = time;
+        rows.push({ sample: projectSample?.(sample) ?? sample, index: rows.length, timeSeconds: time, segment });
         previousContext = context;
     };
     const finish = (): RecordedDrivingSession => {
-        if (!rows.length || !game || !timestampField) throw new Error('The telemetry JSONL file contains no samples.');
-        return { id: `recorded-${++nextSessionId}`, game, rows, startTimeSeconds,
-            durationSeconds: rows[rows.length - 1].timeSeconds, timestampField };
+        if (!rows.length || !game) throw new Error('The telemetry JSONL file contains no samples.');
+        return { id: `recorded-${++nextSessionId}`, game, rows, durationSeconds: rows[rows.length - 1].timeSeconds };
     };
     return { addLine, finish };
 }
@@ -155,10 +147,7 @@ export async function parseRecordedDrivingSessionStream(stream: ReadableStream<U
 export function findRecordedGearShifts({ rows }: RecordedDrivingSession, maxSeconds: number): RecordedGearShift[] {
     const shifts: RecordedGearShift[] = [];
     let previous: { time: number; gear: number; segment: number } | undefined;
-    for (let index = 0; index < rows.length; index++) {
-        const { sample, segment, timeSeconds } = rows[index];
-        // Match telemetry lookup, which takes the last sample at a shared timestamp.
-        if (rows[index + 1]?.timeSeconds === timeSeconds) continue;
+    for (const { sample, segment, timeSeconds } of rows) {
         if (previous?.segment !== segment) previous = undefined;
         const gear = sample.Physics_gear;
         if (sample.Graphics_status !== ACC_STATUS.ACC_LIVE || !finite(gear) || !Number.isInteger(gear) || gear < 1) {
@@ -178,45 +167,52 @@ export function findRecordedGearShifts({ rows }: RecordedDrivingSession, maxSeco
     return shifts;
 }
 
-/** Finds the most recent sample at the frame's time on the telemetry clock. */
-export function findRecordedTelemetry(session: RecordedDrivingSession, telemetrySeconds: number,
-    maxAgeMs = DEFAULT_DRIVING_CONFIG.runtime.telemetryMaxAgeMs): RecordedDrivingRow | null {
-    if (!finite(telemetrySeconds) || !finite(maxAgeMs) || maxAgeMs < 0) return null;
-    const time = telemetrySeconds - session.startTimeSeconds;
-    if (time < -1e-9 || !session.rows.length) return null;
-    let low = 0, high = session.rows.length;
-    // Upper bound chooses the last sample at/before the image, never a future row.
+function firstFrameAfter(rows: RecordedDrivingRow[], seconds: number) {
+    let low = 0, high = rows.length;
     while (low < high) {
         const middle = Math.floor((low + high) / 2);
-        if (session.rows[middle].timeSeconds <= time + 1e-9) low = middle + 1;
+        if (rows[middle].timeSeconds <= seconds) low = middle + 1;
         else high = middle;
     }
-    const row = session.rows[low - 1];
-    return row && (time - row.timeSeconds) * 1000 <= maxAgeMs + 1e-6 ? row : null;
+    return low;
+}
+
+/** Finds the pair for a decoded media timestamp, allowing one microsecond of clock rounding. */
+export function findRecordedFrameTelemetry({ rows }: RecordedDrivingSession, videoSeconds: number): RecordedDrivingRow | null {
+    if (!finite(videoSeconds) || videoSeconds < 0) return null;
+    const next = firstFrameAfter(rows, videoSeconds);
+    const before = rows[next - 1], after = rows[next];
+    const beforeGap = before ? videoSeconds - before.timeSeconds : Infinity;
+    const afterGap = after ? after.timeSeconds - videoSeconds : Infinity;
+    const toleranceSeconds = 1e-6 + 1e-9;
+    if (beforeGap <= afterGap && beforeGap <= toleranceSeconds) return before;
+    return afterGap <= toleranceSeconds ? after : null;
+}
+
+/** Finds the paired frame covering a playhead position inside the video. */
+export function findRecordedTelemetryAtTime({ rows }: RecordedDrivingSession, videoSeconds: number): RecordedDrivingRow | null {
+    if (!finite(videoSeconds) || videoSeconds < 0) return null;
+    return rows[firstFrameAfter(rows, videoSeconds + 1e-9) - 1] ?? null;
 }
 
 /** Uses the recording's clock and vision features without touching the live telemetry store. */
-export function readRecordedDrivingObservation(session: RecordedDrivingSession, telemetrySeconds: number, vision: DrivingVisionFrame | undefined,
+export function readRecordedDrivingObservation(session: RecordedDrivingSession, row: RecordedDrivingRow | null, vision: DrivingVisionFrame | undefined,
     referenceLap: TopLapReferenceEntry | null, aggression: number, config: DrivingModelConfig, circuitMap: CircuitMapDto | null,
-    options: { requireVision: false; matchedRow?: RecordedDrivingRow }): RecordedObservationMetadataResult;
-export function readRecordedDrivingObservation(session: RecordedDrivingSession, telemetrySeconds: number, vision: DrivingVisionFrame | undefined,
-    referenceLap: TopLapReferenceEntry | null, aggression?: number, config?: DrivingModelConfig, circuitMap?: CircuitMapDto | null,
-    options?: { requireVision?: true; matchedRow?: RecordedDrivingRow }): RecordedObservationResult;
-export function readRecordedDrivingObservation(session: RecordedDrivingSession, telemetrySeconds: number, vision: DrivingVisionFrame | undefined,
+    options: { requireVision: false }): RecordedObservationMetadataResult;
+export function readRecordedDrivingObservation(session: RecordedDrivingSession, row: RecordedDrivingRow | null, vision: DrivingVisionFrame | undefined,
+    referenceLap: TopLapReferenceEntry | null, aggression?: number, config?: DrivingModelConfig, circuitMap?: CircuitMapDto | null): RecordedObservationResult;
+export function readRecordedDrivingObservation(session: RecordedDrivingSession, row: RecordedDrivingRow | null, vision: DrivingVisionFrame | undefined,
     referenceLap: TopLapReferenceEntry | null, aggression = DEFAULT_DRIVING_CONFIG.aggression,
     config: DrivingModelConfig = DEFAULT_DRIVING_CONFIG, circuitMap: CircuitMapDto | null = null,
-    { requireVision = true, matchedRow }: { requireVision?: boolean; matchedRow?: RecordedDrivingRow } = {}): RecordedObservationMetadataResult {
-    const row = matchedRow ?? findRecordedTelemetry(session, telemetrySeconds, config.runtime.telemetryMaxAgeMs);
-    if (!row) return { error: 'No telemetry close enough to this recorded frame. Choose another frame.' };
+    { requireVision = true }: { requireVision?: boolean } = {}): RecordedObservationMetadataResult {
+    if (!row) return { error: 'No telemetry is paired with this recorded frame. Choose another frame.' };
     const sample = row.sample;
     if (sample.Graphics_status !== ACC_STATUS.ACC_LIVE) {
         return { error: 'This recorded telemetry sample is not marked as running (Graphics_status = 2).' };
     }
-    const measuredAt = (session.startTimeSeconds + row.timeSeconds) * 1000;
-    // Clock subtraction can differ by a fraction of a microsecond at an exact match.
-    const capturedAt = Math.max(measuredAt, telemetrySeconds * 1000);
+    const capturedAt = row.timeSeconds * 1000;
     const snapshot: LiveTelemetrySnapshot = {
-        game: session.game, receivedAt: measuredAt,
+        game: session.game, receivedAt: capturedAt,
         currentTelemetry: sample, graphicsTelemetry: sample, physicsTelemetry: sample,
         sampleIndex: row.index, committedSampleCount: session.rows.length,
         telemetryStatus: ACC_STATUS.ACC_LIVE, sessionGeneration: row.segment, streamGeneration: 0,

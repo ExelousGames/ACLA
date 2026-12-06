@@ -122,8 +122,8 @@ it('scores and trains on identical data when only the recorded car XYZ changes',
         const session = parseRecordedDrivingSession(times.map(time => JSON.stringify({ ...live.currentTelemetry,
             Graphics_analyst_session_time: time, Graphics_car_coordinates: Array(60).fill({ x, y, z }),
         })).join('\n'), 'acc');
-        for (const time of times) {
-            replay.consume(readRecordedDrivingObservation(session, time, observation.vision, referenceLap, 50, config, circuitMap));
+        for (const row of session.rows) {
+            replay.consume(readRecordedDrivingObservation(session, row, observation.vision, referenceLap, 50, config, circuitMap));
         }
         await replay.finish();
         const features = (input: RecordedCriticTransition['input']) =>

@@ -13,9 +13,9 @@ beforeEach(() => { jest.resetAllMocks(); });
 
 it('loads only distinct matching recorded tracks and scopes map requests to the simulator', async () => {
     const session = parseRecordedDrivingSession([
-        { Graphics_game_time: 0, Static_track: 'monza' },
-        { Graphics_game_time: 1, Static_track: 'monza' },
-        { Graphics_game_time: 2, Static_track: 'spa' },
+        { Graphics_analyst_session_time: 0, Static_track: 'monza' },
+        { Graphics_analyst_session_time: 1, Static_track: 'monza' },
+        { Graphics_analyst_session_time: 2, Static_track: 'spa' },
     ].map((sample) => JSON.stringify(sample)).join('\n'), 'acc');
     const lap = referenceLapFixture(), map = circuitMapFixture(lap);
     loadLaps.mockResolvedValue([lap]);
@@ -41,7 +41,7 @@ it('preserves iRacing layout identities while normalizing ACC aliases', () => {
 });
 
 it('propagates a reference download failure and permits a fresh retry', async () => {
-    const session = parseRecordedDrivingSession('{"Graphics_game_time":0,"Static_track":"monza"}', 'acc');
+    const session = parseRecordedDrivingSession('{"Graphics_analyst_session_time":0,"Static_track":"monza"}', 'acc');
     list.mockResolvedValue([]);
     loadLaps.mockRejectedValueOnce(new Error('Reference download failed.')).mockResolvedValueOnce([]);
     await expect(loadRecordedDrivingReferences(session)).rejects.toThrow('Reference download failed.');
@@ -50,7 +50,7 @@ it('propagates a reference download failure and permits a fresh retry', async ()
 });
 
 it('rejects unsupported recorded simulators before requesting maps', async () => {
-    const session = parseRecordedDrivingSession('{"Graphics_game_time":0}', 'ac');
+    const session = parseRecordedDrivingSession('{"Graphics_analyst_session_time":0}', 'ac');
     await expect(loadRecordedDrivingReferences(session)).rejects.toThrow(/supports ACC and iRacing/);
     expect(list).not.toHaveBeenCalled();
     expect(loadLaps).not.toHaveBeenCalled();

@@ -533,24 +533,16 @@ the saved **Recorded batch size**, **Batches per epoch**, and **Recorded epochs*
 New models default to 8 examples per batch, 100 batches per epoch, and 10 epochs.
 One full batch makes one optimizer update.
 
-Recorded training decodes the source video and runs its own segmentation and depth
-model instances. It does not need a Live Session, a screen share, or a Track Vision
-visualization. The recorded models use a 0.5 segmentation confidence threshold and
-518-pixel depth input, matching the Live Session defaults. Keep those live settings
-when evaluating a policy trained on recordings. Counting samples and training the
-telemetry-only MPC dynamics do not run either vision model.
+Recorded training collects video frames and their timestamp-matched telemetry in one
+pass. It runs segmentation and depth on each matched frame and uses the resulting
+observations to build the training and validation sets. The recorded models use a
+0.5 segmentation confidence threshold and 518-pixel depth input, matching the Live
+Session defaults. Keep those live settings when evaluating a policy trained on
+recordings. Telemetry-only MPC dynamics training uses the matched telemetry alone.
 
-For footage with a visible timer, open its annotation and enable **Video timer
-alignment**. Select the telemetry clock shown in the video (for example, **Current
-lap time**), then pause on a clear frame. Draw one area around each set of digits
-for **Minutes**, **Seconds**, and **Milliseconds**, leaving the punctuation out of
-the boxes. Use **Test current frame** to check the recognized time and its closest
-telemetry sample, then save the annotation. The local digit model reads the three
-areas independently on each sampled frame. Training and evaluation combine the
-readings to find a matching telemetry row and skip any unreadable or unmatched
-frame. When a lap timer repeats, the recording timeline helps identify the
-correct lap. Update existing single-area timer annotations with the three areas
-before using them for training.
+Live Session recordings save a telemetry row for each video frame at that frame's
+presentation timestamp. Keep the video and its telemetry JSONL together when creating
+an annotation. Preview, training, and evaluation read the recorded pair directly.
 
 Kestrel applies GT Sophy's multi-table replay approach to recorded annotations.
 Each full batch draws a mix of plans from the driving labels

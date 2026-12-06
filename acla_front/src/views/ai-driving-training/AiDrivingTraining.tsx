@@ -6,7 +6,8 @@ import type { LiveTrajectoryMapHandle } from 'views/live-session/LiveTrajectoryM
 import type { TrackVisionHandle } from 'views/live-session/track-vision/LiveTrackVision';
 import { LiveDrivingVisionReader } from './live-driving-vision';
 import { DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH } from './driving-vision-frame';
-import { NEUTRAL, ObservationResult, readDrivingObservation, readDrivingTelemetry, type DrivingObservationMetadata } from './driving-observation';
+import { NEUTRAL, ObservationResult, readDrivingObservation, readDrivingTelemetry,
+    type DrivingObservation, type DrivingObservationMetadata } from './driving-observation';
 import { DRIVING_MPC_WARMUP_SAMPLES } from './driving-mpc';
 import { DrivingPolicy, DrivingTrainingDocument, emptyTrainingDocument, type DrivingTrainingTarget } from './driving-policy';
 import { cloneConfig, DEFAULT_DRIVING_CONFIG, MAX_EXPLORATION_GEAR, MAX_EXPLORATION_PLAN_INTERVAL_SECONDS,
@@ -25,11 +26,11 @@ import ManualDrivingControls, { ManualDrivingControlsHandle } from './ManualDriv
 import ObservationInputDelays, { type ObservationDelaySnapshot, type ObservationInputTiming } from './ObservationInputDelays';
 import RecordedFrameViewer, { RecordedDrivingFrame, RecordedFrameViewerHandle, RecordedReplayFrame, RecordedReplayPosition } from './RecordedFrameViewer';
 import RecordedPlanDiagnosticsPanel from './RecordedPlanDiagnosticsPanel';
-import { RecordedDrivingBalance, recordedSamplingCategory } from './recorded-driving-balance';
+import { recordedSamplingCategory } from './recorded-driving-balance';
 import { splitRecordedEpochs, type MeasuredRecordedEpochFrame, type RecordedEpochPartition } from './driving-recorded-epochs';
 import type { RecordedPlanDiagnostics, RecordedValidationMetrics } from './driving-recorded-evaluation';
 import { RecordedCriticPretraining, type RecordedCriticPretrainingProgress } from './driving-recorded-critic-pretraining';
-import { findRecordedTelemetry, readRecordedDrivingObservation, type RecordedObservationMetadataResult, type RecordedObservationResult } from './recorded-driving-session';
+import { readRecordedDrivingObservation, type RecordedObservationMetadataResult, type RecordedObservationResult } from './recorded-driving-session';
 import { loadRecordedDrivingReferences, RecordedDrivingReferences, recordedTrackKey } from './recorded-driving-reference';
 import { isConsecutiveRecordedObservation, RecordedDrivingReplay, type RecordedEpochProgress, type RecordedReplayProgress } from './recorded-driving-replay';
 import { selectLiveMapReference } from 'views/live-session/live-map-reference';
@@ -112,6 +113,10 @@ function validationMetricsText({ samples, pedalError, steeringError, gearAccurac
         + `${gear} · validation error ${score === null ? 'unavailable' : score.toFixed(4)}`;
 }
 type RecordingReferences = { sessionId: string; data?: RecordedDrivingReferences; error?: string };
+type CollectedRecordedFrame = MeasuredRecordedEpochFrame & Pick<RecordedReplayFrame, 'clipLabel' | 'clipId'> & {
+    recordingId: string;
+    observation: DrivingObservation;
+};
 const resolveRecordingReferences = async (session: RecordedDrivingFrame['session']): Promise<RecordingReferences> => {
     try { return { sessionId: session.id, data: await loadRecordedDrivingReferences(session) }; }
     catch (reason) { return { sessionId: session.id, error: `Could not load recorded training references. ${errorMessage(reason)}` }; }
@@ -240,14 +245,11 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     function readRecorded(frame: RecordedDrivingFrame | null, references = recordedReferences.current,
         requireVision = true): RecordedObservationResult | RecordedObservationMetadataResult {
         if (!frame) return { error: 'Waiting for a frame from replay or the annotation editor.' };
-        if (frame.timerPair && 'error' in frame.timerPair) return { error: frame.timerPair.error };
         if (!references || references.sessionId !== frame.session.id || !references.data) {
             return { error: references?.sessionId === frame.session.id && references.error
                 ? references.error : 'Loading matching circuit maps and reference laps for this recording…' };
         }
-        const matchedRow = frame.timerPair ? frame.session.rows[frame.timerPair.rowIndex] : undefined;
-        if (frame.timerPair && !matchedRow) return { error: 'The OCR-matched telemetry sample is no longer available.' };
-        const row = matchedRow ?? findRecordedTelemetry(frame.session, frame.telemetrySeconds, configuration.current.runtime.telemetryMaxAgeMs);
+        const row = frame.telemetry;
         const sample = row?.sample;
         const lap = selectLiveMapReference(references.data.laps, frame.session.game, sample?.Static_track,
             sample?.Static_car_model, sample?.Graphics_track_grip_status);
@@ -255,10 +257,10 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             ? references.data.maps.get(recordedTrackKey(frame.session.game, sample.Static_track)) ?? null : null;
         if (row && !lap) return { error: 'No reference lap matches this recording’s game, car and circuit.' };
         if (row && !map) return { error: 'No saved circuit map matches this recording. Save a matching map in Circuit Maps.' };
-        if (!requireVision) return readRecordedDrivingObservation(frame.session, frame.telemetrySeconds, undefined, lap,
-            aggressionRef.current, configuration.current, map, { requireVision: false, matchedRow });
-        return readRecordedDrivingObservation(frame.session, frame.telemetrySeconds, frame.vision, lap,
-            aggressionRef.current, configuration.current, map, { matchedRow });
+        if (!requireVision) return readRecordedDrivingObservation(frame.session, row, undefined, lap,
+            aggressionRef.current, configuration.current, map, { requireVision: false });
+        return readRecordedDrivingObservation(frame.session, row, frame.vision, lap,
+            aggressionRef.current, configuration.current, map);
     }
     const readLive = (): ObservationResult => {
         const source = directoryRef.current?.findComponentRef<TrackVisionHandle>(getVisualizationComponentName('track-vision'))?.current ?? null;
@@ -703,119 +705,92 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     : 'SAC critic pretraining complete. Checkpoint saved.');
                 return;
             }
-            const balance = train ? new RecordedDrivingBalance(config) : null;
-            const measuredFrames: (Pick<RecordedReplayFrame, 'recordingId' | 'startsRange' | 'clipLabel' | 'clipId' | 'telemetrySeconds' | 'timerPair'>
-                & MeasuredRecordedEpochFrame)[] = [];
-            let partitions: ReturnType<typeof splitRecordedEpochs> = [];
-            const decodedPartitions = new Map<string, Map<number, RecordedEpochPartition>>();
-            let previousPartition: RecordedEpochPartition | undefined;
-            let replayedFrames = 0;
+            const collected: CollectedRecordedFrame[] = [];
+            let previousFrame: CollectedRecordedFrame | undefined;
             const reportProgress = (position: RecordedReplayPosition) => { if (active()) setAnnotationProgress(position); };
-            if (balance) {
-                let lastCountError: string | undefined;
-                let previousObservation: DrivingObservationMetadata | undefined;
-                setReplayStatus('Counting aligned samples by driving category…');
-                await viewer.measure(async (frame) => {
-                    if (!active()) return;
-                    const references = await getReferences(frame);
-                    if (!active()) return;
-                    const { startsRange, clipLabel, clipId, telemetrySeconds, videoSeconds, telemetrySourceId } = frame;
-                    const recordingId = frame.recordingId ?? frame.session.id;
-                    const result = readRecorded(frame, references, false);
-                    const observation = result.observation && (!policy.current || policy.current.matches(result.observation))
-                        ? result.observation : undefined;
-                    if (!observation) lastCountError = result.error || 'Recorded inputs do not match this model.';
-                    const previousFrame = measuredFrames[measuredFrames.length - 1];
-                    const consecutive = Boolean(!startsRange && previousObservation && observation
-                        && isConsecutiveRecordedObservation(previousObservation, observation, config));
-                    const trainable = consecutive && config.recordedSamplingWeights[recordedSamplingCategory(previousFrame?.clipLabel)] > 0;
-                    measuredFrames.push({ recordingId, startsRange, clipLabel, clipId, telemetrySeconds, videoSeconds, timerPair: frame.timerPair,
-                        sourceId: frame.sourceId ?? recordingId, telemetrySourceId, telemetrySampleTime: observation?.measuredAt, consecutive, trainable });
-                    previousObservation = observation;
-                }, abort.signal, reportProgress, controlIntervalMs);
-                if (!active()) return;
-                if (!measuredFrames.some(({ consecutive }) => consecutive)) {
-                    throw new Error(lastCountError || 'No consecutive aligned samples were available for replay.');
-                }
-                partitions = splitRecordedEpochs(measuredFrames);
-                measuredFrames.forEach(({ consecutive }, index) => {
-                    if (consecutive && partitions[index - 1] === 'train' && partitions[index] === 'train') {
-                        balance.countOrigin(measuredFrames[index - 1].clipLabel);
-                    }
-                });
-                balance.prepare(lastCountError);
-                setReplayStatus('Preparing recorded training samples…');
-                setAnnotationProgress('preparing');
-            }
             let progress: RecordedReplayProgress = { samples: 0, skipped: 0, pedalError: 0, steeringError: 0 };
-            let replayDetails = '';
+            let replayLocation = '';
+            const replayDetails = (sampleCount: string) => `${replayLocation} · ${sampleCount} · ${progress.skipped} skipped`
+                + (train ? '' : ` · pedal MAE ${progress.pedalError.toFixed(3)} · steering MAE ${progress.steeringError.toFixed(3)}`)
+                + (progress.lastError ? ` · Last skipped frame: ${progress.lastError}` : '');
+            if (train) setReplayStatus('Collecting samples from recording…');
             await viewer.replay(async (frame) => {
                 if (!active()) return;
-                const measured = balance ? measuredFrames[replayedFrames] : undefined;
-                const partition = balance ? partitions[replayedFrames++] : undefined;
-                if (balance && (!measured || measured.recordingId !== (frame.recordingId ?? frame.session.id)
-                    || measured.startsRange !== frame.startsRange || measured.clipLabel !== frame.clipLabel
-                    || measured.clipId !== frame.clipId || measured.sourceId !== (frame.sourceId ?? measured.recordingId)
-                    || measured.telemetrySourceId !== frame.telemetrySourceId)) {
-                    throw new Error('The recording changed after counting aligned samples.');
-                }
-                const startsPartition = previousPartition !== partition;
-                previousPartition = partition;
-                if (balance && !partition) {
-                    replay?.startRange(active);
-                    return;
-                }
-                if (measured && partition) {
-                    const decodedTimes = decodedPartitions.get(measured.sourceId) ?? new Map<number, RecordedEpochPartition>();
-                    const seenPartition = decodedTimes.get(frame.videoSeconds);
-                    if (seenPartition && seenPartition !== partition) {
-                        throw new Error('A decoded video frame appears in both training and validation. Select nonoverlapping footage.');
-                    }
-                    decodedTimes.set(frame.videoSeconds, partition);
-                    decodedPartitions.set(measured.sourceId, decodedTimes);
-                }
-                // For OCR, never re-use the telemetry label of a different decoded image or row.
-                const measuredPair = measured?.timerPair;
-                const replayPair = frame.timerPair;
-                const changedOcrPair = measured && (measuredPair || replayPair) && (!measuredPair || 'error' in measuredPair
-                    || !replayPair || 'error' in replayPair || measuredPair.rowIndex !== replayPair.rowIndex
-                    || Math.abs(measured.telemetrySeconds - frame.telemetrySeconds) > 1e-6);
-                // Without OCR, the same seek can report a different video frame callback time.
-                const telemetrySeconds = replayPair ? frame.telemetrySeconds : measured?.telemetrySeconds ?? frame.telemetrySeconds;
                 const references = await getReferences(frame);
                 if (!active()) return;
-                const result = changedOcrPair
-                    ? { error: replayPair && 'error' in replayPair ? replayPair.error : 'The OCR telemetry pairing changed after counting samples.' }
-                    : readRecorded({ ...frame, telemetrySeconds }, references);
+                const result = readRecorded(frame, references);
+                const observation = result.observation;
                 sampledInputs.current = result;
                 setInputs(result);
-                const observation = result.observation;
-                if (!replay) {
-                    const current = await prepareRecordedPolicy(observation);
-                    if (!active()) return;
-                    if (current) {
-                        replay = new RecordedDrivingReplay(current, train, balance ?? undefined);
-                        Object.assign(replay.progress, progress);
-                        progress = replay.progress;
+                if (train) {
+                    if (observation && (!policy.current || policy.current.matches(observation))) {
+                        const { startsRange, clipLabel, clipId, videoSeconds, telemetrySourceId } = frame;
+                        const recordingId = frame.recordingId ?? frame.session.id;
+                        const consecutive = Boolean(!startsRange && previousFrame?.recordingId === recordingId
+                            && previousFrame.clipId === clipId
+                            && isConsecutiveRecordedObservation(previousFrame.observation, observation, config));
+                        const trainable = consecutive && config.recordedSamplingWeights[recordedSamplingCategory(previousFrame?.clipLabel)] > 0;
+                        previousFrame = { recordingId, clipLabel, clipId, videoSeconds, observation,
+                            sourceId: frame.sourceId ?? recordingId, telemetrySourceId, telemetrySampleTime: observation.measuredAt,
+                            consecutive, trainable };
+                        collected.push(previousFrame);
+                    } else {
+                        previousFrame = undefined;
+                        progress.skipped++;
+                        progress.lastError = result.error || 'Recorded inputs do not match this model.';
+                    }
+                } else {
+                    if (!replay) {
+                        const current = await prepareRecordedPolicy(observation);
+                        if (!active()) return;
+                        if (current) {
+                            replay = new RecordedDrivingReplay(current, false);
+                            Object.assign(replay.progress, progress);
+                            progress = replay.progress;
+                        }
+                    }
+                    if (replay) {
+                        if (frame.startsRange) replay.startRange(active);
+                        await replay.consume(result, active, frame.clipLabel, frame.clipId);
+                    } else {
+                        progress.skipped++;
+                        progress.lastError = result.error || 'Recorded inputs do not match this model.';
                     }
                 }
-                if (replay) {
-                    if (frame.startsRange || startsPartition) replay.startRange(active);
-                    await replay.consume(result, active, frame.clipLabel, frame.clipId, partition);
-                } else {
-                    progress.skipped++;
-                    progress.lastError = result.error || 'Recorded inputs do not match this model.';
-                }
                 if (!active()) return;
-                replayDetails = `${frame.recordingName ? ` · ${frame.recordingName}` : ''} · ${frame.videoSeconds.toFixed(1)} s · ${progress.samples} samples · ${progress.skipped} skipped`
-                    + (train ? '' : ` · pedal MAE ${progress.pedalError.toFixed(3)} · steering MAE ${progress.steeringError.toFixed(3)}`)
-                    + (progress.lastError ? ` · Last skipped frame: ${progress.lastError}` : '');
-                setReplayStatus(`${train ? 'Collecting samples from' : 'Evaluating'} recording${replayDetails}`);
+                const samples = train ? `${collected.length} paired frames` : `${progress.samples} samples`;
+                replayLocation = `${frame.recordingName ? ` · ${frame.recordingName}` : ''} · ${frame.videoSeconds.toFixed(1)} s`;
+                setReplayStatus(`${train ? 'Collecting samples from' : 'Evaluating'} recording${replayDetails(samples)}`);
             }, abort.signal, train ? reportProgress : undefined, controlIntervalMs);
-            if (active()) {
-                if (balance && (replayedFrames !== measuredFrames.length || !balance.complete)) {
-                    throw new Error('The recording changed after counting aligned samples.');
+            if (!active()) return;
+            if (train) {
+                if (!collected.some(({ consecutive }) => consecutive)) {
+                    throw new Error(progress.lastError || 'No consecutive aligned samples were available for replay.');
                 }
+                setReplayStatus('Preparing recorded training samples…');
+                setAnnotationProgress('preparing');
+                const partitions = splitRecordedEpochs(collected);
+                const first = collected.find((_, index) => partitions[index] !== undefined);
+                const current = await prepareRecordedPolicy(first?.observation);
+                if (!active()) return;
+                if (!current) throw new Error('Recorded inputs do not match this model.');
+                replay = new RecordedDrivingReplay(current, true, config.recordedSamplingWeights);
+                Object.assign(replay.progress, progress);
+                progress = replay.progress;
+                let previousPartition: RecordedEpochPartition | undefined;
+                for (let index = 0; index < collected.length; index++) {
+                    if (!active()) return;
+                    const frame = collected[index];
+                    const partition = partitions[index];
+                    if (!frame.consecutive || previousPartition !== partition) replay.startRange(active);
+                    previousPartition = partition;
+                    if (partition) await replay.consume({ observation: frame.observation }, active, frame.clipLabel, frame.clipId, partition);
+                    if (index % 128 === 127) await new Promise<void>((resolve) => setTimeout(resolve, 0));
+                }
+                collected.length = 0;
+                previousFrame = undefined;
+            }
+            if (active()) {
                 if (!replay || !progress.samples) throw new Error(progress.lastError || 'No consecutive aligned samples were available for replay.');
                 let summary = '';
                 if (train) {
@@ -858,7 +833,8 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     if (!active()) return;
                     setRecordedPlanDiagnostics(replay.diagnostics);
                 }
-                setReplayStatus(`Completed. ${train ? 'Learning from' : 'Evaluating'} recording${replayDetails}${summary}`);
+                const details = replayDetails(`${progress.samples} samples`);
+                setReplayStatus(`Completed. ${train ? 'Learning from' : 'Evaluating'} recording${details}${summary}`);
             }
         } catch (reason) {
             if (reason instanceof Error && reason.name === 'AbortError') abort.abort();
@@ -1088,7 +1064,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 <div className="driving-card-title"><h2>AI driver</h2><span>{inputSource === 'recorded' ? trainingRecordedDynamics ? 'Dynamics training'
                     : criticProgress ? 'Critic pretraining' : replaying ? 'Recorded replay' : 'Offline'
                     : finishing || (aiActive && !state.source) ? 'Finishing learning' : aiActive ? state.source === 'ai' ? 'Driving' : 'Human has control' : 'Not started'}</span></div>
-                {inputSource === 'recorded' && <p>Annotation training learns signed pedal intent, steering and target gears from aligned telemetry. Each annotation epoch is evaluated on held-out samples. Gaps reset observation history.</p>}
+                {inputSource === 'recorded' && <p>Annotation training learns signed pedal intent, steering and target gears from each frame’s paired telemetry. Each annotation epoch is evaluated on held-out samples. Gaps reset observation history.</p>}
                 {inputSource === 'live' && <fieldset className="driving-exploration">
                     <legend>Model predictive control (MPC)</legend>
                     <p aria-label="MPC readiness">

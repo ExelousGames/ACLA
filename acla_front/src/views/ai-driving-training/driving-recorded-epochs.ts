@@ -6,7 +6,7 @@ export interface MeasuredRecordedEpochFrame {
     telemetrySourceId?: string;
     /** Timestamp of the matched telemetry row in milliseconds. */
     telemetrySampleTime?: number;
-    /** True when the preceding measured frame forms an aligned example with this frame. */
+    /** True when the preceding collected frame forms an aligned example with this frame. */
     consecutive: boolean;
     /** True when that example's origin category has a positive sampling weight. */
     trainable: boolean;
@@ -169,7 +169,7 @@ function timeSplit(frames: readonly MeasuredRecordedEpochFrame[], target: number
     });
 }
 
-/** Assign media to fixed training and validation partitions before collecting model inputs. */
+/** Assign collected frames to fixed training and validation partitions. */
 export function splitRecordedEpochs(frames: readonly MeasuredRecordedEpochFrame[]): (RecordedEpochPartition | undefined)[] {
     let examples = 0;
     let trainable = 0;

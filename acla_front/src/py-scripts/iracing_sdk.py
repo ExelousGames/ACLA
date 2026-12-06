@@ -14,6 +14,8 @@ import struct
 import sys
 import time
 
+from capture_clock import capture_time_us
+
 
 HEADER = struct.Struct('<10i8x')
 BUFFER = struct.Struct('<ii8x')
@@ -84,6 +86,7 @@ class SnapshotReader:
 
         # The SDK copies the newest row and checks its tick again to reject tears.
         row = self.memory.read(position, row_len)
+        captured_at_us = capture_time_us()
         session = None
         if self.session_update != update:
             session = self.memory.read(session_offset, session_len).split(b'\0', 1)[0].decode('cp1252', errors='replace')
@@ -109,7 +112,7 @@ class SnapshotReader:
                 values[name] = value
         self.last_tick = tick
         self.session_update = update
-        result = {'type': 'sample', 'tick': tick, 'values': values}
+        result = {'type': 'sample', 'tick': tick, 'capturedAtUs': captured_at_us, 'values': values}
         if session is not None:
             result['sessionInfo'] = session
         return result

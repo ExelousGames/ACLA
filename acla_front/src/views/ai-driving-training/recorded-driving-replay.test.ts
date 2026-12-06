@@ -1,5 +1,4 @@
 import { RecordedDrivingReplay, type RecordedEpochProgress } from './recorded-driving-replay';
-import { RecordedDrivingBalance } from './recorded-driving-balance';
 import { cloneConfig, emptyRecordedSamplingWeights } from './driving-model-config';
 import type { DrivingPolicy, PlannedAction, PlannedActionTarget, RecordedPlanTarget } from './driving-policy';
 import type { DrivingObservation } from './driving-observation';
@@ -179,7 +178,7 @@ it('builds identical recorded model inputs when only the car’s XYZ coordinates
             Graphics_analyst_session_time: time, Graphics_car_coordinates: Array(60).fill({ x, y, z }),
         })).join('\n'), 'acc');
         const memory = new DrivingMemory(config, true);
-        const inputs = [0, 0.1].map(time => memory.encode(readRecordedDrivingObservation(session, time,
+        const inputs = session.rows.map(row => memory.encode(readRecordedDrivingObservation(session, row,
             observation.vision, referenceLap, 50, config, circuitMap).observation!));
         return assembleDrivingInput(inputs[1], config, -Infinity, inputs[1].recordedHistory).features;
     };
@@ -192,10 +191,7 @@ it('keeps zero-weight origins in recurrent history and uses their controls for o
     const frames = [frame(1000), frame(1100),
         frame(1200, { controls: { throttle: 0.4, brake: 0, steering: 0 } }), frame(1300)];
     const labels = [undefined, 'Hairpin', undefined, 'Hairpin'];
-    const balance = new RecordedDrivingBalance(fake.configuration);
-    frames.forEach((observation, index) => balance.count(observation, labels[index]));
-    balance.prepare();
-    const replay = new RecordedDrivingReplay(fake as unknown as DrivingPolicy, true, balance);
+    const replay = new RecordedDrivingReplay(fake as unknown as DrivingPolicy, true, fake.configuration.recordedSamplingWeights);
 
     for (let index = 0; index < frames.length; index++) {
         await replay.consume({ observation: frames[index] }, undefined, labels[index]);
@@ -208,7 +204,6 @@ it('keeps zero-weight origins in recurrent history and uses their controls for o
     expect(targets.map(({ step }) => step)).toEqual([0, 1, 2]);
     expect(targets[1].action.pedal).toBe(0.4);
     expect(replay.progress.samples).toBe(4);
-    expect(balance.complete).toBe(true);
 });
 
 it('learns next-sample controls and target gear from the earlier observation', async () => {
@@ -304,7 +299,7 @@ it.each([
         Graphics_analyst_session_time: times[index], Physics_gear: gear === undefined ? undefined : gear + 1 })).join('\n'), 'acc');
 
     for (let index = 0; index < gears.length; index++) {
-        const result = readRecordedDrivingObservation(session, times[index], fixture.observation.vision,
+        const result = readRecordedDrivingObservation(session, session.rows[index], fixture.observation.vision,
             fixture.referenceLap, 50, fake.configuration, fixture.circuitMap);
         const gear = gears[index];
         expect(result.observation).toMatchObject({ gear: gear ?? 0, gearAvailable: gear !== undefined && gear >= -1 });

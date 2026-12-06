@@ -34,9 +34,9 @@ interface ScrubGesture {
     timer?: ReturnType<typeof setTimeout>;
 }
 
-export default function RecordedTimeline({ time, duration, disabled, seek, session, telemetryStart }: {
+export default function RecordedTimeline({ time, duration, disabled, seek, session }: {
     time: number; duration: number; disabled: boolean; seek: (seconds: number) => void;
-    session: RecordedDrivingSession | null; telemetryStart: number;
+    session: RecordedDrivingSession | null;
 }) {
     const hintId = useId();
     const input = useRef<HTMLInputElement>(null);
@@ -50,9 +50,9 @@ export default function RecordedTimeline({ time, duration, disabled, seek, sessi
     const start = clamp(windowStart, 0, duration - span);
     const end = start + span;
     const playhead = span ? clamp((time - start) / span, 0, 1) * 100 : 0;
-    const paths = useMemo(() => session && span > 0 ? buildRecordedTimelinePaths(session, telemetryStart, start, end) : null,
-        [session, telemetryStart, start, end, span]);
-    const values = session ? recordedTimelineValues(session, telemetryStart, time) : null;
+    const paths = useMemo(() => session && span > 0 ? buildRecordedTimelinePaths(session, start, end) : null,
+        [session, start, end, span]);
+    const values = session ? recordedTimelineValues(session, time) : null;
 
     useEffect(() => {
         // Keep the view still during playback until the playhead leaves it. The full recording stays seekable below.

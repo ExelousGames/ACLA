@@ -63,7 +63,7 @@ class AccPythonReader {
       try {
         this.child = this.spawn(
           this.options.pythonExecutable,
-          ['-u', scriptPath, '--stream'],
+          ['-u', scriptPath, '--stream', ...(this.options.pairedVideo === true ? ['--paired-video'] : [])],
           {
             cwd: this.options.scriptDirectory,
             stdio: ['ignore', 'pipe', 'pipe'],
@@ -111,6 +111,7 @@ class AccPythonReader {
         }
 
         const frame = { game: 'acc', sample };
+        if (Object.hasOwn(packet, 'capturedAtUs')) frame.capturedAtUs = packet.capturedAtUs;
         this.emit?.({ type: 'frame', frame });
         resolveStarted();
       });

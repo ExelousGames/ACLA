@@ -2,24 +2,14 @@ import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { DesktopGame } from 'contexts/DesktopGameContext';
 import trainingLabels from 'data/recorded-training-labels.json';
 import type { RecordedGearShift } from './recorded-driving-session';
-import type { RecordedOcrTelemetryField, RecordedTimerPart } from './recorded-ocr-timing';
 
 export interface TrainingRange { start: number; end: number; label?: string }
-/** Crop bounds relative to the decoded video image, not the preview element. */
-export interface RecordedTimerRegion { x: number; y: number; width: number; height: number }
-export type RecordedTimerRegions = Record<RecordedTimerPart, RecordedTimerRegion>;
-export interface RecordedTimerAlignmentSettings { field: RecordedOcrTelemetryField; regions: RecordedTimerRegions }
-interface LegacyRecordedTimerAlignment { field: RecordedOcrTelemetryField; region: RecordedTimerRegion }
 export interface TrainingRangeDraft {
     /** Null uses the full overlap. An empty list selects no footage. */
     ranges: TrainingRange[] | null;
     fullRecordingLabel?: string;
     /** Null clears a saved simulator override. */
     game?: DesktopGame | null;
-    /** Legacy saved alignment relative to the first telemetry sample. */
-    offsetSeconds?: number;
-    /** Null clears saved OCR alignment. */
-    timerAlignment?: RecordedTimerAlignmentSettings | LegacyRecordedTimerAlignment | null;
 }
 interface SavedTrainingSelection extends TrainingRangeDraft {
     version: 2;
@@ -33,7 +23,6 @@ export interface TrainingAnnotation {
     selection: SavedTrainingSelection;
     videoUrl: string;
     telemetryUrl: string;
-    videoTelemetryStartSeconds?: number;
 }
 
 declare global {
@@ -229,7 +218,6 @@ interface Props {
     step: number;
     overlap: TrainingRange | null;
     gearShifts: RecordedGearShift[];
-    shiftVideoOffset: number;
     disabled: boolean;
     dirty: boolean;
     canSave: boolean;
@@ -239,7 +227,7 @@ interface Props {
     save(): void;
 }
 
-export default function RecordedTrainingRanges({ selection, duration, time, step, overlap, gearShifts, shiftVideoOffset, disabled, dirty, canSave,
+export default function RecordedTrainingRanges({ selection, duration, time, step, overlap, gearShifts, disabled, dirty, canSave,
     playhead, seek, change, save }: Props) {
     const ranges = selection.ranges ?? [];
     const [start, setStart] = useState('');
@@ -298,7 +286,7 @@ export default function RecordedTrainingRanges({ selection, duration, time, step
         for (let index = 0; index < gearShifts.length; index++) {
             const shift = gearShifts[index];
             if (shift.direction !== direction) continue;
-            const before = shift.before + shiftVideoOffset, after = shift.after + shiftVideoOffset;
+            const { before, after } = shift;
             if (before < overlap.start - 1e-7 || after > overlap.end + 1e-7) continue;
             if (nearest && Math.abs(at - after) >= Math.abs(at - nearest.at)) continue;
 
@@ -317,7 +305,7 @@ export default function RecordedTrainingRanges({ selection, duration, time, step
             let lastShiftTime = after;
             for (let next = index + 1; next < gearShifts.length; next++) {
                 const future = gearShifts[next];
-                const futureTime = future.after + shiftVideoOffset;
+                const futureTime = future.after;
                 if (futureTime > lookaheadEnd + 1e-7) break;
                 if (future.direction === direction) lastShiftTime = futureTime;
             }

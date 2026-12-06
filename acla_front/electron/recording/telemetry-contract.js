@@ -12,8 +12,11 @@ function validateSourceFrame(frame, expectedGame) {
   }
   const sampleResult = validateLiveTelemetryRow(frame.sample);
   if (!sampleResult.ok) return sampleResult;
-  if (Object.keys(frame).some((key) => key !== 'game' && key !== 'sample')) {
+  if (Object.keys(frame).some((key) => key !== 'game' && key !== 'sample' && key !== 'capturedAtUs')) {
     return { ok: false, error: 'Source frame contains unsupported transport fields.' };
+  }
+  if (Object.hasOwn(frame, 'capturedAtUs') && (!Number.isSafeInteger(frame.capturedAtUs) || frame.capturedAtUs < 0)) {
+    return { ok: false, error: 'Source frame capture time must be a non-negative integer in microseconds.' };
   }
   return { ok: true, value: frame };
 }

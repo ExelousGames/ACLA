@@ -144,7 +144,7 @@ class RecordingWriter {
   queueSample(sample) {
     const sequence = ++this.sequence;
     this.batch.push({ sequence, sample });
-    if (this.batch.length >= MAX_BATCH_SAMPLES) {
+    if (this.video || this.batch.length >= MAX_BATCH_SAMPLES) {
       this.flush();
     } else if (this.batchTimer === null) {
       this.batchTimer = setTimeout(() => this.flush(), BATCH_INTERVAL_MS);
@@ -256,6 +256,7 @@ function runWriterWorker() {
     }
     if (message?.type === 'video-frame' && writer) {
       try {
+        // The queued write reports its commit after this acceptance message.
         writer.acceptVideoFrame(message.timestamp, message.sample);
         parentSend({ type: 'video-frame-accepted', service: 'writer', game: writer.game, timestamp: message.timestamp });
       } catch (error) {

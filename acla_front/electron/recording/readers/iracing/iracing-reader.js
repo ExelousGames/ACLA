@@ -99,7 +99,9 @@ class IRacingReader {
           ...this.adapter.adapt(packet),
           Graphics_analyst_session_time: (this.now() - this.startedAt) / 1000,
         };
-        delivered = this.emit({ type: 'frame', frame: { game: this.game, sample } });
+        const frame = { game: this.game, sample };
+        if (Object.hasOwn(packet, 'capturedAtUs')) frame.capturedAtUs = packet.capturedAtUs;
+        delivered = this.emit({ type: 'frame', frame });
       } else if (packet.type === 'disconnected') {
         this.adapter.reset();
       } else if (packet.type !== 'idle') {

@@ -108,7 +108,6 @@
       "src/common/preload.js",
       "src/data/live-telemetry-dataset.js",
       "src/data/recorded-training-labels.json",
-      "src/data/session-video-timing.js",
       "electron/**/*"
     ],
     "extraResources": [

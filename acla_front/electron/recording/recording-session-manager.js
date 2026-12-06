@@ -49,7 +49,7 @@ function settleReject(target, error) {
 }
 
 function rejectPendingVideoOperations(managed, error) {
-  if (managed.pendingVideoFrame) settleReject(managed.pendingVideoFrame.accepted, error);
+  if (managed.pendingVideoFrame) settleReject(managed.pendingVideoFrame.committed, error);
   if (managed.pendingVideoCommit) settleReject(managed.pendingVideoCommit.committed, error);
 }
 
@@ -147,7 +147,7 @@ class RecordingSessionManager {
 
   async recordVideoFrame({ ownerWebContentsId, filePath, timestamp, sample } = {}) {
     const managed = this._requireActiveVideoRecording(ownerWebContentsId, filePath);
-    if (managed.videoFinalizing || managed.pendingVideoFrame) {
+    if (managed.videoFinalizing || managed.pendingVideoFrame || managed.committedRowCount !== managed.videoFrameCount) {
       throw new Error('The recording writer is not accepting another video frame.');
     }
     if (!isNextVideoTimestamp(timestamp, managed.lastVideoTimestamp)) {
@@ -156,19 +156,18 @@ class RecordingSessionManager {
     const validation = validateSourceFrame({ game: managed.game, sample }, managed.game);
     if (!validation.ok) throw new Error(validation.error);
 
-    const accepted = deferred();
+    const committed = deferred();
     const completion = withTimeout(
-      accepted.promise,
+      committed.promise,
       SHUTDOWN_TIMEOUT_MS,
-      'The recording writer did not accept the video frame telemetry.',
+      'The recording writer did not save the video frame telemetry.',
     );
-    const pending = { timestamp, accepted, completion };
-    managed.pendingVideoFrame = pending;
+    managed.pendingVideoFrame = { timestamp, sequence: managed.videoFrameCount + 1, committed, completion };
     try {
       try {
         safePostMessage(managed.writer, { type: 'video-frame', timestamp, sample });
       } catch (error) {
-        settleReject(accepted, error);
+        settleReject(committed, error);
       }
       await completion;
     } finally {
@@ -311,12 +310,12 @@ class RecordingSessionManager {
           } else fail(new Error(`${service} sent an invalid ready message.`));
         } else if (message.type === 'video-frame-accepted' && service === 'writer') {
           const pending = managed.pendingVideoFrame;
-          if (!pending || pending.accepted.settled || message.game !== game || message.timestamp !== pending.timestamp) {
+          if (!pending || pending.sequence !== managed.videoFrameCount + 1
+            || message.game !== game || message.timestamp !== pending.timestamp) {
             return fail(new Error('Writer acknowledged an unexpected video frame.'));
           }
           managed.lastVideoTimestamp = pending.timestamp;
-          managed.videoFrameCount += 1;
-          settleResolve(pending.accepted);
+          managed.videoFrameCount = pending.sequence;
         } else if (message.type === 'committed' && service === 'writer') {
           if (message.game !== game
             || !Number.isSafeInteger(message.fromSequence)
@@ -329,6 +328,8 @@ class RecordingSessionManager {
             fail(new Error('Writer sent a non-contiguous commit range.'));
           } else {
             managed.committedRowCount = message.committedCount;
+            const frame = managed.pendingVideoFrame;
+            if (frame?.sequence === managed.committedRowCount) settleResolve(frame.committed);
             const pending = managed.pendingVideoCommit;
             if (pending?.frameCount === managed.committedRowCount) settleResolve(pending.committed);
           }
@@ -416,7 +417,9 @@ class RecordingSessionManager {
       safePostMessage(reader, {
         type: 'initialize',
         game,
-        readerOptions: config.readerOptions,
+        readerOptions: game === 'acc' && managed.video
+          ? { ...config.readerOptions, pairedVideo: true }
+          : config.readerOptions,
         portRoles: ['frameToWriter', 'frameToView'],
       }, [readerToWriter.port1, readerToView.port1]);
       untransferred.delete(readerToWriter.port1);

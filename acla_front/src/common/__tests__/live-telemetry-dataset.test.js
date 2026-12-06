@@ -74,11 +74,13 @@ describe('live telemetry dataset boundary', () => {
                 await started;
             }
             const elapsedSeconds = [0.125, 1.25, 4, 5.5];
+            const captureTimes = [12_123_000, 13_001_000, 15_750_000, 17_250_000];
             for (const [tick, time] of [12.125, 12.125, undefined, 0].entries()) {
                 now = 2500 + elapsedSeconds[tick] * 1000;
                 const status = [2, 3, 0, 2][tick];
+                const capturedAtUs = captureTimes[tick];
                 if (game === 'acc') {
-                    lines.emit('line', JSON.stringify({ type: 'sample',
+                    lines.emit('line', JSON.stringify({ type: 'sample', capturedAtUs,
                         sharedMemory: {
                             Physics: { velocity: { x: -4, y: 2, z: -9 } },
                             Graphics: { status, car_coordinates: Array(60).fill({ x: 10, y: 20, z: -30 }) },
@@ -86,7 +88,7 @@ describe('live telemetry dataset boundary', () => {
                         broadcasting: { positions: {}, sessionTime: time === undefined ? null : time * 1000 },
                     }));
                 } else {
-                    child.stdout.write(`${JSON.stringify({ type: 'sample', tick,
+                    child.stdout.write(`${JSON.stringify({ type: 'sample', tick, capturedAtUs,
                         values: { IsOnTrack: status !== 0, IsReplayPlaying: false, SessionTime: time,
                             PlayerTrackSurface: tick === 0 ? 0 : -1 } })}\n`);
                 }
@@ -105,10 +107,12 @@ describe('live telemetry dataset boundary', () => {
             events.forEach((event) => writer.acceptFrame(event.frame));
             await writer.end();
             expect(events.map((event) => event.type)).toEqual(['frame', 'frame', 'frame', 'frame']);
+            expect(events.map((event) => event.frame.capturedAtUs)).toEqual(captureTimes);
             expect(events.map((event) => event.frame.sample.Graphics_analyst_session_time)).toEqual(elapsedSeconds);
             expect(updates.map((update) => update.sample)).toEqual(events.map((event) => event.frame.sample));
             const rows = fs.readFileSync(filePath, 'utf8').trim().split('\n').map(JSON.parse);
             expect(rows).toEqual(events.map((event) => event.frame.sample));
+            expect(rows[0]).not.toHaveProperty('capturedAtUs');
             if (game === 'acc') {
                 expect(rows[0]).toMatchObject({
                     Physics_velocity_x: -4, Physics_velocity_y: -9, Physics_velocity_z: 2,
@@ -213,18 +217,21 @@ describe('live telemetry dataset boundary', () => {
         }
     });
 
-    it('adapts raw ACC captures to dataset rows and keeps control packets outside them', async () => {
+    it.each([false, true])('adapts raw ACC captures in paired video mode %s', async (pairedVideo) => {
         const child = new EventEmitter();
         child.stdout = new PassThrough();
         child.stderr = new PassThrough();
         child.kill = () => child.emit('close', 0, null);
         const lines = new EventEmitter();
         lines.close = jest.fn();
+        const spawn = jest.fn(() => child);
         const reader = new AccPythonReader({
-            runtime: 'python', pythonExecutable: 'python', scriptDirectory: os.tmpdir(), scriptName: 'capture.py',
-        }, { spawn: () => child, createInterface: () => lines });
+            runtime: 'python', pythonExecutable: 'python', scriptDirectory: os.tmpdir(), scriptName: 'capture.py', pairedVideo,
+        }, { spawn, createInterface: () => lines });
         const emit = jest.fn();
         const started = reader.start(emit);
+        expect(spawn).toHaveBeenCalledWith('python', ['-u', path.join(os.tmpdir(), 'capture.py'), '--stream',
+            ...(pairedVideo ? ['--paired-video'] : [])], expect.any(Object));
         lines.emit('line', '{"available":false}');
         expect(emit).not.toHaveBeenCalled();
         lines.emit('line', JSON.stringify({ type: 'sample',

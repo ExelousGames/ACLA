@@ -31,8 +31,8 @@ describe('shared recording architecture', () => {
     });
 
     it('enforces the exhaustive standard flat telemetry contract', () => {
-        expect(LIVE_TELEMETRY_FIELDS).toHaveLength(273);
-        expect(Object.keys(LIVE_TELEMETRY_DATASET)).toHaveLength(273);
+        expect(LIVE_TELEMETRY_FIELDS).toHaveLength(274);
+        expect(Object.keys(LIVE_TELEMETRY_DATASET)).toHaveLength(274);
         expect(validateLiveTelemetryRow({
             Physics_speed_kmh: 120.5,
             Graphics_completed_lap: 2,
@@ -61,7 +61,7 @@ describe('shared recording architecture', () => {
             },
         ));
 
-        expect(Object.keys(documented)).toHaveLength(273);
+        expect(Object.keys(documented)).toHaveLength(274);
         expect(LIVE_TELEMETRY_DATASET).toEqual(documented);
     });
 
@@ -129,7 +129,6 @@ describe('shared recording architecture', () => {
             if (type === 'initialize') reader.emit('message', { type: 'ready', game, startedAt: 1 });
             if (type === 'stop') {
                 reader.emit('message', { type: 'stopped', game });
-                if (action === 'stop') reportCommit();
                 writer.emit('message', { type: 'finalized', game, filePath, writtenSamples: 1 });
                 view.emit('message', { type: 'stopped', game });
             }
@@ -143,25 +142,32 @@ describe('shared recording architecture', () => {
         });
         await manager.startSession({ game, video: true, ownerWebContentsId: 7 });
         expect(writer.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'initialize', video: true }), expect.any(Array));
+        expect(reader.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+            type: 'initialize', readerOptions: expect.objectContaining({ pairedVideo: true }),
+        }), expect.any(Array));
         const request = { ownerWebContentsId: 7, filePath, timestamp: 0, sample: { Physics_speed_kmh: 110 } };
         await expect(manager.recordVideoFrame({ ...request, ownerWebContentsId: 8 })).rejects.toThrow('active paired recording');
         await expect(manager.recordVideoFrame({ ...request, timestamp: 0.1 })).rejects.toThrow('start at zero');
-        const accepted = manager.recordVideoFrame(request);
+        const onSaved = jest.fn();
+        const saved = manager.recordVideoFrame(request).then(onSaved);
         expect(writer.postMessage).toHaveBeenLastCalledWith({ type: 'video-frame', timestamp: 0, sample: request.sample });
         const stopped = action === 'stop' ? manager.stopSession(7) : undefined;
         expect(reader.postMessage).not.toHaveBeenCalledWith({ type: 'stop' });
         writer.emit('message', { type: 'video-frame-accepted', game, timestamp: 0 });
-        await accepted;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (action === 'save') {
+            await expect(manager.recordVideoFrame({ ...request, timestamp: 0.1 })).rejects.toThrow('not accepting');
+        }
+        expect(onSaved).not.toHaveBeenCalled();
+        expect(reader.postMessage).not.toHaveBeenCalledWith({ type: 'stop' });
+        reportCommit();
+        await saved;
+        expect(onSaved).toHaveBeenCalledTimes(1);
         if (action === 'save') {
             const finalization = { ownerWebContentsId: 7, filePath, frameCount: 1 };
             await expect(manager.waitForVideoFrames({ ...finalization, frameCount: 2 })).rejects.toThrow('frame counts');
-            const onSaved = jest.fn();
-            const saved = manager.waitForVideoFrames(finalization).then(onSaved);
+            await expect(manager.waitForVideoFrames(finalization)).resolves.toBeUndefined();
             await expect(manager.recordVideoFrame({ ...request, timestamp: 0.1 })).rejects.toThrow();
-            expect(onSaved).not.toHaveBeenCalled();
-            reportCommit();
-            await saved;
-            expect(onSaved).toHaveBeenCalledTimes(1);
         }
         await expect(stopped ?? manager.stopSession(7)).resolves.toEqual({ game, filePath, writtenSamples: 1 });
     });
@@ -207,9 +213,10 @@ describe('shared recording architecture', () => {
     it('writes one telemetry row per video frame and acknowledges simulator packets independently', async () => {
         const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'acla-video-telemetry-'));
         const onReaderFrameAccepted = jest.fn();
+        const parentSend = jest.fn();
         const writer = new RecordingWriter({
             game: 'iracing', video: true, recordingDirectory: directory, onReaderFrameAccepted,
-            progressPort: { postMessage: jest.fn() }, parentSend: jest.fn(),
+            progressPort: { postMessage: jest.fn() }, parentSend,
         });
         try {
             const filePath = await writer.open();
@@ -229,6 +236,8 @@ describe('shared recording architecture', () => {
                 { ...sample, Graphics_analyst_session_time: 0 },
                 { ...sample, Graphics_analyst_session_time: 0.065 },
             ]);
+            expect(parentSend).toHaveBeenNthCalledWith(1, expect.objectContaining({ type: 'committed', fromSequence: 1, toSequence: 1 }));
+            expect(parentSend).toHaveBeenNthCalledWith(2, expect.objectContaining({ type: 'committed', fromSequence: 2, toSequence: 2 }));
             expect(sample.Graphics_analyst_session_time).toBe(2.5);
         } finally {
             if (writer.stream) await writer.end();
@@ -305,6 +314,39 @@ describe('shared recording architecture', () => {
             expect.objectContaining({ type: 'frame', sample: samples[0], sequence: 1 }),
             expect.objectContaining({ type: 'frame', sample: samples[1], sequence: 2 }),
         ]);
+    });
+
+    it('delivers optional capture timestamps through the recording view bridge', () => {
+        const ipcRenderer = new EventEmitter();
+        const contextBridge = { exposeInMainWorld: jest.fn() };
+        jest.doMock('electron', () => ({ ipcRenderer, contextBridge }));
+        try {
+            jest.isolateModules(() => require('../preload'));
+            const [, electronAPI] = contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'electronAPI');
+            const onUpdate = jest.fn();
+            electronAPI.onRecordingViewUpdate(onUpdate);
+            const port = { start: jest.fn(), close: jest.fn(), postMessage: jest.fn() };
+            ipcRenderer.emit('recording-view-port', { ports: [port] }, { game: 'acc' });
+
+            const view = new RecordingView({
+                game: 'acc',
+                updatesPort: { postMessage: (data) => port.onmessage({ data }) },
+                parentSend: jest.fn(),
+            });
+            const sample = { Physics_speed_kmh: 100 };
+            view.acceptFrame({ game: 'acc', sample });
+            view.acceptFrame({ game: 'acc', sample, capturedAtUs: 123456 });
+
+            const [first, second] = onUpdate.mock.calls.map(([update]) => update);
+            expect(first).not.toHaveProperty('capturedAtUs');
+            expect(second).toEqual({ ...first, sequence: 2, capturedAtUs: 123456 });
+
+            port.onmessage({ data: { ...second, sequence: 3, capturedAtUs: 1.5 } });
+            expect(onUpdate).toHaveBeenCalledTimes(2);
+            expect(port.close).toHaveBeenCalledTimes(1);
+        } finally {
+            jest.dontMock('electron');
+        }
     });
 
     it('holds each saved-file chunk until its consumer acknowledges it', async () => {
