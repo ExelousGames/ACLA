@@ -69,8 +69,7 @@
     "demonstrationGradientLimit": 5,
     "gradientNormLimit": 1,
     "actionEpsilon": 0.001,
-    "weightLimit": 5,
-    "planTargetToleranceMs": 50
+    "weightLimit": 5
   },
   "recordedBatchSize": 8,
   "recordedBatchesPerEpoch": 100,

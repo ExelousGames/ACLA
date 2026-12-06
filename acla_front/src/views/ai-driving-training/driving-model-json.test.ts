@@ -352,11 +352,18 @@ it('detects different feature meaning or ordering even when the vector length is
     }
 });
 
-it('uses the JSON plan times and target tolerance for delayed training', async () => {
+it.each([20, 50, 100, 500])('drops the retired %i ms recorded target tolerance when loading a model', (planTargetToleranceMs) => {
+    const document = emptyTrainingDocument();
+    const legacy = { ...document, configuration: { ...document.configuration,
+        learning: { ...document.configuration.learning, planTargetToleranceMs } } };
+    expect(readTrainingDocument(legacy)).toEqual(document);
+    expect(legacy.configuration.learning.planTargetToleranceMs).toBe(planTargetToleranceMs);
+});
+
+it('uses the saved plan times with the fixed 100 ms tolerance for delayed training', async () => {
     const { observation } = trainingFixture();
     const config = cloneConfig();
     config.actions.planTimesSeconds = [0, 0.3, 1.2];
-    config.learning.planTargetToleranceMs = 20;
     const policy = DrivingPolicy.restore(new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint());
     const learn = jest.spyOn(policy, 'learnRecordedPlanAsync').mockResolvedValue(undefined);
     jest.spyOn(policy, 'learnRecordedBatchAsync').mockImplementation(async (plans) => {
@@ -367,9 +374,9 @@ it('uses the JSON plan times and target tolerance for delayed training', async (
     const features = new DrivingMemory(config).encode(observation);
     const target = { action: { pedal: 0, steering: 0, gear: 4 } };
     training.record(policy, features, target, 1000);
-    training.record(policy, undefined, target, 1310);
+    training.record(policy, undefined, target, 1400);
     expect(learn).not.toHaveBeenCalled();
-    training.record(policy, undefined, target, 2221);
+    training.record(policy, undefined, target, 2301);
     for await (const { plans } of training.batches(1)) await policy.learnRecordedBatchAsync(plans, () => true);
     expect(learn).toHaveBeenCalledTimes(1);
     expect(learn).toHaveBeenCalledWith(features, [{ step: 0, ...target }, { step: 1, ...target }]);

@@ -313,14 +313,14 @@ it.each([
     expect(replay.progress.samples).toBe(targets.length + 1);
 });
 
-it.each(['gap', 'missing replay tick', 'session', 'reference', 'position', 'duplicate clock', 'telemetry still at the prior frame', 'range start'])(
+it.each(['gap', 'capture gap above tolerance', 'session', 'reference', 'position', 'duplicate clock', 'telemetry still at the prior frame', 'range start'])(
     'keeps the preceding targets available for batching and resets history at %s', async (kind) => {
         const { fake, replay, frame, finish, learned } = setup();
         await replay.consume({ observation: frame(1000) });
         const previous = frame(1100);
         if (kind === 'telemetry still at the prior frame') previous.measuredAt = 1050;
         await replay.consume({ observation: previous });
-        const timestamps: Record<string, number> = { gap: 3000, 'missing replay tick': 1300, 'duplicate clock': 1100 };
+        const timestamps: Record<string, number> = { gap: 3000, 'capture gap above tolerance': 1301, 'duplicate clock': 1100 };
         const at = timestamps[kind] ?? 1200;
         const changed = frame(at);
         if (kind === 'session') changed.session = 'new-recorded-session';
@@ -338,6 +338,18 @@ it.each(['gap', 'missing replay tick', 'session', 'reference', 'position', 'dupl
         expect(learned()[1][0].vision.slice(0, 3)).toEqual([null, null, null]);
         expect(learned().map(([, targets]) => targets.map(({ step }) => step))).toEqual([[0], [0]]);
     });
+
+it('labels a recorded plan slot with an action exactly 100 ms late', async () => {
+    const { replay, frame, finish, learned } = setup();
+    await replay.consume({ observation: frame(1000) });
+    await replay.consume({ observation: frame(1100) });
+    await replay.consume({ observation: frame(1300, { gear: 4, controls: { throttle: 0, brake: 0.6, steering: -0.4 } }) });
+    await finish();
+
+    const [, targets] = learned()[0];
+    const brake = { action: { pedal: -0.6, steering: -0.4, gear: 4 }, gearWeight: 1 };
+    expect(targets.slice(1)).toEqual([{ step: 1, ...brake }, { step: 2, ...brake }]);
+});
 
 it('keeps history and future targets across missing lap position samples', async () => {
     const { replay, frame, finish, learned } = setup();
@@ -370,21 +382,31 @@ it('counts invalid inputs and incompatible samples as skipped and does not bridg
     expect(fake.learnRecordedPlanAsync).toHaveBeenCalledTimes(2);
 });
 
-it('uses next-sample controls for first-action progress and retains partial plans', async () => {
+it('includes later action errors in evaluation metrics when partial plans are flushed', async () => {
     const { fake, replay, frame } = setup(false);
+    const recorded = { gear: 3, controls: { throttle: 0.5, brake: 0, steering: 0.2 } };
+    fake.predictRecordedPlanAsync.mockResolvedValueOnce(fake.planTimes.map((timeSeconds, step) => ({
+        timeSeconds, action: step === 1 ? { pedal: -0.7, steering: -0.4, gear: 4 } : { pedal: 0.5, steering: 0.2, gear: 3 },
+    })));
+
     await replay.consume({ observation: frame(1000, { gear: 3, controls: { throttle: 0.3, brake: 0, steering: 0 } }) });
-    await replay.consume({ observation: frame(1100, { gear: 4, controls: { throttle: 0, brake: 0.5, steering: -0.4 } }) });
-    await replay.consume({ observation: frame(1200, { gear: 3, controls: { throttle: 0.9, brake: 0, steering: 0.1 } }) });
+    await replay.consume({ observation: frame(1100, recorded) });
+    await replay.consume({ observation: frame(1200, recorded) });
     expect(replay.progress.samples).toBe(2);
-    expect(replay.progress.pedalError).toBeCloseTo(0.7);
-    expect(replay.progress.steeringError).toBeCloseTo(0.35);
+    expect(replay.evaluationMetrics).toMatchObject({ samples: 0, actionTargets: 0, score: null });
     expect(fake.predictRecordedPlanAsync.mock.calls.map(([input]) => input.recurrent?.capturedAt)).toEqual([1000, 1100]);
     expect(fake.decideAsync).not.toHaveBeenCalled();
     expect(fake.trainBatchAsync).not.toHaveBeenCalled();
+
     await replay.finish();
     expect(fake.learnRecordedPlanAsync).not.toHaveBeenCalled();
+    expect(replay.evaluationMetrics).toMatchObject({ samples: 2, actionTargets: 3 });
+    expect(replay.evaluationMetrics?.pedalError).toBeCloseTo(0.4);
+    expect(replay.evaluationMetrics?.steeringError).toBeCloseTo(0.2);
+    expect(replay.evaluationMetrics?.gearAccuracy).toBeCloseTo(2 / 3);
+    expect(replay.evaluationMetrics?.score).toBeCloseTo(1.9 / 9);
     expect(replay.diagnostics).toMatchObject({ totalPlans: 2, completePlans: 0, matchingPlans: 0,
-        byStep: [{ actionTargets: 2 }, { actionTargets: 1 }, { actionTargets: 0 }, { actionTargets: 0 }] });
+        byStep: [{ actionTargets: 2, matchedActions: 2 }, { actionTargets: 1, matchedActions: 0 }, { actionTargets: 0 }, { actionTargets: 0 }] });
 });
 
 it('reports later action errors and keeps complete plans within their labeled clip', async () => {
@@ -399,20 +421,21 @@ it('reports later action errors and keeps complete plans within their labeled cl
 
     expect(replay.diagnostics).toMatchObject({ totalPlans: 6, completePlans: 1, matchingPlans: 0,
         byStep: [
-            { actionTargets: 6, throttleOnBrake: 1 },
-            { actionTargets: 4, throttleOnBrake: 1 },
-            { actionTargets: 2, throttleOnBrake: 1, pedalBias: 0.5 },
-            { actionTargets: 1, throttleOnBrake: 0, matchedActions: 1 },
+            { actionTargets: 6, pedalBias: 1 / 6 },
+            { actionTargets: 4, pedalBias: 0.25 },
+            { actionTargets: 2, pedalBias: 0.5 },
+            { actionTargets: 1, pedalBias: 0, matchedActions: 1 },
         ] });
 });
 
 it('measures the full distance between opposite signed commands', async () => {
     const { fake, replay, frame } = setup(false);
+    fake.planTimes.splice(1);
     fake.predictRecordedPlanAsync.mockResolvedValueOnce([{ timeSeconds: 0, action: { pedal: -0.8, steering: 0, gear: 3 } }]);
     await replay.consume({ observation: frame(1000, { controls: { throttle: 0.1, brake: 0, steering: 0 } }) });
     await replay.consume({ observation: frame(1100, { controls: { throttle: 0.5, brake: 0, steering: 0 } }) });
-    expect(replay.progress.pedalError).toBeCloseTo(1.3);
-    expect(replay.progress.steeringError).toBe(0);
+    expect(replay.evaluationMetrics?.pedalError).toBeCloseTo(1.3);
+    expect(replay.evaluationMetrics?.steeringError).toBe(0);
 });
 
 it('ignores an inference that completes after cancellation', async () => {
@@ -425,7 +448,8 @@ it('ignores an inference that completes after cancellation', async () => {
     active = false;
     finish([{ timeSeconds: 0, action: { pedal: 1, steering: 1, gear: 2 } }]);
     await work;
-    expect(replay.progress).toEqual({ samples: 0, skipped: 0, pedalError: 0, steeringError: 0 });
+    expect(replay.progress).toEqual({ samples: 0, skipped: 0 });
+    expect(replay.evaluationMetrics).toMatchObject({ samples: 0, actionTargets: 0, score: null });
     expect(replay.diagnostics).toMatchObject({ totalPlans: 0, completePlans: 0, matchingPlans: 0 });
 });
 

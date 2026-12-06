@@ -137,7 +137,7 @@ it('trains and evaluates local recording without connecting or writing virtual c
     expect(window.virtualController!.apply).not.toHaveBeenCalled();
 });
 
-it('shows full-plan agreement and signed control bias at each action step after evaluation', async () => {
+it('reports errors across aligned plan steps during evaluation and full-plan agreement on completion', async () => {
     const configuration = JSON.parse(savedJson).configuration;
     configuration.actions.planTimesSeconds = [0, 0.1];
     const { observation } = trainingFixture();
@@ -148,24 +148,37 @@ it('shows full-plan agreement and signed control bias at each action step after 
         row.sample = { ...row.sample, Physics_gas: index === 1 ? 0 : 0.5,
             Physics_brake: index === 1 ? 0.5 : 0, Physics_steer_angle: index === 1 ? 0.2 : 0 };
     });
-    jest.spyOn(DrivingPolicy.prototype, 'predictRecordedPlanAsync').mockResolvedValue([0, 0.1].map((timeSeconds) => ({
+    const plan = [0, 0.1].map((timeSeconds) => ({
         timeSeconds, action: { pedal: 0.5, steering: 0, gear: observation.gear },
-    })));
+    }));
+    let resumeEvaluation!: () => void;
+    const lastPredictionReady = new Promise<void>((resolve) => { resumeEvaluation = resolve; });
+    let predictions = 0;
+    jest.spyOn(DrivingPolicy.prototype, 'predictRecordedPlanAsync').mockImplementation(async () => {
+        if (++predictions === mockFrames.length - 1) await lastPredictionReady;
+        return plan;
+    });
     await loadRecording();
 
     fireEvent.click(screen.getByRole('button', { name: 'Evaluate annotations' })); await flush();
+    const inProgress = screen.queryByText(/^Evaluating recording/)?.textContent;
+    resumeEvaluation(); await flush();
+    expect(inProgress).toMatch(/pedal MAE 0\.167.*steering MAE 0\.033.*across 6 labeled plan steps/);
+    const completed = screen.getByText(/^Completed\. Evaluating recording/);
+    expect(completed).toHaveTextContent(/full-plan match 75\.0% \(3 \/ 4 fully labeled plans\)/);
+    expect(completed).toHaveTextContent(/pedal MAE 0\.111.*steering MAE 0\.022.*across 9 labeled plan steps/);
 
     const diagnostics = within(screen.getByRole('region', { name: 'Recorded action-plan diagnostics' }));
     expect(diagnostics.getByText('3 / 4 (75.0%)')).toBeInTheDocument();
     expect(diagnostics.getByText('4 / 5', { selector: 'dd' })).toBeInTheDocument();
-    expect(diagnostics.getByText('1 / 1', { selector: 'dd' })).toBeInTheDocument();
+    expect(diagnostics.queryByText(/throttle on brak/i)).not.toBeInTheDocument();
     const table = within(diagnostics.getByRole('table', { name: 'Recorded action-plan steps' }));
     const rows = table.getAllByRole('row');
     expect(rows).toHaveLength(3);
     expect(within(rows[1]).getAllByRole('cell').map((cell) => cell.textContent))
-        .toEqual(['5', '+0.200', '0.200', '-0.040', '0.040', '5 / 5', '4 / 5', '1 / 1']);
+        .toEqual(['5', '+0.200', '0.200', '-0.040', '0.040', '5 / 5', '4 / 5']);
     expect(within(rows[2]).getAllByRole('cell').map((cell) => cell.textContent))
-        .toEqual(['4', '0.000', '0.000', '0.000', '0.000', '4 / 4', '4 / 4', '0 / 0']);
+        .toEqual(['4', '0.000', '0.000', '0.000', '0.000', '4 / 4', '4 / 4']);
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: 'Load test recording' }));
@@ -479,7 +492,7 @@ it('saves a fixed sampling mix, trains on tagged origins, and evaluates every al
     const trained = savedJson;
     fireEvent.change(warmup, { target: { value: '16' } });
     fireEvent.click(screen.getByRole('button', { name: 'Evaluate annotations' })); await flush();
-    expect(screen.getByText(/Completed\. Evaluating recording.*8 samples/)).toBeInTheDocument();
+    expect(screen.getByText(/Completed\. Evaluating recording.*8 plans/)).toBeInTheDocument();
     expect(savedJson).toBe(trained);
     expect(warmup).toHaveValue(16);
     expect(JSON.parse(savedJson).configuration.recordedSamplingWeights.Warmup).toBe(15);

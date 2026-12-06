@@ -22,7 +22,6 @@ export default function RecordedPlanDiagnosticsPanel({ diagnostics }: { diagnost
             <dd>{completePlans ? countRatio(matchingPlans, completePlans) + matchRate : 'No complete plans'}</dd>
             <dt>Plans with labels for every control</dt><dd>{countRatio(completePlans, totalPlans)}</dd>
             <dt>Actions matched on all controls</dt><dd>{countRatio(totals.matchedActions, totals.gearTargets)}</dd>
-            <dt>Throttle on braking steps</dt><dd>{countRatio(totals.throttleOnBrake, totals.brakeTargets)}</dd>
             <dt>Throttle on coasting steps</dt><dd>{countRatio(totals.throttleOnCoast, totals.coastTargets)}</dd>
             <dt>Mean pedal near recorded full throttle</dt>
             <dd>{totals.fullThrottlePredictionMean === null ? '—'
@@ -44,7 +43,6 @@ export default function RecordedPlanDiagnosticsPanel({ diagnostics }: { diagnost
                     <th scope="col">Steering MAE</th>
                     <th scope="col">Gear match</th>
                     <th scope="col">All controls match</th>
-                    <th scope="col">Throttle on brake</th>
                 </tr></thead>
                 <tbody>{byStep.map((step) => <tr key={step.timeSeconds}>
                     <th scope="row">{step.timeSeconds} s</th>
@@ -55,7 +53,6 @@ export default function RecordedPlanDiagnosticsPanel({ diagnostics }: { diagnost
                     <td>{step.actionTargets ? step.steeringError.toFixed(3) : '—'}</td>
                     <td>{countRatio(step.gearMatches, step.gearTargets)}</td>
                     <td>{countRatio(step.matchedActions, step.gearTargets)}</td>
-                    <td>{countRatio(step.throttleOnBrake, step.brakeTargets)}</td>
                 </tr>)}</tbody>
             </table>
         </div>

@@ -10,13 +10,13 @@ type TrainingOrigin = { input: DrivingPolicyInput; category: RecordedSamplingCat
 type RetainedPlan = { category: RecordedSamplingCategory; clipId?: string;
     read: (reads: RecordedInputReads) => Promise<RecordedPlanTarget> };
 const RECORDED_PLAN_READ_CHUNK = 8;
+export const RECORDED_PLAN_TARGET_TOLERANCE_MS = 100;
 
 /** Match plan slots to the first recorded action within their timestamp tolerance. */
 export class RecordedPlanAlignment<Origin> {
     private pending: PendingPlan<Origin>[] = [];
 
-    record(policy: DrivingPolicy, origin: Origin | undefined, target: ObservedAction, appliedAt: number) {
-        const { planTimes, configuration } = policy;
+    record({ planTimes }: Pick<DrivingPolicy, 'planTimes'>, origin: Origin | undefined, target: ObservedAction, appliedAt: number) {
         for (const plan of this.pending) {
             while (plan.nextStep < planTimes.length) {
                 const due = plan.appliedAt + planTimes[plan.nextStep] * 1000;
@@ -24,7 +24,7 @@ export class RecordedPlanAlignment<Origin> {
                 // Frame and slot timestamps reach the same time through different arithmetic.
                 const roundoff = 4 * Number.EPSILON * Math.max(Math.abs(appliedAt), Math.abs(due));
                 if (delay < -roundoff) break;
-                if (delay <= configuration.learning.planTargetToleranceMs + roundoff) {
+                if (delay <= RECORDED_PLAN_TARGET_TOLERANCE_MS + roundoff) {
                     plan.targets.push({ step: plan.nextStep, ...target });
                 }
                 plan.nextStep++;
@@ -110,7 +110,7 @@ export class DrivingPlanTraining {
 
     get size() { return this.retained.length; }
 
-    record(policy: DrivingPolicy, input: DrivingPolicyInput | undefined, target: ObservedAction,
+    record(policy: Pick<DrivingPolicy, 'planTimes'>, input: DrivingPolicyInput | undefined, target: ObservedAction,
         appliedAt: number, category: RecordedSamplingCategory = UNLABELED_RECORDED_SAMPLING_CATEGORY, clipId?: string) {
         let origin: TrainingOrigin | undefined;
         if (input && this.weights[category] > 0) {

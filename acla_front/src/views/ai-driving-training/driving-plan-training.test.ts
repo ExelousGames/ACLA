@@ -1,12 +1,9 @@
 import { DrivingPlanTraining } from './driving-plan-training';
-import type { DrivingPolicy, PlannedActionTarget } from './driving-policy';
+import type { PlannedActionTarget } from './driving-policy';
 import type { DrivingPolicyInput } from './driving-memory';
 import { emptyRecordedSamplingWeights } from './driving-model-config';
 
-const policy = {
-    planTimes: Array.from({ length: 31 }, (_, index) => index / 10),
-    configuration: { learning: { planTargetToleranceMs: 50 } },
-} as unknown as DrivingPolicy;
+const policy = { planTimes: Array.from({ length: 31 }, (_, index) => index / 10) };
 const steadyTarget = { action: { pedal: 0, steering: 0, gear: 3 } };
 
 function frame(marker = 0): DrivingPolicyInput {
@@ -42,8 +39,7 @@ it('waits for a time slot, tolerates small sampling offsets and skips missing ta
     training.record(policy, undefined, steadyTarget, 1099);
     const action = { pedal: -0.1, steering: -0.5, gear: 2 };
     training.record(policy, undefined, { action }, 1110);
-    training.record(policy, undefined, steadyTarget, 1361);
-    training.record(policy, undefined, steadyTarget, 1400);
+    training.record(policy, undefined, steadyTarget, 1401);
     const [batch] = await readValidation(training);
     expect(batch.plans).toEqual([{ input, targets: [{ step: 0, ...steadyTarget }, { step: 1, action },
         { step: 4, ...steadyTarget }] }]);
@@ -51,18 +47,19 @@ it('waits for a time slot, tolerates small sampling offsets and skips missing ta
 
 it.each([
     { edge: 'the scheduled time', origin: 481.1, frameAt: 481.2, boundaryMs: 0, direction: -1 },
-    { edge: 'the late limit', origin: 481.2, frameAt: 481.35, boundaryMs: 50, direction: 1 },
+    { edge: 'the late limit', origin: 480.02, frameAt: 480.22, boundaryMs: 100, direction: 1 },
 ])('keeps action targets when frame time rounds outside $edge', async ({ origin, frameAt, boundaryMs, direction }) => {
     const training = new DrivingPlanTraining();
+    const sparsePolicy = { planTimes: [0, 0.1, 0.3] };
     const input = frame();
     const recordedAt = (seconds: number) => (0.236614 + seconds) * 1000;
     const originMs = recordedAt(origin), frameMs = recordedAt(frameAt);
     expect(Math.sign(frameMs - (originMs + 100) - boundaryMs)).toBe(direction);
 
-    training.record(policy, input, steadyTarget, originMs);
+    training.record(sparsePolicy, input, steadyTarget, originMs);
     const action = { pedal: -0.55, steering: 0.4, gear: 2 };
-    training.record(policy, undefined, { action }, frameMs);
-    training.record(policy, undefined, steadyTarget, frameMs + 1);
+    training.record(sparsePolicy, undefined, { action }, frameMs);
+    training.record(sparsePolicy, undefined, steadyTarget, frameMs + 1);
     const [batch] = await readValidation(training);
     expect(batch.plans).toEqual([{ input, targets: [{ step: 0, ...steadyTarget }, { step: 1, action }] }]);
 });

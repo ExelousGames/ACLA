@@ -110,7 +110,8 @@ export const drivingExplorationFrequencies = (config: DrivingModelConfig): [numb
 const compatibleLearningKeys = ['throttleExplorationSpeedLimitKmh', 'maxExplorationGear', 'explorationMode', 'randomExplorationEnabled',
     'explorationPlanIntervalSeconds', 'reverseExplorationEnabled', 'reverseExplorationDurationSeconds', 'reverseSteeringExploration'] as const;
 const retiredLearningKeys = ['directedExplorationEnabled', 'directedSteeringMin', 'directedSteeringMax',
-    'directedSteeringSamples', 'directedPedalMin', 'directedPedalMax', 'directedPedalSamples', 'maneuverExplorationEnabled'] as const;
+    'directedSteeringSamples', 'directedPedalMin', 'directedPedalMax', 'directedPedalSamples',
+    'maneuverExplorationEnabled', 'planTargetToleranceMs'] as const;
 
 export function readDrivingConfig(value: unknown): DrivingModelConfig {
     const outputs = (value as Partial<DrivingModelConfig> | null)?.actions?.outputs;
@@ -149,7 +150,7 @@ export function readDrivingConfig(value: unknown): DrivingModelConfig {
         && (learning.explorationMode === 'directed' || compatibleLearningKeys.some((key) => !(key in learning))
             || retiredLearningKeys.some((key) => key in learning))) {
         const settings = { ...learning };
-        // Retired controls were runtime settings. Removing them preserves the saved model weights.
+        // Retired settings can be removed without changing the saved model weights.
         for (const key of retiredLearningKeys) delete settings[key];
         for (const key of compatibleLearningKeys) {
             if (!(key in learning)) settings[key] = defaults.learning[key];

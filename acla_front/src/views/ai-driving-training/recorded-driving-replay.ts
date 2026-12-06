@@ -1,6 +1,6 @@
 import { DrivingMemory, DrivingPolicyInput } from './driving-memory';
 import { DrivingObservation, type DrivingObservationMetadata, encodeDrivingAction } from './driving-observation';
-import { DrivingPlanTraining, RecordedPlanAlignment } from './driving-plan-training';
+import { DrivingPlanTraining, RECORDED_PLAN_TARGET_TOLERANCE_MS, RecordedPlanAlignment } from './driving-plan-training';
 import { RecordedDrivingEvaluation, type RecordedValidationMetrics } from './driving-recorded-evaluation';
 import type { RecordedEpochPartition } from './driving-recorded-epochs';
 import { DrivingPolicy, type PlannedAction } from './driving-policy';
@@ -11,9 +11,6 @@ import type { RecordedObservationResult } from './recorded-driving-session';
 export interface RecordedReplayProgress {
     samples: number;
     skipped: number;
-    /** Mean absolute error of the signed pedal command (0–2). */
-    pedalError: number;
-    steeringError: number;
     lastError?: string;
 }
 
@@ -34,9 +31,9 @@ interface RecordedEpochCallbacks {
 }
 
 export function isConsecutiveRecordedObservation(previous: DrivingObservationMetadata, current: DrivingObservationMetadata,
-    { learning, runtime }: DrivingModelConfig): boolean {
+    { runtime }: DrivingModelConfig): boolean {
     const maxTransitionMs = runtime.maxTransitionSeconds * 1000;
-    const maxCaptureGapMs = Math.min(maxTransitionMs, Math.max(100, runtime.controlIntervalMs) + learning.planTargetToleranceMs);
+    const maxCaptureGapMs = Math.min(maxTransitionMs, Math.max(100, runtime.controlIntervalMs) + RECORDED_PLAN_TARGET_TOLERANCE_MS);
     const elapsed = current.capturedAt - previous.capturedAt;
     const telemetryGap = current.measuredAt - previous.measuredAt;
     const roundoff = 4 * Number.EPSILON * Math.max(Math.abs(current.capturedAt), Math.abs(previous.capturedAt));
@@ -49,7 +46,7 @@ export function isConsecutiveRecordedObservation(previous: DrivingObservationMet
 
 /** Offline demonstration learning/evaluation. This path has no controller dependency. */
 export class RecordedDrivingReplay {
-    readonly progress: RecordedReplayProgress = { samples: 0, skipped: 0, pedalError: 0, steeringError: 0 };
+    readonly progress: RecordedReplayProgress = { samples: 0, skipped: 0 };
     private memory: DrivingMemory;
     private plans: DrivingPlanTraining;
     private validation = new DrivingPlanTraining();
@@ -69,6 +66,7 @@ export class RecordedDrivingReplay {
     }
 
     get diagnostics() { return this.evaluation?.scorer.diagnostics; }
+    get evaluationMetrics() { return this.evaluation?.scorer.metrics; }
 
     startRange(active = () => true) {
         if (!active()) return;
@@ -182,10 +180,6 @@ export class RecordedDrivingReplay {
             for (const { origin, targets } of alignment.record(this.policy, plan, target, observation.capturedAt)) {
                 scorer.scorePlan(origin, targets);
             }
-            const predicted = plan[0].action;
-            const count = this.progress.samples + 1;
-            this.progress.pedalError += (Math.abs(predicted.pedal - action.pedal) - this.progress.pedalError) / count;
-            this.progress.steeringError += (Math.abs(predicted.steering - action.steering) - this.progress.steeringError) / count;
         } else {
             const plans = partition === 'train' ? this.plans : this.validation;
             const category = partition === 'train' && this.samplingWeights ? recordedSamplingCategory(pending.clipLabel) : undefined;

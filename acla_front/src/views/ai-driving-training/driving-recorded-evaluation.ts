@@ -10,8 +10,6 @@ type ActionDiagnosticCounts = {
     gearTargets: number;
     gearMatches: number;
     matchedActions: number;
-    brakeTargets: number;
-    throttleOnBrake: number;
     coastTargets: number;
     throttleOnCoast: number;
     fullThrottleTargets: number;
@@ -31,7 +29,7 @@ export interface RecordedPlanDiagnostics {
 
 function emptyActionTotals(): ActionDiagnosticTotals {
     return { actionTargets: 0, pedalError: 0, pedalBias: 0, steeringError: 0, steeringBias: 0,
-        gearTargets: 0, gearMatches: 0, matchedActions: 0, brakeTargets: 0, throttleOnBrake: 0,
+        gearTargets: 0, gearMatches: 0, matchedActions: 0,
         coastTargets: 0, throttleOnCoast: 0, fullThrottleTargets: 0, fullThrottlePredictionSum: 0 };
 }
 
@@ -111,7 +109,7 @@ export class RecordedDrivingEvaluation {
             if (tolerance !== undefined) {
                 const knownGear = gearWeight > 0;
                 const matched = knownGear && gearMatches && pedalError <= tolerance && steeringError <= tolerance;
-                const brake = action.pedal < -tolerance, coast = Math.abs(action.pedal) <= tolerance;
+                const coast = Math.abs(action.pedal) <= tolerance;
                 const throttle = predicted.pedal > tolerance, fullThrottle = action.pedal >= 1 - tolerance;
                 for (const totals of [this.totals, this.byStep[step].totals]) {
                     totals.actionTargets++;
@@ -122,8 +120,6 @@ export class RecordedDrivingEvaluation {
                     totals.gearTargets += Number(knownGear);
                     totals.gearMatches += Number(knownGear && gearMatches);
                     totals.matchedActions += Number(matched);
-                    totals.brakeTargets += Number(brake);
-                    totals.throttleOnBrake += Number(brake && throttle);
                     totals.coastTargets += Number(coast);
                     totals.throttleOnCoast += Number(coast && throttle);
                     totals.fullThrottleTargets += Number(fullThrottle);

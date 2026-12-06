@@ -708,11 +708,25 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             const collected: CollectedRecordedFrame[] = [];
             let previousFrame: CollectedRecordedFrame | undefined;
             const reportProgress = (position: RecordedReplayPosition) => { if (active()) setAnnotationProgress(position); };
-            let progress: RecordedReplayProgress = { samples: 0, skipped: 0, pedalError: 0, steeringError: 0 };
+            let progress: RecordedReplayProgress = { samples: 0, skipped: 0 };
             let replayLocation = '';
             const replayDetails = (sampleCount: string) => `${replayLocation} · ${sampleCount} · ${progress.skipped} skipped`
-                + (train ? '' : ` · pedal MAE ${progress.pedalError.toFixed(3)} · steering MAE ${progress.steeringError.toFixed(3)}`)
                 + (progress.lastError ? ` · Last skipped frame: ${progress.lastError}` : '');
+            const evaluationDetails = (diagnostics?: RecordedPlanDiagnostics) => {
+                const metrics = replay?.evaluationMetrics;
+                let agreement = '';
+                if (diagnostics) {
+                    const { matchingPlans, completePlans } = diagnostics;
+                    agreement = completePlans
+                        ? ` · full-plan match ${(matchingPlans / completePlans * 100).toFixed(1)}% (${matchingPlans.toLocaleString()} / ${completePlans.toLocaleString()} fully labeled plans)`
+                        : ' · full-plan match unavailable (no fully labeled plans)';
+                }
+                const errors = metrics?.actionTargets
+                    ? ` · pedal MAE ${metrics.pedalError.toFixed(3)} · steering MAE ${metrics.steeringError.toFixed(3)}`
+                        + ` across ${metrics.actionTargets.toLocaleString()} labeled plan steps`
+                    : ' · No aligned plan steps scored yet';
+                return replayDetails(`${(metrics?.samples ?? 0).toLocaleString()} plans scored`) + agreement + errors;
+            };
             if (train) setReplayStatus('Collecting samples from recording…');
             await viewer.replay(async (frame) => {
                 if (!active()) return;
@@ -758,9 +772,9 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     }
                 }
                 if (!active()) return;
-                const samples = train ? `${collected.length} paired frames` : `${progress.samples} samples`;
                 replayLocation = `${frame.recordingName ? ` · ${frame.recordingName}` : ''} · ${frame.videoSeconds.toFixed(1)} s`;
-                setReplayStatus(`${train ? 'Collecting samples from' : 'Evaluating'} recording${replayDetails(samples)}`);
+                setReplayStatus(train ? `Collecting samples from recording${replayDetails(`${collected.length} paired frames`)}`
+                    : `Evaluating recording${evaluationDetails()}`);
             }, abort.signal, train ? reportProgress : undefined, controlIntervalMs);
             if (!active()) return;
             if (train) {
@@ -792,7 +806,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             }
             if (active()) {
                 if (!replay || !progress.samples) throw new Error(progress.lastError || 'No consecutive aligned samples were available for replay.');
-                let summary = '';
+                let details: string;
                 if (train) {
                     await replay.finish(active, {
                         onProgress: (next) => {
@@ -827,14 +841,16 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                         throw new Error('Recorded training could not finish the requested epochs.');
                     }
                     finishedWithSavedPolicy = latestEpoch.best?.epoch === latestEpoch.epoch;
-                    summary = ` · ${recordedEpochCount.toLocaleString()} ${recordedEpochCount === 1 ? 'epoch' : 'epochs'} completed`;
+                    details = replayDetails(`${progress.samples} samples`)
+                        + ` · ${recordedEpochCount.toLocaleString()} ${recordedEpochCount === 1 ? 'epoch' : 'epochs'} completed`;
                 } else {
                     await replay.finish(active);
                     if (!active()) return;
-                    setRecordedPlanDiagnostics(replay.diagnostics);
+                    const diagnostics = replay.diagnostics;
+                    setRecordedPlanDiagnostics(diagnostics);
+                    details = evaluationDetails(diagnostics);
                 }
-                const details = replayDetails(`${progress.samples} samples`);
-                setReplayStatus(`Completed. ${train ? 'Learning from' : 'Evaluating'} recording${details}${summary}`);
+                setReplayStatus(`Completed. ${train ? 'Learning from' : 'Evaluating'} recording${details}`);
             }
         } catch (reason) {
             if (reason instanceof Error && reason.name === 'AbortError') abort.abort();

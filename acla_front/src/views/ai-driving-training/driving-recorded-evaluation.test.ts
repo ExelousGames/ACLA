@@ -29,7 +29,7 @@ it('scores aligned action slots and counts only available gear labels', async ()
     });
 });
 
-it('shows the direction of control error and distinguishes throttle on brake from throttle on coast', async () => {
+it('shows the direction of control error and measures throttle on coasting steps', async () => {
     const predictRecordedPlanAsync = jest.fn(async () => [
         { timeSeconds: 0, action: { pedal: 0.4, steering: -0.25, gear: 2 } },
         { timeSeconds: 0.1, action: { pedal: 0.4, steering: 0.125, gear: 1 } },
@@ -46,14 +46,13 @@ it('shows the direction of control error and distinguishes throttle on brake fro
     expect(byStep.map(({ timeSeconds }) => timeSeconds)).toEqual([0, 0.1, 0.3]);
     expect(byStep[0].pedalBias).toBeCloseTo(1.2);
     expect(byStep[0].steeringBias).toBe(-0.125);
-    expect(byStep[0].throttleOnBrake).toBe(1);
     expect(byStep[1].steeringBias).toBe(0.125);
     expect(byStep[1].throttleOnCoast).toBe(1);
     expect(byStep[1].gearTargets).toBe(0);
     expect(byStep[2].pedalBias).toBeCloseTo(-0.4);
     expect(byStep[2].fullThrottlePredictionMean).toBe(0.6);
     expect(totals).toMatchObject({ actionTargets: 3, steeringBias: 0, gearTargets: 2, gearMatches: 1, matchedActions: 0,
-        brakeTargets: 1, throttleOnBrake: 1, coastTargets: 1, throttleOnCoast: 1,
+        coastTargets: 1, throttleOnCoast: 1,
         fullThrottleTargets: 1, fullThrottlePredictionMean: 0.6 });
     expect(totals.pedalBias).toBeCloseTo(1.25 / 3);
     expect(totals.pedalError).toBeCloseTo(2.05 / 3);
