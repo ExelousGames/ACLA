@@ -166,19 +166,21 @@ function mockAnnotationPicker(annotations: TrainingAnnotation[]) {
         if (!annotation) throw new Error('Put the video in the same folder as this annotation.');
         return annotation;
     });
-    window.recordedTrainingRanges = { read: jest.fn(async () => null), write: jest.fn(), update: jest.fn(), open, scan: jest.fn() };
+    const scan = jest.fn(async (files: File[]) => files.map((file) => annotations.find((item) => item.name === file.name) ?? null));
+    window.recordedTrainingRanges = { read: jest.fn(async () => null), write: jest.fn(), update: jest.fn(), open, scan };
     window.fetch = jest.fn(async (url: string) => ({ ok: true, body: telemetryStream(url.split('/').pop()!) })) as jest.Mock;
     return open;
-}
-function pickAnnotations(...names: string[]) {
-    fireEvent.change(screen.getByLabelText('Edit saved annotations'), { target: {
-        files: names.map((name) => new File(['{}'], name)),
-    } });
 }
 function folderFile(relativePath: string) {
     const file = new File([], relativePath.split('/').pop()!);
     Object.defineProperty(file, 'webkitRelativePath', { value: relativePath });
     return file;
+}
+async function editAnnotationFromFolder(firstName: string, ...otherNames: string[]) {
+    fireEvent.change(screen.getByLabelText('Working folder'), { target: {
+        files: [firstName, ...otherNames].map((name) => folderFile(`practice/${name}`)),
+    } });
+    fireEvent.click(await screen.findByRole('button', { name: `Edit ${firstName}` }));
 }
 async function loadAnnotationPreview(duration: number) {
     const preview = await screen.findByLabelText('Original recorded video') as HTMLVideoElement;
@@ -486,7 +488,7 @@ it('uses the shared clock after editing a saved clip', async () => {
     const onFrame = jest.fn();
     const ref = React.createRef<RecordedFrameViewerHandle>();
     render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} disabled={false} onFrame={onFrame} />);
-    pickAnnotations(annotation.name);
+    await editAnnotationFromFolder(annotation.name);
     const video = await loadAnnotationPreview(2.5);
     await act(async () => { video.currentTime = 0.2; });
     expect(screen.queryByRole('spinbutton', { name: /offset/i })).not.toBeInTheDocument();
@@ -587,6 +589,7 @@ it('discovers pairs from the working folder before opening an editor and updates
         onFrame={jest.fn()} onReplayReadyChange={onReplayReadyChange} />);
     const folder = screen.getByLabelText('Working folder');
     expect(folder).toHaveAttribute('webkitdirectory');
+    expect(screen.queryByLabelText('Edit saved annotations')).not.toBeInTheDocument();
     fireEvent.change(folder, { target: { files: [firstJson, secondJson, missingJson, otherJson, video, telemetry,
         folderFile('practice/stint/track.webm'), folderFile('practice/stint/broken.mp4'), folderFile('practice/other/track.webm'),
     ] } });
@@ -653,7 +656,7 @@ it('replays only the overlap, awaits each training consumer, and stops on cancel
     const onBusyChange = jest.fn();
     render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} disabled={false}
         onFrame={() => undefined} onBusyChange={onBusyChange} />);
-    pickAnnotations('drive.json');
+    await editAnnotationFromFolder(annotation.name);
     await loadAnnotationPreview(2.5);
     const abort = new AbortController();
     let finish!: () => void;
@@ -770,7 +773,7 @@ it.each([
     const configuration = cloneConfig();
     configuration.runtime.controlIntervalMs = 125;
     render(<RecordedFrameViewer configuration={configuration} disabled={false} onFrame={jest.fn()} />);
-    pickAnnotations(annotation.name);
+    await editAnnotationFromFolder(annotation.name);
     const video = await loadAnnotationPreview(3);
     const timeline = within(screen.getByRole('region', { name: 'Label timeline' }));
     const addOppositeShift = screen.getByRole('button', { name: `Add shift ${opposite}` });
@@ -817,7 +820,7 @@ it('quick shift labels stop at saved shift clips and manual ranges can still ove
     const configuration = cloneConfig();
     configuration.runtime.controlIntervalMs = 125;
     render(<RecordedFrameViewer configuration={configuration} disabled={false} onFrame={jest.fn()} />);
-    pickAnnotations(annotation.name);
+    await editAnnotationFromFolder(annotation.name);
     const video = await loadAnnotationPreview(2);
     const timeline = within(screen.getByRole('region', { name: 'Label timeline' }));
     const addShiftUp = screen.getByRole('button', { name: 'Add shift up' });
@@ -857,7 +860,7 @@ it('replays the new gear when the shift is at the end of the aligned recording',
     const configuration = cloneConfig();
     configuration.runtime.controlIntervalMs = 120;
     render(<RecordedFrameViewer ref={ref} configuration={configuration} disabled={false} onFrame={jest.fn()} />);
-    pickAnnotations(annotation.name);
+    await editAnnotationFromFolder(annotation.name);
     await loadAnnotationPreview(2.5);
     expect(screen.queryByRole('button', { name: 'Add shift down' })).not.toBeInTheDocument();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Add shift up' })); });
@@ -883,7 +886,7 @@ it('groups clips by label while keeping identical ranges independently selectabl
     ]);
     mockAnnotationPicker([annotation]);
     render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
-    pickAnnotations(annotation.name);
+    await editAnnotationFromFolder(annotation.name);
     await loadAnnotationPreview(2.5);
     const timeline = within(screen.getByRole('region', { name: 'Label timeline' }));
     const firstCorner = timeline.getByRole('button', { name: /^Range 1: Hairpin/ });
@@ -923,7 +926,7 @@ it('drag-selects clips across label lanes and removes them as one annotation cha
         ...annotation, selection: { ...annotation.selection, ranges: [chicane] },
     });
     render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
-    pickAnnotations(annotation.name);
+    await editAnnotationFromFolder(annotation.name);
     const video = await loadAnnotationPreview(2.5);
     const timeline = within(screen.getByRole('region', { name: 'Label timeline' }));
     const first = timeline.getByRole('button', { name: /^Range 1: Hairpin/ });
@@ -990,7 +993,7 @@ it('zooms and fits the clip timeline without changing clip times', async () => {
     ]);
     mockAnnotationPicker([annotation]);
     render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
-    pickAnnotations(annotation.name);
+    await editAnnotationFromFolder(annotation.name);
     await loadAnnotationPreview(2.5);
     const timeline = within(screen.getByRole('region', { name: 'Label timeline' }));
     const axis = timeline.getByRole('group', { name: 'Elapsed video time' });
@@ -1044,7 +1047,7 @@ it('updates a clip label in a saved annotation and preserves its training checkb
     mockAnnotationPicker([first, second]);
     const update = jest.mocked(window.recordedTrainingRanges!.update).mockResolvedValueOnce(resized).mockResolvedValueOnce(edited);
     render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
-    pickAnnotations(first.name, second.name);
+    await editAnnotationFromFolder(first.name, second.name);
     await loadAnnotationPreview(2.5);
     const secondCheckbox = screen.getByRole('checkbox', { name: /^second\.json/ });
     fireEvent.click(secondCheckbox);
@@ -1084,7 +1087,7 @@ it('selects and clears a fixed label for the full recording', async () => {
     mockAnnotationPicker([annotation]);
     const update = jest.mocked(window.recordedTrainingRanges!.update).mockResolvedValueOnce(labeled).mockResolvedValueOnce(annotation);
     render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
-    pickAnnotations(annotation.name);
+    await editAnnotationFromFolder(annotation.name);
     await loadAnnotationPreview(2.5);
     const label = screen.getByRole('combobox', { name: 'Full recording label (optional)' });
     const save = screen.getByRole('button', { name: 'Save training annotation' });
@@ -1112,7 +1115,7 @@ it('uses the saved simulator for renamed telemetry and allows restoring automati
     parse.mockImplementation(async (_, game) => ({ ...recording, game }));
     const ref = React.createRef<RecordedFrameViewerHandle>();
     render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
-    pickAnnotations(annotation.name);
+    await editAnnotationFromFolder(annotation.name);
     await loadAnnotationPreview(2.5);
     const game = screen.getByLabelText('Game for JSONL without game metadata');
     const save = screen.getByRole('button', { name: 'Save training annotation' });
@@ -1254,7 +1257,7 @@ it('keeps clip IDs stable within a clip and distinguishes same-label ranges', as
     mockAnnotationPicker([annotation]);
     const ref = React.createRef<RecordedFrameViewerHandle>();
     render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
-    pickAnnotations(annotation.name);
+    await editAnnotationFromFolder(annotation.name);
     await loadAnnotationPreview(2.5);
 
     const signal = new AbortController().signal;

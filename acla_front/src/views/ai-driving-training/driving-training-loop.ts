@@ -13,9 +13,10 @@ import type { ControllerAction } from './virtual-controller';
 import type { DrivingImpact } from './driving-impact';
 import { DrivingBlockedMotionMonitor } from './driving-blocked-motion';
 
-import { DEFAULT_DRIVING_CONFIG, DRIVING_MAX_GEAR, DRIVING_MIN_GEAR, isDrivingGear } from './driving-model-config';
+import { DEFAULT_DRIVING_CONFIG, DRIVING_MIN_GEAR, drivingTargetGear, isDrivingGear } from './driving-model-config';
 
 const PLAN_CONTROL_INTERVAL_MS = 20;
+const AUTOMATIC_DIRECTIONS = { max: 1 };
 
 export interface TrainingState {
     mode: 'idle' | 'manual' | 'training' | 'evaluation' | 'finishing';
@@ -81,6 +82,7 @@ export class DrivingTrainingLoop {
     private modelTiming?: DrivingModelTimer;
     private measuredSpeedKmh = 0;
     private measuredGear?: Pick<DrivingTelemetrySample, 'gear' | 'gearAvailable' | 'measuredAt'>;
+    private uncommandedNeutralAt?: number;
     private lastShift?: { gear: number; appliedAt: number };
     private gearShiftReadyAt = 0;
     private blockedMotion = new DrivingBlockedMotionMonitor();
@@ -245,6 +247,7 @@ export class DrivingTrainingLoop {
         this.previous = undefined;
         this.lastInferenceFrame = -Infinity;
         this.measuredGear = undefined;
+        this.uncommandedNeutralAt = undefined;
         this.lastShift = undefined;
         this.gearShiftReadyAt = 0;
     }
@@ -430,6 +433,15 @@ export class DrivingTrainingLoop {
             this.measuredSpeedKmh = telemetry?.speed ?? observation.speed;
             const gearReading = telemetry && telemetry.measuredAt >= observation.measuredAt ? telemetry : observation;
             if (gearReading.measuredAt > this.controlChangedAt && (!this.measuredGear || gearReading.measuredAt >= this.measuredGear.measuredAt)) {
+                if (gearReading.gear !== 0 || gearReading.gearAvailable === false) {
+                    this.uncommandedNeutralAt = undefined;
+                } else if (this.measuredGear && this.measuredGear.gearAvailable !== false && this.measuredGear.gear > 0) {
+                    const shift = this.lastShift;
+                    const selectedNeutral = shift?.gear === 1 && gearReading.measuredAt > shift.appliedAt
+                        && gearReading.measuredAt - shift.appliedAt < this.shiftRetryDelay();
+                    // The automatic gearbox may report neutral briefly between forward gears.
+                    if (!selectedNeutral) this.uncommandedNeutralAt = gearReading.measuredAt;
+                }
                 this.measuredGear = gearReading;
             }
             const previous = this.previous;
@@ -497,27 +509,26 @@ export class DrivingTrainingLoop {
             this.blockedMotion.penaltyBetween(previous.measuredAt, current.measuredAt));
     }
 
-    private availableGears() {
-        const limit = this.config.learning.maxExplorationGear;
-        return { max: this.state.mode === 'training' && limit > 0 ? limit : DRIVING_MAX_GEAR };
-    }
-
     private freshMeasuredGear(now: number) {
         const reading = this.measuredGear;
         if (reading && reading.gearAvailable !== false && isDrivingGear(reading.gear)
             && now - reading.measuredAt <= this.config.runtime.telemetryMaxAgeMs) return reading;
     }
 
+    private shiftRetryDelay() { return Math.max(250, 2 * this.config.actions.shiftPulseMs); }
+
     private gearForNextPulse(target: number) {
         const now = this.now();
         const reading = this.freshMeasuredGear(now);
-        if (!reading || reading.gear === target
+        // Let the automatic gearbox reach first before requesting reverse.
+        if (!reading || reading.gear > 1 || drivingTargetGear(reading.gear) === target
             || this.state.action.shiftUp || this.state.action.shiftDown || now < this.gearShiftReadyAt) return;
+        const retryDelay = this.shiftRetryDelay();
+        if (this.uncommandedNeutralAt !== undefined && now - this.uncommandedNeutralAt < retryDelay) return;
         const last = this.lastShift;
-        // Do not count a button press as a shift. Wait for telemetry, and retry
-        // a rejected or missed shift only after the simulator has had time to react.
-        if (last && (reading.measuredAt <= last.appliedAt || (reading.gear === last.gear
-            && now - last.appliedAt < Math.max(250, 2 * this.config.actions.shiftPulseMs)))) return;
+        if (last) {
+            if (reading.measuredAt <= last.appliedAt || (reading.gear === last.gear && now - last.appliedAt < retryDelay)) return;
+        }
         return reading.gear;
     }
 
@@ -604,8 +615,7 @@ export class DrivingTrainingLoop {
         this.lastInferenceFrame = sample.observation.capturedAt;
         const training = this.state.mode === 'training';
         timing?.start('inference');
-        const gears = this.availableGears();
-        const decision = await policy.decideAsync(sample.input, training, gears,
+        const decision = await policy.decideAsync(sample.input, training, AUTOMATIC_DIRECTIONS,
             { throttleLimited: this.throttleExplorationLimited(), currentGear: this.freshMeasuredGear(this.now())?.gear });
         if (!active()) { policy.releaseDecision(decision); return false; }
         this.installingPlan = true;
@@ -735,7 +745,7 @@ export class DrivingTrainingLoop {
         }
         if (samples.length && this.state.mode === 'training' && this.trainingTarget === 'standard') this.consequences.add({
             startedAt: previous.observation.measuredAt, endedAt: observation.measuredAt, reward: reward.total,
-            input: previous.input, next: input, nextGears: this.availableGears(), terminal: false,
+            input: previous.input, next: input, nextGears: AUTOMATIC_DIRECTIONS, terminal: false,
             samples: samples.map(({ plan, startedAt, credits, duration: held }) =>
                 ({ decision: plan.decision, startedAt, credits, rewardShare: held / duration })),
         }, input);

@@ -100,9 +100,8 @@ page cancels a pending/active test. The hold buttons release when the app loses 
 If ACC steering and pedals work but shifts do not, check that both shift bindings
 use the same vJoy device as the axes. Install and load a fresh training preset to
 replace old or duplicate shift bindings, then use the timed shift tests with ACC focused.
-Shift controls are available for manual testing, simulator binding and learned
-gear changes. Disable automatic gears in the simulator during autonomous training
-so gear changes come from the policy.
+Shift controls are available for manual testing, simulator binding, and selecting
+reverse or forward. Enable automatic gears so the simulator manages shifts while driving forward.
 
 **Connected** confirms only that the output device accepted initialization. Check
 the simulator's input meters before training. Controller takeover can relay physical
@@ -208,18 +207,17 @@ during either human or AI driving.
 ### Training
 
 Once the simulator responds to the virtual wheel, start a
-practice session with manual gears configured and both shift buttons bound,
+practice session with automatic gears enabled and both shift buttons bound,
 position the car on track, and share the game window in Live Session. Add the **Track Vision**
 visualization and enable segmentation and depth. Choose **New model** to select a save
 location (or **Open model** to resume a compatible model). Then select **Start training**. The policy
 outputs one continuous throttle/brake value from −1 (full brake), through 0 (both
-pedals released), to 1 (full throttle), plus steering and a target gear number.
-Reverse is −1, neutral is 0, and forward gears are 1 through 10.
+pedals released), to 1 (full throttle), plus steering and a driving direction.
+The direction is reverse (−1) or forward (1). Neutral (0) is a measured gearbox state.
 Positive pedal values apply throttle and negative values apply
 brake, so AI output never presses both pedals together. Recorded demonstrations
 encode an applied brake as negative brake input, use throttle when brake is released,
-and label each plan step with the gear reported by aligned telemetry.
-Create and train a new model for this output layout.
+and label all engaged forward gears as forward (1) and reverse as −1.
 Repositioning and restarting laps are not automated.
 **Run trained model** uses deterministic inference without updating weights.
 
@@ -228,25 +226,24 @@ By default, 51 samples span
 0 through 5 seconds at 100 ms spacing after the first control acknowledgement.
 Between samples, steering and signed throttle/brake are linearly interpolated
 every 20 ms (or faster if the configured control interval is shorter). Pedal
-transitions pass through zero. The controller uses the target gear from the current
-plan step. Each step has two continuous controls and twelve gear logits.
+transitions pass through zero. The controller uses the direction from the current
+plan step. Each step has two continuous controls and two direction logits, one for
+reverse and one for forward.
 The current plan continues while learning or inference runs. In **Run trained model**,
 **Plan difference tolerance** is saved with the model and applies to SAC plans during
 MPC warmup. It defaults to `0`, so each
 valid new plan replaces the current plan. With a positive tolerance, the current
-plan can continue for up to four seconds if the pending gear changes agree in order
+plan can continue for up to four seconds if the pending direction changes agree in order
 and the average absolute differences for steering and signed pedal are each below
 the tolerance. The control comparison aligns the plans by elapsed time. Set the
 tolerance to `0.4` to restore the previous threshold. A late control tick skips
-expired steps. After the final step, the AI keeps its pedals, steering and target
-gear until the next plan or input interruption.
+expired steps. After the final step, the AI keeps its pedals, steering and direction
+until the next plan or input interruption.
 
 SAC supplies the action plan. After 64 accepted dynamics training samples, model
 predictive control (MPC) starts at the latest observation and carries the predicted
-state forward through the plan. It scores bounded pedal and steering changes and
-can choose whether to hold, upshift or downshift between adjacent forward gears
-after four confirmed examples of that shift in simulator telemetry. A shift can trade a brief
-loss of acceleration for a higher predicted total reward. Pedal and steering
+state forward through the plan. It scores bounded pedal and steering changes while
+following the policy's direction. Pedal and steering
 changes must also preserve or improve each predicted interval's reward. Live MPC
 training predicts the interpolated controls through the final hold and plays the
 timed plan until a replacement takes over. In
@@ -254,13 +251,13 @@ timed plan until a replacement takes over. In
 telemetry.
 The dynamics model fits the ordered controls the controller acknowledged between
 two real observations, using the measured next state and the total observed
-reward. It learns from both the requested target gear and the measured gear as the
+reward. It learns from both the requested direction and the measured gear as the
 simulator responds.
 This includes commands from the outgoing plan while its replacement is computing.
 The car's XYZ coordinates are excluded from the model inputs.
 
 The selected **Exploration mode** is saved with the model. **Random** varies pedal
-and steering around SAC's preferred controls and samples gears from learned
+and steering around SAC's preferred controls and samples directions from learned
 probabilities while its **Random exploration** toggle is on. Each control has its
 own exploration duration. **MPC** uses SAC's plan during warmup and evaluates
 alternatives once the dynamics model is ready. **New plan interval (s)** sets the
@@ -273,17 +270,16 @@ and brake must be at or below 5%. **Run trained model** uses MPC when ready.
 **Start training** updates SAC and the dynamics model. **Train dynamics only**
 collects live transitions while freezing the SAC actor, critics and shared encoder.
 **Train dynamics from recordings** fits only the dynamics model on consecutive
-observations and human controls from the selected footage. Dynamics weights and
-the training sample count are saved with the SAC checkpoint, along with observed
-forward shift counts. An existing compatible checkpoint can learn gear selection
-from new live training or recordings.
+observations and human controls from the selected footage. The SAC checkpoint
+includes the dynamics weights and training sample count. New live training or
+recordings can continue fitting the dynamics of the automatic gearbox.
 For each contributing future step, the two SAC critics score that step's choices
 at the observed state where it took effect. The lower estimate of reward after
-penalties guides the step's preferred controls, exploration spread and gear
+penalties guides the step's preferred controls, exploration spread and direction
 probabilities. Observed reward is shared among
 the steps that actually controlled the car, weighted by their acknowledged execution time
-and contribution to each interpolated command. Gear credit follows the active
-step's target gear and allowed gear range independently of the analog blend.
+and contribution to each interpolated command. Direction credit follows the active
+step independently of the analog blend.
 This includes the outgoing plan's actions while a replacement was computing;
 steps that neither execute nor contribute to a blend receive no actor gradient.
 
@@ -291,7 +287,7 @@ By default, the SAC critics use up to **5 seconds** of observed rewards after ea
 acknowledged action. To change this window for an existing model, set
 `configuration.learning.sequenceSeconds` in its JSON file. The five-second
 observation history supplies past context independently of this training window.
-Collection retains observation inputs, acknowledged actions and allowed gear ranges,
+Collection retains observation inputs and acknowledged actions,
 rewards, and capture/execution timestamps. Rewards are
 calculated backward: `G[t] = r[t] + discount^(dt / discountIntervalSeconds) * G[t+1]`.
 The final value bootstraps from the batch's last valid observation under the weights
@@ -313,12 +309,13 @@ inputs and long telemetry gaps discard queued and incomplete sequences.
 Taking over flushes the outgoing AI's partial window before human control begins.
 Sequence gradients are summed, then globally clipped once per update.
 
-Gear choices learn from the same driving reward as the continuous controls.
-The AI controller compares the active target with the observed gear and pulses
-one paddle toward the target. It uses fresh telemetry to decide whether to shift
-again. Shifting stops when the target matches. If the simulator misses a shift,
-the controller waits before retrying. During live training, **Maximum gear to
-explore** limits the forward target gears. Neutral and reverse remain available.
+Direction choices learn from the same driving reward as the continuous controls.
+Any engaged forward gear satisfies a forward command. To select reverse, the
+controller waits for the automatic transmission to reach first or neutral, then
+uses the shift-down binding. It uses the shift-up binding to select forward from
+reverse or neutral. Fresh telemetry confirms engagement before further pulses.
+The controller waits before retrying missed shifts and during brief neutral readings
+from automatic forward shifts.
 Each pulse releases automatically, including between camera frames.
 
 The observation includes car-local velocity XYZ (m/s), speed (km/h), game/car/map
@@ -390,7 +387,7 @@ retrain from scratch; older RGB/CNN model files are not compatible.
 Heading, pitch and roll angles are not required for training or used as policy features.
 Telemetry is paired with the image before inference;
 stale or mismatched sessions are rejected. New policies have a 128-unit GRU,
-a two-dimensional Gaussian actor and a categorical head for reverse, neutral and ten forward gears.
+a two-dimensional Gaussian actor and a categorical head for reverse or forward.
 **Driving aggression** shapes the reference lap's speed goals:
 AI training owns its speed-profile calculation independently of Live Phrases.
 0–50 matches the braking-speed calculation and tagged corner boundaries used by Live Phrases,
@@ -528,37 +525,47 @@ All three local velocity and g-force components and yaw rate must be present in 
 ### Recorded annotation training
 
 In **Recorded session**, select saved annotations and choose **Train from annotations**
-to teach the policy to imitate the recorded driver. Both recorded training modes use
-the saved **Recorded batch size**, **Batches per epoch**, and **Recorded epochs**.
-New models default to 8 examples per batch, 100 batches per epoch, and 10 epochs.
-One full batch makes one optimizer update.
+to teach the policy to imitate the recorded driver. Each epoch makes one shuffled
+pass through the eligible training clips. Each clip contains the observation history
+for one forecast origin within a saved range. **Recorded batch size** caps the number
+of those clips sent to the GPU in one optimizer update. The final batch can be smaller.
+**Recorded epochs** sets the number of passes. New models default to 8 clips per batch
+and 10 epochs. Each labeled action uses separate
+imitation loss terms for throttle, brake, left steering, and right steering.
+The opposing terms update the existing signed pedal and steering outputs, so
+this change does not require a new model file. Gear still uses its own categorical loss.
 
 Recorded training collects video frames and their timestamp-matched telemetry in one
 pass. It runs segmentation and depth on each matched frame and uses the resulting
-observations to build the training and validation sets. The recorded models use a
-0.5 segmentation confidence threshold and 518-pixel depth input, matching the Live
-Session defaults. Keep those live settings when evaluating a policy trained on
+observations to build the training and validation sets. For each input frame, the
+policy forecasts controls and direction starting one replay interval later
+(100 ms by default). With default settings the forecast steps span +0.1 s through
++5.1 s relative to the input frame, independently of the live execution clock.
+Training and held-out validation use the same future targets. Recorded neutral
+frames supply pedal and steering labels, and the next engaged gear can teach a
+shift from neutral into forward or reverse. Current controls and measured gear are context.
+Unlabeled forecast steps are skipped; plans with no future targets are not used.
+The recorded models use a 0.5 segmentation confidence threshold and 518-pixel
+depth input, matching the Live Session defaults. Keep those settings when evaluating a policy trained on
 recordings. Telemetry-only MPC dynamics training uses the matched telemetry alone.
 
 Live Session recordings save a telemetry row for each video frame at that frame's
 presentation timestamp. Keep the video and its telemetry JSONL together when creating
 an annotation. Preview, training, and evaluation read the recorded pair directly.
 
-Kestrel applies GT Sophy's multi-table replay approach to recorded annotations.
-Each full batch draws a mix of plans from the driving labels
-according to their configured weights. Fractional allocations carry across batches.
-Eligible labels get a slot in every batch when the batch is large enough. Zero-weight
-labels are excluded from training, and configured weights for labels without training
-examples are distributed among those with examples. A label's shuffled examples are
-reused after all its examples have been drawn. Validation uses the full holdout.
-[Sony AI's description of multi-table replay](https://ai.sony/archive/how-to-train-your-race-car)
+The saved label weights guide how training clips are mixed across batches. Each
+eligible clip appears once per epoch. A label with zero weight contributes no
+training clips. Validation uses all eligible clips in the holdout regardless of label
+weights.
 
 Training aims to hold out about 20% of the aligned examples for validation. It
 prefers whole recordings that don't share video or telemetry with the training set.
 If that isn't possible, it uses a chronological split and resets history and plan
 targets at the split. Both sets need consecutive aligned samples. The same holdout
-is scored after every epoch, without updating the model. The app shows signed-pedal
-and steering mean absolute error and gear accuracy when gear labels are available.
+is scored after every epoch, without updating the model. The app shows mean absolute
+errors for throttle, brake, left, and right separately, plus direction accuracy when
+an engaged gear is available. Held-out plan diagnostics report full-plan agreement and
+per-step errors and agreement across the forecast horizon.
 It saves the checkpoint with the lowest combined normalized error. When resuming,
 the starting checkpoint is scored on that same holdout and retained if no epoch
 improves it. Stopping never saves an incomplete or worse epoch. This score measures
@@ -569,8 +576,9 @@ An annotation set to use the full recording counts as one clip.
 The label list comes from [`recorded-training-labels.json`](src/data/recorded-training-labels.json).
 Labels removed from that list are treated as **Unlabeled** without dropping their clips.
 The progress bar switches from recording progress to epoch and batch progress once
-updates begin. Model files with the old fixed batch count aren't supported; select
-**New model** before retraining.
+updates begin. Checkpoints saved with a batches-per-epoch setting load with their
+saved batch size and epoch count and use full passes on the next training run.
+Checkpoints from before recorded epochs require a new model.
 
 ### Pretrain SAC critics from a recorded session
 
@@ -580,6 +588,8 @@ between aligned observations and fits both SAC value estimates to the human driv
 recorded controls. The value targets follow the next recorded human action, never
 crossing a clip boundary or a telemetry gap. Car XYZ position is not a model input.
 
+Each epoch of critic pretraining or MPC dynamics training covers the scored
+transitions in batches. These modes use **Recorded batch size** and **Recorded epochs**.
 Critic pretraining does not use annotation sampling weights or imitation validation.
 It leaves the driving policy and its learning-step count unchanged, so a fresh
 critic-only checkpoint still needs policy training before it can drive. On completion
@@ -620,6 +630,7 @@ The app remembers the selected path while it is running; after restarting, use
 **Open model** to select it again. Model files require the desktop app.
 Validation checks supported encodings, finite values, resource limits, timing,
 feature names/order and the matrix dimensions derived from the configuration.
+If your checkpoint predicted individual gears, choose **New model** and retrain.
 Checkpoints with speed-dependent centerline sampling require a new model file
 because their weights were trained on the old sampling geometry.
 Model files must specify `learning.sequenceSeconds`. Training uses the saved duration.

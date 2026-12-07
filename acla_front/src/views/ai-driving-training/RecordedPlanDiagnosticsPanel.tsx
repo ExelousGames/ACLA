@@ -22,26 +22,23 @@ export default function RecordedPlanDiagnosticsPanel({ diagnostics }: { diagnost
             <dd>{completePlans ? countRatio(matchingPlans, completePlans) + matchRate : 'No complete plans'}</dd>
             <dt>Plans with labels for every control</dt><dd>{countRatio(completePlans, totalPlans)}</dd>
             <dt>Actions matched on all controls</dt><dd>{countRatio(totals.matchedActions, totals.gearTargets)}</dd>
-            <dt>Throttle on coasting steps</dt><dd>{countRatio(totals.throttleOnCoast, totals.coastTargets)}</dd>
-            <dt>Mean pedal near recorded full throttle</dt>
-            <dd>{totals.fullThrottlePredictionMean === null ? '—'
-                : `${signed(totals.fullThrottlePredictionMean)} over ${totals.fullThrottleTargets.toLocaleString()} steps`}</dd>
         </dl>
         <p id="recorded-plan-diagnostics-key" className="driving-note">
-            Every action in a matching plan must have exact gear and pedal and steering within ±{tolerance}.
-            Gear and all-control counts use steps with recorded gear. Bias is predicted minus recorded.
-            Positive pedal bias means more throttle or less brake. The 0 s slot predicts the next replay sample.
+            Every action in a matching plan must have the correct driving direction and pedal and steering within ±{tolerance}.
+            Direction and all-control counts use steps with an engaged gear. Neutral frames still contribute pedal and steering errors.
+            Bias is predicted minus recorded.
+            Positive pedal bias means more throttle or less brake. Forecast times are relative to the input frame, which is never scored against its own action.
         </p>
         <div className="driving-plan-diagnostics-scroll" role="region" aria-label="Per-step results" tabIndex={0}>
             <table aria-label="Recorded action-plan steps" aria-describedby="recorded-plan-diagnostics-key">
                 <thead><tr>
-                    <th scope="col">Plan time</th>
+                    <th scope="col">Forecast time</th>
                     <th scope="col">Labeled actions</th>
                     <th scope="col">Pedal bias</th>
                     <th scope="col">Pedal MAE</th>
                     <th scope="col">Steering bias</th>
                     <th scope="col">Steering MAE</th>
-                    <th scope="col">Gear match</th>
+                    <th scope="col">Direction match</th>
                     <th scope="col">All controls match</th>
                 </tr></thead>
                 <tbody>{byStep.map((step) => <tr key={step.timeSeconds}>

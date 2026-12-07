@@ -2,7 +2,7 @@ import { DrivingGpuModel, GpuPolicyPass } from './driving-gpu-model';
 import { DrivingPolicy } from './driving-policy';
 import { cloneConfig, drivingPolicyInputs, drivingMemorySlots, drivingObservationInputs } from './driving-model-config';
 import { drivingMemoryInputs, drivingMemorySlotInputs } from './driving-memory';
-import { drivingDemonstrationTargetStride } from './driving-learning-shaders';
+import { drivingDemonstrationTargetStride, drivingRecordedTargetStride } from './driving-learning-shaders';
 import { DRIVING_VISION_INPUTS } from './driving-vision-frame';
 
 function deferred<T>() {
@@ -80,11 +80,11 @@ it('projects each history frame in chronological order and never uploads RGB', a
     model.release(pass);
 });
 
-const targets = [{ step: 0, action: { pedal: -0.1, steering: -0.3, gear: 4 } }];
+const targets = [{ step: 0, action: { pedal: -0.1, steering: -0.3, gear: 1 } }];
 const transition = { reward: 1, elapsedSeconds: 0.2, terminal: false,
-    nextGears: { max: 5 },
-    actions: [{ step: 0, weight: 0.25, action: { pedal: -0.2, steering: -0.2, gear: -1 }, gear: -1, gears: { max: 10 } },
-        { step: 2, weight: 0.75, action: { pedal: -0.4, steering: -0.4, gear: 0 }, gear: 0, gears: { max: 7 } }] };
+    nextGears: { max: -1 },
+    actions: [{ step: 0, weight: 0.25, action: { pedal: -0.2, steering: -0.2, gear: -1 }, gear: -1, gears: { max: 1 } },
+        { step: 2, weight: 0.75, action: { pedal: -0.4, steering: -0.4, gear: 1 }, gear: 1, gears: { max: 1 } }] };
 
 it('queues predictions in episode order and does not remember a failed capture', async () => {
     const { model, input, mapping } = await setup();
@@ -131,7 +131,7 @@ it('evaluates recorded history from a fresh state without updating the recurrent
     model.release(sequential.pass);
 });
 
-it('uploads executed target gear numbers and current/next gear limits for sparse SAC credits', async () => {
+it('uploads direction indices and current/next availability for sparse SAC credits', async () => {
     const { model, input, device } = await setup();
     const { pass } = await model.forward(input());
     device.queue.writeBuffer.mockClear();
@@ -140,9 +140,9 @@ it('uploads executed target gear numbers and current/next gear limits for sparse
         .filter((values): values is Float32Array => values instanceof Float32Array && values.length === 16);
     expect(data).toHaveLength(2);
     expect(Array.from(data[0].slice(0, 12))).toEqual(Array.from(new Float32Array(
-        [1, 0.2, 1, 0, 0.25, 0.25, 0.25, 12, 7, -0.2, -0.2, 0])));
+        [1, 0.2, 1, 0, 0.25, 0.25, 0.25, 2, 1, -0.2, -0.2, 0])));
     expect(Array.from(data[1].slice(0, 12))).toEqual(Array.from(new Float32Array(
-        [1, 0.2, 1, 0, 0.75, 0.75, 0.75, 12, 7, -0.4, -0.4, 1])));
+        [1, 0.2, 1, 0, 0.75, 0.75, 0.75, 2, 1, -0.4, -0.4, 1])));
     expect(data.every((values) => Array.from(values.slice(12)).every(Number.isFinite))).toBe(true);
     model.release(pass);
 });
@@ -164,25 +164,41 @@ it.each([
     model.release(pass);
 });
 
-it('uploads equal weights for immediate and delayed recorded steps and masks unknown gear labels', async () => {
-    const { model, input, device, config } = await setup();
+it('uploads four directional targets with equal slot weights and masks unknown gear labels', async () => {
+    const { model, input, device, config, compute } = await setup();
     const finalStep = config.actions.planTimesSeconds.length - 1;
     device.queue.writeBuffer.mockClear();
     model.learnTargets(input(), [
         { step: 0, action: { pedal: 0, steering: 0, gear: -1 } },
-        { step: 1, action: { pedal: 0, steering: 0, gear: 0 } },
+        { step: 1, action: { pedal: -0.75, steering: 0.125, gear: 1 } },
         { step: finalStep, action: { pedal: 0.5, steering: -0.25, gear: 1 }, gearWeight: 0 },
     ], false, 'recorded');
+    const stride = drivingRecordedTargetStride;
+    const target = device.queue.writeBuffer.mock.calls.map(([, , values]) => values).find((values) =>
+        values instanceof Float32Array && values.length === config.actions.planTimesSeconds.length * stride);
+    expect(Array.from(target.slice(0, 3 * stride))).toEqual([
+        1, 0, 0, 0, 0, 0, 1,
+        1, 0, 0.75, 0.125, 0, 1, 1,
+        0, 0, 0, 0, 0, 0, 0,
+    ]);
+    expect(Array.from(target.slice(finalStep * stride))).toEqual([1, 0.5, 0, 0, 0.25, 1, 0]);
+    expect(compute.setPipeline.mock.calls.map(([{ label }]) => label)).toContain('Driving recordedDemonstrationGradient');
+});
+
+it('retains signed action targets and the standard imitation shader outside recorded training', async () => {
+    const { model, input, device, config, compute } = await setup();
+    device.queue.writeBuffer.mockClear();
+    model.learnTargets(input(), [{ step: 0, action: { pedal: -0.75, steering: 0.125, gear: 1 } }]);
     const stride = drivingDemonstrationTargetStride;
     const target = device.queue.writeBuffer.mock.calls.map(([, , values]) => values).find((values) =>
         values instanceof Float32Array && values.length === config.actions.planTimesSeconds.length * stride);
-    expect(Array.from(target.slice(0, 2 * stride))).toEqual([1, 0, 0, 0, 1, 1, 0, 0, 1, 1]);
-    expect(Array.from(target.slice(finalStep * stride))).toEqual([1, 0.5, -0.25, 2, 0]);
+    expect(Array.from(target.slice(0, stride))).toEqual([1, -0.75, 0.125, 1, 1]);
+    expect(compute.setPipeline.mock.calls.map(([{ label }]) => label)).toContain('Driving demonstrationGradient');
 });
 
 it('uses recorded behavior at both critic states and only dispatches critic weight updates', async () => {
     const { model, input, device, compute, mapping } = await setup();
-    const current = { input: input(), action: { pedal: -0.5, steering: 0.25, gear: 3 } };
+    const current = { input: input(), action: { pedal: -0.5, steering: 0.25, gear: 1 } };
     const next = { input: input(false), action: { pedal: 0.75, steering: -0.25, gear: -1 } };
     model.beginRecordedCriticSequence();
     model.learnRecordedCriticTransition({ ...current, reward: 1, elapsedSeconds: 0.25, next });
@@ -192,7 +208,7 @@ it('uses recorded behavior at both critic states and only dispatches critic weig
     const uploaded = device.queue.writeBuffer.mock.calls.map(([, , values]) => values)
         .filter((values): values is Float32Array => values instanceof Float32Array && values.length === 15);
     expect(uploaded.map((values) => Array.from(values))).toEqual([
-        [1, 0.25, 0, 0, 0, 0, 1, 0, 0, -0.5, 0.25, 4, 0.75, -0.25, 0],
+        [1, 0.25, 0, 0, 0, 0, 1, 0, 0, -0.5, 0.25, 1, 0.75, -0.25, 0],
         [-2, 0.5, 1, 0, 0, 0, 1, 0, 0, 0.75, -0.25, 0, 0, 0, 0],
     ]);
     const recordedCriticForwards = compute.setPipeline.mock.calls.flatMap(([{ label }], index) =>
@@ -215,19 +231,19 @@ it('uses recorded behavior at both critic states and only dispatches critic weig
 it('retains distinct interpolation actions instead of replacing them with a plan endpoint', async () => {
     const { model, input, device } = await setup();
     const { pass } = await model.forward(input());
-    const analog = { step: 1, weight: 0.25, gearWeight: 0, action: { pedal: -0.4, steering: -0.4, gear: 4 },
-        gear: 4, gears: { max: 4 } };
+    const analog = { step: 1, weight: 0.25, gearWeight: 0, action: { pedal: -0.4, steering: -0.4, gear: -1 },
+        gear: -1, gears: { max: -1 } };
     device.queue.writeBuffer.mockClear();
     model.learnTransition(pass, input(), { ...transition, terminal: true, actions: [analog,
-        { ...analog, action: { pedal: 0.8, steering: 0.2, gear: 4 }, weight: 0.5, gearWeight: 0.5, gears: { max: 7 } }, analog] });
+        { ...analog, action: { pedal: 0.8, steering: 0.2, gear: -1 }, weight: 0.5, gearWeight: 0.5, gears: { max: 1 } }, analog] });
     const data = device.queue.writeBuffer.mock.calls.map(([, , values]) => values)
         .filter((values): values is Float32Array => values instanceof Float32Array && values.length === 16);
     expect(data).toHaveLength(3);
     expect(data.map((values) => values[3])).toEqual([0, 0, 0]);
     expect(data.map((values) => values[5])).toEqual([0, 0.5, 0]);
-    expect(data.map((values) => Array.from(values.slice(7, 9)))).toEqual([[9, 7], [9, 7], [9, 7]]);
-    expect(data.map((values) => values[11])).toEqual([5, 5, 5]);
-    expect(Array.from(data[1].slice(9, 12))).toEqual(Array.from(new Float32Array([0.8, 0.2, 5])));
+    expect(data.map((values) => Array.from(values.slice(7, 9)))).toEqual([[2, 1], [2, 1], [2, 1]]);
+    expect(data.map((values) => values[11])).toEqual([0, 0, 0]);
+    expect(Array.from(data[1].slice(9, 12))).toEqual(Array.from(new Float32Array([0.8, 0.2, 0])));
     expect(Array.from(data[0].slice(9, 12))).toEqual(Array.from(data[2].slice(9, 12)));
     model.release(pass);
 });

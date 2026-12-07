@@ -2,7 +2,7 @@ import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, use
 import { createPortal } from 'react-dom';
 import type { VideoSample } from 'mediabunny';
 import { isDesktopGame, type DesktopGame } from 'contexts/DesktopGameContext';
-import type { DrivingModelConfig } from './driving-model-config';
+import { recordedReplayIntervalMs, type DrivingModelConfig } from './driving-model-config';
 import { DRIVING_VISION_HEIGHT, DRIVING_VISION_LABELS, DRIVING_VISION_WIDTH, RecordedDrivingVision,
     type DrivingVisionFrame } from './driving-vision';
 import { findRecordedFrameTelemetry, findRecordedGearShifts, parseRecordedDrivingSessionStream,
@@ -389,7 +389,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         await runOperation('Replaying recordings', async (active) => {
             const { ALL_FORMATS, Input, UrlSource, VideoSampleSink } = await import('mediabunny');
             const recent = new Map<string, DrivingVisionFrame>();
-            const step = Math.max(0.1, controlIntervalMs / 1000);
+            const step = recordedReplayIntervalMs(controlIntervalMs) / 1000;
             let pairedFrames = 0;
             for (let recordingIndex = 0; recordingIndex < queued.length; recordingIndex++) {
                 checkAbort(active);
@@ -619,13 +619,12 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
             });
         } catch (reason) { reportError(reason); }
     };
-    const openAnnotations = async (files: File[], purpose: 'edit' | 'training') => {
+    const openTrainingAnnotations = async (files: File[]) => {
         const bridge = window.recordedTrainingRanges;
         if (!bridge || !files.length) return;
-        const setErrors = purpose === 'training' ? setTrainingAnnotationErrors : setAnnotationErrors;
         try {
             await runOperation('Opening training annotations', async (signal) => {
-                setErrors([]);
+                setTrainingAnnotationErrors([]);
                 const result = await Promise.allSettled(files.map((file) => bridge.open(file)));
                 checkAbort(signal);
                 const loaded: TrainingAnnotation[] = [], errors: string[] = [];
@@ -633,9 +632,8 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                     if (item.status === 'fulfilled') loaded.push(item.value);
                     else errors.push(`${files[index].name}: ${message(item.reason)}`);
                 });
-                rememberAnnotations(loaded, purpose === 'training' ? 'training' : 'merge');
-                setErrors(errors);
-                if (purpose === 'edit' && loaded.length) openEditor({ annotationId: loaded[0].id });
+                rememberAnnotations(loaded, 'training');
+                setTrainingAnnotationErrors(errors);
             });
         } catch (reason) { reportError(reason); }
     };
@@ -691,7 +689,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                 onChange={(event) => {
                     const files = Array.from(event.target.files ?? []);
                     event.target.value = '';
-                    void openAnnotations(files, 'training');
+                    void openTrainingAnnotations(files);
                 }} />
         </label>
         {trainingAnnotationErrors.length > 0 && <ul className="driving-error" role="alert">
@@ -726,16 +724,8 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         <div className="driving-buttons">
             <button aria-pressed={adding} disabled={props.disabled || Boolean(busy)} onClick={() => openEditor('add')}>Add new training annotation</button>
         </div>
-        <label className="recorded-setting">Edit saved annotations
-            <input type="file" accept=".json" multiple disabled={props.disabled || Boolean(busy) || !window.recordedTrainingRanges}
-                onChange={(event) => {
-                    const files = Array.from(event.target.files ?? []);
-                    event.target.value = '';
-                    void openAnnotations(files, 'edit');
-                }} />
-        </label>
         <p className="driving-note">{window.recordedTrainingRanges
-            ? 'Choose annotation JSON files. Keep each annotation with its video and telemetry JSONL.'
+            ? 'Keep each annotation with its video and telemetry JSONL in the working folder.'
             : 'Open and save training annotations in the desktop app.'}</p>
         {annotationErrors.length > 0 && <ul className="driving-error" role="alert">
             {annotationErrors.map((item, index) => <li key={index}>{item}</li>)}
@@ -817,7 +807,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                     onChange={(event) => setPlaybackSpeed(event.target.valueAsNumber)} /></label>
             {draft && !selectedSettings?.error && <RecordedTrainingRanges key={annotation?.id ?? JSON.stringify([url, selectedTelemetry && fileLabel(selectedTelemetry)])}
                 selection={draft}
-                duration={duration} time={time} step={Math.max(0.1, props.configuration.runtime.controlIntervalMs / 1000)}
+                duration={duration} time={time} step={recordedReplayIntervalMs(props.configuration.runtime.controlIntervalMs) / 1000}
                 overlap={session ? alignedRange(duration, session) : null} gearShifts={gearShifts}
                 disabled={locked || !duration} dirty={dirty} canSave={canSave}
                 playhead={() => video.current?.currentTime ?? time} seek={seek}

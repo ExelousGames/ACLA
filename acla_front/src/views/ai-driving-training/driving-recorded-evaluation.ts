@@ -1,7 +1,8 @@
 import type { DrivingPolicyInput } from './driving-memory';
+import { splitDrivingAction } from './driving-observation';
 import type { DrivingPolicy, PlannedAction, PlannedActionTarget } from './driving-policy';
 
-type ActionDiagnosticCounts = {
+type ActionDiagnostics = {
     actionTargets: number;
     pedalError: number;
     pedalBias: number;
@@ -10,34 +11,26 @@ type ActionDiagnosticCounts = {
     gearTargets: number;
     gearMatches: number;
     matchedActions: number;
-    coastTargets: number;
-    throttleOnCoast: number;
-    fullThrottleTargets: number;
 };
-
-type ActionDiagnosticTotals = ActionDiagnosticCounts & { fullThrottlePredictionSum: number };
-type RecordedActionDiagnostics = ActionDiagnosticCounts & { fullThrottlePredictionMean: number | null };
 
 export interface RecordedPlanDiagnostics {
     tolerance: number;
     totalPlans: number;
     completePlans: number;
     matchingPlans: number;
-    totals: RecordedActionDiagnostics;
-    byStep: (RecordedActionDiagnostics & { timeSeconds: number })[];
+    totals: ActionDiagnostics;
+    byStep: (ActionDiagnostics & { timeSeconds: number })[];
 }
 
-function emptyActionTotals(): ActionDiagnosticTotals {
+function emptyActionTotals(): ActionDiagnostics {
     return { actionTargets: 0, pedalError: 0, pedalBias: 0, steeringError: 0, steeringBias: 0,
-        gearTargets: 0, gearMatches: 0, matchedActions: 0,
-        coastTargets: 0, throttleOnCoast: 0, fullThrottleTargets: 0, fullThrottlePredictionSum: 0 };
+        gearTargets: 0, gearMatches: 0, matchedActions: 0 };
 }
 
-function summarizeActions({ fullThrottlePredictionSum, ...totals }: ActionDiagnosticTotals): RecordedActionDiagnostics {
+function summarizeActions(totals: ActionDiagnostics): ActionDiagnostics {
     const samples = totals.actionTargets || 1;
     return { ...totals, pedalError: totals.pedalError / samples, pedalBias: totals.pedalBias / samples,
-        steeringError: totals.steeringError / samples, steeringBias: totals.steeringBias / samples,
-        fullThrottlePredictionMean: totals.fullThrottleTargets ? fullThrottlePredictionSum / totals.fullThrottleTargets : null };
+        steeringError: totals.steeringError / samples, steeringBias: totals.steeringBias / samples };
 }
 
 export interface RecordedValidationMetrics {
@@ -45,6 +38,10 @@ export interface RecordedValidationMetrics {
     actionTargets: number;
     pedalError: number;
     steeringError: number;
+    throttleError: number;
+    brakeError: number;
+    leftError: number;
+    rightError: number;
     gearAccuracy: number | null;
     /** Mean normalized error over available pedal, steering, and gear labels. Lower is better. */
     score: number | null;
@@ -56,10 +53,14 @@ export class RecordedDrivingEvaluation {
     private actionTargets = 0;
     private pedalError = 0;
     private steeringError = 0;
+    private throttleError = 0;
+    private brakeError = 0;
+    private leftError = 0;
+    private rightError = 0;
     private gearWeight = 0;
     private gearErrors = 0;
     private totals = emptyActionTotals();
-    private byStep: { timeSeconds: number; totals: ActionDiagnosticTotals }[] = [];
+    private byStep: { timeSeconds: number; totals: ActionDiagnostics }[] = [];
     private completePlans = 0;
     private matchingPlans = 0;
 
@@ -67,10 +68,15 @@ export class RecordedDrivingEvaluation {
 
     get metrics(): RecordedValidationMetrics {
         const { samples, actionTargets, pedalError, steeringError, gearWeight, gearErrors } = this;
+        const count = actionTargets || 1;
         return {
             samples, actionTargets,
-            pedalError: actionTargets ? pedalError / actionTargets : 0,
-            steeringError: actionTargets ? steeringError / actionTargets : 0,
+            pedalError: pedalError / count,
+            steeringError: steeringError / count,
+            throttleError: this.throttleError / count,
+            brakeError: this.brakeError / count,
+            leftError: this.leftError / count,
+            rightError: this.rightError / count,
             gearAccuracy: gearWeight ? 1 - gearErrors / gearWeight : null,
             score: actionTargets ? ((pedalError + steeringError) / 2 + gearErrors) / (2 * actionTargets + gearWeight) : null,
         };
@@ -104,13 +110,17 @@ export class RecordedDrivingEvaluation {
             const gearMatches = predicted.gear === action.gear;
             this.pedalError += pedalError;
             this.steeringError += steeringError;
+            const predictedControls = splitDrivingAction(predicted);
+            const recordedControls = splitDrivingAction(action);
+            this.throttleError += Math.abs(predictedControls.throttle - recordedControls.throttle);
+            this.brakeError += Math.abs(predictedControls.brake - recordedControls.brake);
+            this.leftError += Math.abs(predictedControls.left - recordedControls.left);
+            this.rightError += Math.abs(predictedControls.right - recordedControls.right);
             this.gearWeight += gearWeight;
             if (!gearMatches) this.gearErrors += gearWeight;
             if (tolerance !== undefined) {
                 const knownGear = gearWeight > 0;
                 const matched = knownGear && gearMatches && pedalError <= tolerance && steeringError <= tolerance;
-                const coast = Math.abs(action.pedal) <= tolerance;
-                const throttle = predicted.pedal > tolerance, fullThrottle = action.pedal >= 1 - tolerance;
                 for (const totals of [this.totals, this.byStep[step].totals]) {
                     totals.actionTargets++;
                     totals.pedalError += pedalError;
@@ -120,10 +130,6 @@ export class RecordedDrivingEvaluation {
                     totals.gearTargets += Number(knownGear);
                     totals.gearMatches += Number(knownGear && gearMatches);
                     totals.matchedActions += Number(matched);
-                    totals.coastTargets += Number(coast);
-                    totals.throttleOnCoast += Number(coast && throttle);
-                    totals.fullThrottleTargets += Number(fullThrottle);
-                    if (fullThrottle) totals.fullThrottlePredictionSum += predicted.pedal;
                 }
                 if (knownGear) allSteps?.add(step);
                 planMatches = planMatches && matched;

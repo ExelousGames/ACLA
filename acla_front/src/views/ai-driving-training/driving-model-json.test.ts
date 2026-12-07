@@ -120,24 +120,11 @@ it.each([0, -1, 1.5, 1_001, '100', null, undefined, Infinity, NaN])(
             .toThrow(/configuration/);
     });
 
-it('defaults batches per epoch for checkpoints that already use recorded epochs', () => {
-    const document = emptyTrainingDocument();
-    const { recordedBatchesPerEpoch, ...configuration } = document.configuration;
-    expect(recordedBatchesPerEpoch).toBe(100);
-    expect(readTrainingDocument({ ...document, configuration })).toEqual(document);
+it.each([1, 100, 1_000_000])('reads a checkpoint with the retired batches-per-epoch setting %s', (recordedBatchesPerEpoch) => {
+    const document = emptyTrainingDocument({ ...cloneConfig(), recordedBatchSize: 12, recordedEpochCount: 4 });
+    const legacy = { ...document, configuration: { ...document.configuration, recordedBatchesPerEpoch } };
+    expect(readTrainingDocument(JSON.parse(JSON.stringify(legacy)))).toEqual(document);
 });
-
-it.each([1, 250, 1_000_000])('round-trips %s recorded batches per epoch', (recordedBatchesPerEpoch) => {
-    const document = emptyTrainingDocument({ ...cloneConfig(), recordedBatchesPerEpoch });
-    expect(readTrainingDocument(JSON.parse(JSON.stringify(document)))).toEqual(document);
-});
-
-it.each([0, -1, 1.5, 1_000_001, '100', null, undefined, Infinity, NaN])(
-    'rejects an invalid batches-per-epoch setting of %s', (recordedBatchesPerEpoch) => {
-        const document = emptyTrainingDocument();
-        expect(() => readTrainingDocument({ ...document, configuration: { ...document.configuration, recordedBatchesPerEpoch } }))
-            .toThrow(/configuration/);
-    });
 
 it('combines weights from a wholly retired label set and accounts for rounding', () => {
     const document = emptyTrainingDocument();
@@ -360,11 +347,12 @@ it.each([20, 50, 100, 500])('drops the retired %i ms recorded target tolerance w
     expect(legacy.configuration.learning.planTargetToleranceMs).toBe(planTargetToleranceMs);
 });
 
-it('uses the saved plan times with the fixed 100 ms tolerance for delayed training', async () => {
+it('uses saved plan spacing and the fixed 100 ms late tolerance for future targets', async () => {
     const { observation } = trainingFixture();
     const config = cloneConfig();
     config.actions.planTimesSeconds = [0, 0.3, 1.2];
     const policy = DrivingPolicy.restore(new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint());
+    expect(policy.recordedForecastTimes).toEqual([0.1, 0.4, 1.3]);
     const learn = jest.spyOn(policy, 'learnRecordedPlanAsync').mockResolvedValue(undefined);
     jest.spyOn(policy, 'learnRecordedBatchAsync').mockImplementation(async (plans) => {
         for (const { input, targets } of plans) await policy.learnRecordedPlanAsync(input, targets);
@@ -372,11 +360,12 @@ it('uses the saved plan times with the fixed 100 ms tolerance for delayed traini
     });
     const training = new DrivingPlanTraining();
     const features = new DrivingMemory(config).encode(observation);
-    const target = { action: { pedal: 0, steering: 0, gear: 4 } };
-    training.record(policy, features, target, 1000);
+    const target = { action: { pedal: 0, steering: 0, gear: 1 } };
+    training.record(policy, features, { action: { pedal: 1, steering: -1, gear: -1 } }, 1000);
+    training.record(policy, undefined, target, 1200);
     training.record(policy, undefined, target, 1400);
     expect(learn).not.toHaveBeenCalled();
-    training.record(policy, undefined, target, 2301);
+    training.record(policy, undefined, target, 2401);
     for await (const { plans } of training.batches(1)) await policy.learnRecordedBatchAsync(plans, () => true);
     expect(learn).toHaveBeenCalledTimes(1);
     expect(learn).toHaveBeenCalledWith(features, [{ step: 0, ...target }, { step: 1, ...target }]);
@@ -620,23 +609,9 @@ it.each([-1, 120.5, 401, '120', null])('rejects an invalid throttle exploration 
     expect(() => readTrainingDocument({ ...document, configuration: { ...document.configuration, learning } })).toThrow(/configuration/);
 });
 
-it.each([false, true])('defaults to unlimited when an older model has no exploration gear limit (trained=%s)', (trained) => {
-    const { observation } = trainingFixture(), config = cloneConfig();
-    config.network.hiddenUnits = 2;
-    config.network.cameraProjectionUnits = 2;
-    config.learning.throttleExplorationSpeedLimitKmh = 120;
-    const checkpoint = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
-        : emptyTrainingDocument(config);
-    const { maxExplorationGear, ...learning } = checkpoint.configuration.learning;
-    const legacy = { ...checkpoint, configuration: { ...checkpoint.configuration, learning } };
-    const restored = readTrainingDocument(legacy);
-    expect(restored.configuration.learning).toEqual({ ...learning, maxExplorationGear });
-    expect(restored.model).toEqual(checkpoint.model);
-});
-
-it.each([-1, 2.5, 11, '3', null])('rejects an invalid maximum exploration gear %s', (limit) => {
+it('rejects a manual gear exploration limit in the automatic model', () => {
     const document = emptyTrainingDocument();
-    const learning = { ...document.configuration.learning, maxExplorationGear: limit };
+    const learning = { ...document.configuration.learning, maxExplorationGear: 3 };
     expect(() => readTrainingDocument({ ...document, configuration: { ...document.configuration, learning } })).toThrow(/configuration/);
 });
 
@@ -706,12 +681,22 @@ it.each([{ randomExplorationEnabled: 0 }, { explorationMode: 'none' }, { explora
         expect(() => readTrainingDocument(document)).toThrow(/configuration/);
     });
 
-it('starts new models with a signed pedal output and one logit per target gear', () => {
+it('starts new models with two continuous controls and two direction logits', () => {
     const document = emptyTrainingDocument();
-    expect(document.configuration.actions.outputs).toEqual(['pedal-tanh', 'steering-tanh', 'gear-reverse-logit', 'gear-neutral-logit',
-        ...Array.from({ length: DRIVING_MAX_GEAR }, (_, index) => `gear-${index + 1}-logit`)]);
-    expect(document.configuration.network.initialActionBias).toEqual([0, 0, 0, 0, 1, ...Array(DRIVING_MAX_GEAR - 1).fill(0)]);
+    expect(document.configuration.actions.outputs).toEqual(['pedal-tanh', 'steering-tanh', 'gear-reverse-logit', 'gear-forward-logit']);
+    expect(document.configuration.network.initialActionBias).toEqual([0, 0, 0, 1]);
     expect(readTrainingDocument(document)).toEqual(document);
+});
+
+it.each([false, true])('requires a new file when the saved action layout predicts individual gears (neutral=%s)', (neutral) => {
+    const config = cloneConfig();
+    config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
+    const { observation } = trainingFixture();
+    const document = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    const manualGearOutputs = Array.from({ length: DRIVING_MAX_GEAR }, (_, index) => `gear-${index + 1}-logit`);
+    document.configuration.actions.outputs.splice(DRIVING_ANALOG_AXES + 1, 1,
+        ...(neutral ? ['gear-neutral-logit', ...manualGearOutputs] : manualGearOutputs));
+    expect(() => readTrainingDocument(document)).toThrow('Choose New model to train with reverse and forward directions.');
 });
 
 it('requires retraining a model that used relative shift outputs', () => {
@@ -720,10 +705,10 @@ it('requires retraining a model that used relative shift outputs', () => {
     expect(() => readTrainingDocument(document)).toThrow(/Create a new model file to train the target gear policy/);
 });
 
-it('requires a new file when loading a model that only predicted forward gears', () => {
+it('requires a new file when loading a model that only predicted numbered forward gears', () => {
     const document = emptyTrainingDocument();
-    document.configuration.actions.outputs.splice(DRIVING_ANALOG_AXES, 2);
-    expect(() => readTrainingDocument(document)).toThrow(/Create a new model file to train with neutral and reverse/);
+    document.configuration.actions.outputs.splice(DRIVING_ANALOG_AXES, 2, 'gear-1-logit', 'gear-2-logit');
+    expect(() => readTrainingDocument(document)).toThrow(/Choose New model to train with reverse and forward directions/);
 });
 
 it.each([false, true])('rejects separate-pedal model layouts without migration (trained=%s)', (trained) => {
@@ -848,9 +833,9 @@ it('runs the control loop with saved memory dimensions and pulse duration', asyn
     config.actions.shiftPulseMs = 50;
     config.runtime.controlIntervalMs = 50;
     let now = 1000;
-    let observation = trainingFixture(now).observation;
+    let observation = { ...trainingFixture(now).observation, gear: -1 };
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
-    const targetGear = observation.gear + 2;
+    const targetGear = 1;
     config.actions.planTimesSeconds.forEach((_, step) => {
         const row = checkpoint.model.outputWeights[step * config.actions.outputs.length + DRIVING_ANALOG_AXES + drivingGearIndex(targetGear)];
         row.fill(0);
@@ -872,11 +857,11 @@ it('runs the control loop with saved memory dimensions and pulse duration', asyn
         jest.advanceTimersByTime(50); await flush();
         expect(loop.state.action.shiftUp).toBe(false);
         now = 1200;
-        observation = { ...observation, gear: observation.gear + 1, capturedAt: now, measuredAt: now };
+        observation = { ...observation, gear: 0, capturedAt: now, measuredAt: now };
         jest.advanceTimersByTime(150); await flush();
         expect(loop.state.action.shiftUp).toBe(true);
         now = 1400;
-        observation = { ...observation, gear: targetGear, capturedAt: now, measuredAt: now };
+        observation = { ...observation, gear: 3, capturedAt: now, measuredAt: now };
         jest.advanceTimersByTime(200); await flush();
         expect(loop.state.action.shiftUp).toBe(false);
         expect(loop.state.action.shiftDown).toBe(false);

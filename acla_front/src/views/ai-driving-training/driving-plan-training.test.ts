@@ -3,8 +3,8 @@ import type { PlannedActionTarget } from './driving-policy';
 import type { DrivingPolicyInput } from './driving-memory';
 import { emptyRecordedSamplingWeights } from './driving-model-config';
 
-const policy = { planTimes: Array.from({ length: 31 }, (_, index) => index / 10) };
-const steadyTarget = { action: { pedal: 0, steering: 0, gear: 3 } };
+const policy = { recordedForecastTimes: Array.from({ length: 31 }, (_, index) => (index + 1) / 10) };
+const steadyTarget = { action: { pedal: 0, steering: 0, gear: 1 } };
 
 function frame(marker = 0): DrivingPolicyInput {
     return { features: [marker], vision: [{ features: Float32Array.of(0.1, 0.2, 0.3) }] };
@@ -18,15 +18,17 @@ async function collect<T>(source: AsyncIterable<T>) {
 
 const readValidation = (training: DrivingPlanTraining, batchSize = 8) => collect(training.batches(batchSize));
 
-it('archives the original observation with the immediate and delayed action targets', async () => {
+it('archives the original observation with action targets only from future frames', async () => {
     const training = new DrivingPlanTraining();
     const input = frame(1);
     training.record(policy, input, steadyTarget, 1000);
     input.features[0] = 99;
-    const targets: PlannedActionTarget[] = [{ step: 0, ...steadyTarget }];
-    for (let step = 1; step <= 30; step++) {
-        const action = { pedal: step / 30, steering: -step / 30, gear: step >= 3 ? 4 : 3 };
-        training.record(policy, undefined, { action }, 1000 + step * 100);
+    training.record(policy, undefined, { action: { pedal: -1, steering: 1, gear: -1 } }, 1000);
+    const targets: PlannedActionTarget[] = [];
+    for (let step = 0; step < policy.recordedForecastTimes.length; step++) {
+        const elapsed = step + 1;
+        const action = { pedal: elapsed / 31, steering: -elapsed / 31, gear: elapsed >= 3 ? 1 : -1 };
+        training.record(policy, undefined, { action }, 1000 + elapsed * 100);
         targets.push({ step, action });
     }
     expect(await readValidation(training)).toEqual([{ categories: ['Unlabeled'], plans: [{ input: frame(1), targets }] }]);
@@ -37,12 +39,11 @@ it('waits for a time slot, tolerates small sampling offsets and skips missing ta
     const input = frame();
     training.record(policy, input, steadyTarget, 1000);
     training.record(policy, undefined, steadyTarget, 1099);
-    const action = { pedal: -0.1, steering: -0.5, gear: 2 };
+    const action = { pedal: -0.1, steering: -0.5, gear: -1 };
     training.record(policy, undefined, { action }, 1110);
     training.record(policy, undefined, steadyTarget, 1401);
     const [batch] = await readValidation(training);
-    expect(batch.plans).toEqual([{ input, targets: [{ step: 0, ...steadyTarget }, { step: 1, action },
-        { step: 4, ...steadyTarget }] }]);
+    expect(batch.plans).toEqual([{ input, targets: [{ step: 0, action }, { step: 3, ...steadyTarget }] }]);
 });
 
 it.each([
@@ -50,35 +51,35 @@ it.each([
     { edge: 'the late limit', origin: 480.02, frameAt: 480.22, boundaryMs: 100, direction: 1 },
 ])('keeps action targets when frame time rounds outside $edge', async ({ origin, frameAt, boundaryMs, direction }) => {
     const training = new DrivingPlanTraining();
-    const sparsePolicy = { planTimes: [0, 0.1, 0.3] };
+    const sparsePolicy = { recordedForecastTimes: [0.1, 0.3] };
     const input = frame();
     const recordedAt = (seconds: number) => (0.236614 + seconds) * 1000;
     const originMs = recordedAt(origin), frameMs = recordedAt(frameAt);
     expect(Math.sign(frameMs - (originMs + 100) - boundaryMs)).toBe(direction);
 
     training.record(sparsePolicy, input, steadyTarget, originMs);
-    const action = { pedal: -0.55, steering: 0.4, gear: 2 };
+    const action = { pedal: -0.55, steering: 0.4, gear: -1 };
     training.record(sparsePolicy, undefined, { action }, frameMs);
     training.record(sparsePolicy, undefined, steadyTarget, frameMs + 1);
     const [batch] = await readValidation(training);
-    expect(batch.plans).toEqual([{ input, targets: [{ step: 0, ...steadyTarget }, { step: 1, action }] }]);
+    expect(batch.plans).toEqual([{ input, targets: [{ step: 0, action }] }]);
 });
 
-it('flushes partial plans and keeps targets inside their original ranges', async () => {
+it('keeps partial plans within their original ranges and drops origins without future targets', async () => {
     const training = new DrivingPlanTraining();
     const first = frame(1), last = frame(2);
-    const brake = { action: { pedal: -0.5, steering: 0.4, gear: 2 } };
+    const brake = { action: { pedal: -0.5, steering: 0.4, gear: -1 } };
     training.record(policy, first, steadyTarget, 1000);
     training.completeRange();
-    training.record(policy, last, brake, 1100);
-    training.record(policy, undefined, steadyTarget, 1200);
+    training.record(policy, last, steadyTarget, 1100);
+    training.record(policy, undefined, brake, 1200);
+    training.record(policy, undefined, steadyTarget, 1300);
 
     const [batch] = await readValidation(training);
     expect(batch.plans).toEqual([
-        { input: first, targets: [{ step: 0, ...steadyTarget }] },
         { input: last, targets: [{ step: 0, ...brake }, { step: 1, ...steadyTarget }] },
     ]);
-    expect(training.size).toBe(2);
+    expect(training.size).toBe(1);
 });
 
 it('preserves archived vision and feature bytes when plans are read in later epochs', async () => {
@@ -89,6 +90,7 @@ it('preserves archived vision and feature bytes when plans are read in later epo
     const original: DrivingPolicyInput = { features: [42], vision: [previous, current],
         recordedHistory: [{ capturedAt: 900, features: [17], vision: previous }], recurrent };
     training.record(policy, original, steadyTarget, 1000);
+    training.record(policy, undefined, steadyTarget, 1100);
     training.completeRange();
     original.features[0] = 0;
     current.features[0] = 0;
@@ -113,6 +115,7 @@ it('uses the same ordered validation examples once each with a short final batch
     const training = new DrivingPlanTraining();
     const markers = [0, 1, 2, 3, 4, 5, 6];
     for (const marker of markers) training.record(policy, frame(marker), steadyTarget, 1000 + marker * 100);
+    training.record(policy, undefined, steadyTarget, 1700);
 
     const first = await readValidation(training, 3);
     expect(first.map(({ plans }) => plans.length)).toEqual([3, 3, 1]);
@@ -121,99 +124,84 @@ it('uses the same ordered validation examples once each with a short final batch
     expect(training.size).toBe(markers.length);
 });
 
-it('fills every training minibatch with the fixed mix and revisits rare examples when needed', async () => {
+it('visits rare categories once and sends a short training batch when examples remain', async () => {
     const weights = { ...emptyRecordedSamplingWeights(), Traffic: 50, Hairpin: 25, Overtake: 25 };
     const training = new DrivingPlanTraining(weights, () => 0.37);
     const traffic = [0, 1, 2, 3, 4, 5];
     for (const marker of traffic) training.record(policy, frame(marker), steadyTarget, 1000 + marker * 100, 'Traffic');
     training.record(policy, frame(6), steadyTarget, 1600, 'Hairpin');
     training.record(policy, frame(7), steadyTarget, 1700, 'Overtake');
+    training.record(policy, undefined, steadyTarget, 1800);
 
-    const sampler = training.trainingSampler(8);
-    const batches = await collect(sampler.batches(3));
-    expect(batches).toHaveLength(3);
-    for (const { plans, categories } of batches) {
-        expect(plans).toHaveLength(8);
-        expect(categories.slice().sort()).toEqual(['Hairpin', 'Hairpin', 'Overtake', 'Overtake', 'Traffic', 'Traffic', 'Traffic', 'Traffic']);
-        expect(plans.filter((_, index) => categories[index] === 'Hairpin').map(({ input }) => input.features[0])).toEqual([6, 6]);
-        expect(plans.filter((_, index) => categories[index] === 'Overtake').map(({ input }) => input.features[0])).toEqual([7, 7]);
-    }
-    const trafficDraws = batches.flatMap(({ plans, categories }) => plans.filter((_, index) => categories[index] === 'Traffic')
-        .map(({ input }) => input.features[0]));
-    expect(trafficDraws.slice(0, traffic.length).sort((a, b) => a - b)).toEqual(traffic);
+    const batches = await collect(training.trainingBatches(3));
+    expect(batches.map(({ plans }) => plans.length)).toEqual([3, 3, 2]);
+    expect(batches[0].categories.slice().sort()).toEqual(['Hairpin', 'Overtake', 'Traffic']);
+    expect(batches.flatMap(({ plans }) => plans.map(({ input }) => input.features[0])).sort((a, b) => a - b)).toEqual([...traffic, 6, 7]);
 });
 
 it('renormalizes over populated positive-weight categories and keeps delayed labels from excluded frames', async () => {
     const weights = { ...emptyRecordedSamplingWeights(), Traffic: 40, Hairpin: 20, Defend: 40 };
     const training = new DrivingPlanTraining(weights, () => 0.5);
-    const brake = { action: { pedal: -0.5, steering: 0.4, gear: 2 } };
+    const brake = { action: { pedal: -0.5, steering: 0.4, gear: -1 } };
     training.record(policy, frame(1), steadyTarget, 1000, 'Traffic');
     training.record(policy, frame(2), brake, 1100, 'Overtake');
     training.record(policy, frame(3), steadyTarget, 1200, 'Traffic');
     training.record(policy, frame(4), steadyTarget, 1300, 'Hairpin');
     training.record(policy, frame(5), steadyTarget, 1400, 'Hairpin');
+    training.record(policy, undefined, steadyTarget, 1500);
 
     const ordered = await readValidation(training, 1);
     expect(ordered.flatMap(({ categories }) => categories)).toEqual(['Traffic', 'Traffic', 'Hairpin', 'Hairpin']);
-    expect(ordered[0].plans[0].targets[1]).toEqual({ step: 1, ...brake });
+    expect(ordered[0].plans[0].targets[0]).toEqual({ step: 0, ...brake });
 
-    const batches = await collect(training.trainingSampler(3).batches(2));
+    const batches = await collect(training.trainingBatches(3));
     expect(batches.map(({ categories }) => categories.slice().sort())).toEqual([
-        ['Hairpin', 'Traffic', 'Traffic'], ['Hairpin', 'Traffic', 'Traffic'],
+        ['Hairpin', 'Traffic', 'Traffic'], ['Hairpin'],
     ]);
     expect(batches.every(({ plans }) => plans.every(({ input }) => input.features[0] !== 2))).toBe(true);
 });
 
-it('carries fractional weight allocations across epoch budgets when the batch is smaller than the label count', async () => {
-    const weights = { ...emptyRecordedSamplingWeights(), Traffic: 50, Hairpin: 25, Overtake: 25 };
+it('uses positive category weights to order plans within each training pass', async () => {
+    const weights = { ...emptyRecordedSamplingWeights(), Traffic: 90, Hairpin: 10 };
     const training = new DrivingPlanTraining(weights, () => 0.5);
-    training.record(policy, frame(1), steadyTarget, 1000, 'Traffic');
-    training.record(policy, frame(2), steadyTarget, 1100, 'Hairpin');
-    training.record(policy, frame(3), steadyTarget, 1200, 'Overtake');
-
-    const sampler = training.trainingSampler(1);
-    const drawnLabels = [];
-    for (let epoch = 0; epoch < 4; epoch++) {
-        const batches = await collect(sampler.batches(1));
-        expect(batches).toHaveLength(1);
-        expect(batches[0].plans).toHaveLength(1);
-        drawnLabels.push(...batches[0].categories);
+    for (let marker = 0; marker < 10; marker++) {
+        training.record(policy, frame(marker), steadyTarget, 1000 + marker * 100, marker % 2 ? 'Traffic' : 'Hairpin');
     }
-    expect(drawnLabels.sort()).toEqual(['Hairpin', 'Overtake', 'Traffic', 'Traffic']);
+    training.record(policy, undefined, steadyTarget, 2000);
+    const batches = await collect(training.trainingBatches(3));
+    expect(batches[0].categories).toEqual(['Traffic', 'Traffic', 'Traffic']);
+    const categories = batches.flatMap((batch) => batch.categories);
+    expect(categories.filter((category) => category === 'Traffic')).toHaveLength(5);
+    expect(categories.filter((category) => category === 'Hairpin')).toHaveLength(5);
 });
 
-it('gives a tiny positive-weight label one slot per minibatch when all labels fit', async () => {
-    const weights = { ...emptyRecordedSamplingWeights(), Traffic: 99.9, Hairpin: 0.1 };
-    const training = new DrivingPlanTraining(weights, () => 0.5);
-    training.record(policy, frame(1), steadyTarget, 1000, 'Traffic');
-    training.record(policy, frame(2), steadyTarget, 1100, 'Hairpin');
-
-    const batches = await collect(training.trainingSampler(2).batches(3));
-    expect(batches.map(({ categories }) => categories.slice().sort())).toEqual([
-        ['Hairpin', 'Traffic'], ['Hairpin', 'Traffic'], ['Hairpin', 'Traffic'],
-    ]);
-});
-
-it('rotates clips and exhausts a category before reusing origins across epochs', async () => {
-    const training = new DrivingPlanTraining(undefined, () => 0.37);
+it('rotates clips and reshuffles the full pass each epoch', async () => {
+    let random = 0.37;
+    const training = new DrivingPlanTraining(undefined, () => random);
     const clips = ['a', 'a', 'a', 'a', 'b', 'b', 'c'];
     clips.forEach((clip, marker) => {
-        if (clip !== clips[marker - 1]) training.completeRange();
-        training.record(policy, frame(marker), steadyTarget, 1000 + marker * 100, 'Unlabeled', clip);
+        const capturedAt = 1000 + marker * 100;
+        training.record(policy, frame(marker), steadyTarget, capturedAt, 'Unlabeled', clip);
+        if (clip !== clips[marker + 1]) {
+            training.record(policy, undefined, steadyTarget, capturedAt + 100);
+            training.completeRange();
+        }
     });
-    const sampler = training.trainingSampler(1);
-    const first = await collect(sampler.batches(3));
-    const second = await collect(sampler.batches(4));
+    const first = await collect(training.trainingBatches(1));
+    random = 0.999;
+    const second = await collect(training.trainingBatches(1));
     const markers = (batches: typeof first) => batches.map(({ plans }) => plans[0].input.features[0]);
-    expect(new Set(markers(first).map(marker => clips[marker]))).toEqual(new Set(['a', 'b', 'c']));
-    expect([...markers(first), ...markers(second)].sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(new Set(markers(first).slice(0, 3).map(marker => clips[marker]))).toEqual(new Set(['a', 'b', 'c']));
+    expect(markers(second)).not.toEqual(markers(first));
+    expect(markers(first).sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(markers(second).sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 6]);
 });
 
-it('retries a training minibatch if cancellation interrupts its archived reads', async () => {
+it('can read the full training set after cancellation interrupts archive reads', async () => {
     const training = new DrivingPlanTraining(undefined, () => 0.37);
     for (let marker = 0; marker < 4; marker++) training.record(policy, frame(marker), steadyTarget, 1000 + marker * 100);
-    const expected = await collect(training.trainingSampler(2).batches(2));
-    const sampler = training.trainingSampler(2);
+    training.record(policy, undefined, steadyTarget, 1400);
+    const expected = await collect(training.trainingBatches(2));
     let active = true;
     const read = FileReader.prototype.readAsArrayBuffer;
     const cancelOnRead = jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (this: FileReader, blob) {
@@ -221,16 +209,17 @@ it('retries a training minibatch if cancellation interrupts its archived reads',
         read.call(this, blob);
     });
     try {
-        expect(await collect(sampler.batches(2, () => active))).toEqual([]);
+        expect(await collect(training.trainingBatches(2, () => active))).toEqual([]);
     } finally { cancelOnRead.mockRestore(); }
 
-    expect(await collect(sampler.batches(2))).toEqual(expected);
+    expect(await collect(training.trainingBatches(2))).toEqual(expected);
 });
 
 it('counts a re-observed timestamp once per clip without merging separate clips', async () => {
     const training = new DrivingPlanTraining();
     const record = (clip: string, marker: number) => {
         training.record(policy, frame(marker), steadyTarget, 1000, 'Unlabeled', clip);
+        training.record(policy, undefined, steadyTarget, 1100);
         training.completeRange();
     };
     record('first', 1);
@@ -248,8 +237,12 @@ it('retains all origins with and without clip identities beyond the old sampling
     const { vision } = frame();
     for (const marker of markers) {
         const clip = marker < 300 ? undefined : `clip-${marker}`;
-        training.record(policy, { features: [marker], vision }, steadyTarget, 1000 + marker * 100, 'Unlabeled', clip);
-        if (clip) training.completeRange();
+        const capturedAt = 1000 + marker * 100;
+        training.record(policy, { features: [marker], vision }, steadyTarget, capturedAt, 'Unlabeled', clip);
+        if (clip) {
+            training.record(policy, undefined, steadyTarget, capturedAt + 100);
+            training.completeRange();
+        }
     }
 
     const batches = await readValidation(training, 17);
@@ -257,14 +250,15 @@ it('retains all origins with and without clip identities beyond the old sampling
     expect(training.size).toBe(markers.length);
     expect(found).toEqual(markers);
 
-    const sampled = await collect(training.trainingSampler(17).batches(Math.ceil(markers.length / 17)));
+    const sampled = await collect(training.trainingBatches(17));
     const drawn = sampled.flatMap(({ plans }) => plans.map(({ input }) => input.features[0]));
-    expect(drawn.slice(0, markers.length).sort((a, b) => a - b)).toEqual(markers);
+    expect(drawn.sort((a, b) => a - b)).toEqual(markers);
 });
 
 it('stops yielding batches on cancellation and keeps all origins for another epoch', async () => {
     const training = new DrivingPlanTraining();
     for (let marker = 0; marker < 5; marker++) training.record(policy, frame(marker), steadyTarget, 1000 + marker * 100);
+    training.record(policy, undefined, steadyTarget, 1500);
 
     let active = true;
     const observed = [];

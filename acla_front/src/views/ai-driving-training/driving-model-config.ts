@@ -5,7 +5,6 @@ export const UNLABELED_RECORDED_SAMPLING_CATEGORY = 'Unlabeled';
 export const RECORDED_SAMPLING_CATEGORIES: readonly string[] = [...trainingLabels, UNLABELED_RECORDED_SAMPLING_CATEGORY];
 export const MAX_RECORDED_EPOCH_COUNT = 1_000;
 export const MAX_RECORDED_BATCH_SIZE = 256;
-export const MAX_RECORDED_BATCHES_PER_EPOCH = 1_000_000;
 export const MAX_INFERENCE_PLAN_TOLERANCE = 2; // Difference between two controls in [-1, 1].
 export type RecordedSamplingCategory = typeof RECORDED_SAMPLING_CATEGORIES[number];
 export type RecordedSamplingWeights = Record<RecordedSamplingCategory, number>;
@@ -36,10 +35,6 @@ export const cloneConfig = (config = DEFAULT_DRIVING_CONFIG): DrivingModelConfig
 
 export function validRecordedBatchSize(value: unknown): value is number {
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= MAX_RECORDED_BATCH_SIZE;
-}
-
-export function validRecordedBatchesPerEpoch(value: unknown): value is number {
-    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= MAX_RECORDED_BATCHES_PER_EPOCH;
 }
 
 export function validRecordedEpochCount(value: unknown): value is number {
@@ -88,16 +83,28 @@ export const DRIVING_GRU_GATES = 3;
 export const DRIVING_DEMONSTRATION_BACKLOG = 512;
 export const DRIVING_MIN_GEAR = -1;
 export const DRIVING_MAX_GEAR = 10;
-export const DRIVING_GEAR_COUNT = DRIVING_MAX_GEAR - DRIVING_MIN_GEAR + 1;
+export const DRIVING_FORWARD_TARGET = 1;
+export const DRIVING_GEAR_COUNT = 2; // Reverse and forward.
 export const MAX_DRIVING_PLAN_STEPS = 64;
-export const MAX_EXPLORATION_GEAR = DRIVING_MAX_GEAR;
 export const MIN_EXPLORATION_PLAN_INTERVAL_SECONDS = 0.1;
 export const MAX_EXPLORATION_PLAN_INTERVAL_SECONDS = 10;
 export const MIN_REVERSE_EXPLORATION_DURATION_SECONDS = 0.1;
 export const MAX_REVERSE_EXPLORATION_DURATION_SECONDS = 10;
 export const isDrivingGear = (gear: number): boolean => Number.isInteger(gear) && gear >= DRIVING_MIN_GEAR && gear <= DRIVING_MAX_GEAR;
-export const drivingGearIndex = (gear: number): number => gear - DRIVING_MIN_GEAR;
-export const drivingGearFromIndex = (index: number): number => index + DRIVING_MIN_GEAR;
+export type DrivingTargetGear = -1 | 1;
+export const isDrivingTargetGear = (gear: number): gear is DrivingTargetGear => gear === DRIVING_MIN_GEAR || gear === DRIVING_FORWARD_TARGET;
+/** Convert measured gear to the direction controlled by an automatic driving plan. */
+export function drivingTargetGear(gear: number): DrivingTargetGear | undefined {
+    if (!isDrivingGear(gear) || gear === 0) return undefined;
+    return gear < 0 ? DRIVING_MIN_GEAR : DRIVING_FORWARD_TARGET;
+}
+export function drivingGearIndex(gear: number): number {
+    if (!isDrivingTargetGear(gear)) throw new Error('Invalid driving target gear.');
+    return gear === DRIVING_MIN_GEAR ? 0 : gear;
+}
+export const drivingGearFromIndex = (index: number): DrivingTargetGear => index === 0 ? DRIVING_MIN_GEAR : DRIVING_FORWARD_TARGET;
+
+export const recordedReplayIntervalMs = (controlIntervalMs: number): number => Math.max(100, controlIntervalMs);
 
 /** Match the signed pedal and steering output order. */
 export const drivingExplorationSigmas = (config: DrivingModelConfig): [number, number] =>
@@ -107,7 +114,7 @@ export const drivingExplorationSigmas = (config: DrivingModelConfig): [number, n
 export const drivingExplorationFrequencies = (config: DrivingModelConfig): [number, number, number] =>
     [config.learning.pedalExplorationUpdateHz, config.learning.steeringExplorationUpdateHz, config.learning.gearExplorationUpdateHz];
 
-const compatibleLearningKeys = ['throttleExplorationSpeedLimitKmh', 'maxExplorationGear', 'explorationMode', 'randomExplorationEnabled',
+const compatibleLearningKeys = ['throttleExplorationSpeedLimitKmh', 'explorationMode', 'randomExplorationEnabled',
     'explorationPlanIntervalSeconds', 'reverseExplorationEnabled', 'reverseExplorationDurationSeconds', 'reverseSteeringExploration'] as const;
 const retiredLearningKeys = ['directedExplorationEnabled', 'directedSteeringMin', 'directedSteeringMax',
     'directedSteeringSamples', 'directedPedalMin', 'directedPedalMax', 'directedPedalSamples',
@@ -121,8 +128,8 @@ export function readDrivingConfig(value: unknown): DrivingModelConfig {
     if (Array.isArray(outputs) && outputs.includes('hold-logit')) {
         throw new Error('This checkpoint uses relative shift outputs. Create a new model file to train the target gear policy.');
     }
-    if (Array.isArray(outputs) && outputs.length === defaults.actions.outputs.length - 2 && outputs.includes('gear-1-logit')) {
-        throw new Error('This checkpoint uses only forward gear outputs. Create a new model file to train with neutral and reverse.');
+    if (Array.isArray(outputs) && (outputs.includes('gear-neutral-logit') || outputs.includes('gear-1-logit'))) {
+        throw new Error('This checkpoint predicts individual gears. Choose New model to train with reverse and forward directions.');
     }
     const saved = value as { observation?: { cameraEncoding?: unknown; centerlineEncoding?: unknown }; network?: { type?: unknown } } | null;
     if (saved?.observation?.cameraEncoding === 'rgb-bytes-cnn' || saved?.network?.type === 'cnn-gru') {
@@ -137,13 +144,15 @@ export function readDrivingConfig(value: unknown): DrivingModelConfig {
         }
         const weights = 'recordedSamplingWeights' in value ? migrateRecordedSamplingWeights(value.recordedSamplingWeights)
             : DEFAULT_DRIVING_CONFIG.recordedSamplingWeights;
-        if (weights) value = {
-            ...value,
-            recordedSamplingWeights: { ...weights },
-            recordedBatchSize: 'recordedBatchSize' in value ? value.recordedBatchSize : defaults.recordedBatchSize,
-            ...('recordedEpochCount' in value && !('recordedBatchesPerEpoch' in value)
-                ? { recordedBatchesPerEpoch: defaults.recordedBatchesPerEpoch } : {}),
-        };
+        if (weights) {
+            const configuration: Record<string, unknown> = {
+                ...value,
+                recordedSamplingWeights: { ...weights },
+                recordedBatchSize: 'recordedBatchSize' in value ? value.recordedBatchSize : defaults.recordedBatchSize,
+            };
+            delete configuration.recordedBatchesPerEpoch;
+            value = configuration;
+        }
     }
     const learning = (value as { learning?: Record<string, unknown> } | null)?.learning;
     if (learning && typeof learning === 'object' && !Array.isArray(learning)
@@ -248,8 +257,7 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
     const integer = (n: number, min: number, max: number) => Number.isSafeInteger(n) && n >= min && n <= max;
     if (!integer(c.network.cameraProjectionUnits, 1, 256)
         || c.network.layerNormEpsilon < 1e-9 || c.network.layerNormEpsilon > 0.01) return invalid();
-    if (!validRecordedBatchSize(c.recordedBatchSize) || !validRecordedBatchesPerEpoch(c.recordedBatchesPerEpoch)
-        || !validRecordedEpochCount(c.recordedEpochCount)
+    if (!validRecordedBatchSize(c.recordedBatchSize) || !validRecordedEpochCount(c.recordedEpochCount)
         || !validRecordedSamplingWeights(c.recordedSamplingWeights)
         || !integer(c.network.hiddenUnits, 1, 256) || !integer(o.categoryBits, 1, 32)
         || DRIVING_GRU_GATES * c.network.hiddenUnits * (drivingPolicyInputs(c) + c.network.hiddenUnits + 1) > 2000000
@@ -264,7 +272,6 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
         || !integer(l.replayCapacity, 1, 2048) || !integer(l.replayBatchSize, 1, 64) || l.replayBatchSize > l.replayCapacity
         || l.actionEpsilon < 1e-9 || l.actionEpsilon >= 0.5
         || l.shiftTemperature < 0.001 || l.shiftTemperature > 1
-        || !integer(l.maxExplorationGear, 0, MAX_EXPLORATION_GEAR)
         || !integer(l.throttleExplorationSpeedLimitKmh, 0, defaults.learning.throttleExplorationSpeedLimitKmh)
         || drivingExplorationFrequencies(c).some((frequency) => frequency < 0.1 || frequency > 10)
         || l.explorationPlanIntervalSeconds < MIN_EXPLORATION_PLAN_INTERVAL_SECONDS

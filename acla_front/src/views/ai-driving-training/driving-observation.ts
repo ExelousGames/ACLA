@@ -19,7 +19,7 @@ export interface DrivingAction {
     /** -1 is full brake, 0 is coast, and +1 is full throttle. */
     pedal: number;
     steering: number;
-    /** Absolute gear requested by the policy: reverse is -1 and neutral is 0. */
+    /** Direction requested by the policy: reverse (-1) or forward (1). */
     gear: number;
 }
 
@@ -27,6 +27,12 @@ export const NEUTRAL: ControllerAction = { throttle: 0, brake: 0, steering: 0 };
 
 export function drivingControllerAction({ pedal, steering }: Pick<DrivingAction, 'pedal' | 'steering'>): ControllerAction {
     return { steering, throttle: Math.max(0, pedal), brake: Math.max(0, -pedal) };
+}
+
+/** Four nonnegative control magnitudes for recorded imitation and validation. */
+export function splitDrivingAction({ pedal, steering }: Pick<DrivingAction, 'pedal' | 'steering'>) {
+    return { throttle: Math.max(0, pedal), brake: Math.max(0, -pedal),
+        left: Math.max(0, -steering), right: Math.max(0, steering) };
 }
 
 /** Encode human controls with brake priority when both pedals are pressed. */
@@ -125,7 +131,7 @@ export function readDrivingTelemetry(live: LiveTelemetrySnapshot, now = Date.now
     const yawRate = game === 'iracing' ? sample.Physics_local_angular_vel_y : sample.Physics_local_angular_vel_z;
     const throttle = sample.Physics_gas, brake = sample.Physics_brake, steering = sample.Physics_steer_angle;
     const speed = sample.Physics_speed_kmh;
-    if (!game || !car || !map || sample.Physics_autoshifter_on === true
+    if (!game || !car || !map
         || ![...localVelocity, ...gForce, yawRate, throttle, brake, steering, speed].every(finite) || speed! < 0
         || throttle! < 0 || throttle! > 1 || brake! < 0 || brake! > 1 || Math.abs(steering!) > 1) return;
     return { measuredAt: live.receivedAt, sampleIndex: live.sampleIndex,
@@ -169,7 +175,6 @@ function readPairedMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisi
     // Gear/RPM must not block stalled-engine observations; keep missing readings finite for the policy.
     const gear = finite(sample.Physics_gear) ? sample.Physics_gear : 1;
     const rpm = finite(sample.Physics_rpm) ? sample.Physics_rpm : 0;
-    if (sample.Physics_autoshifter_on === true) return { error: 'Disable automatic gear shifting in the simulator so the model can learn gear changes.' };
     if (![...velocity, ...gForce, yawRate, ...controls, speed].every(finite)) {
         return { error: 'Local velocity, g-force XYZ, speed, yaw rate, steering, throttle and brake are required.' };
     }

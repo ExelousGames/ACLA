@@ -1,10 +1,10 @@
-import { DrivingMemory, DrivingPolicyInput } from './driving-memory';
+import { DrivingMemory } from './driving-memory';
 import { DrivingObservation, type DrivingObservationMetadata, encodeDrivingAction } from './driving-observation';
-import { DrivingPlanTraining, RECORDED_PLAN_TARGET_TOLERANCE_MS, RecordedPlanAlignment } from './driving-plan-training';
-import { RecordedDrivingEvaluation, type RecordedValidationMetrics } from './driving-recorded-evaluation';
+import { DrivingPlanTraining, RECORDED_PLAN_TARGET_TOLERANCE_MS } from './driving-plan-training';
+import { RecordedDrivingEvaluation, type RecordedPlanDiagnostics, type RecordedValidationMetrics } from './driving-recorded-evaluation';
 import type { RecordedEpochPartition } from './driving-recorded-epochs';
-import { DrivingPolicy, type PlannedAction } from './driving-policy';
-import { isDrivingGear, type DrivingModelConfig, type RecordedSamplingWeights } from './driving-model-config';
+import type { DrivingPolicy } from './driving-policy';
+import { drivingTargetGear, recordedReplayIntervalMs, type DrivingModelConfig, type RecordedSamplingWeights } from './driving-model-config';
 import { recordedSamplingCategory } from './recorded-driving-balance';
 import type { RecordedObservationResult } from './recorded-driving-session';
 
@@ -21,7 +21,8 @@ export interface RecordedEpochProgress {
     totalBatches: number;
     phase: 'training' | 'validation' | 'complete';
     evaluation?: RecordedValidationMetrics;
-    best?: { epoch: number; evaluation: RecordedValidationMetrics };
+    diagnostics?: RecordedPlanDiagnostics;
+    best?: { epoch: number; evaluation: RecordedValidationMetrics; diagnostics?: RecordedPlanDiagnostics };
 }
 
 interface RecordedEpochCallbacks {
@@ -33,7 +34,7 @@ interface RecordedEpochCallbacks {
 export function isConsecutiveRecordedObservation(previous: DrivingObservationMetadata, current: DrivingObservationMetadata,
     { runtime }: DrivingModelConfig): boolean {
     const maxTransitionMs = runtime.maxTransitionSeconds * 1000;
-    const maxCaptureGapMs = Math.min(maxTransitionMs, Math.max(100, runtime.controlIntervalMs) + RECORDED_PLAN_TARGET_TOLERANCE_MS);
+    const maxCaptureGapMs = Math.min(maxTransitionMs, recordedReplayIntervalMs(runtime.controlIntervalMs) + RECORDED_PLAN_TARGET_TOLERANCE_MS);
     const elapsed = current.capturedAt - previous.capturedAt;
     const telemetryGap = current.measuredAt - previous.measuredAt;
     const roundoff = 4 * Number.EPSILON * Math.max(Math.abs(current.capturedAt), Math.abs(previous.capturedAt));
@@ -44,38 +45,24 @@ export function isConsecutiveRecordedObservation(previous: DrivingObservationMet
         && (movement === undefined || Math.min(movement, 1 - movement) <= runtime.maxPositionJump);
 }
 
-/** Offline demonstration learning/evaluation. This path has no controller dependency. */
+/** Fit demonstrations and score a fixed holdout after each epoch. */
 export class RecordedDrivingReplay {
     readonly progress: RecordedReplayProgress = { samples: 0, skipped: 0 };
     private memory: DrivingMemory;
     private plans: DrivingPlanTraining;
     private validation = new DrivingPlanTraining();
-    private evaluation?: { alignment: RecordedPlanAlignment<PlannedAction[]>; scorer: RecordedDrivingEvaluation };
     private partition: RecordedEpochPartition = 'train';
-    private previous?: { observation: DrivingObservation; input: DrivingPolicyInput; clipLabel?: string; clipId?: string };
+    private previous?: { observation: DrivingObservation; clipId?: string };
 
-    constructor(private policy: DrivingPolicy, private train: boolean, private samplingWeights?: RecordedSamplingWeights) {
+    constructor(private policy: DrivingPolicy, private samplingWeights?: RecordedSamplingWeights) {
         this.memory = new DrivingMemory(policy.configuration, true);
         this.plans = new DrivingPlanTraining(samplingWeights);
-        if (!train) {
-            this.evaluation = {
-                alignment: new RecordedPlanAlignment(),
-                scorer: new RecordedDrivingEvaluation(policy, policy.configuration.actions.planAgreementTolerance),
-            };
-        }
     }
-
-    get diagnostics() { return this.evaluation?.scorer.diagnostics; }
-    get evaluationMetrics() { return this.evaluation?.scorer.metrics; }
 
     startRange(active = () => true) {
         if (!active()) return;
         this.plans.completeRange();
         this.validation.completeRange();
-        if (this.evaluation) {
-            const { alignment, scorer } = this.evaluation;
-            for (const { origin, targets } of alignment.completeRange()) scorer.scorePlan(origin, targets);
-        }
         this.memory.reset();
         this.previous = undefined;
     }
@@ -83,21 +70,20 @@ export class RecordedDrivingReplay {
     async finish(active = () => true, { onProgress, onBestCheckpoint }: RecordedEpochCallbacks = {}) {
         if (!active()) return;
         this.startRange(active);
-        if (!this.train) return;
         if (!this.plans.size || !this.validation.size) {
             throw new Error('Recorded training needs separate consecutive samples for training and validation. Select more recorded driving footage.');
         }
-        const { recordedEpochCount: totalEpochs, recordedBatchSize, recordedBatchesPerEpoch: totalBatches } = this.policy.configuration;
-        const trainingSteps = totalEpochs * totalBatches * recordedBatchSize;
+        const { recordedEpochCount: totalEpochs, recordedBatchSize, actions } = this.policy.configuration;
+        const totalBatches = Math.ceil(this.plans.size / recordedBatchSize);
+        const trainingSteps = totalEpochs * this.plans.size;
         if (trainingSteps > Number.MAX_SAFE_INTEGER - this.policy.steps) {
-            throw new Error('The recorded training settings exceed the model’s maximum learning step count. Reduce the epoch count, batches per epoch, or batch size.');
+            throw new Error('The recorded training run exceeds the model’s maximum learning step count. Reduce the epoch count or select less footage.');
         }
-        const training = this.plans.trainingSampler(recordedBatchSize);
         let best: RecordedEpochProgress['best'];
         const evaluate = async (epoch: number, completedBatches: number) => {
             const status = { epoch, totalEpochs, completedBatches, totalBatches, best, phase: 'validation' } as const;
             await onProgress?.(status);
-            const validation = new RecordedDrivingEvaluation(this.policy);
+            const validation = new RecordedDrivingEvaluation(this.policy, actions.planAgreementTolerance);
             for await (const { plans } of this.validation.batches(8, active)) {
                 for (const { input, targets } of plans) {
                     if (!active()) return;
@@ -110,19 +96,20 @@ export class RecordedDrivingReplay {
             if (evaluation.score === null || !Number.isFinite(evaluation.score)) {
                 throw new Error('Recorded validation did not produce a valid score.');
             }
-            return { evaluation, score: evaluation.score };
+            return { evaluation, diagnostics: validation.diagnostics, score: evaluation.score };
         };
         // Use the same holdout for a resumed model; never replace it with a worse or tied epoch.
         if (this.policy.steps > 0) {
             const result = await evaluate(0, 0);
             if (!result || !active()) return;
-            best = { epoch: 0, evaluation: result.evaluation };
-            await onProgress?.({ epoch: 0, totalEpochs, completedBatches: 0, totalBatches, phase: 'complete', evaluation: result.evaluation, best });
+            const { evaluation, diagnostics } = result;
+            best = { epoch: 0, evaluation, diagnostics };
+            await onProgress?.({ epoch: 0, totalEpochs, completedBatches: 0, totalBatches, phase: 'complete', evaluation, diagnostics, best });
         }
         for (let epoch = 1; epoch <= totalEpochs && active(); epoch++) {
             let completedBatches = 0;
             await onProgress?.({ epoch, totalEpochs, completedBatches, totalBatches, phase: 'training', best });
-            for await (const { plans } of training.batches(totalBatches, active)) {
+            for await (const { plans } of this.plans.trainingBatches(recordedBatchSize, active)) {
                 let committed = false;
                 await this.policy.trainBatchAsync(async () => { committed = await this.policy.learnRecordedBatchAsync(plans, active); });
                 if (!active()) return;
@@ -134,10 +121,10 @@ export class RecordedDrivingReplay {
             if (completedBatches !== totalBatches) throw new Error('Could not finish the recorded training epoch.');
             const result = await evaluate(epoch, completedBatches);
             if (!result || !active()) return;
-            const { evaluation, score } = result;
-            const status = { epoch, totalEpochs, completedBatches, totalBatches, phase: 'complete', evaluation } as const;
+            const { evaluation, diagnostics, score } = result;
+            const status = { epoch, totalEpochs, completedBatches, totalBatches, phase: 'complete', evaluation, diagnostics } as const;
             if (score < (best?.evaluation.score ?? Infinity)) {
-                const improved = { epoch, evaluation };
+                const improved = { epoch, evaluation, diagnostics };
                 await onBestCheckpoint?.({ ...status, best: improved });
                 best = improved;
             }
@@ -159,32 +146,21 @@ export class RecordedDrivingReplay {
             this.startRange(active);
             return;
         }
-        if (this.previous && ((this.evaluation && this.previous.clipId !== clipId)
+        if (this.previous && (this.previous.clipId !== clipId
             || !isConsecutiveRecordedObservation(this.previous.observation, observation, this.policy.configuration))) {
             this.startRange(active);
         }
         const input = this.memory.encode(observation);
-        const pending = this.previous;
-        this.previous = { observation, input, clipLabel, clipId };
-        if (!pending) return;
+        const hasPrevious = this.previous !== undefined;
+        this.previous = { observation, clipId };
 
-        // Keep the earlier observation as the plan origin and supervise it with
-        // the next sample's controls and measured gear, including neutral and reverse.
-        const knownGear = observation.gearAvailable !== false && isDrivingGear(observation.gear);
-        const action = encodeDrivingAction(observation.controls, knownGear ? observation.gear : 1);
-        const target = { action, gearWeight: knownGear ? 1 : 0 };
-        if (this.evaluation) {
-            const plan = await this.policy.predictRecordedPlanAsync(pending.input);
-            if (!active()) return;
-            const { alignment, scorer } = this.evaluation;
-            for (const { origin, targets } of alignment.record(this.policy, plan, target, observation.capturedAt)) {
-                scorer.scorePlan(origin, targets);
-            }
-        } else {
-            const plans = partition === 'train' ? this.plans : this.validation;
-            const category = partition === 'train' && this.samplingWeights ? recordedSamplingCategory(pending.clipLabel) : undefined;
-            plans.record(this.policy, pending.input, target, observation.capturedAt, category, pending.clipId);
-        }
-        if (active()) this.progress.samples++;
+        // Neutral can occur between engaged gears. Its controls still provide analog targets.
+        const direction = observation.gearAvailable === false ? undefined : drivingTargetGear(observation.gear);
+        const action = encodeDrivingAction(observation.controls, direction ?? 1);
+        const target = { action, gearWeight: direction === undefined ? 0 : 1 };
+        const plans = partition === 'train' ? this.plans : this.validation;
+        const category = partition === 'train' && this.samplingWeights ? recordedSamplingCategory(clipLabel) : undefined;
+        plans.record(this.policy, input, target, observation.capturedAt, category, clipId);
+        if (hasPrevious) this.progress.samples++;
     }
 }

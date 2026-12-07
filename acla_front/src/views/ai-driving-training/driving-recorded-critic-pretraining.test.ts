@@ -8,11 +8,10 @@ import { RecordedCriticPretraining } from './driving-recorded-critic-pretraining
 import { parseRecordedDrivingSession, readRecordedDrivingObservation } from './recorded-driving-session';
 import { trainingFixture } from './training-fixtures';
 
-function setup(batchSize = 2, epochCount = 1, batchesPerEpoch = 1) {
+function setup(batchSize = 2, epochCount = 1) {
     const configuration = cloneConfig();
     configuration.recordedBatchSize = batchSize;
     configuration.recordedEpochCount = epochCount;
-    configuration.recordedBatchesPerEpoch = batchesPerEpoch;
     const policy = {
         configuration, criticPretrainingSteps: 0,
         matches: jest.fn(() => true),
@@ -54,9 +53,9 @@ it('pairs the driving reward with human controls and uses the next human action 
 
     await replay.finish();
     const [initial, terminal] = learned();
-    expect(initial).toMatchObject({ elapsedSeconds: 0.1, action: { pedal: -0.6, steering: 0.2, gear: 2 }, reward: firstReward });
+    expect(initial).toMatchObject({ elapsedSeconds: 0.1, action: { pedal: -0.6, steering: 0.2, gear: 1 }, reward: firstReward });
     expect(initial.input.recordedHistory).toEqual([]);
-    expect(initial.next).toMatchObject({ action: { pedal: 0.5, steering: -0.1, gear: 3 } });
+    expect(initial.next).toMatchObject({ action: { pedal: 0.5, steering: -0.1, gear: 1 } });
     expect(initial.next?.input).toBe(terminal.input);
     expect(terminal.input.recordedHistory).toEqual([expect.objectContaining({ capturedAt: 1000 })]);
     expect(terminal.input.recordedHistory?.[0].vision).toBe(initial.input.vision.at(-1));
@@ -79,12 +78,34 @@ it('ends bootstrap at clip boundaries, missing gear and telemetry gaps', async (
     expect(transitions.every(({ next, input }) => !next && input.recordedHistory?.length === 0)).toBe(true);
 });
 
-it('fits recorded shifts with both measured gears without training the SAC critics', async () => {
+it('omits neutral actions from critic training while retaining the shift frames as observations', async () => {
+    const { replay, frame, learned } = setup(3);
+    [3, 3, 0, 0, 4, 4].forEach((gear, index) => replay.consume({ observation: frame(1000 + index * 100, { gear }) }));
+    await replay.finish();
+
+    expect(replay.progress).toMatchObject({ samples: 3, skipped: 2 });
+    const transitions = learned();
+    expect(transitions.map(({ input, action, next }) => [input.recurrent?.capturedAt, action.gear, next?.action.gear]))
+        .toEqual([[1000, 1, undefined], [1300, 1, 1], [1400, 1, undefined]]);
+    expect(transitions[1].input.recordedHistory?.map(({ capturedAt }) => capturedAt)).toContain(1200);
+});
+
+it.each([-1, 1])('pretrains critics on a shift from neutral to gear %i at the start of a clip', async (gear) => {
+    const { replay, frame, learned } = setup();
+    replay.consume({ observation: frame(1000, { gear: 0 }) });
+    replay.consume({ observation: frame(1100, { gear }) });
+    await replay.finish();
+
+    expect(replay.progress).toMatchObject({ samples: 1, skipped: 0 });
+    expect(learned().map(({ input, action }) => [input.recurrent?.capturedAt, action.gear])).toEqual([[1000, gear]]);
+});
+
+it.each([-1, 1])('fits dynamics from measured neutral into gear %i and skips neutral targets', async (gear) => {
     const { observation, live, referenceLap, circuitMap } = trainingFixture();
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
     config.recordedBatchSize = 2;
-    config.recordedBatchesPerEpoch = config.recordedEpochCount = 1;
+    config.recordedEpochCount = 1;
     const policy = new DrivingPolicy(observation.context, observation.features.length, () => 0.5, config);
     const initial = policy.checkpoint();
     const fit = jest.spyOn(policy, 'trainRecordedDynamicsAsync');
@@ -95,18 +116,19 @@ it('fits recorded shifts with both measured gears without training the SAC criti
             currentTelemetry: { ...live.currentTelemetry, Physics_gear: gear === undefined ? undefined : gear + 1 } };
         replay.consume(readDrivingObservationMetadata(telemetry, { capturedAt: at, telemetry }, referenceLap, 50, at, config, circuitMap));
     };
-    consume(1000, 1);
-    consume(1100, 2);
+    consume(1000, 0);
+    consume(1100, gear);
+    consume(1200, 0);
     replay.startRange();
-    consume(1200);
-    consume(1300, 8);
-    consume(1400, 9);
+    consume(1300);
+    consume(1400, 8);
+    consume(1500, 9);
     await replay.finish();
 
-    expect(replay.progress).toMatchObject({ samples: 2, skipped: 1 });
+    expect(replay.progress).toMatchObject({ samples: 2, skipped: 2 });
     expect(fit).toHaveBeenCalledTimes(1);
     expect(fit.mock.calls[0][0].map(({ input, action, next }) => [input.gear, action.gear, next.gear]).sort())
-        .toEqual([[1, 2, 2], [8, 9, 9]]);
+        .toEqual([[0, gear, gear], [8, 1, 9]]);
     expect(pretrain).not.toHaveBeenCalled();
     const { dynamics, ...fixedModel } = policy.checkpoint().model;
     expect(dynamics?.steps).toBe(2);
@@ -136,7 +158,7 @@ it('scores and trains on identical data when only the recorded car XYZ changes',
 });
 
 it('reports each completed batch and stops before committing more updates after cancellation', async () => {
-    const { replay, frame, policy } = setup(1, 2, 3);
+    const { replay, frame, policy } = setup(1, 2);
     [1000, 1100, 1200].forEach(at => replay.consume({ observation: frame(at) }));
     let active = true;
     const progress = jest.fn(({ completedBatches }) => { if (completedBatches === 1) active = false; });
@@ -144,4 +166,15 @@ it('reports each completed batch and stops before committing more updates after 
     expect(progress.mock.calls.map(([status]) => status.completedBatches)).toEqual([0, 1]);
     expect(policy.trainBatchAsync).toHaveBeenCalledTimes(1);
     expect(policy.pretrainRecordedCriticsAsync).toHaveBeenCalledTimes(1);
+});
+
+it('visits every scored transition in each epoch and trains the smaller final batch', async () => {
+    const { replay, frame, policy } = setup(2, 2);
+    [1000, 1100, 1200, 1300].forEach(at => replay.consume({ observation: frame(at) }));
+
+    await replay.finish();
+
+    const batches = policy.pretrainRecordedCriticsAsync.mock.calls.map(([batch]) =>
+        batch.map(({ input }) => input.recurrent!.capturedAt));
+    expect(batches).toEqual([[1000, 1100], [1200], [1000, 1100], [1200]]);
 });

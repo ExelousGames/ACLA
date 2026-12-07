@@ -8,7 +8,7 @@ import { circuitMapFixture, referenceLapFixture, trainingFixture } from './train
 import { DrivingPolicy, emptyTrainingDocument, type PolicyCheckpoint } from './driving-policy';
 import { DrivingGpuModel } from './driving-gpu-model';
 import { DrivingTrainingLoop } from './driving-training-loop';
-import { cloneConfig, DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, DRIVING_MAX_GEAR, drivingGearIndex } from './driving-model-config';
+import { cloneConfig, DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, drivingGearIndex } from './driving-model-config';
 import { liveTelemetryStore } from 'views/live-session/live-telemetry-store';
 import { LiveDrivingVisionReader } from './live-driving-vision';
 import type { TrackVisionDetection } from 'views/live-session/track-vision/track-vision-types';
@@ -642,12 +642,13 @@ it('displays the complete action plan in one table and clears it on Stop', async
     mockInput = { observation };
     await renderTraining();
     const table = screen.getByRole('table', { name: 'Planned driving actions' });
+    expect(table).toHaveAccessibleDescription(/The plan selects reverse \(-1\) or forward \(1\)/);
     expect(within(table).getByText('Waiting for AI control and fresh inputs.')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     act(() => { jest.advanceTimersByTime(250); });
     fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(within(table).getAllByRole('row')).toHaveLength(52);
-    expect(within(table).getByRole('columnheader', { name: 'Target gear' })).toBeInTheDocument();
+    expect(within(table).getByRole('columnheader', { name: 'Drive direction' })).toBeInTheDocument();
     expect(within(table).getAllByRole('rowheader').map((cell) => cell.textContent))
         .toEqual(Array.from({ length: 51 }, (_, step) => `${(step / 10).toFixed(1)} s`));
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
@@ -715,7 +716,7 @@ it.each([true, false])('displays the live consumer sample without independently 
 
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     checkpoint.model.steps = 10;
-    setCheckpointTargetGear(checkpoint, observation.gear);
+    setCheckpointTargetGear(checkpoint, 1);
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation: { ...observation, speed: 108 } };
     await renderTraining();
@@ -865,7 +866,7 @@ it('omits the AI driver overview while keeping the recorded-session guidance', a
     await flush();
     expect(screen.queryByRole('checkbox', { name: 'Enable profiling' })).not.toBeInTheDocument();
     expect(aiDriver.queryByText(overview)).not.toBeInTheDocument();
-    expect(aiDriver.getByText(/Annotation training learns signed pedal intent/)).toBeInTheDocument();
+    expect(aiDriver.getByText(/drive direction from later telemetry/)).toBeInTheDocument();
 });
 
 it('shows motion inputs with axes and units, and clears them when observations are unavailable', async () => {
@@ -954,7 +955,7 @@ it.each([true, false])('keeps the session active through invalid inputs and resu
     config.network.cameraProjectionUnits = 8;
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     checkpoint.model.steps = 10;
-    setCheckpointTargetGear(checkpoint, observation.gear);
+    setCheckpointTargetGear(checkpoint, 1);
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation };
     await renderTraining();
@@ -1011,9 +1012,12 @@ it('removes retired saves and starts a new JSON model', async () => {
 });
 
 it.each([
-    { gear: 4, label: '4' }, { gear: 2, label: '2' }, { gear: 0, label: '0 (N)' }, { gear: -1, label: '-1 (R)' },
-])('shows a saved model’s target gear $gear and pulses the corresponding paddle', async ({ gear, label: targetLabel }) => {
-    const { observation } = trainingFixture(Date.now());
+    { gear: 1, measuredGear: 3, label: 'Forward (1)', shift: null },
+    { gear: 1, measuredGear: 0, label: 'Forward (1)', shift: 'up' },
+    { gear: -1, measuredGear: 0, label: 'Reverse (-1)', shift: 'down' },
+])('shows direction $gear from measured gear $measuredGear and pulses only to change direction', async ({ gear, measuredGear, label: targetLabel, shift }) => {
+    const fixture = trainingFixture(Date.now());
+    const observation = { ...fixture.observation, gear: measuredGear };
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
 
@@ -1026,20 +1030,20 @@ it.each([
     await renderTraining();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     act(() => { jest.advanceTimersByTime(250); });
-    expect(screen.getByText('3 / 6000')).toBeInTheDocument();
-    expect(screen.getByText(/Disable automatic gears/)).toBeInTheDocument();
+    expect(screen.getByText('Measured gear / RPM').nextElementSibling).toHaveTextContent(`${measuredGear || 'N'} / 6000`);
+    expect(screen.getByText(/Enable automatic gears/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
-    const firstStep = within(screen.getByRole('table', { name: 'Planned driving actions' })).getAllByRole('row')[1];
-    expect(within(firstStep).getAllByRole('cell')[2]).toHaveTextContent(targetLabel);
-    const up = gear > observation.gear;
-    expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ shiftUp: up, shiftDown: !up }));
-    const label = up ? 'Shift up output' : 'Shift down output';
-    expect(screen.getByLabelText(label)).toHaveTextContent('Pressed');
+    const planRows = within(screen.getByRole('table', { name: 'Planned driving actions' })).getAllByRole('row').slice(1);
+    expect(planRows.map((row) => within(row).getAllByRole('cell')[2].textContent))
+        .toEqual(config.actions.planTimesSeconds.map(() => targetLabel));
+    expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ shiftUp: shift === 'up', shiftDown: shift === 'down' }));
+    if (shift) expect(screen.getByLabelText(`Shift ${shift} output`)).toHaveTextContent('Pressed');
     // Let each 20 ms control tick settle throughout the 100 ms paddle pulse.
     for (let elapsed = 0; elapsed < 100; elapsed += 20) {
         act(() => { jest.advanceTimersByTime(20); }); await flush();
     }
-    expect(screen.getByLabelText(label)).toHaveTextContent('Released');
+    expect(screen.getByLabelText('Shift up output')).toHaveTextContent('Released');
+    expect(screen.getByLabelText('Shift down output')).toHaveTextContent('Released');
     expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ shiftUp: false, shiftDown: false }));
     fireEvent.keyDown(window, { key: 'Escape' }); await flush();
     expect(window.virtualController!.apply).toHaveBeenLastCalledWith({ throttle: 0, brake: 0, steering: 0 });
@@ -1352,7 +1356,7 @@ it.each(['Stop', 'Escape', 'Disconnect', 'blur', 'pointerCancel', 'lostPointerCa
     expect(api.apply).toHaveBeenCalledTimes(count);
 });
 
-const explorationDurationLabels = ['Throttle/brake', 'Steering', 'Gear'].map((control) => `${control} exploration duration (s)`);
+const explorationDurationLabels = ['Throttle/brake', 'Steering', 'Direction'].map((control) => `${control} exploration duration (s)`);
 const setSeconds = (input: HTMLElement, value: number) => {
     fireEvent.change(input, { target: { value: String(value) } });
     fireEvent.blur(input);
@@ -1368,10 +1372,9 @@ it('saves exploration with an untrained model, restores it on remount and resets
     fireEvent.change(mode(), { target: { value: 'random' } });
     const labels = ['Throttle/brake exploration', 'Steering exploration'];
     const sliders = labels.map((name) => settings.getByLabelText(name));
-    const gearSlider = () => settings.getByLabelText('Gear exploration');
+    const gearSlider = () => settings.getByLabelText('Direction exploration');
     const gears = gearSlider();
     const speedLimit = () => settings.getByLabelText('Throttle exploration speed limit');
-    const maxGear = () => settings.getByLabelText('Maximum gear to explore');
     const durations = explorationDurationLabels.map((name) => settings.getByLabelText(name));
     const defaultDurations = [0.5, 0.5, 0.1];
     const planInterval = () => settings.getByLabelText('New plan interval (s)');
@@ -1390,8 +1393,6 @@ it('saves exploration with an untrained model, restores it on remount and resets
     sliders.forEach((slider) => expect(slider).toHaveValue('0.05'));
     expect(gears).toHaveValue('0.25');
     expect(speedLimit()).toHaveValue('400');
-    expect(maxGear()).toHaveDisplayValue('Unlimited');
-    fireEvent.change(maxGear(), { target: { value: '4' } });
     fireEvent.change(speedLimit(), { target: { value: '120' } });
     expect(speedLimit()).toHaveAttribute('aria-valuetext', '120 km/h');
     fireEvent.change(sliders[0], { target: { value: '0.15' } });
@@ -1437,12 +1438,11 @@ it('saves exploration with an untrained model, restores it on remount and resets
     expect(gearSlider()).toBeDisabled();
     expect(planInterval()).toBeEnabled();
     expect(speedLimit()).toBeEnabled();
-    expect(maxGear()).toBeEnabled();
     await flush();
     expect(JSON.parse(files.get(MODEL_PATH)!)).toMatchObject({ model: null,
         configuration: { learning: { explorationMode: 'random', randomExplorationEnabled: false, explorationPlanIntervalSeconds: 0.75,
             pedalExplorationSigma: 0.15, throttleExplorationSpeedLimitKmh: 120,
-            steeringExplorationSigma: 0.35, shiftTemperature: 0.6, maxExplorationGear: 4, pedalExplorationUpdateHz: 2.5,
+            steeringExplorationSigma: 0.35, shiftTemperature: 0.6, pedalExplorationUpdateHz: 2.5,
             steeringExplorationUpdateHz: 0.5, gearExplorationUpdateHz: 5,
             reverseExplorationEnabled: true, reverseExplorationDurationSeconds: 3.2, reverseSteeringExploration: 0.45 } } });
     view.unmount();
@@ -1457,7 +1457,6 @@ it('saves exploration with an untrained model, restores it on remount and resets
     labels.forEach((name, i) => expect(settings.getByLabelText(name)).toHaveValue(['0.15', '0.35'][i]));
     expect(gearSlider()).toHaveValue('0.6');
     expect(speedLimit()).toHaveValue('120');
-    expect(maxGear()).toHaveValue('4');
     explorationDurationLabels.forEach((name, i) => expect(settings.getByLabelText(name)).toHaveValue(durationValues[i]));
     fireEvent.change(mode(), { target: { value: 'mpc' } });
     await flush();
@@ -1473,10 +1472,9 @@ it('saves exploration with an untrained model, restores it on remount and resets
     expect(reverseSteering()).toHaveValue('0.5');
     expect(planInterval()).toHaveValue(2);
     expect(speedLimit()).toHaveValue('400');
-    expect(maxGear()).toHaveDisplayValue('Unlimited');
     expect(JSON.parse(files.get(MODEL_PATH)!).configuration.learning).toMatchObject({ pedalExplorationSigma: 0.05, throttleExplorationSpeedLimitKmh: 400,
         explorationMode: 'mpc', randomExplorationEnabled: true, explorationPlanIntervalSeconds: 2,
-        steeringExplorationSigma: 0.05, shiftTemperature: 0.25, maxExplorationGear: 0,
+        steeringExplorationSigma: 0.05, shiftTemperature: 0.25,
         pedalExplorationUpdateHz: 2, steeringExplorationUpdateHz: 2, gearExplorationUpdateHz: 10 });
     fireEvent.change(screen.getByLabelText('AI observation input source'), { target: { value: 'recorded' } });
     await flush();
@@ -1504,8 +1502,7 @@ it.each([true, false])('loads exploration into the GPU and locks it for the run 
     await renderTraining();
     const sliders = ['Throttle/brake exploration', 'Steering exploration']
         .map((name) => screen.getByRole('slider', { name }));
-    const gears = screen.getByRole('slider', { name: 'Gear exploration' });
-    const maxGear = screen.getByRole('combobox', { name: 'Maximum gear to explore' });
+    const gears = screen.getByRole('slider', { name: 'Direction exploration' });
     const mode = screen.getByRole('combobox', { name: 'Exploration mode' });
     const durations = explorationDurationLabels.map((name) => screen.getByRole('spinbutton', { name }));
     const planInterval = screen.getByRole('spinbutton', { name: 'New plan interval (s)' });
@@ -1513,7 +1510,6 @@ it.each([true, false])('loads exploration into the GPU and locks it for the run 
     durations.forEach((input, i) => expect(input).toHaveValue([1, 0.5, 0.333333][i]));
     sliders.forEach((slider, i) => expect(slider).toHaveValue(['0.12', '0.14'][i]));
     expect(gears).toHaveValue('0.4');
-    fireEvent.change(maxGear, { target: { value: String(observation.gear) } });
     sliders.forEach((slider, i) => fireEvent.change(slider, { target: { value: ['0.2', '0.4'][i] } }));
     durations.forEach((input, i) => setSeconds(input, [0.25, 0.4, 0.5][i]));
     setSeconds(planInterval, 0.8);
@@ -1524,7 +1520,6 @@ it.each([true, false])('loads exploration into the GPU and locks it for the run 
     fireEvent.click(screen.getByRole('button', { name: startLabel }));
     sliders.forEach((slider) => expect(slider).toBeDisabled());
     expect(gears).toBeDisabled();
-    expect(maxGear).toBeDisabled();
     expect(mode).toBeDisabled();
     [...durations, randomToggle, planInterval].forEach((control) => expect(control).toBeDisabled());
     await flush();
@@ -1533,7 +1528,7 @@ it.each([true, false])('loads exploration into the GPU and locks it for the run 
             steeringExplorationSigma: 0.4, shiftTemperature: 0.7, pedalExplorationUpdateHz: 4,
             steeringExplorationUpdateHz: 2.5, gearExplorationUpdateHz: 2, explorationPlanIntervalSeconds: 0.8 }),
     }), checkpoint.model);
-    expect(decide).toHaveBeenCalledWith(expect.anything(), train, { max: train ? observation.gear : DRIVING_MAX_GEAR },
+    expect(decide).toHaveBeenCalledWith(expect.anything(), train, { max: 1 },
         { throttleLimited: false, currentGear: observation.gear });
     sliders.forEach((slider) => expect(slider).toBeDisabled());
     expect(gears).toBeDisabled();
@@ -1542,7 +1537,6 @@ it.each([true, false])('loads exploration into the GPU and locks it for the run 
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
     sliders.forEach((slider) => expect(slider).toBeEnabled());
     expect(gears).toBeEnabled();
-    expect(maxGear).toBeEnabled();
     [...durations, randomToggle, planInterval].forEach((control) => expect(control).toBeEnabled());
     setSeconds(durations[2], 2);
     fireEvent.change(sliders[0], { target: { value: '0.08' } });
@@ -1581,7 +1575,7 @@ it('plays later MPC training steps before the selected new-plan interval', async
     mockInput = { observation };
     jest.spyOn(DrivingDynamicsModel.prototype, 'ready', 'get').mockReturnValue(true);
     const plan = jest.spyOn(DrivingDynamicsModel.prototype, 'planTrainingAsync').mockImplementation(async (_input, steps) =>
-        steps.map(({ action }, index) => ({ ...action, steering: Math.min(index * 0.2, 1), gear: observation.gear })));
+        steps.map(({ action }, index) => ({ ...action, steering: Math.min(index * 0.2, 1), gear: 1 })));
 
     await renderTraining();
     fireEvent.change(screen.getByRole('combobox', { name: 'Exploration mode' }), { target: { value: 'mpc' } });
@@ -1809,7 +1803,7 @@ it('reloads JSON weights, aggression and plan timing every time evaluation start
             checkpoint.configuration.actions.planTimesSeconds.length * checkpoint.configuration.actions.outputs.length + 1);
         checkpoint.model.sac.logStds = checkpoint.model.sac.logStds.slice(0, checkpoint.configuration.actions.planTimesSeconds.length * 2);
         checkpoint.model.outputWeights.forEach((row) => row.fill(0));
-        setCheckpointTargetGear(checkpoint, observation.gear);
+        setCheckpointTargetGear(checkpoint, 1);
         checkpoint.model.outputWeights[0][checkpoint.configuration.network.hiddenUnits] = pedalBias;
         files.set(MODEL_PATH, JSON.stringify(checkpoint));
         fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
@@ -1821,7 +1815,7 @@ it('reloads JSON weights, aggression and plan timing every time evaluation start
         expect(plan.getAllByRole('row')).toHaveLength(3);
         expect(plan.getByRole('columnheader', { name: 'Throttle/brake' })).toBeVisible();
         expect(within(plan.getAllByRole('row')[1]).getAllByRole('cell').map((cell) => cell.textContent))
-            .toEqual([Math.tanh(pedalBias).toFixed(3), '0.000', String(observation.gear)]);
+            .toEqual([Math.tanh(pedalBias).toFixed(3), '0.000', 'Forward (1)']);
         fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
         expect(JSON.parse(files.get(MODEL_PATH)!)).toEqual(checkpoint);
     }

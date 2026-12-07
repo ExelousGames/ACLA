@@ -3,13 +3,13 @@ import { RECORDED_BPTT_STEPS, type DrivingPolicyInput } from './driving-memory';
 import { DRIVING_ANALOG_AXES, DRIVING_DEMONSTRATION_BACKLOG, DRIVING_GEAR_COUNT, DRIVING_GRU_GATES, DrivingModelConfig, drivingCameraInputs, drivingGearIndex, drivingMemorySlots, drivingPolicyInputs } from './driving-model-config';
 import { drivingGruDeltaWidth, drivingGruShaders, drivingGruStateWidth } from './driving-gru-shaders';
 import { drivingCameraShaders } from './driving-camera-shaders';
-import { drivingDemonstrationTargetStride, drivingLearningShaders } from './driving-learning-shaders';
+import { drivingDemonstrationTargetStride, drivingLearningShaders, drivingRecordedTargetStride } from './driving-learning-shaders';
 import { drivingSacShaders, sacCurrentGearLimitOffset, sacPolicySampleFloats } from './driving-sac-shaders';
 import { drivingNormalizationShaders } from './driving-normalization-shaders';
 import { drivingUpdateShaders } from './driving-update-shaders';
 import type { DrivingImitationObjective, GearAvailability, PlannedActionTarget, PlanStepCredit, PolicyModelState, PolicyWeights, RecordedCriticTransition } from './driving-policy';
 import { assembleDrivingInput } from './driving-policy-input';
-import type { DrivingAction } from './driving-observation';
+import { splitDrivingAction, type DrivingAction } from './driving-observation';
 
 type VisionProjection = { input: GPUBuffer; output: GPUBuffer; normalizationCache?: GPUBuffer };
 
@@ -440,11 +440,17 @@ export class DrivingGpuModel {
         const recorded = objective === 'recorded';
         if (this.sequence?.mode === 'recorded-critics'
             || (this.sequence?.mode === 'recorded-imitation' && !recorded)) throw new Error('The training batch cannot accept these action targets.');
-        const stride = drivingDemonstrationTargetStride;
+        const stride = recorded ? drivingRecordedTargetStride : drivingDemonstrationTargetStride;
         const values = new Float32Array(this.config.actions.planTimesSeconds.length * stride);
         for (const { step, action, gearWeight = 1 } of targets) {
             const offset = step * stride;
-            values.set([1, action.pedal, action.steering, drivingGearIndex(action.gear), gearWeight], offset);
+            const gearIndex = drivingGearIndex(action.gear);
+            if (recorded) {
+                const { throttle, brake, right, left } = splitDrivingAction(action);
+                values.set([1, throttle, brake, right, left, gearIndex, gearWeight], offset);
+            } else {
+                values.set([1, action.pedal, action.steering, gearIndex, gearWeight], offset);
+            }
         }
         const pass = this.forwardPass(input, false, recorded ? 'recorded' : 'replay');
         try {

@@ -1,7 +1,7 @@
 import { DrivingBlockedMotionMonitor } from './driving-blocked-motion';
 import { DrivingControlChanges } from './driving-control-changes';
 import { DrivingMemory, type DrivingPolicyInput } from './driving-memory';
-import { isDrivingGear } from './driving-model-config';
+import { drivingTargetGear, isDrivingGear } from './driving-model-config';
 import { drivingReward, encodeDrivingAction, type DrivingObservationMetadata } from './driving-observation';
 import type { DrivingDynamicsObservation } from './driving-mpc';
 import type { DrivingPolicy, DrivingTrainingTarget, RecordedCriticTransition, RecordedDynamicsTransition } from './driving-policy';
@@ -115,14 +115,16 @@ export class RecordedCriticPretraining {
         const origin = previous.observation;
         const elapsedMs = observation.measuredAt - origin.measuredAt;
         const controlChanges = this.controlChanges.record(origin.controls, observation.controls, elapsedMs);
-        if (gear === undefined) {
-            this.skip('Recorded telemetry is missing a valid gear for the human action.');
+        const direction = gear === undefined ? undefined : drivingTargetGear(gear);
+        if (direction === undefined) {
+            this.skip(gear === 0 ? 'Recorded gear is neutral, so the target direction is unknown.'
+                : 'Recorded telemetry is missing a valid gear for the human action.');
             this.storePending();
             return;
         }
 
-        // As in imitation replay, controls measured at the next aligned sample label the earlier state.
-        const action = encodeDrivingAction(observation.controls, gear);
+        // Controls measured at the next aligned sample label the preceding transition.
+        const action = encodeDrivingAction(observation.controls, direction);
         const scored = drivingReward(origin, observation, configuration, undefined, controlChanges,
             this.blockedMotion.penaltyBetween(origin.measuredAt, observation.measuredAt));
         const elapsedSeconds = elapsedMs / 1000;
@@ -133,8 +135,7 @@ export class RecordedCriticPretraining {
             this.skip('Recorded telemetry is missing a valid starting gear for the dynamics model.');
             return;
         } else if (previous.dynamics && this.previous.dynamics) {
-            // The recording provides the engaged gear, so use the next measured
-            // gear as the target. Live training can observe requests before engagement.
+            // Keep the measured gear in the state and use its direction for the action.
             this.dynamicsTransitions.push({ input: previous.dynamics, next: this.previous.dynamics,
                 action, reward: scored.total, elapsedSeconds });
         } else {
@@ -182,27 +183,22 @@ export class RecordedCriticPretraining {
     private async trainBatches<T>(transitions: readonly T[], initialSteps: number, active: () => boolean,
         onProgress: ((progress: RecordedCriticPretrainingProgress) => void | Promise<void>) | undefined,
         train: (batch: T[]) => Promise<boolean>) {
-        const { recordedBatchSize: batchSize, recordedBatchesPerEpoch: totalBatches, recordedEpochCount: totalEpochs } = this.policy.configuration;
-        if (batchSize * totalBatches * totalEpochs > Number.MAX_SAFE_INTEGER - initialSteps) {
-            throw new Error('The recorded training settings exceed the model’s maximum learning step count. Reduce the epoch count, batches per epoch, or batch size.');
+        const { recordedBatchSize: batchSize, recordedEpochCount: totalEpochs } = this.policy.configuration;
+        const totalBatches = Math.ceil(transitions.length / batchSize);
+        if (transitions.length * totalEpochs > Number.MAX_SAFE_INTEGER - initialSteps) {
+            throw new Error('The recorded training settings exceed the model’s maximum learning step count. Reduce the epoch count or select fewer recordings.');
         }
-        // Sample without replacement until all scored human actions have been visited.
-        let queue: T[] = [];
-        const nextTransition = () => {
-            if (!queue.length) {
-                queue = transitions.slice();
-                for (let index = queue.length - 1; index > 0; index--) {
-                    const other = Math.floor(this.random() * (index + 1));
-                    [queue[index], queue[other]] = [queue[other], queue[index]];
-                }
-            }
-            return queue.pop()!;
-        };
         for (let epoch = 1; epoch <= totalEpochs && active(); epoch++) {
+            const shuffled = transitions.slice();
+            for (let index = shuffled.length - 1; index > 0; index--) {
+                const other = Math.floor(this.random() * (index + 1));
+                [shuffled[index], shuffled[other]] = [shuffled[other], shuffled[index]];
+            }
             const status = { epoch, totalEpochs, totalBatches };
             await onProgress?.({ ...status, completedBatches: 0 });
             for (let completedBatches = 1; completedBatches <= totalBatches && active(); completedBatches++) {
-                const committed = await train(Array.from({ length: batchSize }, nextTransition));
+                const offset = (completedBatches - 1) * batchSize;
+                const committed = await train(shuffled.slice(offset, offset + batchSize));
                 if (!active()) return;
                 if (!committed) throw new Error(`Could not finish a recorded ${this.target === 'dynamics-only' ? 'dynamics training' : 'SAC critic pretraining'} batch.`);
                 await onProgress?.({ ...status, completedBatches });

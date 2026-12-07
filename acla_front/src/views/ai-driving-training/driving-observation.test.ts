@@ -11,8 +11,8 @@ const { AccAdapter } = require('../../../electron/recording/readers/acc/acc-adap
 
 it('keeps the model gear target and physical shift buttons on their respective sides of the controller boundary', () => {
     const controls = { throttle: 0.5, brake: 0.2, steering: 0.3, shiftUp: true };
-    const action = encodeDrivingAction(controls, 4);
-    expect(action).toEqual({ pedal: -0.2, steering: 0.3, gear: 4 });
+    const action = encodeDrivingAction(controls, 1);
+    expect(action).toEqual({ pedal: -0.2, steering: 0.3, gear: 1 });
     expect(drivingControllerAction(action)).toEqual({ throttle: 0, brake: 0.2, steering: 0.3 });
 });
 
@@ -286,7 +286,7 @@ it('reports reference errors alongside current telemetry', () => {
     expect(result.telemetry).toBeDefined();
 });
 
-it.each(['stale', 'future', 'paused', 'missing-context', 'invalid-control', 'automatic-shifting'])(
+it.each(['stale', 'future', 'paused', 'missing-context', 'invalid-control'])(
     'does not collect %s telemetry independently of the vision frame', (fault) => {
         const { live, referenceLap } = trainingFixture();
         if (fault === 'stale') live.receivedAt = 0;
@@ -294,7 +294,6 @@ it.each(['stale', 'future', 'paused', 'missing-context', 'invalid-control', 'aut
         if (fault === 'paused') live.telemetryStatus = 3;
         if (fault === 'missing-context') delete live.currentTelemetry.Static_car_model;
         if (fault === 'invalid-control') live.currentTelemetry.Physics_gas = NaN;
-        if (fault === 'automatic-shifting') live.currentTelemetry.Physics_autoshifter_on = true;
         expect(readDrivingObservation(live, null, referenceLap, 50, 1000).telemetry).toBeUndefined();
     });
 
@@ -524,12 +523,13 @@ describe.each(['Physics_gear', 'Physics_rpm'])('unavailable %s telemetry', (fiel
     });
 });
 
-it('requires automatic shifting to be disabled when reported by the simulator', () => {
+it('accepts measured gears with automatic shifting enabled for both telemetry paths', () => {
     const { live, vision, referenceLap } = trainingFixture();
     live.currentTelemetry.Physics_autoshifter_on = true;
-    expect(readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).error).toMatch(/Disable automatic gear shifting/);
-    live.currentTelemetry.Physics_autoshifter_on = false;
-    expect(readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).observation).toBeDefined();
+    live.currentTelemetry.Physics_gear = 6;
+    const map = circuitMapFixture(referenceLap);
+    expect(readDrivingObservation(live, null, referenceLap, 50, 1000, undefined, map).telemetry).toMatchObject({ gear: 5 });
+    expect(readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, map).observation).toMatchObject({ gear: 5 });
 });
 
 describe('normalized position progress reward', () => {

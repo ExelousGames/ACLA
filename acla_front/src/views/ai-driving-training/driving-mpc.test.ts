@@ -1,11 +1,11 @@
 import { DrivingDynamicsModel, readDrivingDynamicsState } from './driving-mpc';
-import { DEFAULT_DRIVING_CONFIG, DRIVING_MAX_GEAR, drivingFeatureSizes, drivingObservationInputs } from './driving-model-config';
+import { DEFAULT_DRIVING_CONFIG, drivingFeatureSizes, drivingObservationInputs } from './driving-model-config';
 import type { DrivingAction } from './driving-observation';
 
 const config = DEFAULT_DRIVING_CONFIG;
-const controls: DrivingAction = { pedal: 0, steering: 0, gear: 2 };
+const controls: DrivingAction = { pedal: 0, steering: 0, gear: 1 };
 const actorPlan = [0, 0.1, 0.2, 0.3, 0.4, 0.5].map((timeSeconds) => ({ timeSeconds, action: { ...controls } }));
-const drivingLimits = { maxGear: 2, currentGear: 2 };
+const drivingLimits = { currentGear: 2 };
 
 function readyCheckpoint() {
     const checkpoint = new DrivingDynamicsModel(config).checkpoint();
@@ -25,7 +25,7 @@ function observation(values: Record<string, number[]> = {}) {
 it('learns from observed actions and variable-duration transitions before refining a plan', () => {
     const model = new DrivingDynamicsModel(config);
     const input = observation();
-    expect(model.plan(input, actorPlan, { maxGear: 2, currentGear: 2 })).toBeUndefined();
+    expect(model.plan(input, actorPlan, drivingLimits)).toBeUndefined();
     expect(model.observe(input, controls, input, 0, 0)).toBe(false);
     for (let index = 0; index < 400; index++) {
         const steering = (index % 2 ? 1 : -1) * (0.2 + (index % 9) / 15);
@@ -33,21 +33,24 @@ it('learns from observed actions and variable-duration transitions before refini
         const yaw = ((index * 11) % 17 - 8) * 0.05;
         const current = observation({ yawRate: [yaw] });
         const next = observation({ yawRate: [yaw + steering * elapsed] });
-        expect(model.observe(current, { ...controls, steering }, next, steering * 4 * elapsed, elapsed)).toBe(true);
+        const commands = [{ action: { ...controls, steering }, durationSeconds: elapsed }];
+        expect(model.observeCommands(current, commands, next, steering * 4 * elapsed,
+            drivingLimits.currentGear, drivingLimits.currentGear)).toBe(true);
     }
     expect(model.ready).toBe(true);
     expect(model.steps).toBe(400);
-    const actions = model.plan(input, actorPlan, { maxGear: 2, currentGear: 2 });
-    expect(actions?.[0].steering).toBeGreaterThan(0);
+    const actions = model.plan(input, actorPlan, drivingLimits);
+    expect(actions?.some(({ steering }) => steering > 0)).toBe(true);
     expect(actions).toHaveLength(actorPlan.length);
-    expect(actions?.every(({ gear }) => gear === 2)).toBe(true);
+    expect(actions?.every(({ gear }) => gear === 1)).toBe(true);
     expect(actorPlan[0].action).toEqual(controls);
 
     const checkpoint = model.checkpoint();
     const restored = new DrivingDynamicsModel(config, readDrivingDynamicsState(checkpoint, config));
+    expect(() => readDrivingDynamicsState({ ...checkpoint, version: 1 }, config)).toThrow(/learned driving dynamics checkpoint/);
     checkpoint.outputWeights[0][0] = NaN;
     expect(() => readDrivingDynamicsState(checkpoint, config)).toThrow(/learned driving dynamics checkpoint/);
-    expect(restored.plan(input, actorPlan, { maxGear: 2, currentGear: 2 })).toEqual(actions);
+    expect(restored.plan(input, actorPlan, drivingLimits)).toEqual(actions);
     expect(model.checkpoint()).toEqual(restored.checkpoint());
 });
 
@@ -90,70 +93,44 @@ it('reuses the single-control fit for repeated holds and rejects invalid control
     expect(direct.observe(input, controls, next, 0.25, 0.1)).toBe(true);
     expect(repeated.checkpoint()).toEqual(direct.checkpoint());
     expect(repeated.observeCommands(input, [{ action: controls, durationSeconds: Infinity }], next, 0.25)).toBe(false);
-    expect(repeated.observeCommands(input, [{ action: { ...controls, gear: 11 }, durationSeconds: 0.1 }], next, 0.25)).toBe(false);
+    expect(repeated.observeCommands(input, [{ action: { ...controls, gear: 3 }, durationSeconds: 0.1 }], next, 0.25)).toBe(false);
     expect(repeated.observeCommands(input, [{ action: controls, durationSeconds: config.runtime.maxTransitionSeconds + 0.1 }], next, 0.25)).toBe(false);
     expect(repeated.checkpoint()).toEqual(direct.checkpoint());
 });
 
-it('learns to choose and hold a better gear from acknowledged mixed-gear intervals', async () => {
-    const model = new DrivingDynamicsModel(config);
-    const input = observation({ rpm: [0.6] });
-    for (let index = 0; index < 800; index++) {
-        const shift = index % 2 === 0;
-        const gear = shift ? 3 : 2;
-        const commands = [{ action: controls, durationSeconds: 0.02 }, { action: { ...controls, gear }, durationSeconds: 0.08 }];
-        expect(model.observeCommands(input, commands, input, shift ? 0.4 : -0.4, 2, gear)).toBe(true);
-    }
-    const checkpoint = model.checkpoint();
-    expect(checkpoint.forwardShiftSamples?.[1]).toEqual([0, 400]);
-    const restored = new DrivingDynamicsModel(config, checkpoint);
-    const limits = { maxGear: 3, currentGear: 2 };
-    const plan = await restored.planTrainingAsync(input, actorPlan, limits, () => true);
-    expect(plan?.map(({ gear }) => gear)).toEqual([3, 3, 3, 3, 3, 3]);
-    expect(restored.plan(input, actorPlan, limits)?.[0].gear).toBe(3);
-    expect(restored.plan(input, actorPlan, drivingLimits)?.[0]?.gear ?? 2).toBe(2);
-    expect(actorPlan.every(({ action }) => action.gear === 2)).toBe(true);
-    const pending = { action: { ...controls, gear: 3 }, durationSeconds: 0.1 };
-    expect(restored.observeCommands(input, [pending], input, 0, 2, 2)).toBe(true);
-    expect(restored.checkpoint().forwardShiftSamples?.[1]).toEqual([0, 400]);
-    expect(() => readDrivingDynamicsState({ ...checkpoint, forwardShiftSamples: [[0, -1]] }, config)).toThrow(/dynamics checkpoint/);
-});
-
-it('uses distinct measured high gears and can hold or downshift when the learned reward favors it', () => {
+it('refines steering while keeping the actor’s forward and reverse commands', async () => {
     const checkpoint = readyCheckpoint();
-    const samples = Array.from({ length: DRIVING_MAX_GEAR }, (): [number, number] => [0, 0]);
-    samples[7][1] = 4;
-    samples[8][0] = 4;
-    samples[9][0] = 4;
-    checkpoint.forwardShiftSamples = samples;
     const motionSize = checkpoint.outputWeights.length - 1;
+    checkpoint.outputWeights[motionSize][motionSize + 5] = 1;
     checkpoint.outputWeights[motionSize][motionSize + 6] = -2;
     const model = new DrivingDynamicsModel(config, checkpoint);
-    const input = observation({ gear: [1] });
-    expect(model.encode(input, 9)?.motion).not.toEqual(model.encode(input, 10)?.motion);
-    const highPlan = actorPlan.map((step) => ({ ...step, action: { ...step.action, gear: 9 } }));
-    expect(model.plan(input, highPlan, { maxGear: 10, currentGear: 8 })?.[0].gear).toBe(8);
-    expect(model.plan(input, highPlan, { maxGear: 10, currentGear: 9 })?.[0].gear).toBe(8);
-    expect(model.plan(input, highPlan, { maxGear: 10, currentGear: 10 })).toBeUndefined();
+    const input = observation();
+    const plan = actorPlan.map((step, index) => index < 2 ? step : { ...step, action: { ...step.action, gear: -1 } });
+
+    const evaluation = model.plan(input, plan, drivingLimits);
+    const training = await model.planTrainingAsync(input, plan, drivingLimits, () => true);
+    for (const actions of [evaluation, training]) {
+        expect(actions?.map(({ gear }) => gear)).toEqual([1, 1, -1, -1, -1, -1]);
+        expect(actions?.[0].steering).toBeGreaterThan(0);
+        expect(actions?.[2]).toEqual(plan[2].action);
+    }
 });
 
-it('accounts for the immediate cost and later reward of a shift over the training horizon', () => {
+it('forecasts measured gear changes under the same forward command', () => {
     const checkpoint = readyCheckpoint();
-    const samples = Array.from({ length: DRIVING_MAX_GEAR }, (): [number, number] => [0, 0]);
-    samples[1][1] = 4;
-    checkpoint.forwardShiftSamples = samples;
     const motionSize = checkpoint.outputWeights.length - 1;
-    const measuredGear = 7, targetGear = motionSize + 6;
-    checkpoint.outputWeights[measuredGear][measuredGear] = -1;
-    checkpoint.outputWeights[measuredGear][targetGear] = 1;
-    checkpoint.outputWeights[motionSize][measuredGear] = 3;
-    checkpoint.outputWeights[motionSize][targetGear] = -1;
+    const measuredGear = 7, steering = motionSize + 5;
+    checkpoint.outputWeights[measuredGear][steering] = 1;
+    checkpoint.outputWeights[motionSize][measuredGear] = 1;
     const model = new DrivingDynamicsModel(config, checkpoint);
-    const limits = { maxGear: 3, currentGear: 2 };
-    const input = observation();
+    const fitted = new DrivingDynamicsModel(config);
+    const input = observation({ gear: [1] });
 
-    expect(model.plan(input, actorPlan.slice(0, 1), limits)).toBeUndefined();
-    expect(model.plan(input, actorPlan, { ...limits, interpolate: true })?.[0].gear).toBe(3);
+    expect(fitted.observeCommands(input, [{ action: controls, durationSeconds: 0.1 }], input, 0, 8, 9)).toBe(true);
+    expect(fitted.checkpoint().outputWeights[measuredGear][motionSize + 6]).toBeGreaterThan(0);
+    expect(model.encode(input, 9)?.motion).not.toEqual(model.encode(input, 10)?.motion);
+    expect(model.plan(input, actorPlan, { currentGear: 9 })?.[0]).toMatchObject({ gear: 1, steering: 0.12 });
+    expect(model.plan(input, actorPlan, { currentGear: 10 })).toBeUndefined();
 });
 
 it('allows a first control change that only improves predicted reward in a later state', () => {
@@ -165,13 +142,13 @@ it('allows a first control change that only improves predicted reward in a later
     checkpoint.outputWeights[yaw][steering] = 0.5;
     checkpoint.outputWeights[motionSize][yaw] = 2;
     const model = new DrivingDynamicsModel(config, checkpoint);
-    const actions = model.plan(modelInput, actorPlan, { maxGear: 2, currentGear: 2 });
+    const actions = model.plan(modelInput, actorPlan, drivingLimits);
     expect(actions?.[0].steering).toBeGreaterThan(0);
     expect(actions?.[3].steering).toBeGreaterThan(0);
     expect(actions?.[actorPlan.length - 1]).toEqual(controls);
-    // No delayed gain is available when the shift cuts the rollout after the first step.
-    const shiftAtNextKnot = actorPlan.map((step, index) => index === 0 ? step : { ...step, action: { ...step.action, gear: 3 } });
-    const shifted = model.plan(modelInput, shiftAtNextKnot, { maxGear: 3, currentGear: 2 });
+    // No delayed gain is available when the direction change cuts the rollout after the first step.
+    const shiftAtNextKnot = actorPlan.map((step, index) => index === 0 ? step : { ...step, action: { ...step.action, gear: -1 } });
+    const shifted = model.plan(modelInput, shiftAtNextKnot, drivingLimits);
     expect(shifted?.[0]).toEqual(controls);
     expect(shifted?.[1]).toEqual(shiftAtNextKnot[1].action);
     expect(shifted?.[2].steering).toBeGreaterThan(0);
@@ -180,11 +157,11 @@ it('allows a first control change that only improves predicted reward in a later
     // Immediate predicted reward now drops when the first control turns in,
     // even though the later predicted states would make up for the loss.
     checkpoint.outputWeights[motionSize][steering] = -0.02;
-    const riskier = new DrivingDynamicsModel(config, checkpoint).plan(modelInput, actorPlan, { maxGear: 2, currentGear: 2 });
+    const riskier = new DrivingDynamicsModel(config, checkpoint).plan(modelInput, actorPlan, drivingLimits);
     expect(riskier?.[0].steering ?? 0).toBe(0);
 });
 
-it('keeps throttle refinements and gears within execution limits', () => {
+it('limits throttle refinements and preserves the first command when changing driving direction', () => {
     const checkpoint = readyCheckpoint();
     const motionSize = checkpoint.outputWeights.length - 1;
     checkpoint.outputWeights[motionSize][motionSize + 4] = 1;
@@ -192,9 +169,8 @@ it('keeps throttle refinements and gears within execution limits', () => {
     const input = observation();
     expect(model.plan(input, actorPlan, drivingLimits)?.[0].pedal).toBeGreaterThan(0);
     expect(model.plan(input, actorPlan, { ...drivingLimits, throttleLimited: true })).toBeUndefined();
-    expect(model.plan(input, actorPlan, { maxGear: 1, currentGear: 2 })).toBeUndefined();
-    for (const currentGear of [1, undefined]) {
-        const plan = model.plan(input, actorPlan, { maxGear: 2, currentGear });
+    for (const currentGear of [0, -1, undefined]) {
+        const plan = model.plan(input, actorPlan, { currentGear });
         expect(plan?.[0]).toEqual(controls);
         expect(plan?.[1].pedal).toBeGreaterThan(0);
     }
@@ -265,7 +241,7 @@ it('yields during training forecasts and cancels a stale search', async () => {
     } finally { clock.mockRestore(); }
 });
 
-it.each([false, true])('vetoes training actions for a causal penalty beyond evaluation lookahead (through a shift=%s)', (shift) => {
+it.each([false, true])('vetoes training actions for a causal penalty beyond evaluation lookahead (direction change=%s)', (shift) => {
     const checkpoint = readyCheckpoint();
     const motionSize = checkpoint.outputWeights.length - 1;
     const steering = motionSize + 5;
@@ -275,16 +251,14 @@ it.each([false, true])('vetoes training actions for a causal penalty beyond eval
         if (state > 0) checkpoint.outputWeights[state][state - 1] = 1;
     }
     // Steering is immediately rewarding but becomes costly at the fifth
-    // forecast substep; the latent motion must survive a scheduled shift.
+    // forecast substep; the latent motion must survive a direction change.
     checkpoint.outputWeights[motionSize][steering] = 1;
     checkpoint.outputWeights[motionSize][4] = -2;
-    const plan = actorPlan.map((step, index) => shift && index >= 2 ? { ...step, action: { ...step.action, gear: 3 } } : step);
+    const plan = actorPlan.map((step, index) => shift && index >= 2 ? { ...step, action: { ...step.action, gear: -1 } } : step);
     const model = new DrivingDynamicsModel(config, checkpoint);
     const input = observation();
-    const limits = { ...drivingLimits, maxGear: 3 };
-
-    expect(model.plan(input, plan, limits)?.[0].steering).toBeGreaterThan(0);
-    expect(model.plan(input, plan, { ...limits, interpolate: true })?.[0].steering ?? 0).toBe(0);
+    expect(model.plan(input, plan, drivingLimits)?.[0].steering).toBeGreaterThan(0);
+    expect(model.plan(input, plan, { ...drivingLimits, interpolate: true })?.[0].steering ?? 0).toBe(0);
 });
 
 it('carries the selected state forward when refining later knots', () => {
