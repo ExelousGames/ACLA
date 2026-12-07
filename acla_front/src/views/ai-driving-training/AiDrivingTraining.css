@@ -55,6 +55,7 @@
 .driving-sampling-fields input, .driving-recorded-batch input, .driving-exploration-fields input, .driving-exploration-fields select { box-sizing: border-box; min-width: 0; width: 100%; padding: 8px; border: 1px solid #3a414d; border-radius: 6px; background: #232934; color: #edf3f2; color-scheme: dark; }
 .driving-sampling-fields input:focus-visible, .driving-recorded-batch input:focus-visible, .driving-exploration-fields input:focus-visible, .driving-exploration-fields select:focus-visible { outline: 2px solid #00e676; outline-offset: 3px; }
 .driving-exploration-fields select:disabled { opacity: .4; }
+.driving-recorded-method { max-width: 280px; margin-top: 14px; }
 .driving-sampling-weights .driving-buttons { align-items: center; }
 .driving-recorded-batch-settings { display: flex; flex-wrap: wrap; gap: 12px 24px; }
 .driving-sampling-weights .driving-recorded-batch { align-items: end; margin-top: 0; }

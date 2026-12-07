@@ -32,6 +32,8 @@ it('requires GPU initialization for every prediction and learning entry point', 
     await expect(policy.learnPlannedActionsAsync(input, [])).rejects.toThrow(/Initialize.*GPU/);
     await expect(policy.pretrainRecordedCriticsAsync([{ input, action, reward: 1, elapsedSeconds: 0.2 }], () => true))
         .rejects.toThrow(/Initialize.*GPU/);
+    await expect(policy.trainRecordedSacAsync([{ input, action, reward: 1, elapsedSeconds: 0.2 }], () => true))
+        .rejects.toThrow(/Initialize.*GPU/);
     const train = jest.fn(async () => undefined);
     await expect(policy.trainBatchAsync(train)).rejects.toThrow(/Initialize.*GPU/);
     expect(train).not.toHaveBeenCalled();
@@ -78,6 +80,39 @@ it('discards all recorded critic gradients if a batch is interrupted or invalid'
         .rejects.toThrow(/Invalid recorded critic transition/);
     expect(gpu.endSequence).toHaveBeenLastCalledWith(false);
     expect(await policy.checkpointAsync()).toEqual(before);
+});
+
+it('commits recorded SAC actor and critic learning together and discards canceled or invalid batches', async () => {
+    const { policy, input } = setup(), before = policy.checkpoint();
+    await policy.initializeGpu();
+    const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
+    const sample = { input, action, reward: 1, elapsedSeconds: 0.2 };
+    const next = { input, action: { ...action, gear: -1 } };
+    const nonterminal = { ...sample, next };
+    let checks = 0;
+
+    await expect(policy.trainRecordedSacAsync([sample], () => ++checks < 3)).resolves.toBe(false);
+    expect(gpu.endSequence).toHaveBeenLastCalledWith(false);
+    await expect(policy.trainRecordedSacAsync([sample, { ...sample, reward: Infinity }], () => true))
+        .rejects.toThrow(/Invalid recorded SAC transition/);
+    expect(gpu.endSequence).toHaveBeenLastCalledWith(false);
+    expect(await policy.checkpointAsync()).toEqual(before);
+
+    jest.mocked(gpu.learnRecordedSacTransition).mockClear();
+    await expect(policy.trainRecordedSacAsync([nonterminal, sample], () => true)).resolves.toBe(true);
+    expect(gpu.learnRecordedSacTransition).toHaveBeenCalledTimes(2);
+    expect(gpu.learnRecordedSacTransition).toHaveBeenNthCalledWith(1, nonterminal);
+    expect(gpu.learnRecordedSacTransition).toHaveBeenNthCalledWith(2, sample);
+    expect(gpu.endSequence).toHaveBeenLastCalledWith(true);
+    expect(gpu.learnRecordedCriticTransition).not.toHaveBeenCalled();
+    const after = await policy.checkpointAsync();
+    expect(after.model.steps).toBe(2);
+    expect(after.model.criticPretrainingSteps).toBeUndefined();
+    expect(after.model.outputWeights).not.toEqual(before.model.outputWeights);
+    expect(after.model.sac.logStds).not.toEqual(before.model.sac.logStds);
+    expect(after.model.sac.criticWeights).not.toEqual(before.model.sac.criticWeights);
+    expect(after.model.sac.targetCriticWeights).not.toEqual(before.model.sac.targetCriticWeights);
+    expect(readTrainingDocument(JSON.parse(JSON.stringify(after)))).toEqual(after);
 });
 
 it('persists recorded dynamics updates without initializing or changing SAC', async () => {

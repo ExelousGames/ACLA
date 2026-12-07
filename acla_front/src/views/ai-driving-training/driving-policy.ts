@@ -466,23 +466,44 @@ export class DrivingPolicy {
         if (!this.configuration.learning.criticRate) throw new Error('Set a positive critic learning rate before pretraining.');
         const steps = this.criticPretrainingSteps + batch.length;
         if (!Number.isSafeInteger(steps)) throw new Error('The critic pretraining step limit has been reached.');
+        if (!this.applyRecordedTransitions(batch, active, 'critic')) return false;
+        this.criticPretrainingSteps = steps;
+        return true;
+    }
+
+    /** Replay human controls into the critics and improve the current actor from its own action samples. */
+    async trainRecordedSacAsync(batch: readonly RecordedCriticTransition[], active: () => boolean): Promise<boolean> {
+        if (!batch.length || !active()) return false;
+        const { actorRate, criticRate } = this.configuration.learning;
+        if (!actorRate || !criticRate) throw new Error('Set positive actor and critic learning rates before SAC training.');
+        const steps = this.steps + batch.length;
+        if (!Number.isSafeInteger(steps)) throw new Error('The SAC learning step limit has been reached.');
+        if (!this.applyRecordedTransitions(batch, active, 'SAC')) return false;
+        this.steps = steps;
+        return true;
+    }
+
+    private applyRecordedTransitions(batch: readonly RecordedCriticTransition[], active: () => boolean, method: 'critic' | 'SAC') {
         const gpu = this.requireGpu();
-        gpu.beginRecordedCriticSequence();
+        if (method === 'SAC') gpu.beginRecordedSacSequence();
+        else gpu.beginRecordedCriticSequence();
         let commit = false;
         try {
             for (const transition of batch) {
                 if (!active()) return false;
                 const { action, next, reward, elapsedSeconds } = transition;
                 if (!Number.isFinite(Math.fround(reward)) || !Number.isFinite(Math.fround(elapsedSeconds)) || Math.fround(elapsedSeconds) <= 0) {
-                    throw new Error('Invalid recorded critic transition.');
+                    throw new Error(`Invalid recorded ${method} transition.`);
                 }
                 this.validateAction(action);
-                if (next) this.validateAction(next.action);
-                gpu.learnRecordedCriticTransition(transition);
+                if (method === 'SAC') gpu.learnRecordedSacTransition(transition);
+                else {
+                    if (next) this.validateAction(next.action);
+                    gpu.learnRecordedCriticTransition(transition);
+                }
             }
             if (!active()) return false;
             gpu.endSequence(true);
-            this.criticPretrainingSteps = steps;
             commit = true;
             return true;
         } finally {

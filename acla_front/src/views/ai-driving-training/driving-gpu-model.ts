@@ -1,6 +1,6 @@
 import { DRIVING_VISION_INPUTS, type DrivingVisionFrame } from './driving-vision-frame';
 import { RECORDED_BPTT_STEPS, type DrivingPolicyInput } from './driving-memory';
-import { DRIVING_ANALOG_AXES, DRIVING_DEMONSTRATION_BACKLOG, DRIVING_GEAR_COUNT, DRIVING_GRU_GATES, DrivingModelConfig, drivingCameraInputs, drivingGearIndex, drivingMemorySlots, drivingPolicyInputs } from './driving-model-config';
+import { DRIVING_ANALOG_AXES, DRIVING_DEMONSTRATION_BACKLOG, DRIVING_FORWARD_TARGET, DRIVING_GEAR_COUNT, DRIVING_GRU_GATES, DrivingModelConfig, drivingCameraInputs, drivingGearIndex, drivingMemorySlots, drivingPolicyInputs } from './driving-model-config';
 import { drivingGruDeltaWidth, drivingGruShaders, drivingGruStateWidth } from './driving-gru-shaders';
 import { drivingCameraShaders } from './driving-camera-shaders';
 import { drivingDemonstrationTargetStride, drivingLearningShaders, drivingRecordedTargetStride } from './driving-learning-shaders';
@@ -26,7 +26,16 @@ export interface GpuPolicyPass {
 
 type GpuWorkspace = Map<string, GPUBuffer>;
 type RecurrentPoint = Pick<NonNullable<DrivingPolicyInput['recurrent']>, 'episode' | 'capturedAt'>;
-type GradientBatchMode = 'live' | 'recorded-imitation' | 'recorded-critics';
+type GradientBatchMode = 'live' | 'recorded-imitation' | 'recorded-critics' | 'recorded-sac';
+type SacTransitionTarget = {
+    reward: number;
+    elapsedSeconds: number;
+    terminal: boolean;
+    actions: (PlanStepCredit & { action: DrivingAction })[];
+    nextGears: GearAvailability;
+    originInput?: DrivingPolicyInput;
+    sampleWeight?: number;
+};
 
 /** GPU projection of Track Vision features and GRU backpropagation through replayed sequences. */
 export class DrivingGpuModel {
@@ -213,7 +222,7 @@ export class DrivingGpuModel {
 
     /** Evaluate a held-out plan from its own recorded history and a fresh recurrent state. */
     async predictRecorded(input: DrivingPolicyInput): Promise<Float32Array> {
-        const pass = this.forwardPass(input, false, 'recorded-validation');
+        const pass = this.forwardPass(input, false, 'recorded-sample');
         try {
             const outputs = await this.download([pass.outputs]);
             if (!outputs.every(Number.isFinite)) throw new Error('The training GPU produced invalid model outputs.');
@@ -251,11 +260,11 @@ export class DrivingGpuModel {
     /** Queue a prediction without mapping it back to the CPU. Sequence replays
      * use frozen weights; other replays see the preceding training update. */
     private forwardPass(input: DrivingPolicyInput, target = false,
-        mode: 'replay' | 'sequential' | 'recorded' | 'recorded-validation' | 'recorded-critic' = 'replay'): GpuPolicyPass {
+        mode: 'replay' | 'sequential' | 'recorded' | 'recorded-sample' | 'recorded-critic' = 'replay'): GpuPolicyPass {
         this.assertReady();
         const weights = target ? this.targetEncoder : { gruWeights: this.gruWeights, gruNormWeights: this.gruNormWeights };
         const point = input.recurrent;
-        const useOnlyExplicitHistory = mode === 'recorded-validation' || mode === 'recorded-critic';
+        const useOnlyExplicitHistory = mode === 'recorded-sample' || mode === 'recorded-critic';
         const recordedHistory = mode === 'recorded' || useOnlyExplicitHistory ? input.recordedHistory : undefined;
         const sequential = mode === 'sequential';
         let seed;
@@ -322,6 +331,10 @@ export class DrivingGpuModel {
 
     beginRecordedCriticSequence() {
         this.beginGradientBatch('recorded-critics');
+    }
+
+    beginRecordedSacSequence() {
+        this.beginGradientBatch('recorded-sac');
     }
 
     private beginGradientBatch(mode: GradientBatchMode) {
@@ -438,7 +451,7 @@ export class DrivingGpuModel {
     learnTargets(input: DrivingPolicyInput, targets: PlannedActionTarget[], rememberState = false,
         objective: DrivingImitationObjective = 'standard') {
         const recorded = objective === 'recorded';
-        if (this.sequence?.mode === 'recorded-critics'
+        if (this.sequence?.mode === 'recorded-critics' || this.sequence?.mode === 'recorded-sac'
             || (this.sequence?.mode === 'recorded-imitation' && !recorded)) throw new Error('The training batch cannot accept these action targets.');
         const stride = recorded ? drivingRecordedTargetStride : drivingDemonstrationTargetStride;
         const values = new Float32Array(this.config.actions.planTimesSeconds.length * stride);
@@ -494,15 +507,26 @@ export class DrivingGpuModel {
         }
     }
 
-    learnTransition(pass: GpuPolicyPass, next: DrivingPolicyInput, target: {
-        reward: number; elapsedSeconds: number; terminal: boolean;
-        actions: (PlanStepCredit & { action: DrivingAction })[];
-        nextGears: GearAvailability;
-        originInput?: DrivingPolicyInput;
-        sampleWeight?: number;
-    }) {
+    learnRecordedSacTransition({ input, action, reward, elapsedSeconds, next }: RecordedCriticTransition) {
+        if (this.sequence?.mode !== 'recorded-sac') throw new Error('Begin a recorded SAC batch before adding transitions.');
+        const pass = this.forwardPass(input, false, 'recorded-sample');
+        const gears = { max: DRIVING_FORWARD_TARGET };
+        try {
+            this.learnSacTransition(pass, next?.input ?? input, {
+                reward, elapsedSeconds, terminal: !next, nextGears: gears,
+                actions: [{ step: 0, weight: 1, gear: action.gear, gears, action }],
+            }, 'recorded-sample');
+        } finally { this.release(pass); }
+    }
+
+    learnTransition(pass: GpuPolicyPass, next: DrivingPolicyInput, target: SacTransitionTarget) {
         this.assertReady();
         if (this.sequence && this.sequence.mode !== 'live') throw new Error('Recorded training batches require recorded action targets.');
+        this.learnSacTransition(pass, next, target, 'replay');
+    }
+
+    private learnSacTransition(pass: GpuPolicyPass, next: DrivingPolicyInput, target: SacTransitionTarget,
+        mode: 'replay' | 'recorded-sample') {
         if (pass.released) throw new Error('The GPU training sample was already released.');
         const actions = target.actions.filter(({ weight, gearWeight = weight }) => weight > 0 || gearWeight > 0);
         if (!actions.length) return;
@@ -512,8 +536,8 @@ export class DrivingGpuModel {
         let nextPolicy: GpuPolicyPass | undefined, nextTarget: GpuPolicyPass | undefined;
         try {
             if (!target.terminal) {
-                nextPolicy = this.forwardPass(next);
-                nextTarget = this.forwardPass(next, true);
+                nextPolicy = this.forwardPass(next, false, mode);
+                nextTarget = this.forwardPass(next, true, mode);
             }
             const analogWeight = actions.reduce((sum, { weight }) => sum + weight, 0);
             const weightSum = analogWeight || actions.reduce((sum, { weight, gearWeight = weight }) => sum + gearWeight, 0);
@@ -549,7 +573,7 @@ export class DrivingGpuModel {
             if (future.length) {
                 // Sample each credited head from its original plan input. Score its actions
                 // with the critics at the state reached when that step controlled the car.
-                const origin = target.originInput ? this.forwardPass(target.originInput) : pass;
+                const origin = target.originInput ? this.forwardPass(target.originInput, false, mode) : pass;
                 try {
                     for (const { values, step, gears } of future) {
                         this.device.queue.writeBuffer(values, 3 * 4, new Float32Array([step]));

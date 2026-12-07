@@ -452,6 +452,32 @@ async function checks(soakIterations, targetGearsOnly) {
     close(lowAfter.model.sac.logStds, highAfter.model.sac.logStds, 'SAC deviation gradient uses current samples', 1e-9);
     assert(changed(actionSeed.model.outputWeights, lowAfter.model.outputWeights), 'Current actor sample exercises Q policy improvement');
     assert(changed(lowAfter.model.sac.criticWeights, highAfter.model.sac.criticWeights), 'Critics consume actual replay controls');
+
+    for (const terminal of [true, false]) {
+        const policy = await create(sacConfig, actionSeed), before = await policy.checkpointAsync();
+        const sample = { input: { ...sacInput, recordedHistory: [] }, action: sacAction, reward: 0.25, elapsedSeconds: 0.4,
+            ...(terminal ? {} : { next: { input: { ...sacNext, recordedHistory: [] }, action: nextRecordedAction } }) };
+        await withoutReadbacks('Recorded SAC actor and critic training', () => policy.trainBatchAsync(async () => {
+            assert(await policy.trainRecordedSacAsync([sample], () => true), 'Recorded SAC batch commits');
+        }));
+        const after = await policy.checkpointAsync(), currentQ = Math.tanh(0.4 * sacAction.pedal) * 0.7;
+        const target = sample.reward + (terminal ? 0 : 2 * sacConfig.learning.discount ** (sample.elapsedSeconds / sacConfig.learning.discountIntervalSeconds));
+        after.model.sac.criticWeights.forEach((row, q) => {
+            close(row.slice(-1), [sacConfig.learning.criticRate * (target - currentQ)],
+                `Recorded SAC twin critic ${q} Bellman oracle (terminal=${terminal})`, 1e-7);
+            close(after.model.sac.targetCriticWeights[q], before.model.sac.targetCriticWeights[q]
+                .map((old, i) => old + sacConfig.learning.targetTau * (row[i] - old)), 'Recorded SAC updates target critics', 1e-7);
+        });
+        assert(changed(before.model.outputWeights, after.model.outputWeights) && changed(before.model.sac.logStds, after.model.sac.logStds),
+            'Recorded SAC improves the actor and its learned spread');
+        assert(after.model.steps === 1 && after.model.criticPretrainingSteps === undefined, 'Recorded SAC counts complete learning steps');
+        await policy.trainBatchAsync(async () => {
+            let checks = 0;
+            assert(!await policy.trainRecordedSacAsync([sample], () => ++checks < 3), 'Interrupted recorded SAC batch is discarded');
+        });
+        compare(after, await policy.checkpointAsync(), 'Recorded SAC cancellation');
+        finite(after); policy.dispose();
+    }
     lowAction.dispose(); highAction.dispose();
 
     const olderAction = await create(sacConfig, actionSeed);
@@ -714,7 +740,7 @@ async function checks(soakIterations, targetGearsOnly) {
     if (targetGearsOnly) {
         assert(errors.length === 0, errors.join('\n'));
         return { adapter: { vendor: adapter.info.vendor, architecture: adapter.info.architecture },
-            checks: 'Reverse and forward distributions, twin-Q SAC gradients, recorded critic pretraining, recorded control targets, and delayed direction labels passed', results };
+            checks: 'Reverse and forward distributions, twin-Q SAC gradients, recorded SAC, recorded critic pretraining, recorded control targets, and delayed direction labels passed', results };
     }
 
     const clippedRecordedSeed = JSON.parse(JSON.stringify(recordedSeed));

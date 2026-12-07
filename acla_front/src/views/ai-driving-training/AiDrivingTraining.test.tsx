@@ -919,24 +919,25 @@ it('locks the device choice during installation and reports failures without cla
     expect(screen.getByRole('button', { name: 'Install ACC preset' })).toBeEnabled();
 });
 
-it('keeps training disabled until the controller and all live inputs are ready', async () => {
+it.each(['Start training', 'Run trained model'])('enables %s on a new model once the controller and live inputs are ready', async (button) => {
     const openLive = jest.fn();
     await renderTraining(openLive);
     expect(getDefinition('Centerline')).toHaveTextContent('Waiting');
-    expect(screen.getByRole('button', { name: 'Start training' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: button })).toBeDisabled();
     expect(screen.getByLabelText('AI start status')).toHaveTextContent('Connect the virtual wheel.');
     fireEvent.click(screen.getByRole('button', { name: 'Open Live Session' }));
     expect(openLive).toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    expect(screen.getByRole('button', { name: 'Start training' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: button })).toBeDisabled();
     expect(screen.getByLabelText('AI start status')).toHaveTextContent('Waiting for live telemetry.');
     mockInput = { observation: trainingFixture(Date.now()).observation };
     act(() => { jest.advanceTimersByTime(250); });
-    expect(screen.getByRole('button', { name: 'Start training' })).toBeEnabled();
-    expect(screen.getByLabelText('AI start status')).toHaveTextContent('Ready to train. Run trained model becomes available after the model has learned at least one step.');
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    expect(screen.getByRole('button', { name: button })).toBeEnabled();
+    expect(screen.getByLabelText('AI start status')).toHaveTextContent('Ready to train or run the loaded model.');
+    fireEvent.click(screen.getByRole('button', { name: button })); await flush();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Install ACC preset' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Start training' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: button })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Hold to test shift up' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Test shift down in 5 seconds' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled();

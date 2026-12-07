@@ -553,10 +553,12 @@ Live Session recordings save a telemetry row for each video frame at that frame'
 presentation timestamp. Keep the video and its telemetry JSONL together when creating
 an annotation. Preview, training, and evaluation read the recorded pair directly.
 
-The saved label weights guide how training clips are mixed across batches. Each
-eligible clip appears once per epoch. A label with zero weight contributes no
-training clips. Validation uses all eligible clips in the holdout regardless of label
-weights.
+Under **Recorded training settings**, **Sampling weights** guide how labels are
+mixed across batches for **Train from annotations** and **Train with SAC**. Set the
+percentages to a total of 100% and choose **Save sampling weights**. A weight of zero
+excludes that label from these training batches. Each eligible imitation clip appears
+once per epoch. Imitation validation uses all eligible clips in the holdout regardless
+of label weights.
 
 Training aims to hold out about 20% of the aligned examples for validation. It
 prefers whole recordings that don't share video or telemetry with the training set.
@@ -579,6 +581,18 @@ The progress bar switches from recording progress to epoch and batch progress on
 updates begin. Checkpoints saved with a batches-per-epoch setting load with their
 saved batch size and epoch count and use full passes on the next training run.
 Checkpoints from before recorded epochs require a new model.
+
+### Train with SAC from a recorded session
+
+In **Recorded session**, select saved annotations, choose **SAC reinforcement learning**,
+then choose **Train with SAC**. Kestrel scores aligned transitions using the model's
+reward settings and uses the recorded controls to train the policy's immediate action
+and both SAC critics offline.
+
+Each epoch uses every scored transition with a positive **Sampling weight** once.
+The weights guide the mix of labels across batches, and **Unlabeled** applies to
+transitions from ranges without a recognized label. **Recorded batch size** caps the
+number of transitions per update. **Recorded epochs** controls the number of passes.
 
 ### Pretrain SAC critics from a recorded session
 

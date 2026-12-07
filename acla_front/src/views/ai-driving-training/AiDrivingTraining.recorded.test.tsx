@@ -237,6 +237,125 @@ it('scores human driving and saves a critic-pretrained model through its own rec
     view.unmount(); await flush();
 });
 
+it('trains and saves the SAC policy from recorded transitions when SAC is selected', async () => {
+    const configuration = JSON.parse(savedJson).configuration;
+    configuration.recordedEpochCount = 2;
+    configuration.recordedBatchSize = 3;
+    const { observation } = trainingFixture();
+    const initial = new DrivingPolicy(observation.context, observation.features.length, () => 0.25, configuration).checkpoint();
+    initial.model.steps = 7;
+    initial.model.criticPretrainingSteps = 2;
+    savedJson = JSON.stringify(initial);
+    const trainSac = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedSacAsync');
+    const pretrainCritics = jest.spyOn(DrivingPolicy.prototype, 'pretrainRecordedCriticsAsync');
+    const learnAnnotations = jest.spyOn(DrivingPolicy.prototype, 'learnRecordedBatchAsync');
+    mockFrames[0].session.rows.forEach((row, index) => {
+        row.sample = { ...row.sample, Graphics_normalized_car_position: 0.1 + index * 0.0075, Physics_steer_angle: 0.15 };
+    });
+    await loadRecording();
+
+    const aiDriver = within(screen.getByRole('region', { name: 'AI driver' }));
+    const method = aiDriver.getByRole('combobox', { name: 'Training method' });
+    expect(within(method).getByRole('option', { name: 'Imitation learning', selected: true })).toBeInTheDocument();
+    expect(aiDriver.getByRole('button', { name: 'Pretrain SAC critics' })).toBeEnabled();
+    expect(aiDriver.queryByRole('button', { name: 'Train with SAC' })).not.toBeInTheDocument();
+    fireEvent.change(method, { target: { value: 'sac' } });
+    expect(within(method).getByRole('option', { name: 'SAC reinforcement learning', selected: true })).toBeInTheDocument();
+    expect(aiDriver.queryByRole('button', { name: 'Pretrain SAC critics' })).not.toBeInTheDocument();
+    expect(aiDriver.queryByRole('button', { name: 'Train from annotations' })).not.toBeInTheDocument();
+    expect(aiDriver.getByRole('button', { name: 'Train dynamics from recordings' })).toBeEnabled();
+
+    fireEvent.click(aiDriver.getByRole('button', { name: 'Train with SAC' }));
+    expect(method).toBeDisabled();
+    expect(aiDriver.getByRole('progressbar', { name: 'SAC reinforcement learning progress' })).toBeInTheDocument();
+    await flush();
+
+    expect(screen.getByText('SAC reinforcement learning complete. Checkpoint saved.')).toBeInTheDocument();
+    expect(method).toBeEnabled();
+    expect(mockDecodedReplays).toBe(1);
+    expect(trainSac.mock.calls.map(([batch]) => batch.length)).toEqual([3, 2, 3, 2]);
+    const transitions = trainSac.mock.calls.flatMap(([batch]) => batch);
+    expect(transitions.every(({ action, reward }) => action.pedal === 0.3 && action.steering === 0.15 && Number.isFinite(reward))).toBe(true);
+    expect(transitions.some(({ reward }) => reward !== 0)).toBe(true);
+    expect(learnAnnotations).not.toHaveBeenCalled();
+    expect(pretrainCritics).not.toHaveBeenCalled();
+    expect(window.drivingModelFiles!.write).toHaveBeenCalledTimes(1);
+    const trained = JSON.parse(savedJson).model;
+    expect(trained.steps).toBe(initial.model.steps + transitions.length);
+    expect(trained.criticPretrainingSteps).toBe(initial.model.criticPretrainingSteps);
+    expect(trained.outputWeights).not.toEqual(initial.model.outputWeights);
+    expect(trained.sac.criticWeights).not.toEqual(initial.model.sac.criticWeights);
+    expect(trained.sac.targetCriticWeights).not.toEqual(initial.model.sac.targetCriticWeights);
+    expect(window.virtualController!.connect).not.toHaveBeenCalled();
+    expect(window.virtualController!.apply).not.toHaveBeenCalled();
+
+    fireEvent.change(method, { target: { value: 'imitate' } });
+    expect(aiDriver.getByRole('button', { name: 'Pretrain SAC critics' })).toBeEnabled();
+});
+
+it('saves sampling weights in SAC mode and trains only on the weighted labels', async () => {
+    const trainSac = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedSacAsync');
+    mockFrames[0].session.rows.forEach((row, index) => {
+        row.sample = { ...row.sample, Physics_steer_angle: index < 3 ? 0.15 : 0.5 };
+    });
+    mockFrames = mockFrames.map((frame, index) => {
+        const clipLabel = index < 3 ? 'Warmup' : 'Hairpin';
+        return { ...frame, clipLabel, clipId: clipLabel, startsRange: index % 3 === 0 };
+    });
+    await loadRecording();
+    fireEvent.change(screen.getByRole('combobox', { name: 'Training method' }), { target: { value: 'sac' } });
+    const train = screen.getByRole('button', { name: 'Train with SAC' });
+    const saveWeights = screen.getByRole('button', { name: 'Save sampling weights' });
+    expect(train).toBeEnabled();
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Warmup (%)' }), { target: { value: '0' } });
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Hairpin (%)' }), { target: { value: '4' } });
+    expect(train).toBeDisabled();
+    expect(saveWeights).toBeEnabled();
+
+    fireEvent.click(saveWeights); await flush();
+    expect(JSON.parse(savedJson).configuration.recordedSamplingWeights).toMatchObject({ Warmup: 0, Hairpin: 4 });
+    expect(train).toBeEnabled();
+    fireEvent.click(train); await flush();
+
+    expect(screen.getByText('SAC reinforcement learning complete. Checkpoint saved.')).toBeInTheDocument();
+    expect(trainSac.mock.calls.flatMap(([batch]) => batch.map(({ action }) => action.steering))).toEqual([0.5, 0.5]);
+    expect(JSON.parse(savedJson).model.steps).toBe(2);
+});
+
+it('restores the saved model when recorded SAC training stops after its first batch', async () => {
+    const configuration = JSON.parse(savedJson).configuration;
+    configuration.recordedBatchSize = 2;
+    const { observation } = trainingFixture();
+    const initial = new DrivingPolicy(observation.context, observation.features.length, () => 0.25, configuration).checkpoint();
+    savedJson = JSON.stringify(initial);
+    const trainBatch = DrivingPolicy.prototype.trainRecordedSacAsync;
+    let releaseBatch!: () => void;
+    const pendingBatch = new Promise<void>((resolve) => { releaseBatch = resolve; });
+    let attemptedBatches = 0;
+    const trainSac = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedSacAsync').mockImplementation(async function (
+        this: DrivingPolicy, batch, active,
+    ) {
+        if (++attemptedBatches === 2) await pendingBatch;
+        return trainBatch.call(this, batch, active);
+    });
+    await loadRecording();
+
+    fireEvent.change(screen.getByRole('combobox', { name: 'Training method' }), { target: { value: 'sac' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Train with SAC' })); await flush();
+    expect(trainSac).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('progressbar', { name: 'SAC reinforcement learning progress' }))
+        .toHaveAttribute('aria-valuetext', 'Training with SAC · Epoch 1 of 1 · 1 / 3 batches completed');
+    fireEvent.click(screen.getByRole('button', { name: 'Stop replay' }));
+    releaseBatch(); await flush();
+
+    expect(screen.queryByRole('progressbar', { name: 'SAC reinforcement learning progress' })).not.toBeInTheDocument();
+    expect(trainSac).toHaveBeenCalledTimes(2);
+    expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Save model' })); await flush();
+    expect(window.drivingModelFiles!.write).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(savedJson).model).toEqual(initial.model);
+});
+
 it('fits recorded MPC dynamics without GPU initialization or changing the SAC checkpoint', async () => {
     const configuration = JSON.parse(savedJson).configuration;
     const { observation } = trainingFixture();

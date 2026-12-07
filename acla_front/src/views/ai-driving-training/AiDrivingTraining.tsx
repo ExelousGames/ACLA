@@ -89,10 +89,27 @@ const RECORDED_TRAINING_FIELDS = [
 type RecordedTrainingField = typeof RECORDED_TRAINING_FIELDS[number];
 type RecordedTrainingDrafts = Partial<Record<RecordedTrainingField['key'], number | ''>>;
 type RecordedEpochResult = { epoch: number; evaluation: RecordedValidationMetrics; diagnostics?: RecordedPlanDiagnostics };
-type RecordedRunMode = 'imitate' | 'pretrain-critics' | 'train-dynamics';
-type RecordedRewardTrainingMode = Extract<RecordedRunMode, 'pretrain-critics' | 'train-dynamics'>;
-type CriticRewardSummary = Pick<RecordedCriticPretraining['progress'], 'samples' | 'skipped' | 'meanReward' | 'totalReward'>;
-type RecordedCriticProgress = RecordedReplayPosition | RecordedCriticPretrainingProgress | 'preparing' | 'saving';
+type RecordedTrainingMethod = 'imitate' | 'sac';
+type RecordedRunMode = RecordedTrainingMethod | 'pretrain-critics' | 'train-dynamics';
+type RecordedRewardTrainingMode = Exclude<RecordedRunMode, 'imitate'>;
+type RecordedRewardSummary = Pick<RecordedCriticPretraining['progress'], 'samples' | 'skipped' | 'meanReward' | 'totalReward'>;
+type RecordedRewardProgress = RecordedReplayPosition | RecordedCriticPretrainingProgress | 'preparing' | 'saving';
+const RECORDED_REWARD_TRAINING = {
+    'pretrain-critics': {
+        name: 'SAC critic pretraining', status: 'Critic pretraining', training: 'Pretraining SAC critics',
+        saving: 'Saving the pretrained critics…', saveError: 'Could not save the pretrained SAC critics.',
+    },
+    'train-dynamics': {
+        name: 'MPC dynamics training', status: 'Dynamics training', training: 'Training MPC dynamics',
+        saving: 'Saving the learned dynamics…', saveError: 'Could not save the learned dynamics.',
+    },
+    sac: {
+        name: 'SAC reinforcement learning', status: 'SAC training', training: 'Training with SAC',
+        saving: 'Saving the SAC checkpoint…', saveError: 'Could not save the SAC checkpoint.',
+    },
+} satisfies Record<RecordedRewardTrainingMode, {
+    name: string; status: string; training: string; saving: string; saveError: string;
+}>;
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : 'Self-driving training failed.';
 const batchProgressText = (completed: number, total: number) => `${completed.toLocaleString()} / ${total.toLocaleString()} batches completed`;
 const replayPositionText = ({ recordingNumber, recordingCount, processedFrames, totalFrames }: RecordedReplayPosition) =>
@@ -191,16 +208,17 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     const [replayReady, setReplayReady] = useState(false);
     const [replaying, setReplaying] = useState(false);
     const [replayStatus, setReplayStatus] = useState('');
+    const [recordedMethod, setRecordedMethod] = useState<RecordedTrainingMethod>('imitate');
     const [trainingClipCount, setTrainingClipCount] = useState<number | null>(null);
     const [annotationProgress, setAnnotationProgress] = useState<RecordedReplayPosition | RecordedEpochProgress | 'preparing' | null>(null);
     const [rewardTrainingMode, setRewardTrainingMode] = useState<RecordedRewardTrainingMode | null>(null);
-    const [criticProgress, setCriticProgress] = useState<RecordedCriticProgress | null>(null);
-    const [criticReward, setCriticReward] = useState<CriticRewardSummary | null>(null);
+    const [rewardProgress, setRewardProgress] = useState<RecordedRewardProgress | null>(null);
+    const [recordedReward, setRecordedReward] = useState<RecordedRewardSummary | null>(null);
     const [recordedEvaluation, setRecordedEvaluation] = useState<RecordedEpochResult | null>(null);
     const [bestRecordedCheckpoint, setBestRecordedCheckpoint] = useState<RecordedEpochResult | null>(null);
     const clearReplaySelectionResults = useCallback(() => {
         setTrainingClipCount(null);
-        setCriticReward(null);
+        setRecordedReward(null);
         setRecordedEvaluation(null);
         setBestRecordedCheckpoint(null);
     }, []);
@@ -565,7 +583,6 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             const document = await loadDrivingModel(modelPath.current);
             if (!mounted.current || generation !== startGeneration.current) return;
             activateDocument(document, keepRecordedDrafts);
-            if (!train && (!policy.current || !policy.current.steps)) throw new Error('Train a model before evaluation.');
             if (!policy.current) {
                 const input = read();
                 if (!input.observation) throw new Error(input.error);
@@ -585,8 +602,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         if (inputSourceRef.current !== 'recorded' || running || replayAbort.current || viewerBusy
             || initializingGpu || fileBusy || !replayReady || !destination || !viewer) return;
         const dynamicsOnly = mode === 'train-dynamics';
-        const rewardTraining = mode === 'pretrain-critics' || dynamicsOnly;
-        const rewardTrainingLabel = dynamicsOnly ? 'Training MPC dynamics' : 'Pretraining SAC critics';
+        const rewardTraining = mode === 'imitate' ? null : RECORDED_REWARD_TRAINING[mode];
         const abort = new AbortController();
         replayAbort.current = abort;
         const active = () => mounted.current && !abort.signal.aborted;
@@ -594,15 +610,16 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         let latestEpoch: RecordedEpochProgress | undefined;
         let finishedWithSavedPolicy = false;
         setReplaying(true); setInitializingGpu(true); setError(''); setReplayStatus('Preparing recorded replay…');
-        if (!rewardTraining) {
-            setAnnotationProgress('preparing');
+        if (mode === 'imitate' || mode === 'sac') {
             setRecordedEvaluation(null);
             setBestRecordedCheckpoint(null);
         }
-        if (rewardTraining) {
+        if (mode === 'imitate') {
+            setAnnotationProgress('preparing');
+        } else {
             setRewardTrainingMode(mode);
-            setCriticProgress('preparing');
-            setCriticReward(null);
+            setRewardProgress('preparing');
+            setRecordedReward(null);
             setReplayStatus('Preparing to score the human recording…');
         }
         try {
@@ -639,7 +656,13 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 return current;
             };
             if (rewardTraining) {
-                if (!dynamicsOnly && !config.learning.criticRate) throw new Error('Set a positive critic learning rate before pretraining.');
+                if (mode === 'sac' && (!config.learning.actorRate || !config.learning.criticRate)) {
+                    throw new Error('Set positive actor and critic learning rates before SAC training.');
+                }
+                if (mode === 'pretrain-critics' && !config.learning.criticRate) {
+                    throw new Error('Set a positive critic learning rate before pretraining.');
+                }
+                const target = dynamicsOnly ? 'dynamics-only' : mode === 'sac' ? 'sac' : undefined;
                 let pretraining: RecordedCriticPretraining | undefined;
                 let skippedBeforePreparation = 0;
                 let lastError: string | undefined;
@@ -664,7 +687,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                             lastError = result.error || 'Recorded inputs do not match this model.';
                             return;
                         }
-                        pretraining = new RecordedCriticPretraining(current, undefined, dynamicsOnly ? 'dynamics-only' : undefined);
+                        pretraining = new RecordedCriticPretraining(current, undefined, target);
                         Object.assign(pretraining.progress, { skipped: skippedBeforePreparation, lastError });
                     }
                     const recording = frame.recordingId ?? frame.session.id;
@@ -673,34 +696,33 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     }
                     previousRecording = recording;
                     previousClip = frame.clipId;
-                    pretraining.consume(result, active);
-                }, abort.signal, (position) => { if (active()) setCriticProgress(position); }, controlIntervalMs, { includeVision: !dynamicsOnly });
+                    pretraining.consume(result, active, frame.clipLabel, frame.clipId);
+                }, abort.signal, (position) => { if (active()) setRewardProgress(position); }, controlIntervalMs, { includeVision: !dynamicsOnly });
                 if (!active()) return;
                 if (!pretraining || !policy.current) {
                     throw new Error(lastError || 'No consecutive aligned human samples were available to score.');
                 }
                 const current = policy.current;
-                if (pretraining.progress.samples) setCriticReward({ ...pretraining.progress });
+                if (pretraining.progress.samples) setRecordedReward({ ...pretraining.progress });
                 setSaved(false);
-                setReplayStatus(`${rewardTrainingLabel} on scored human transitions…`);
+                setReplayStatus(`${rewardTraining.training} on scored human transitions…`);
                 await pretraining.finish(active, (progress) => {
                     if (active()) {
-                        setCriticProgress(progress);
-                        setReplayStatus(rewardBatchProgressText(rewardTrainingLabel, progress));
+                        setRewardProgress(progress);
+                        setReplayStatus(rewardBatchProgressText(rewardTraining.training, progress));
                     }
                 });
                 if (!active()) return;
                 const checkpoint = await current.checkpointAsync();
                 if (!active()) return;
-                setCriticProgress('saving');
-                setReplayStatus(dynamicsOnly ? 'Saving the learned dynamics…' : 'Saving the pretrained critics…');
+                setRewardProgress('saving');
+                setReplayStatus(rewardTraining.saving);
                 if (!await save(undefined, Promise.resolve(checkpoint))) {
                     saveTask.current = null;
-                    throw new Error(dynamicsOnly ? 'Could not save the learned dynamics.' : 'Could not save the pretrained SAC critics.');
+                    throw new Error(rewardTraining.saveError);
                 }
                 finishedWithSavedPolicy = true;
-                if (mounted.current) setReplayStatus(dynamicsOnly ? 'MPC dynamics training complete. Checkpoint saved.'
-                    : 'SAC critic pretraining complete. Checkpoint saved.');
+                if (mounted.current) setReplayStatus(`${rewardTraining.name} complete. Checkpoint saved.`);
                 return;
             }
             const collected: CollectedRecordedFrame[] = [];
@@ -804,8 +826,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             if (reason instanceof Error && reason.name === 'AbortError') abort.abort();
             else if (active()) {
                 setError((message) => message || errorMessage(reason));
-                setReplayStatus(dynamicsOnly ? 'MPC dynamics training failed.'
-                    : rewardTraining ? 'SAC critic pretraining failed.' : 'Recorded replay failed.');
+                setReplayStatus(rewardTraining ? `${rewardTraining.name} failed.` : 'Recorded replay failed.');
             }
         } finally {
             if (mounted.current) {
@@ -818,7 +839,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     setReplayStatus((status) => `Stopped. ${stoppedAt ?? status}`);
                 }
                 setAnnotationProgress(null);
-                setCriticProgress(null);
+                setRewardProgress(null);
                 setRewardTrainingMode(null);
                 setReplaying(false); setInitializingGpu(false); setModelSteps(policy.current?.steps ?? null);
             }
@@ -866,7 +887,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             modelPath.current = destination; setFilePath(destination);
             activateDocument(document); setSaved(true);
             setRecordedEvaluation(null); setBestRecordedCheckpoint(null);
-            setCriticReward(null);
+            setRecordedReward(null);
             saveTask.current = null;
         } catch (reason) { if (mounted.current) setError(errorMessage(reason)); }
         finally { if (mounted.current) setFileBusy(false); }
@@ -932,15 +953,14 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         : !observation ? inputs.error
         : mismatched ? inputMismatches.join(' ')
         : null;
-    const liveStartStatus = liveStartBlocker ? `Cannot start AI: ${liveStartBlocker}`
-        : !modelSteps ? 'Ready to train. Run trained model becomes available after the model has learned at least one step.'
-        : 'Ready to train or run the loaded model.';
+    const liveStartStatus = liveStartBlocker ? `Cannot start AI: ${liveStartBlocker}` : 'Ready to train or run the loaded model.';
     const recordedStartDisabled = !filePath || fileBusy || saving || !replayReady || replaying || viewerBusy || initializingGpu;
     const samplingWeightsChanged = RECORDED_SAMPLING_CATEGORIES.some((key) => samplingWeights[key] !== config.recordedSamplingWeights[key]);
     const recordedTrainingSettingsChanged = Object.values(recordedTrainingDrafts).some((value) => value !== undefined);
     const keepRecordedDrafts = { weights: samplingWeightsChanged, training: recordedTrainingSettingsChanged };
     const samplingTotal = RECORDED_SAMPLING_CATEGORIES.reduce((sum, key) => sum + Number(samplingWeights[key]), 0);
-    const trainingRecordedDynamics = rewardTrainingMode === 'train-dynamics';
+    const imitating = recordedMethod === 'imitate';
+    const activeRewardTraining = rewardTrainingMode ? RECORDED_REWARD_TRAINING[rewardTrainingMode] : null;
     let trainingProgress: number | undefined;
     let trainingProgressText = 'Preparing annotation training…';
     if (annotationProgress && annotationProgress !== 'preparing') {
@@ -957,20 +977,20 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             trainingProgressText = replayPositionText(annotationProgress);
         }
     }
-    let criticProgressValue: number | undefined;
-    let criticProgressText = 'Preparing to score the human recording…';
-    if (criticProgress === 'saving') {
-        criticProgressValue = 1;
-        criticProgressText = trainingRecordedDynamics ? 'Saving the learned dynamics…' : 'Saving the pretrained critics…';
-    } else if (criticProgress && criticProgress !== 'preparing') {
-        if ('epoch' in criticProgress) {
-            const { epoch, totalEpochs, completedBatches, totalBatches } = criticProgress;
-            criticProgressValue = 0.5 + 0.5 * (epoch - 1 + completedBatches / totalBatches) / totalEpochs;
-            criticProgressText = rewardBatchProgressText(trainingRecordedDynamics ? 'Training MPC dynamics' : 'Pretraining SAC critics', criticProgress);
-        } else {
-            const { recordingNumber, recordingCount, processedFrames, totalFrames } = criticProgress;
-            criticProgressValue = 0.5 * (recordingNumber - 1 + (totalFrames ? processedFrames / totalFrames : 1)) / recordingCount;
-            criticProgressText = `Scoring recorded human driving · ${replayPositionText(criticProgress)}`;
+    let rewardProgressValue: number | undefined;
+    let rewardProgressText = 'Preparing to score the human recording…';
+    if (rewardProgress === 'saving' && activeRewardTraining) {
+        rewardProgressValue = 1;
+        rewardProgressText = activeRewardTraining.saving;
+    } else if (rewardProgress && rewardProgress !== 'preparing' && rewardProgress !== 'saving') {
+        if ('epoch' in rewardProgress && activeRewardTraining) {
+            const { epoch, totalEpochs, completedBatches, totalBatches } = rewardProgress;
+            rewardProgressValue = 0.5 + 0.5 * (epoch - 1 + completedBatches / totalBatches) / totalEpochs;
+            rewardProgressText = rewardBatchProgressText(activeRewardTraining.training, rewardProgress);
+        } else if ('recordingNumber' in rewardProgress) {
+            const { recordingNumber, recordingCount, processedFrames, totalFrames } = rewardProgress;
+            rewardProgressValue = 0.5 * (recordingNumber - 1 + (totalFrames ? processedFrames / totalFrames : 1)) / recordingCount;
+            rewardProgressText = `Scoring recorded human driving · ${replayPositionText(rewardProgress)}`;
         }
     }
 
@@ -1024,10 +1044,9 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             {inputSource === 'live' && <ManualDrivingControls ref={manualControls} connected={connected} running={running} source={state.source}
                 finishing={finishing} testing={Boolean(testMode.current)} aiActive={aiActive} aiReady={Boolean(observation && !mismatched)} onSourceChange={changeSource} />}
             <section className="driving-card driving-ai-input" aria-label="AI driver">
-                <div className="driving-card-title"><h2>AI driver</h2><span>{inputSource === 'recorded' ? trainingRecordedDynamics ? 'Dynamics training'
-                    : criticProgress ? 'Critic pretraining' : replaying ? 'Recorded replay' : 'Offline'
+                <div className="driving-card-title"><h2>AI driver</h2><span>{inputSource === 'recorded'
+                    ? activeRewardTraining?.status ?? (replaying ? 'Recorded replay' : 'Offline')
                     : finishing || (aiActive && !state.source) ? 'Finishing learning' : aiActive ? state.source === 'ai' ? 'Driving' : 'Human has control' : 'Not started'}</span></div>
-                {inputSource === 'recorded' && <p>Annotation training forecasts signed pedal intent, steering and drive direction from later telemetry. A clip can start in neutral and teach a shift into reverse or forward. Each epoch is scored on held-out forecasts. Gaps reset observation history.</p>}
                 {inputSource === 'live' && <fieldset className="driving-exploration">
                     <legend>Model predictive control (MPC)</legend>
                     <p aria-label="MPC readiness">
@@ -1169,12 +1188,22 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     </fieldset>
                     <div className="driving-buttons">
                         <button className="driving-primary" disabled={Boolean(liveStartBlocker)} aria-describedby="driving-start-status" onClick={() => { void start(true); }}>Start training</button>
-                        <button disabled={Boolean(liveStartBlocker) || !modelSteps} aria-describedby="driving-start-status" onClick={() => { void start(false); }}>Run trained model</button>
+                        <button disabled={Boolean(liveStartBlocker)} aria-describedby="driving-start-status" onClick={() => { void start(false); }}>Run trained model</button>
                     </div>
                     <p id="driving-start-status" className="driving-note" role="status" aria-label="AI start status">{liveStartStatus}</p>
                 </> : <>
                     <div ref={setTrainingPickerContainer} />
-                    <fieldset className="driving-exploration driving-sampling-weights" aria-describedby="driving-sampling-description"
+                    <div className="driving-exploration-fields driving-recorded-method">
+                        <label>Training method
+                            <select value={recordedMethod} disabled={running || replaying || initializingGpu}
+                                onChange={(event) => setRecordedMethod(event.target.value as RecordedTrainingMethod)}>
+                                <option value="imitate">Imitation learning</option>
+                                <option value="sac">SAC reinforcement learning</option>
+                            </select>
+                        </label>
+                    </div>
+                    <fieldset className="driving-exploration driving-sampling-weights"
+                        aria-describedby="driving-batch-description driving-sampling-description"
                         disabled={!filePath || !documentReady.current || fileBusy || saving || initializingGpu || running || replaying || viewerBusy}>
                         <legend>Recorded training settings</legend>
                         <div className="driving-recorded-batch-settings">
@@ -1191,9 +1220,10 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                                     onClick={() => { void saveRecordedTrainingSetting(field); }}>{field.button}</button>
                             </div>)}
                         </div>
-                        <p id="driving-batch-description" className="driving-note">Batch size caps how many observation-history clips go to the GPU per update.
-                            Each annotation training epoch uses every eligible training clip once, then evaluates the held-out clips.</p>
-                        <p id="driving-sampling-description">Sampling weights guide how labels are mixed across annotation training batches. A weight of zero excludes that label from training.</p>
+                        <p id="driving-batch-description" className="driving-note">{imitating
+                            ? 'Each imitation learning epoch uses every eligible training clip once, then evaluates held-out clips. Batch size caps how many clips go to the GPU per update.'
+                            : 'Each SAC epoch uses every scored transition with a positive sampling weight once. Batch size caps how many transitions go to the GPU per update.'}</p>
+                        <p id="driving-sampling-description">Sampling weights guide how labels are mixed across imitation and SAC training batches. A weight of zero excludes that label from training.</p>
                         <div className="driving-sampling-fields">
                             {RECORDED_SAMPLING_CATEGORIES.map((category) => <label key={category}>
                                 {category} (%)
@@ -1209,26 +1239,32 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                         </div>
                     </fieldset>
                     <div className="driving-buttons" role="group" aria-label="Recorded training controls">
-                        <button className="driving-primary" disabled={recordedStartDisabled || samplingWeightsChanged || recordedTrainingSettingsChanged}
-                            onClick={() => runRecorded('imitate')}>Train from annotations</button>
-                        <button type="button" disabled={recordedStartDisabled || recordedTrainingSettingsChanged}
-                            aria-describedby="driving-critic-pretraining-description"
-                            onClick={() => runRecorded('pretrain-critics')}>Pretrain SAC critics</button>
+                        {imitating ? <>
+                            <button className="driving-primary" disabled={recordedStartDisabled || samplingWeightsChanged || recordedTrainingSettingsChanged}
+                                aria-describedby="driving-imitation-description" onClick={() => runRecorded('imitate')}>Train from annotations</button>
+                            <button type="button" disabled={recordedStartDisabled || recordedTrainingSettingsChanged}
+                                aria-describedby="driving-critic-pretraining-description"
+                                onClick={() => runRecorded('pretrain-critics')}>Pretrain SAC critics</button>
+                        </> : <button type="button" className="driving-primary" disabled={recordedStartDisabled || samplingWeightsChanged || recordedTrainingSettingsChanged}
+                            aria-describedby="driving-recorded-sac-description" onClick={() => runRecorded('sac')}>Train with SAC</button>}
                         <button type="button" disabled={recordedStartDisabled || recordedTrainingSettingsChanged}
                             aria-describedby="driving-recorded-dynamics-description"
                             onClick={() => runRecorded('train-dynamics')}>Train dynamics from recordings</button>
                         <button type="button" disabled={replaying || viewerBusy}
                             onClick={() => setTrainingClipCount(recordedViewer.current?.countTrainingClips() ?? 0)}>Count training clips</button>
-                        <button className="driving-stop" disabled={!replaying || criticProgress === 'saving'} onClick={stopRecorded}>Stop replay</button>
+                        <button className="driving-stop" disabled={!replaying || rewardProgress === 'saving'} onClick={stopRecorded}>Stop replay</button>
                     </div>
-                    <p id="driving-critic-pretraining-description" className="driving-note">Score the human driver in the selected footage and teach
-                        the two SAC critics which recorded actions earned reward. This gives live SAC training a head start without changing the driving policy.</p>
+                    {imitating ? <>
+                        <p id="driving-imitation-description" className="driving-note">Annotation training forecasts signed pedal intent, steering and drive direction from later telemetry.
+                            Clips that start in neutral can teach a shift into reverse or forward.</p>
+                        <p id="driving-critic-pretraining-description" className="driving-note">Teach the two SAC critics which recorded human actions earned reward.</p>
+                    </> : <p id="driving-recorded-sac-description" className="driving-note">Use rewards from recorded controls to train the policy's immediate action and both SAC critics offline.</p>}
                     <p id="driving-recorded-dynamics-description" className="driving-note">Teach MPC to predict the next driving state and reward from consecutive recorded controls and measured gear shifts while keeping the SAC weights frozen.</p>
-                    {criticReward && <dl className="driving-details" aria-label="Recorded human reward">
-                        <dt>Scored human transitions</dt><dd>{criticReward.samples.toLocaleString()}</dd>
-                        <dt>Skipped samples</dt><dd>{criticReward.skipped.toLocaleString()}</dd>
-                        <dt>Total reward</dt><dd>{criticReward.totalReward.toFixed(3)}</dd>
-                        <dt>Mean reward per transition</dt><dd>{criticReward.meanReward.toFixed(3)}</dd>
+                    {recordedReward && <dl className="driving-details" aria-label="Recorded human reward">
+                        <dt>Scored human transitions</dt><dd>{recordedReward.samples.toLocaleString()}</dd>
+                        <dt>Skipped samples</dt><dd>{recordedReward.skipped.toLocaleString()}</dd>
+                        <dt>Total reward</dt><dd>{recordedReward.totalReward.toFixed(3)}</dd>
+                        <dt>Mean reward per transition</dt><dd>{recordedReward.meanReward.toFixed(3)}</dd>
                     </dl>}
                     <div role="status" aria-label="Training clip count">
                         {trainingClipCount !== null && <p className="driving-note">
@@ -1251,10 +1287,10 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                         max={1} value={trainingProgress} />
                     <span>{trainingProgressText}</span>
                 </div>}
-                {criticProgress !== null && <div className="driving-annotation-progress">
-                    <progress aria-label={trainingRecordedDynamics ? 'MPC dynamics training progress' : 'SAC critic pretraining progress'} aria-valuetext={criticProgressText}
-                        max={1} value={criticProgressValue} />
-                    <span>{criticProgressText}</span>
+                {rewardProgress !== null && activeRewardTraining && <div className="driving-annotation-progress">
+                    <progress aria-label={`${activeRewardTraining.name} progress`} aria-valuetext={rewardProgressText}
+                        max={1} value={rewardProgressValue} />
+                    <span>{rewardProgressText}</span>
                 </div>}
                 <p className="driving-model-path"><strong>Model file</strong><br />{filePath || 'Choose New model to select a save location, or Open model to continue training a saved file.'}</p>
                 <div className="driving-buttons">
@@ -1264,9 +1300,11 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 </div>
                 <p className="driving-note" role="status">{saving ? 'Saving model…' : saved ? 'Model saved to file.' : 'Model not saved.'}{' '}
                     {inputSource === 'live' ? `The complete model saves to the selected file every ${config.runtime.saveEverySteps} SAC steps or dynamics samples and when stopped.`
-                        : 'Annotation training saves the best validation checkpoint. Critic and dynamics training save on completion.'}</p>
+                        : imitating ? 'Imitation learning saves the best validation checkpoint. Critic and dynamics training save on completion.'
+                            : 'SAC and dynamics training save on completion.'}</p>
                 {inputSource === 'live' ? <p className="driving-note">Training explores controls; use a practice session and reposition the car between episodes. A new policy starts untrained.</p>
-                    : <p className="driving-note">Replay samples every {recordedReplayIntervalMs(config.runtime.controlIntervalMs)} ms of video. The first forecast is one replay interval after the input frame. Annotation training and held-out validation use later controls and drive directions.</p>}
+                    : <p className="driving-note">Replay samples every {recordedReplayIntervalMs(config.runtime.controlIntervalMs)} ms of video. Gaps reset observation history.
+                        {imitating && ' The first imitation forecast is one replay interval after the input frame.'}</p>}
             </section>
             {inputSource === 'live' && <section className="driving-card driving-shared-output" aria-label="Shared vJoy output">
                 <div className="driving-card-title"><h2>Steering wheel (vJoy)</h2><span>{connected ? 'Connected' : 'Disconnected'}</span></div>

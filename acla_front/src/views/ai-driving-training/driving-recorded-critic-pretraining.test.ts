@@ -1,6 +1,6 @@
 import { DrivingBlockedMotionMonitor } from './driving-blocked-motion';
 import { DrivingControlChanges } from './driving-control-changes';
-import { cloneConfig } from './driving-model-config';
+import { cloneConfig, emptyRecordedSamplingWeights, type RecordedSamplingWeights } from './driving-model-config';
 import { drivingReward, readDrivingObservationMetadata, type DrivingObservation } from './driving-observation';
 import { assembleDrivingInput } from './driving-policy-input';
 import { DrivingPolicy, type RecordedCriticTransition } from './driving-policy';
@@ -8,24 +8,27 @@ import { RecordedCriticPretraining } from './driving-recorded-critic-pretraining
 import { parseRecordedDrivingSession, readRecordedDrivingObservation } from './recorded-driving-session';
 import { trainingFixture } from './training-fixtures';
 
-function setup(batchSize = 2, epochCount = 1) {
+function setup(batchSize = 2, epochCount = 1, target: 'standard' | 'sac' = 'standard', samplingWeights?: RecordedSamplingWeights) {
     const configuration = cloneConfig();
     configuration.recordedBatchSize = batchSize;
     configuration.recordedEpochCount = epochCount;
+    if (samplingWeights) configuration.recordedSamplingWeights = samplingWeights;
     const policy = {
-        configuration, criticPretrainingSteps: 0,
+        configuration, criticPretrainingSteps: 0, steps: 0,
         matches: jest.fn(() => true),
         trainBatchAsync: jest.fn(async (run: () => Promise<void>) => run()),
         pretrainRecordedCriticsAsync: jest.fn(async (_batch: readonly RecordedCriticTransition[], active: () => boolean) => active()),
+        trainRecordedSacAsync: jest.fn(async (_batch: readonly RecordedCriticTransition[], active: () => boolean) => active()),
     };
-    const replay = new RecordedCriticPretraining(policy as unknown as DrivingPolicy, () => 0.999);
+    const replay = new RecordedCriticPretraining(policy as unknown as DrivingPolicy, () => 0.999, target);
     const { observation } = trainingFixture();
     const frame = (at: number, overrides: Partial<DrivingObservation> = {}): DrivingObservation => ({
         ...observation, capturedAt: at, measuredAt: at, ...overrides,
     });
-    const learned = () => policy.pretrainRecordedCriticsAsync.mock.calls.flatMap(([batch]) => batch)
+    const train = target === 'sac' ? policy.trainRecordedSacAsync : policy.pretrainRecordedCriticsAsync;
+    const learned = () => train.mock.calls.flatMap(([batch]) => batch)
         .sort((a, b) => a.input.recurrent!.capturedAt - b.input.recurrent!.capturedAt);
-    return { replay, policy, frame, learned };
+    return { replay, policy, frame, learned, train };
 }
 
 it('pairs the driving reward with human controls and uses the next human action inside each clip', async () => {
@@ -63,8 +66,8 @@ it('pairs the driving reward with human controls and uses the next human action 
     expect(terminal.next).toBeUndefined();
 });
 
-it('ends bootstrap at clip boundaries, missing gear and telemetry gaps', async () => {
-    const { replay, frame, learned } = setup(3);
+it.each(['standard', 'sac'] as const)('ends bootstrap at clip boundaries, missing gear and telemetry gaps (%s)', async (target) => {
+    const { replay, frame, learned } = setup(3, 1, target);
     [1000, 1100].forEach(at => replay.consume({ observation: frame(at) }));
     replay.startRange();
     [1200, 1300].forEach(at => replay.consume({ observation: frame(at) }));
@@ -135,10 +138,10 @@ it.each([-1, 1])('fits dynamics from measured neutral into gear %i and skips neu
     expect(fixedModel).toEqual(initial.model);
 });
 
-it('scores and trains on identical data when only the recorded car XYZ changes', async () => {
+it.each(['standard', 'sac'] as const)('scores and trains on identical data when only the recorded car XYZ changes (%s)', async (target) => {
     const { live, observation, referenceLap, circuitMap } = trainingFixture();
     const collect = async (x: number, y: number, z: number) => {
-        const { replay, policy, learned } = setup();
+        const { replay, policy, learned } = setup(2, 1, target);
         const config = policy.configuration;
         const times = [0, 0.1, 0.2];
         const session = parseRecordedDrivingSession(times.map(time => JSON.stringify({ ...live.currentTelemetry,
@@ -157,24 +160,59 @@ it('scores and trains on identical data when only the recorded car XYZ changes',
     expect(await collect(500000, -375, 17)).toEqual(await collect(-123, 4, 98700));
 });
 
-it('reports each completed batch and stops before committing more updates after cancellation', async () => {
-    const { replay, frame, policy } = setup(1, 2);
+it.each(['standard', 'sac'] as const)('reports completed batches and stops committing updates after cancellation (%s)', async (target) => {
+    const { replay, frame, policy, train } = setup(1, 2, target);
     [1000, 1100, 1200].forEach(at => replay.consume({ observation: frame(at) }));
     let active = true;
     const progress = jest.fn(({ completedBatches }) => { if (completedBatches === 1) active = false; });
     await replay.finish(() => active, progress);
     expect(progress.mock.calls.map(([status]) => status.completedBatches)).toEqual([0, 1]);
     expect(policy.trainBatchAsync).toHaveBeenCalledTimes(1);
-    expect(policy.pretrainRecordedCriticsAsync).toHaveBeenCalledTimes(1);
+    expect(train).toHaveBeenCalledTimes(1);
 });
 
-it('visits every scored transition in each epoch and trains the smaller final batch', async () => {
-    const { replay, frame, policy } = setup(2, 2);
+it.each(['standard', 'sac'] as const)('visits every eligible transition each epoch and trains the smaller final batch (%s)', async (target) => {
+    const { replay, frame, policy, train } = setup(2, 2, target);
     [1000, 1100, 1200, 1300].forEach(at => replay.consume({ observation: frame(at) }));
 
     await replay.finish();
 
-    const batches = policy.pretrainRecordedCriticsAsync.mock.calls.map(([batch]) =>
-        batch.map(({ input }) => input.recurrent!.capturedAt));
-    expect(batches).toEqual([[1000, 1100], [1200], [1000, 1100], [1200]]);
+    const batches = train.mock.calls.map(([batch]) => batch.map(({ input, next }) =>
+        [input.recurrent!.capturedAt, next?.input.recurrent!.capturedAt] as const));
+    expect(batches.map(batch => batch.length)).toEqual([2, 1, 2, 1]);
+    const epoch = [[1000, 1100], [1100, 1200], [1200, undefined]];
+    expect(batches.slice(0, 2).flat().sort(([a], [b]) => a - b)).toEqual(epoch);
+    expect(batches.slice(2).flat().sort(([a], [b]) => a - b)).toEqual(epoch);
+    expect(target === 'sac' ? policy.pretrainRecordedCriticsAsync : policy.trainRecordedSacAsync).not.toHaveBeenCalled();
+});
+
+it('uses the saved category proportions to mix SAC batches and excludes zero-weight origins', async () => {
+    const weights = { ...emptyRecordedSamplingWeights(), Warmup: 75, Hairpin: 25 };
+    const { replay, frame, learned, train } = setup(4, 1, 'sac', weights);
+    const collectClip = (start: number, label: string | undefined, clipId: string) => {
+        replay.startRange();
+        for (let offset = 0; offset <= 400; offset += 100) {
+            replay.consume({ observation: frame(start + offset) }, undefined, label, clipId);
+        }
+    };
+    collectClip(1000, ' warmup ', 'warmup');
+    collectClip(2000, 'Hairpin', 'hairpin');
+    collectClip(3000, undefined, 'unlabeled');
+
+    await replay.finish();
+
+    const categoryGroups = train.mock.calls.map(([batch]) => batch
+        .map(({ input }) => Math.floor(input.recurrent!.capturedAt / 1000)).sort());
+    expect(categoryGroups).toEqual([[1, 1, 1, 2], [1, 2, 2, 2]]);
+    expect(learned().map(({ input, next }) => [input.recurrent!.capturedAt, next?.input.recurrent!.capturedAt]))
+        .toEqual([[1000, 1100], [1100, 1200], [1200, 1300], [1300, undefined],
+            [2000, 2100], [2100, 2200], [2200, 2300], [2300, undefined]]);
+});
+
+it('reports when there are no SAC transitions with a positive sampling weight', async () => {
+    const { replay, frame, train } = setup(4, 1, 'sac', { ...emptyRecordedSamplingWeights(), Warmup: 100 });
+    [1000, 1100].forEach(at => replay.consume({ observation: frame(at) }));
+
+    await expect(replay.finish()).rejects.toThrow(/positive sampling weight/i);
+    expect(train).not.toHaveBeenCalled();
 });

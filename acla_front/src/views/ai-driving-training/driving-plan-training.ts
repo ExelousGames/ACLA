@@ -3,6 +3,7 @@ import { emptyRecordedSamplingWeights, UNLABELED_RECORDED_SAMPLING_CATEGORY,
 import type { DrivingPolicy, PlannedActionTarget, RecordedPlanTarget } from './driving-policy';
 import type { DrivingPolicyInput } from './driving-memory';
 import { RecordedInputArchive, type RecordedInputReads } from './driving-recorded-input-archive';
+import { interleaveRecordedSamples } from './recorded-driving-balance';
 
 type ObservedAction = Omit<PlannedActionTarget, 'step'>;
 type PendingPlan<Origin> = { origin: Origin; capturedAt: number; nextStep: number; targets: PlannedActionTarget[] };
@@ -58,27 +59,6 @@ async function readBatch(batch: RetainedPlan[], active: () => boolean) {
         plans.push(...await Promise.all(chunk.map(plan => plan.read(reads))));
     }
     return active() ? { plans, categories: batch.map(plan => plan.category) } : undefined;
-}
-
-function shuffle<T>(items: readonly T[], random: () => number): T[] {
-    const result = items.slice();
-    for (let i = result.length - 1; i > 0; i--) {
-        const j = Math.floor(random() * (i + 1));
-        [result[i], result[j]] = [result[j], result[i]];
-    }
-    return result;
-}
-
-function* shuffledClipPlans(clips: RetainedPlan[][], random: () => number) {
-    const cycle = shuffle(clips, random).map(clip => shuffle(clip, random));
-    while (cycle.length) {
-        let remaining = 0;
-        for (const clip of cycle) {
-            yield clip.pop()!;
-            if (clip.length) cycle[remaining++] = clip;
-        }
-        cycle.length = remaining;
-    }
 }
 
 async function* readBatches(source: Iterable<RetainedPlan>, batchSize: number, active: () => boolean) {
@@ -144,37 +124,7 @@ export class DrivingPlanTraining {
     /** Visit every eligible plan once, using category weights to interleave shuffled clips. */
     trainingBatches(batchSize: number, active = () => true) {
         this.completeRange();
-        return readBatches(this.shuffledTrainingPlans(), batchSize, active);
-    }
-
-    private *shuffledTrainingPlans() {
-        const pools = new Map<RecordedSamplingCategory, Map<string | undefined, RetainedPlan[]>>();
-        for (const plan of this.retained) {
-            let pool = pools.get(plan.category);
-            if (!pool) pools.set(plan.category, pool = new Map());
-            let clip = pool.get(plan.clipId);
-            if (!clip) pool.set(plan.clipId, clip = []);
-            clip.push(plan);
-        }
-        const groups = shuffle(Array.from(pools), this.random).map(([category, clips]) => {
-            const queue = shuffledClipPlans(Array.from(clips.values()), this.random);
-            return { queue, next: queue.next(), weight: this.weights[category], credit: 0 };
-        });
-        let totalWeight = groups.reduce((total, group) => total + group.weight, 0);
-        while (groups.length) {
-            let selected = groups[0];
-            for (const group of groups) {
-                group.credit += group.weight;
-                if (group.credit > selected.credit) selected = group;
-            }
-            selected.credit -= totalWeight;
-            if (!selected.next.done) yield selected.next.value;
-            selected.next = selected.queue.next();
-            if (selected.next.done) {
-                totalWeight -= selected.weight;
-                groups.splice(groups.indexOf(selected), 1);
-            }
-        }
+        return readBatches(interleaveRecordedSamples(this.retained, this.weights, this.random), batchSize, active);
     }
 
     /** Validation visits every archived example exactly once in collection order. */

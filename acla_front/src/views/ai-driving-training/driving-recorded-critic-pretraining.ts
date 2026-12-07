@@ -1,11 +1,12 @@
 import { DrivingBlockedMotionMonitor } from './driving-blocked-motion';
 import { DrivingControlChanges } from './driving-control-changes';
 import { DrivingMemory, type DrivingPolicyInput } from './driving-memory';
-import { drivingTargetGear, isDrivingGear } from './driving-model-config';
+import { drivingTargetGear, isDrivingGear, type RecordedSamplingCategory } from './driving-model-config';
 import { drivingReward, encodeDrivingAction, type DrivingObservationMetadata } from './driving-observation';
 import type { DrivingDynamicsObservation } from './driving-mpc';
 import type { DrivingPolicy, DrivingTrainingTarget, RecordedCriticTransition, RecordedDynamicsTransition } from './driving-policy';
 import { RecordedInputArchive, type ArchivedRecordedInput, type RecordedInputReads } from './driving-recorded-input-archive';
+import { interleaveRecordedSamples, recordedSamplingCategory, shuffleRecordedSamples } from './recorded-driving-balance';
 import { isConsecutiveRecordedObservation } from './recorded-driving-replay';
 import type { RecordedObservationMetadataResult, RecordedObservationResult } from './recorded-driving-session';
 
@@ -17,7 +18,9 @@ export interface RecordedCriticPretrainingProgress {
 }
 
 type ArchivedStep = { input: ArchivedRecordedInput; action: RecordedCriticTransition['action'] };
-type ArchivedTransition = ArchivedStep & { reward: number; elapsedSeconds: number; next?: ArchivedStep };
+type ArchivedTransition = ArchivedStep & { reward: number; elapsedSeconds: number; next?: ArchivedStep;
+    category: RecordedSamplingCategory; clipId?: string };
+type RecordedRewardTrainingTarget = DrivingTrainingTarget | 'sac';
 const READ_CHUNK_SIZE = 8;
 
 async function readBatch(batch: ArchivedTransition[], active: () => boolean): Promise<RecordedCriticTransition[]> {
@@ -34,15 +37,15 @@ async function readBatch(batch: ArchivedTransition[], active: () => boolean): Pr
     const transitions: RecordedCriticTransition[] = [];
     for (let offset = 0; offset < batch.length && active(); offset += READ_CHUNK_SIZE) {
         const chunk = batch.slice(offset, offset + READ_CHUNK_SIZE);
-        transitions.push(...await Promise.all(chunk.map(async ({ input, next, ...transition }) => {
+        transitions.push(...await Promise.all(chunk.map(async ({ input, next, action, reward, elapsedSeconds }) => {
             const [origin, successor] = await Promise.all([read(input), next && read(next.input)]);
-            return { ...transition, input: origin, ...(next && successor && { next: { input: successor, action: next.action } }) };
+            return { input: origin, action, reward, elapsedSeconds, ...(next && successor && { next: { input: successor, action: next.action } }) };
         })));
     }
     return transitions;
 }
 
-/** Score aligned human driving for the SAC critics or the independent dynamics model. */
+/** Score aligned human driving for SAC, critic pretraining, or dynamics training. */
 export class RecordedCriticPretraining {
     readonly progress: { samples: number; skipped: number; meanReward: number; totalReward: number; lastError?: string } =
         { samples: 0, skipped: 0, meanReward: 0, totalReward: 0 };
@@ -50,13 +53,14 @@ export class RecordedCriticPretraining {
     private readonly archive = new RecordedInputArchive();
     private readonly blockedMotion = new DrivingBlockedMotionMonitor();
     private controlChanges = new DrivingControlChanges();
-    private previous?: { observation: DrivingObservationMetadata; input?: ArchivedRecordedInput; dynamics?: DrivingDynamicsObservation };
+    private previous?: { observation: DrivingObservationMetadata; input?: ArchivedRecordedInput; dynamics?: DrivingDynamicsObservation;
+        category: RecordedSamplingCategory; clipId?: string };
     private pending?: ArchivedTransition;
     private readonly transitions: ArchivedTransition[] = [];
     private readonly dynamicsTransitions: RecordedDynamicsTransition[] = [];
 
     constructor(private readonly policy: DrivingPolicy, private readonly random = Math.random,
-        private readonly target: DrivingTrainingTarget = 'standard') {
+        private readonly target: RecordedRewardTrainingTarget = 'standard') {
         this.memory = new DrivingMemory(policy.configuration, true);
     }
 
@@ -70,7 +74,10 @@ export class RecordedCriticPretraining {
     }
 
     private storePending(next?: ArchivedStep) {
-        if (this.pending) this.transitions.push({ ...this.pending, ...(next && { next }) });
+        // Filter training origins after scoring and linking consecutive steps.
+        if (this.pending && (this.target !== 'sac' || this.policy.configuration.recordedSamplingWeights[this.pending.category] > 0)) {
+            this.transitions.push({ ...this.pending, ...(next && { next }) });
+        }
         this.pending = undefined;
     }
 
@@ -79,7 +86,7 @@ export class RecordedCriticPretraining {
         this.progress.lastError = error;
     }
 
-    consume(result: RecordedObservationResult | RecordedObservationMetadataResult, active = () => true) {
+    consume(result: RecordedObservationResult | RecordedObservationMetadataResult, active = () => true, clipLabel?: string, clipId?: string) {
         if (!active()) return;
         const { observation } = result;
         if (!observation || !this.policy.matches(observation)) {
@@ -88,7 +95,7 @@ export class RecordedCriticPretraining {
             return;
         }
         const visualObservation = 'vision' in observation ? observation : undefined;
-        if (this.target === 'standard' && !visualObservation) {
+        if (this.target !== 'dynamics-only' && !visualObservation) {
             this.skip('Recorded segmentation and depth are unavailable for this frame.');
             this.startRange(active);
             return;
@@ -100,8 +107,8 @@ export class RecordedCriticPretraining {
         }
         const previous = this.previous;
         const gear = observation.gearAvailable !== false && isDrivingGear(observation.gear) ? observation.gear : undefined;
-        this.previous = { observation };
-        if (this.target === 'standard' && visualObservation) {
+        this.previous = { observation, category: recordedSamplingCategory(clipLabel), clipId };
+        if (this.target !== 'dynamics-only' && visualObservation) {
             const input = this.memory.encode(visualObservation);
             // Recorded forward passes reconstruct their visual state from consecutive history.
             input.vision.fill(null, 0, input.vision.length - 1);
@@ -130,7 +137,8 @@ export class RecordedCriticPretraining {
         const elapsedSeconds = elapsedMs / 1000;
         if (previous.input) {
             this.storePending({ input: previous.input, action });
-            this.pending = { input: previous.input, action, reward: scored.total, elapsedSeconds };
+            this.pending = { input: previous.input, action, reward: scored.total, elapsedSeconds,
+                category: previous.category, clipId: previous.clipId };
         } else if (origin.gearAvailable === false || !isDrivingGear(origin.gear)) {
             this.skip('Recorded telemetry is missing a valid starting gear for the dynamics model.');
             return;
@@ -155,7 +163,7 @@ export class RecordedCriticPretraining {
                 throw new Error(this.progress.lastError || 'Dynamics training needs consecutive aligned samples with measured human controls.');
             }
             const initialSteps = this.policy.dynamicsTrainingSteps;
-            await this.trainBatches(this.dynamicsTransitions, initialSteps, active, onProgress, async (batch) => {
+            await this.trainBatches(this.dynamicsTransitions, initialSteps, 'dynamics training', active, onProgress, async (batch) => {
                 // The CPU fit does not await a GPU or file read. Yield so the
                 // renderer can display progress and process cancellation.
                 await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -166,41 +174,47 @@ export class RecordedCriticPretraining {
             }
             return;
         }
+        const sac = this.target === 'sac';
+        const training = sac ? 'SAC training' : 'SAC critic pretraining';
         if (!this.transitions.length) {
-            throw new Error(this.progress.lastError || 'Critic pretraining needs consecutive aligned samples with measured human controls.');
+            if (sac && this.progress.samples) {
+                throw new Error('The recording has no scored transitions with a positive sampling weight. Adjust the sampling weights or select different annotations.');
+            }
+            throw new Error(this.progress.lastError || `${training} needs consecutive aligned samples with measured human controls.`);
         }
-        await this.trainBatches(this.transitions, this.policy.criticPretrainingSteps, active, onProgress, async (batch) => {
+        const initialSteps = sac ? this.policy.steps : this.policy.criticPretrainingSteps;
+        const orderEpoch = sac ? () => Array.from(interleaveRecordedSamples(
+            this.transitions, this.policy.configuration.recordedSamplingWeights, this.random,
+        )) : undefined;
+        await this.trainBatches(this.transitions, initialSteps, training, active, onProgress, async (batch) => {
             const transitions = await readBatch(batch, active);
             if (!active()) return false;
             let committed = false;
             await this.policy.trainBatchAsync(async () => {
-                committed = await this.policy.pretrainRecordedCriticsAsync(transitions, active);
+                committed = sac ? await this.policy.trainRecordedSacAsync(transitions, active)
+                    : await this.policy.pretrainRecordedCriticsAsync(transitions, active);
             });
             return committed;
-        });
+        }, orderEpoch);
     }
 
-    private async trainBatches<T>(transitions: readonly T[], initialSteps: number, active: () => boolean,
+    private async trainBatches<T>(transitions: readonly T[], initialSteps: number, training: string, active: () => boolean,
         onProgress: ((progress: RecordedCriticPretrainingProgress) => void | Promise<void>) | undefined,
-        train: (batch: T[]) => Promise<boolean>) {
+        train: (batch: T[]) => Promise<boolean>, orderEpoch = () => shuffleRecordedSamples(transitions, this.random)) {
         const { recordedBatchSize: batchSize, recordedEpochCount: totalEpochs } = this.policy.configuration;
         const totalBatches = Math.ceil(transitions.length / batchSize);
         if (transitions.length * totalEpochs > Number.MAX_SAFE_INTEGER - initialSteps) {
             throw new Error('The recorded training settings exceed the model’s maximum learning step count. Reduce the epoch count or select fewer recordings.');
         }
         for (let epoch = 1; epoch <= totalEpochs && active(); epoch++) {
-            const shuffled = transitions.slice();
-            for (let index = shuffled.length - 1; index > 0; index--) {
-                const other = Math.floor(this.random() * (index + 1));
-                [shuffled[index], shuffled[other]] = [shuffled[other], shuffled[index]];
-            }
+            const ordered = orderEpoch();
             const status = { epoch, totalEpochs, totalBatches };
             await onProgress?.({ ...status, completedBatches: 0 });
             for (let completedBatches = 1; completedBatches <= totalBatches && active(); completedBatches++) {
                 const offset = (completedBatches - 1) * batchSize;
-                const committed = await train(shuffled.slice(offset, offset + batchSize));
+                const committed = await train(ordered.slice(offset, offset + batchSize));
                 if (!active()) return;
-                if (!committed) throw new Error(`Could not finish a recorded ${this.target === 'dynamics-only' ? 'dynamics training' : 'SAC critic pretraining'} batch.`);
+                if (!committed) throw new Error(`Could not finish a recorded ${training} batch.`);
                 await onProgress?.({ ...status, completedBatches });
             }
         }

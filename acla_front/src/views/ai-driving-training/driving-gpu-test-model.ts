@@ -16,6 +16,7 @@ export function mockDrivingGpu() {
         };
         let pendingChanges: number | undefined;
         let pendingCritics: number | undefined;
+        let pendingSac: number | undefined;
         const changed = () => {
             if (pendingChanges !== undefined) pendingChanges++;
             else weights.gruWeights[0][0] += 0.00001;
@@ -34,10 +35,19 @@ export function mockDrivingGpu() {
             learnRecordedCriticTransition: jest.fn(() => {
                 if (config.learning.criticRate && pendingCritics !== undefined) pendingCritics++;
             }),
+            beginRecordedSacSequence: jest.fn(() => { pendingSac = 0; }),
+            learnRecordedSacTransition: jest.fn(() => { if (pendingSac !== undefined) pendingSac++; }),
             endSequence: jest.fn((commit: boolean) => {
                 if (commit && pendingChanges) weights.gruWeights[0][0] += pendingChanges * 0.00001;
-                if (commit && pendingCritics) {
-                    const delta = pendingCritics * 0.00001;
+                if (commit && pendingSac) {
+                    const delta = pendingSac * 0.00001;
+                    weights.gruWeights[0][0] += delta;
+                    weights.outputWeights[0][0] += delta;
+                    weights.sac.logStds[0] += delta;
+                }
+                const criticChanges = pendingCritics ?? pendingSac;
+                if (commit && criticChanges) {
+                    const delta = criticChanges * 0.00001;
                     weights.sac.criticWeights.forEach((row, i) => {
                         row[0] += delta;
                         weights.sac.targetCriticWeights[i][0] += delta * config.learning.targetTau;
@@ -45,6 +55,7 @@ export function mockDrivingGpu() {
                 }
                 pendingChanges = undefined;
                 pendingCritics = undefined;
+                pendingSac = undefined;
             }),
             release: jest.fn((pass: GpuPolicyPass) => { pass.released = true; }),
             finishTraining: jest.fn(async () => undefined),
