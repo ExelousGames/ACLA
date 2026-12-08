@@ -57,11 +57,11 @@ it('pairs the driving reward with human controls and uses the next human action 
     await replay.finish();
     const [initial, terminal] = learned();
     expect(initial).toMatchObject({ elapsedSeconds: 0.1, action: { pedal: -0.6, steering: 0.2, gear: 1 }, reward: firstReward });
-    expect(initial.input.recordedHistory).toEqual([]);
+    expect(initial.input.history).toEqual([]);
     expect(initial.next).toMatchObject({ action: { pedal: 0.5, steering: -0.1, gear: 1 } });
     expect(initial.next?.input).toBe(terminal.input);
-    expect(terminal.input.recordedHistory).toEqual([expect.objectContaining({ capturedAt: 1000 })]);
-    expect(terminal.input.recordedHistory?.[0].vision).toBe(initial.input.vision.at(-1));
+    expect(terminal.input.history).toEqual([{ capturedAt: 1000, vision: initial.input.vision }]);
+    expect(terminal.input.history[0].vision).toBe(initial.input.vision);
     expect(terminal).toMatchObject({ elapsedSeconds: 0.09, action: initial.next?.action, reward: secondReward });
     expect(terminal.next).toBeUndefined();
 });
@@ -78,7 +78,7 @@ it.each(['standard', 'sac'] as const)('ends bootstrap at clip boundaries, missin
     expect(replay.progress).toMatchObject({ samples: 3, skipped: 2 });
     const transitions = learned();
     expect(transitions.map(({ input }) => input.recurrent?.capturedAt)).toEqual([1000, 1200, 1700]);
-    expect(transitions.every(({ next, input }) => !next && input.recordedHistory?.length === 0)).toBe(true);
+    expect(transitions.every(({ next, input }) => !next && input.history.length === 0)).toBe(true);
 });
 
 it('omits neutral actions from critic training while retaining the shift frames as observations', async () => {
@@ -90,7 +90,7 @@ it('omits neutral actions from critic training while retaining the shift frames 
     const transitions = learned();
     expect(transitions.map(({ input, action, next }) => [input.recurrent?.capturedAt, action.gear, next?.action.gear]))
         .toEqual([[1000, 1, undefined], [1300, 1, 1], [1400, 1, undefined]]);
-    expect(transitions[1].input.recordedHistory?.map(({ capturedAt }) => capturedAt)).toContain(1200);
+    expect(transitions[1].input.history.map(({ capturedAt }) => capturedAt)).toContain(1200);
 });
 
 it.each([-1, 1])('pretrains critics on a shift from neutral to gear %i at the start of a clip', async (gear) => {
@@ -143,6 +143,7 @@ it.each(['standard', 'sac'] as const)('scores and trains on identical data when 
     const collect = async (x: number, y: number, z: number) => {
         const { replay, policy, learned } = setup(2, 1, target);
         const config = policy.configuration;
+        config.segmentationLabels = [...observation.vision.classNames];
         const times = [0, 0.1, 0.2];
         const session = parseRecordedDrivingSession(times.map(time => JSON.stringify({ ...live.currentTelemetry,
             Graphics_analyst_session_time: time, Graphics_car_coordinates: Array(60).fill({ x, y, z }),
@@ -152,7 +153,7 @@ it.each(['standard', 'sac'] as const)('scores and trains on identical data when 
         }
         await replay.finish();
         const features = (input: RecordedCriticTransition['input']) =>
-            assembleDrivingInput(input, config, -Infinity, input.recordedHistory).features;
+            assembleDrivingInput(input, config).features;
         return learned().map(({ action, reward, input, next }) => ({ action, reward, input: features(input),
             ...(next && { next: { input: features(next.input), action: next.action } }) }));
     };

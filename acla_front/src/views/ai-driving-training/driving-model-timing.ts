@@ -12,7 +12,7 @@ export interface DrivingModelTimingSnapshot {
     capturedAt: number;
     source: ControlSource;
     training: boolean;
-    /** Populated history bins in this cycle's input, excluding the current observation. */
+    /** Previous consecutive frames in this cycle's input, excluding the current frame. */
     historyLength?: number;
     stages: Partial<Record<DrivingModelTimingStage, number>>;
     currentStage: DrivingModelTimingStage | null;

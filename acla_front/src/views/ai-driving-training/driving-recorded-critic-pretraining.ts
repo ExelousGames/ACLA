@@ -61,7 +61,7 @@ export class RecordedCriticPretraining {
 
     constructor(private readonly policy: DrivingPolicy, private readonly random = Math.random,
         private readonly target: RecordedRewardTrainingTarget = 'standard') {
-        this.memory = new DrivingMemory(policy.configuration, true);
+        this.memory = new DrivingMemory(policy.configuration);
     }
 
     startRange(active = () => true) {
@@ -110,8 +110,6 @@ export class RecordedCriticPretraining {
         this.previous = { observation, category: recordedSamplingCategory(clipLabel), clipId };
         if (this.target !== 'dynamics-only' && visualObservation) {
             const input = this.memory.encode(visualObservation);
-            // Recorded forward passes reconstruct their visual state from consecutive history.
-            input.vision.fill(null, 0, input.vision.length - 1);
             this.previous.input = this.archive.archive(input);
         } else if (gear !== undefined) {
             this.previous.dynamics = this.policy.encodeDynamicsObservation(observation, gear);

@@ -1,16 +1,16 @@
 import { DrivingExploration } from './driving-exploration';
 import { cloneConfig, drivingExplorationSigmas, drivingFeatureSizes } from './driving-model-config';
-import { drivingMemoryInputs } from './driving-memory';
+import type { DrivingPolicyInput } from './driving-memory';
 
 function setup() {
     const config = cloneConfig();
     config.observation.features = ['controls', 'speed', 'yawRate'];
-    config.memory.features = ['speed'];
     config.actions.planTimesSeconds = [0, 0.1, 0.2, 0.4, 0.5, 1];
     let seed = 42;
     const random = jest.fn(() => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; });
     const sampler = new DrivingExploration(config, random);
-    const input = (values = [0, 0, 0, 0, 0]) => ({ features: [...new Array(drivingMemoryInputs(config)).fill(0), ...values], vision: [] });
+    const input = (features = [0, 0, 0, 0, 0]): DrivingPolicyInput => ({ features, history: [],
+        vision: { classNames: [], features: new Float32Array(0) } });
     return { config, sampler, input, random };
 }
 
@@ -37,8 +37,9 @@ it('uses the configured current feature layout and ignores history and category 
     const sampler = new DrivingExploration(config, random);
     const sample = input([...new Array(config.observation.categoryBits).fill(0), 0.1, 0.2, 0.3, 0.4, 0.5]);
     const first = sampler.plan(sample, 1000);
-    sample.features.fill(1, 0, drivingMemoryInputs(config) + config.observation.categoryBits);
-    expect(analogSamples(sampler.plan(sample, 1000))).toEqual(analogSamples(first));
+    sample.features.fill(1, 0, config.observation.categoryBits);
+    const withHistory = { ...sample, history: [{ capturedAt: 900, features: sample.features.map(() => 1), vision: sample.vision }] };
+    expect(analogSamples(sampler.plan(withHistory, 1000))).toEqual(analogSamples(first));
     sample.features[sample.features.length - 1] += 0.01;
     expect(sampler.plan(sample, 1000)[0].axes).not.toEqual(first[0].axes);
 });
@@ -142,7 +143,7 @@ it('keeps overlapping analog samples after a long plan interval in the same obse
     config.runtime.maxTransitionSeconds = 1.5;
     const episode = {};
     const sample = (capturedAt: number, identity = episode) => ({ ...input(),
-        recurrent: { episode: identity, capturedAt, historyTimes: [] } });
+        recurrent: { episode: identity, capturedAt } });
 
     const first = sampler.plan(sample(1000), 1000);
     const next = sampler.plan(sample(3000), 3000);

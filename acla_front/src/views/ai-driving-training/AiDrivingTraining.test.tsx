@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import AiDrivingTraining from './AiDrivingTraining';
 import { readDrivingTelemetry, type ObservationResult } from './driving-observation';
 import { DrivingDynamicsModel } from './driving-mpc';
-import { circuitMapFixture, referenceLapFixture, trainingFixture } from './training-fixtures';
+import { circuitMapFixture, referenceLapFixture, trainingFixture, withFixtureVision } from './training-fixtures';
 import { DrivingPolicy, emptyTrainingDocument, type PolicyCheckpoint } from './driving-policy';
 import { DrivingGpuModel } from './driving-gpu-model';
 import { DrivingTrainingLoop } from './driving-training-loop';
@@ -74,7 +74,24 @@ beforeEach(() => {
         write: jest.fn(async (filePath, json) => { files.set(filePath, json); }),
     };
     mockInput = { error: 'Waiting for live telemetry.' };
-    mockRead.mockReset().mockImplementation(() => mockInput);
+    const readVision = LiveDrivingVisionReader.prototype.read;
+    const visionFixture = trainingFixture(Date.now());
+    const reader = jest.spyOn(LiveDrivingVisionReader.prototype, 'read').mockImplementation(function (this: LiveDrivingVisionReader, source) {
+        const observation = mockInput.observation;
+        if (source || !observation) return readVision.call(this, source);
+        return { capturedAt: observation.capturedAt, vision: observation.vision,
+            telemetry: { ...visionFixture.live, receivedAt: observation.measuredAt }, timing: undefined };
+    });
+    jest.spyOn(LiveDrivingVisionReader.prototype, 'getHistory').mockImplementation(() => {
+        const frame = reader.mock.results[reader.mock.results.length - 1]?.value;
+        if (!frame?.telemetry) return [];
+        return [60, 40, 20].map((age) => ({ ...frame, capturedAt: frame.capturedAt - age,
+            telemetry: { ...frame.telemetry, receivedAt: frame.telemetry.receivedAt - age } }));
+    });
+    mockRead.mockReset().mockImplementation((live, frame) => {
+        if (!mockInput.observation || !frame || frame.capturedAt === mockInput.observation.capturedAt) return mockInput;
+        return { observation: { ...mockInput.observation, capturedAt: frame.capturedAt, measuredAt: live.receivedAt } };
+    });
     mockFindComponentRef.mockReset();
     window.virtualController = { connect: jest.fn().mockResolvedValue(undefined), apply: jest.fn().mockResolvedValue(undefined),
         disconnect: jest.fn().mockResolvedValue(undefined),
@@ -181,7 +198,7 @@ it('shows each control-change penalty and sends the combined reward to learning'
     config.network.hiddenUnits = 2;
     config.network.cameraProjectionUnits = 2;
 
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, () => 0.5, config).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, () => 0.5, withFixtureVision(config)).checkpoint();
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation };
     const infer = DrivingPolicy.prototype.decideAsync;
@@ -522,7 +539,7 @@ it('honors Stop while preparing the GPU', async () => {
 
 it('enables a restored model with unchanged inputs even when its context keys were reordered', async () => {
     const { observation } = trainingFixture(Date.now());
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision()).checkpoint();
     checkpoint.model.steps = 10;
     const { game, car, map } = checkpoint.model.context;
     checkpoint.model.context = { map, car, game };
@@ -543,7 +560,7 @@ it.each(['Start training', 'Run trained model'])('waits for fresh telemetry afte
     config.network.hiddenUnits = 3;
     config.network.cameraProjectionUnits = 8;
 
-    const checkpoint = new DrivingPolicy(fixture.observation.context, fixture.observation.features.length, Math.random, config).checkpoint();
+    const checkpoint = new DrivingPolicy(fixture.observation.context, fixture.observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     checkpoint.model.steps = 10;
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     const map = { getReferenceLap: () => fixture.referenceLap, getCircuitMap: () => fixture.circuitMap };
@@ -580,7 +597,7 @@ it.each(['Start training', 'Run trained model'])('allows %s with a saved model f
     config.network.hiddenUnits = 3;
     config.network.cameraProjectionUnits = 8;
 
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     checkpoint.model.steps = 10;
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation: { ...observation, context: { game: 'iracing', car: 'MX5', map: 'spa' }, session: 'another-session' } };
@@ -606,7 +623,7 @@ it.each(['Start training', 'Run trained model'])('allows %s with a saved model f
 
 it('shows input layout mismatches and recovers on another combination without replacing the saved model', async () => {
     const { observation } = trainingFixture(Date.now());
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision()).checkpoint();
     checkpoint.model.steps = 10;
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation: { ...observation, context: { game: 'iracing', car: 'MX5', map: 'spa' },
@@ -636,7 +653,7 @@ it('displays the complete action plan in one table and clears it on Stop', async
     config.network.hiddenUnits = 3;
 
     config.network.cameraProjectionUnits = 8;
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     checkpoint.model.steps = 10;
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation };
@@ -690,6 +707,53 @@ it('waits for same-frame live segmentation and depth and drops the observation w
     expect(screen.getByText(/Waiting for fresh Track Vision/)).toBeInTheDocument();
 });
 
+it('runs live inference with the three immediately preceding publications even between polls', async () => {
+    jest.mocked(LiveDrivingVisionReader.prototype.read).mockRestore();
+    jest.mocked(LiveDrivingVisionReader.prototype.getHistory).mockRestore();
+    const startedAt = Date.now();
+    const fixture = trainingFixture(startedAt);
+    const config = withFixtureVision(cloneConfig());
+    config.network.hiddenUnits = 3;
+    config.network.cameraProjectionUnits = 8;
+    const { observation } = fixture;
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    checkpoint.model.steps = 10;
+    files.set(MODEL_PATH, JSON.stringify(checkpoint));
+
+    let capture = fixture.vision;
+    let onDetection: (() => void) | undefined;
+    const source = { getLatestDetection: () => capture, requestDepthValues: async () => undefined,
+        subscribeDetection: (listener: () => void) => {
+            onDetection = listener;
+            return () => { onDetection = undefined; };
+        } };
+    const map = { getReferenceLap: () => fixture.referenceLap, getCircuitMap: () => fixture.circuitMap };
+    mockFindComponentRef.mockImplementation((name) => name === 'visualization:track-vision' ? { current: source }
+        : name === 'visualization:live-trajectory-map' ? { current: map } : null);
+    jest.spyOn(liveTelemetryStore, 'getSnapshot').mockImplementation(() => capture.telemetry!);
+    mockRead.mockImplementation((...args) => jest.requireActual('./driving-observation').readDrivingObservation(...args));
+    const decide = jest.spyOn(DrivingPolicy.prototype, 'decideAsync');
+
+    await renderTraining();
+    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
+    expect(decide).not.toHaveBeenCalled();
+    expect(screen.getByText(/waiting for three consecutive previous frames/)).toBeInTheDocument();
+
+    for (const elapsed of [200, 405, 630, 845]) {
+        const capturedAt = startedAt + elapsed;
+        capture = { ...capture, capturedAt, telemetry: { ...fixture.live, receivedAt: capturedAt } };
+        onDetection?.();
+    }
+    jest.setSystemTime(capture.capturedAt);
+    act(() => { jest.advanceTimersByTime(20); }); await flush();
+    expect(decide).toHaveBeenCalledTimes(1);
+    const [input] = decide.mock.calls[0];
+    expect(input.recurrent?.capturedAt).toBe(startedAt + 845);
+    expect(input.history.map(({ capturedAt }) => capturedAt - startedAt)).toEqual([200, 405, 630]);
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
+});
+
 it('shows direct observation inputs without summary metadata', async () => {
     mockInput = { observation: trainingFixture(Date.now()).observation };
     await renderTraining();
@@ -697,14 +761,14 @@ it('shows direct observation inputs without summary metadata', async () => {
     ['Current observation', 'Observation history', 'Total policy inputs'].forEach((label) => {
         expect(screen.queryByText(label)).not.toBeInTheDocument();
     });
-    expect(getDefinition('Driving vision')).toHaveTextContent('12 × 6 segmentation and relative depth');
+    expect(getDefinition('Driving vision')).toHaveTextContent('64 × 36 segmentation and relative depth');
     expect(getDefinition('Driving vision')).not.toHaveTextContent(/Waiting/);
     for (const label of ['Reconstructed scene', 'Depth model', 'Segmentation labels']) {
         expect(screen.queryByText(label)).not.toBeInTheDocument();
     }
     mockInput = { error: 'Invalid segmentation and depth features.' };
     act(() => { jest.advanceTimersByTime(250); });
-    expect(getDefinition('Driving vision')).toHaveTextContent('12 × 6 segmentation and relative depth · Waiting');
+    expect(getDefinition('Driving vision')).toHaveTextContent('64 × 36 segmentation and relative depth · Waiting');
     expect(screen.getByText('Invalid segmentation and depth features.')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Start training' })).toBeDisabled();
 });
@@ -714,7 +778,7 @@ it.each([true, false])('displays the live consumer sample without independently 
     config.network.hiddenUnits = 3;
     config.network.cameraProjectionUnits = 8;
 
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     checkpoint.model.steps = 10;
     setCheckpointTargetGear(checkpoint, 1);
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
@@ -816,7 +880,7 @@ it('shows completed driving model timings without running timers and retains the
     config.network.hiddenUnits = 3;
 
     config.network.cameraProjectionUnits = 8;
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     checkpoint.model.steps = 10;
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation };
@@ -842,7 +906,7 @@ it('shows completed driving model timings without running timers and retains the
     expect(within(table).getByRole('row', { name: 'Driving policy inference 250 ms' })).toBeInTheDocument();
     expect(within(table).getByRole('row', { name: 'Training CPU preparation / submission Not run' })).toBeInTheDocument();
     expect(within(table).getByRole('row', { name: 'Training GPU completion wait Not run' })).toBeInTheDocument();
-    expect(getDefinition('History length')).toHaveTextContent('0');
+    expect(getDefinition('History length')).toHaveTextContent('3');
     expect(within(table).getByRole('row', { name: 'Total driving model cycle 250 ms · Complete' })).toBeInTheDocument();
     expect(screen.getByText(/Latest model cycle · Evaluation · AI control/)).toHaveTextContent('Finished 250 ms ago.');
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
@@ -954,7 +1018,7 @@ it.each([true, false])('keeps the session active through invalid inputs and resu
     const config = cloneConfig();
 
     config.network.cameraProjectionUnits = 8;
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     checkpoint.model.steps = 10;
     setCheckpointTargetGear(checkpoint, 1);
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
@@ -1023,7 +1087,7 @@ it.each([
     config.network.hiddenUnits = 3;
 
     config.network.cameraProjectionUnits = 8;
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     checkpoint.model.steps = 10;
     setCheckpointTargetGear(checkpoint, gear);
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
@@ -1495,7 +1559,7 @@ it.each([true, false])('loads exploration into the GPU and locks it for the run 
     config.learning.pedalExplorationUpdateHz = 1;
     config.learning.steeringExplorationUpdateHz = 2;
     config.learning.gearExplorationUpdateHz = 3;
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     checkpoint.model.steps = 7;
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation };
@@ -1571,7 +1635,7 @@ it('plays later MPC training steps before the selected new-plan interval', async
     const config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
 
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation };
     jest.spyOn(DrivingDynamicsModel.prototype, 'ready', 'get').mockReturnValue(true);
@@ -1604,7 +1668,7 @@ it('saves the plan difference tolerance and uses it when running the trained mod
     const { observation } = trainingFixture(Date.now()), config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
 
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     checkpoint.model.steps = 7;
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation };
@@ -1666,7 +1730,7 @@ it.each([true, false])('uses Live Map’s speed targets and applies slider chang
     const config = cloneConfig();
 
     config.network.cameraProjectionUnits = 8;
-    const checkpoint = new DrivingPolicy(fixture.observation.context, fixture.observation.features.length, Math.random, config).checkpoint();
+    const checkpoint = new DrivingPolicy(fixture.observation.context, fixture.observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     checkpoint.model.steps = 10;
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     await renderTraining();
@@ -1721,7 +1785,7 @@ it.each([true, false])('uses Live Map’s speed targets and applies slider chang
 
 it('restores a saved model after remount', async () => {
     const { observation } = trainingFixture();
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision()).checkpoint();
     checkpoint.model.steps = 321;
     const oldKeys = [1, 2, 3, 4, 5, 6, 7].map((version) => `acla.self-driving.policy.v${version}`);
     oldKeys.forEach((key) => localStorage.setItem(key, 'old-model'));
@@ -1740,7 +1804,7 @@ it('restores a saved model after remount', async () => {
 
 it('opens a full model file and saves subsequent changes back to that file', async () => {
     const { observation } = trainingFixture();
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision()).checkpoint();
     checkpoint.model.steps = 44;
     const otherPath = 'C:/models/other.json';
     files.set(otherPath, JSON.stringify(checkpoint));
@@ -1759,7 +1823,7 @@ it('opens a full model file and saves subsequent changes back to that file', asy
 
 it('rejects an unsupported model file without replacing the current model', async () => {
     const { observation } = trainingFixture();
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision()).checkpoint();
     checkpoint.model.steps = 321;
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     await renderTraining();
@@ -1774,7 +1838,7 @@ it('rejects an unsupported model file without replacing the current model', asyn
 
 it('removes the saved model on New model and stays empty after remount', async () => {
     const { observation } = trainingFixture();
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision()).checkpoint();
     checkpoint.model.steps = 321;
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     const view = await renderTraining();
@@ -1790,7 +1854,7 @@ it('removes the saved model on New model and stays empty after remount', async (
 
 it('reloads JSON weights, aggression and plan timing every time evaluation starts', async () => {
     const { observation } = trainingFixture(Date.now());
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision()).checkpoint();
     checkpoint.model.steps = 10;
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation };
@@ -1859,7 +1923,7 @@ it('discards browser models and requires a chosen file before training', async (
     legacyConfig.network.hiddenUnits = 32;
 
     legacyConfig.network.cameraProjectionUnits = 8;
-    const oldModel = new DrivingPolicy(observation.context, observation.features.length, Math.random, legacyConfig).checkpoint();
+    const oldModel = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(legacyConfig)).checkpoint();
     oldModel.model.steps = 321;
     localStorage.setItem('acla.self-driving.model', JSON.stringify(oldModel));
     localStorage.setItem('acla.self-driving.policy.v13', 'old');
@@ -1948,7 +2012,7 @@ it.each([0, 49])('automatically saves when a completed consequence window reache
     const config = cloneConfig();
 
     config.network.cameraProjectionUnits = 8;
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     checkpoint.model.steps = initialSteps;
     checkpoint.configuration.runtime.saveEverySteps = initialSteps ? 50 : 1;
     checkpoint.configuration.learning.sequenceSeconds = 0.3;
@@ -1982,7 +2046,7 @@ it('autosaves live dynamics-only training with the SAC checkpoint frozen', async
 
     config.network.cameraProjectionUnits = 2;
     config.runtime.saveEverySteps = 1;
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     checkpoint.model.steps = 7;
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation };
@@ -2013,7 +2077,7 @@ it.each([false, true])('saves the final partial training window after Stop relea
     config.network.hiddenUnits = 3;
 
     config.network.cameraProjectionUnits = 8;
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation };
     const view = await renderTraining();
@@ -2050,7 +2114,7 @@ it('waits for a departing page’s GPU checkpoint before reopening the file', as
     config.network.hiddenUnits = 3;
 
     config.network.cameraProjectionUnits = 8;
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     checkpoint.model.steps = 10;
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     const view = await renderTraining();

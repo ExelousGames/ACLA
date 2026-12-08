@@ -7,6 +7,7 @@ import type { PolicyWeights } from './driving-policy';
 export function mockDrivingGpu() {
     return jest.spyOn(DrivingGpuModel, 'create').mockImplementation(async (config, state) => {
         const weights = {
+            cameraConvolutionWeights: state.cameraConvolutionWeights,
             cameraProjectionWeights: state.cameraProjectionWeights,
             ...(state.cameraNormWeights && { cameraNormWeights: state.cameraNormWeights }),
             ...(state.gruNormWeights && { gruNormWeights: state.gruNormWeights }),
@@ -27,7 +28,6 @@ export function mockDrivingGpu() {
             predictRecorded: jest.fn(async () => Float32Array.from(weights.outputWeights, (row) => row[config.network.hiddenUnits])),
             learnTransition: jest.fn(() => { if (config.learning.actorRate || config.learning.criticRate) changed(); }),
             learnTargets: jest.fn(() => { if (config.learning.demonstrationRate) changed(); }),
-            observeDemonstration: jest.fn(),
             replay: jest.fn(() => ({ released: false } as GpuPolicyPass)),
             beginSequence: jest.fn(() => { pendingChanges = 0; }),
             beginRecordedSequence: jest.fn(() => { pendingChanges = 0; }),

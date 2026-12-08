@@ -13,7 +13,7 @@ import type { ControllerAction } from './virtual-controller';
 import type { DrivingImpact } from './driving-impact';
 import { DrivingBlockedMotionMonitor } from './driving-blocked-motion';
 
-import { DEFAULT_DRIVING_CONFIG, DRIVING_MIN_GEAR, drivingTargetGear, isDrivingGear } from './driving-model-config';
+import { DEFAULT_DRIVING_CONFIG, DRIVING_HISTORY_FRAMES, DRIVING_MIN_GEAR, drivingTargetGear, isDrivingGear } from './driving-model-config';
 
 const PLAN_CONTROL_INTERVAL_MS = 20;
 const AUTOMATIC_DIRECTIONS = { max: 1 };
@@ -451,7 +451,14 @@ export class DrivingTrainingLoop {
                     && observation.measuredAt > previous.observation.measuredAt));
             // Consequences and history advance on every fresh observation, even
             // while the model is waiting for training or inference to finish.
-            if (fresh && policy) this.collectConsequences(policy, observation);
+            if (fresh && policy) this.collectConsequences(policy, observation, input.historicalObservations);
+            if (this.previous && this.previous.input.history.length < DRIVING_HISTORY_FRAMES) {
+                if (!await lease.apply(NEUTRAL) || generation !== this.generation || lease !== this.lease) return;
+                this.state = { ...this.state, action: NEUTRAL, plan: null,
+                    status: 'AI control • waiting for three consecutive previous frames' };
+                this.publish(this.state);
+                return;
+            }
             // Advance the current plan on the control clock, including during GPU work.
             if (this.activePlan) {
                 this.planWrite = this.applyPlan(this.activePlan, lease);
@@ -668,8 +675,7 @@ export class DrivingTrainingLoop {
             ? new DrivingModelTimer(sample.observation.capturedAt, 'ai', this.state.mode === 'training') : undefined;
         this.modelTiming = timing;
         try {
-            if (timing) timing.historyLength = sample.input.recurrent?.historyTimes.reduce<number>(
-                (count, capturedAt) => count + Number(capturedAt !== null), 0);
+            if (timing) timing.historyLength = sample.input.history.length;
             if (!active()) return;
             // Refresh control before learning from earlier executed actions.
             if (infer) {
@@ -711,14 +717,21 @@ export class DrivingTrainingLoop {
         }
     }
 
-    private collectConsequences(policy: DrivingPolicy, observation: DrivingObservation) {
+    private collectConsequences(policy: DrivingPolicy, observation: DrivingObservation,
+        history?: ObservationResult['historicalObservations']) {
         const previous = this.previous;
-        const input = this.memory.encode(observation);
+        const preceding = history?.map((frame, index) => {
+            const next = index + 1 === history.length ? observation : history[index + 1];
+            return frame && next && frame.capturedAt > this.controlChangedAt && frame.measuredAt > this.controlChangedAt
+                && !this.positionJumped(frame.normalizedPosition, next.normalizedPosition) ? frame : null;
+        });
+        const input = this.memory.encode(observation, preceding);
         this.previous = { observation, input };
         this.lastFrame = observation.capturedAt;
         if (!previous) return;
         const elapsed = observation.measuredAt - previous.observation.measuredAt;
-        if (elapsed > this.config.runtime.maxTransitionSeconds * 1000
+        if ((previous.input.history.length === DRIVING_HISTORY_FRAMES && input.history.length < DRIVING_HISTORY_FRAMES)
+            || elapsed > this.config.runtime.maxTransitionSeconds * 1000
             || observation.capturedAt - previous.observation.capturedAt > this.config.runtime.maxTransitionSeconds * 1000) {
             this.modelRevision++;
             this.learningRevision++;
@@ -728,6 +741,7 @@ export class DrivingTrainingLoop {
             this.state = { ...this.state, reward: null, plan: null };
             return;
         }
+        if (previous.input.history.length < DRIVING_HISTORY_FRAMES) return;
         const samples = this.planCredits(previous.observation.measuredAt, observation.measuredAt);
         const duration = samples.reduce((sum, sample) => sum + sample.duration, 0);
         const controlChanges = samples.reduce((sum, { controlChanges }) => ({

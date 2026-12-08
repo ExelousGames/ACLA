@@ -5,12 +5,13 @@ import { liveTelemetryStore } from 'views/live-session/live-telemetry-store';
 import type { LiveTrajectoryMapHandle } from 'views/live-session/LiveTrajectoryMap';
 import type { TrackVisionHandle } from 'views/live-session/track-vision/LiveTrackVision';
 import { LiveDrivingVisionReader } from './live-driving-vision';
-import { DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH } from './driving-vision-frame';
+import { DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH, sameDrivingVisionLabels } from './driving-vision-frame';
 import { NEUTRAL, ObservationResult, readDrivingObservation, readDrivingTelemetry,
     type DrivingObservation, type DrivingObservationMetadata } from './driving-observation';
 import { DRIVING_MPC_WARMUP_SAMPLES } from './driving-mpc';
+import type { DrivingHistoryCapture } from './driving-memory';
 import { DrivingPolicy, DrivingTrainingDocument, emptyTrainingDocument, type DrivingTrainingTarget } from './driving-policy';
-import { cloneConfig, DEFAULT_DRIVING_CONFIG, MAX_EXPLORATION_PLAN_INTERVAL_SECONDS,
+import { cloneConfig, DEFAULT_DRIVING_CONFIG, DRIVING_HISTORY_FRAMES, MAX_EXPLORATION_PLAN_INTERVAL_SECONDS,
     MIN_EXPLORATION_PLAN_INTERVAL_SECONDS, MIN_REVERSE_EXPLORATION_DURATION_SECONDS, MAX_REVERSE_EXPLORATION_DURATION_SECONDS,
     MAX_INFERENCE_PLAN_TOLERANCE, MAX_RECORDED_EPOCH_COUNT, MAX_RECORDED_BATCH_SIZE,
     RECORDED_SAMPLING_CATEGORIES, recordedReplayIntervalMs, validRecordedBatchSize,
@@ -28,11 +29,14 @@ import RecordedFrameViewer, { RecordedDrivingFrame, RecordedFrameViewerHandle, R
 import RecordedPlanDiagnosticsPanel from './RecordedPlanDiagnosticsPanel';
 import { recordedSamplingCategory } from './recorded-driving-balance';
 import { splitRecordedEpochs, type MeasuredRecordedEpochFrame, type RecordedEpochPartition } from './driving-recorded-epochs';
+import { archiveRecordedVisionFrame, restoreRecordedVisionFrame, type ArchivedDrivingVisionFrame } from './driving-recorded-input-archive';
 import type { RecordedPlanDiagnostics, RecordedValidationMetrics } from './driving-recorded-evaluation';
 import { RecordedCriticPretraining, type RecordedCriticPretrainingProgress } from './driving-recorded-critic-pretraining';
-import { readRecordedDrivingObservation, type RecordedObservationMetadataResult, type RecordedObservationResult } from './recorded-driving-session';
+import { readRecordedDrivingHistory, readRecordedDrivingObservation, type RecordedHistoryResult, type RecordedObservationMetadataResult,
+    type RecordedObservationResult } from './recorded-driving-session';
 import { loadRecordedDrivingReferences, RecordedDrivingReferences, recordedTrackKey } from './recorded-driving-reference';
-import { isConsecutiveRecordedObservation, RecordedDrivingReplay, type RecordedEpochProgress, type RecordedReplayProgress } from './recorded-driving-replay';
+import { isConsecutiveRecordedObservation, recordedImitationExamples, RecordedDrivingReplay,
+    type RecordedEpochProgress, type RecordedReplayProgress } from './recorded-driving-replay';
 import { selectLiveMapReference } from 'views/live-session/live-map-reference';
 import './AiDrivingTraining.css';
 
@@ -119,7 +123,7 @@ const rewardBatchProgressText = (label: string, { epoch, totalEpochs, completedB
 const epochProgressText = ({ epoch, totalEpochs, completedBatches, totalBatches, phase }: RecordedEpochProgress) => {
     if (epoch === 0) return 'Validating starting checkpoint…';
     const label = `Epoch ${epoch.toLocaleString()} of ${totalEpochs.toLocaleString()}`;
-    return phase === 'validation' ? `${label} · Validating held-out clips…`
+    return phase === 'validation' ? `${label} · Validating held-out pairs…`
         : `${label} · ${batchProgressText(completedBatches, totalBatches)}`;
 };
 const checkpointName = (epoch: number) => epoch ? `epoch ${epoch.toLocaleString()}` : 'starting checkpoint';
@@ -133,10 +137,19 @@ function validationMetricsText({ samples, actionTargets, pedalError, steeringErr
         + `${direction} · checkpoint score ${score === null ? 'unavailable' : score.toFixed(4)}`;
 }
 type RecordingReferences = { sessionId: string; data?: RecordedDrivingReferences; error?: string };
-type CollectedRecordedFrame = MeasuredRecordedEpochFrame & Pick<RecordedReplayFrame, 'clipLabel' | 'clipId'> & {
+type CollectedRecordedFrameBase = MeasuredRecordedEpochFrame & Pick<RecordedReplayFrame, 'clipLabel' | 'clipId'> & {
     recordingId: string;
-    observation: DrivingObservation;
+    telemetryIndex?: number;
+    vision: ArchivedDrivingVisionFrame;
 };
+type CollectedRecordedTarget = CollectedRecordedFrameBase & {
+    imitationRole?: Exclude<RecordedReplayFrame['imitationRole'], 'history'>;
+    observation: DrivingObservationMetadata;
+};
+type CollectedRecordedFrame = CollectedRecordedTarget | (CollectedRecordedFrameBase & {
+    imitationRole: 'history';
+    observation: Omit<DrivingHistoryCapture, 'vision'>;
+});
 const resolveRecordingReferences = async (session: RecordedDrivingFrame['session']): Promise<RecordingReferences> => {
     try { return { sessionId: session.id, data: await loadRecordedDrivingReferences(session) }; }
     catch (reason) { return { sessionId: session.id, error: `Could not load recorded training references. ${errorMessage(reason)}` }; }
@@ -263,8 +276,9 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     };
     function readRecorded(frame: RecordedDrivingFrame | null, references?: RecordingReferences | null): RecordedObservationResult;
     function readRecorded(frame: RecordedDrivingFrame | null, references: RecordingReferences | null, requireVision: false): RecordedObservationMetadataResult;
+    function readRecorded(frame: RecordedDrivingFrame | null, references: RecordingReferences | null, mode: 'history'): RecordedHistoryResult;
     function readRecorded(frame: RecordedDrivingFrame | null, references = recordedReferences.current,
-        requireVision = true): RecordedObservationResult | RecordedObservationMetadataResult {
+        mode: boolean | 'history' = true): RecordedObservationResult | RecordedObservationMetadataResult | RecordedHistoryResult {
         if (!frame) return { error: 'Waiting for a frame from replay or the annotation editor.' };
         if (!references || references.sessionId !== frame.session.id || !references.data) {
             return { error: references?.sessionId === frame.session.id && references.error
@@ -278,7 +292,8 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             ? references.data.maps.get(recordedTrackKey(frame.session.game, sample.Static_track)) ?? null : null;
         if (row && !lap) return { error: 'No reference lap matches this recording’s game, car and circuit.' };
         if (row && !map) return { error: 'No saved circuit map matches this recording. Save a matching map in Circuit Maps.' };
-        if (!requireVision) return readRecordedDrivingObservation(frame.session, row, undefined, lap,
+        if (mode === 'history') return readRecordedDrivingHistory(frame.session, row, frame.vision, lap, configuration.current, map);
+        if (!mode) return readRecordedDrivingObservation(frame.session, row, undefined, lap,
             aggressionRef.current, configuration.current, map, { requireVision: false });
         return readRecordedDrivingObservation(frame.session, row, frame.vision, lap,
             aggressionRef.current, configuration.current, map);
@@ -290,8 +305,12 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         const frame = liveVision.read(source);
         const live = liveTelemetryStore.getSnapshot();
         const checkedAt = Date.now();
-        const result = readDrivingObservation(live, frame,
-            map?.getReferenceLap() ?? null, aggressionRef.current, checkedAt, configuration.current, map?.getCircuitMap?.() ?? null);
+        const referenceLap = map?.getReferenceLap() ?? null;
+        const circuitMap = map?.getCircuitMap?.() ?? null;
+        const aggression = aggressionRef.current, config = configuration.current;
+        const historicalObservations = frame?.vision && frame.telemetry
+            ? liveVision.readHistory(referenceLap, aggression, config, circuitMap) : [];
+        const result = readDrivingObservation(live, frame, referenceLap, aggression, checkedAt, config, circuitMap);
         if (started !== undefined) {
             const observationMs = performance.now() - started;
             sampledInputTiming.current = {
@@ -306,7 +325,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 observationReady: Boolean(result.observation),
             };
         }
-        return result;
+        return { ...result, historicalObservations };
     };
     const read = (): ObservationResult => {
         // The consumer and the panel share the same sampled observation.
@@ -413,6 +432,17 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         setInputs(read());
     };
 
+    const preparePolicy = (observation: DrivingObservationMetadata, classNames?: readonly string[]) => {
+        if (policy.current && !policy.current.matches(observation)) return null;
+        const config = configuration.current;
+        const current = policy.current ?? new DrivingPolicy(observation.context, observation.features.length, Math.random,
+            classNames && !config.segmentationLabels.length ? { ...config, segmentationLabels: [...classNames] } : config);
+        if (classNames) current.bindSegmentationLabels(classNames);
+        policy.current = current;
+        configuration.current = current.configuration;
+        return current;
+    };
+
     const measureUpdate = async () => {
         const current = policy.current;
         if (!current || measuringUpdate) return;
@@ -509,6 +539,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             cancelled = true;
             replayAbort.current?.abort();
             unsubscribeImpact();
+            liveVision.reset();
             mounted.current = false;
             // This ref is a cancellation counter, not a DOM node.
             // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -583,16 +614,17 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             const document = await loadDrivingModel(modelPath.current);
             if (!mounted.current || generation !== startGeneration.current) return;
             activateDocument(document, keepRecordedDrafts);
-            if (!policy.current) {
+            let current = policy.current;
+            if (!current?.configuration.segmentationLabels.length) {
                 const input = read();
                 if (!input.observation) throw new Error(input.error);
-                policy.current = new DrivingPolicy(input.observation.context, input.observation.features.length, Math.random, configuration.current);
-                configuration.current = policy.current.configuration;
+                current = preparePolicy(input.observation, input.observation.vision.classNames);
+                if (!current) throw new Error('Live inputs do not match this model.');
             }
-            await saveDrivingModel(modelPath.current, policy.current.checkpoint());
+            await saveDrivingModel(modelPath.current, current.checkpoint());
             if (!mounted.current || generation !== startGeneration.current) return;
             setSaved(true);
-            await loop.current?.start(policy.current, train, trainingMode);
+            await loop.current?.start(current, train, trainingMode);
         } catch (reason) { if (mounted.current) setError(errorMessage(reason)); }
         finally { if (mounted.current) setInitializingGpu(false); }
     };
@@ -644,12 +676,10 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 referencesByRecording.set(key, references);
                 return references;
             };
-            const prepareRecordedPolicy = async (observation?: DrivingObservationMetadata) => {
-                if (!observation || (policy.current && !policy.current.matches(observation))) return null;
-                const current = policy.current ?? new DrivingPolicy(observation.context,
-                    observation.features.length, Math.random, configuration.current);
-                policy.current = current;
-                configuration.current = current.configuration;
+            const prepareRecordedPolicy = async (observation?: DrivingObservationMetadata, classNames?: readonly string[]) => {
+                if (!observation || (!dynamicsOnly && !classNames?.length)) return null;
+                const current = preparePolicy(observation, classNames);
+                if (!current) return null;
                 if (!dynamicsOnly) await current.initializeGpu();
                 if (!active()) return null;
                 setInitializingGpu(false);
@@ -680,7 +710,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                         setInputs(visionResult);
                     }
                     if (!pretraining) {
-                        const current = await prepareRecordedPolicy(result.observation);
+                        const current = await prepareRecordedPolicy(result.observation, visionResult?.observation?.vision.classNames);
                         if (!active()) return;
                         if (!current) {
                             skippedBeforePreparation++;
@@ -726,7 +756,8 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 return;
             }
             const collected: CollectedRecordedFrame[] = [];
-            let previousFrame: CollectedRecordedFrame | undefined;
+            let recordedLabels = config.segmentationLabels;
+            let previousTarget: CollectedRecordedTarget | undefined;
             const reportProgress = (position: RecordedReplayPosition) => { if (active()) setAnnotationProgress(position); };
             let progress: RecordedReplayProgress = { samples: 0, skipped: 0 };
             let replayLocation = '';
@@ -737,55 +768,99 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 if (!active()) return;
                 const references = await getReferences(frame);
                 if (!active()) return;
-                const result = readRecorded(frame, references);
-                const observation = result.observation;
-                sampledInputs.current = result;
-                setInputs(result);
-                if (observation && (!policy.current || policy.current.matches(observation))) {
-                    const { startsRange, clipLabel, clipId, videoSeconds, telemetrySourceId } = frame;
+                const { clipLabel, clipId, imitationRole, videoSeconds, telemetrySourceId } = frame;
+                const currentResult = imitationRole === 'history' ? undefined : readRecorded(frame, references);
+                const { observation, error } = currentResult ?? readRecorded(frame, references, 'history');
+                const currentObservation = currentResult?.observation;
+                if (currentResult) {
+                    sampledInputs.current = currentResult;
+                    setInputs(currentResult);
+                }
+                const labels = observation?.vision.classNames;
+                const labelMismatch = labels && recordedLabels.length && !sameDrivingVisionLabels(recordedLabels, labels);
+                if (frame.startsRange) previousTarget = undefined;
+                if (observation && !labelMismatch && (!currentObservation || !policy.current || policy.current.matches(currentObservation))) {
+                    if (!recordedLabels.length) recordedLabels = [...observation.vision.classNames];
                     const recordingId = frame.recordingId ?? frame.session.id;
-                    const consecutive = Boolean(!startsRange && previousFrame?.recordingId === recordingId
-                        && previousFrame.clipId === clipId
-                        && isConsecutiveRecordedObservation(previousFrame.observation, observation, config));
-                    const trainable = consecutive && config.recordedSamplingWeights[recordedSamplingCategory(previousFrame?.clipLabel)] > 0;
-                    previousFrame = { recordingId, clipLabel, clipId, videoSeconds, observation,
+                    const base = { recordingId, clipLabel, clipId, videoSeconds, vision: archiveRecordedVisionFrame(observation.vision),
                         sourceId: frame.sourceId ?? recordingId, telemetrySourceId, telemetrySampleTime: observation.measuredAt,
-                        consecutive, trainable };
-                    collected.push(previousFrame);
+                        telemetryIndex: frame.telemetry?.index };
+                    if (imitationRole === 'history') {
+                        const { capturedAt, measuredAt, session, reference, context } = observation;
+                        collected.push({ ...base, imitationRole, observation: { capturedAt, measuredAt, session, reference, context },
+                            consecutive: false, trainable: false });
+                    } else if (currentObservation) {
+                        const consecutive = previousTarget?.recordingId === recordingId && previousTarget.clipId === clipId
+                            && isConsecutiveRecordedObservation(previousTarget.observation, currentObservation, config);
+                        const trainable = consecutive && config.recordedSamplingWeights[recordedSamplingCategory(previousTarget?.clipLabel)] > 0;
+                        const { vision, ...metadata } = currentObservation;
+                        previousTarget = { ...base, imitationRole, observation: metadata, consecutive, trainable };
+                        collected.push(previousTarget);
+                    }
                 } else {
-                    previousFrame = undefined;
+                    if (imitationRole !== 'history') previousTarget = undefined;
                     progress.skipped++;
-                    progress.lastError = result.error || 'Recorded inputs do not match this model.';
+                    progress.lastError = error || (labelMismatch ? 'Recorded segmentation labels or their order changed.'
+                        : 'Recorded inputs do not match this model.');
                 }
                 replayLocation = `${frame.recordingName ? ` · ${frame.recordingName}` : ''} · ${frame.videoSeconds.toFixed(1)} s`;
                 setReplayStatus(`Collecting samples from recording${replayDetails(`${collected.length} paired frames`)}`);
-            }, abort.signal, reportProgress, controlIntervalMs);
+            }, abort.signal, reportProgress, controlIntervalMs, { imitation: true });
             if (!active()) return;
             if (!collected.some(({ consecutive }) => consecutive)) {
                 throw new Error(progress.lastError || 'No consecutive aligned samples were available for replay.');
             }
             setReplayStatus('Preparing recorded training samples…');
             setAnnotationProgress('preparing');
-            const partitions = splitRecordedEpochs(collected);
-            const first = collected.find((_, index) => partitions[index] !== undefined);
-            const current = await prepareRecordedPolicy(first?.observation);
+            const examples = collected.some(frame => frame.imitationRole !== undefined)
+                ? recordedImitationExamples(collected, config) : undefined;
+            const partitions = splitRecordedEpochs(collected, examples);
+            // A chronological cut can separate an origin from its history or first label.
+            const retainedHistories = new Map<number, number>();
+            for (const { first, last, origin } of examples ?? []) {
+                if (partitions[first] !== undefined && partitions.slice(first, last + 1).every(partition => partition === partitions[first])) {
+                    retainedHistories.set(origin, origin - first);
+                }
+            }
+            const firstTarget = collected.find((frame, index): frame is CollectedRecordedTarget =>
+                partitions[index] !== undefined && frame.imitationRole !== 'history');
+            const current = await prepareRecordedPolicy(firstTarget?.observation, recordedLabels);
             if (!active()) return;
             if (!current) throw new Error('Recorded inputs do not match this model.');
             const replay = new RecordedDrivingReplay(current, config.recordedSamplingWeights);
             Object.assign(replay.progress, progress);
             progress = replay.progress;
             let previousPartition: RecordedEpochPartition | undefined;
-            for (let index = 0; index < collected.length; index++) {
+            // Keep only the preceding frames that an upcoming origin could still use.
+            const previousFrames: CollectedRecordedFrame[] = [];
+            previousTarget = undefined;
+            collected.reverse();
+            for (let index = 0; collected.length; index++) {
                 if (!active()) return;
-                const frame = collected[index];
-                const partition = partitions[index];
-                if (!frame.consecutive || previousPartition !== partition) replay.startRange(active);
-                previousPartition = partition;
-                if (partition) await replay.consume({ observation: frame.observation }, active, frame.clipLabel, frame.clipId, partition);
+                const frame = collected.pop()!;
+                if (frame.imitationRole !== 'history') {
+                    const partition = partitions[index];
+                    if (!frame.consecutive || previousPartition !== partition) replay.startRange(active);
+                    previousPartition = partition;
+                    if (partition) {
+                        const historyLength = retainedHistories.get(index);
+                        const role = frame.imitationRole === 'origin' && historyLength === undefined ? 'target' : frame.imitationRole;
+                        const historyFrames = historyLength === undefined ? [] : previousFrames.slice(previousFrames.length - historyLength);
+                        const [vision, history] = await Promise.all([
+                            restoreRecordedVisionFrame(frame.vision),
+                            Promise.all(historyFrames.map(async ({ observation: { capturedAt, measuredAt, session, reference, context }, vision }) =>
+                                ({ capturedAt, measuredAt, session, reference, context, vision: await restoreRecordedVisionFrame(vision) }))),
+                        ]);
+                        await replay.consume({ observation: { ...frame.observation, vision } }, active, frame.clipLabel, frame.clipId, partition, role,
+                            historyLength === undefined ? undefined : history);
+                    }
+                }
+                if (examples) {
+                    previousFrames.push(frame);
+                    if (previousFrames.length > DRIVING_HISTORY_FRAMES) previousFrames.shift();
+                }
                 if (index % 128 === 127) await new Promise<void>((resolve) => setTimeout(resolve, 0));
             }
-            collected.length = 0;
-            previousFrame = undefined;
             if (!progress.samples) throw new Error(progress.lastError || 'No consecutive aligned samples were available for replay.');
             await replay.finish(active, {
                 onProgress: (next) => {
@@ -819,7 +894,8 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 throw new Error('Recorded training could not finish the requested epochs.');
             }
             finishedWithSavedPolicy = latestEpoch.best?.epoch === latestEpoch.epoch;
-            const details = replayDetails(`${progress.samples} samples`)
+            const pairCount = replay.trainingPairs;
+            const details = replayDetails(`${progress.samples} samples · ${pairCount} training ${pairCount === 1 ? 'pair' : 'pairs'}`)
                 + ` · ${recordedEpochCount.toLocaleString()} ${recordedEpochCount === 1 ? 'epoch' : 'epochs'} completed`;
             setReplayStatus(`Completed. Learning from recording${details}`);
         } catch (reason) {
@@ -857,6 +933,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         if (running || replayAbort.current || viewerBusy || initializingGpu || testTimer.current) return;
         inputSourceRef.current = source;
         if (source === 'recorded') {
+            liveVision.reset();
             sampledInputTiming.current = undefined;
             setInputDelays(undefined);
         }
@@ -1221,7 +1298,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                             </div>)}
                         </div>
                         <p id="driving-batch-description" className="driving-note">{imitating
-                            ? 'Each imitation learning epoch uses every eligible training clip once, then evaluates held-out clips. Batch size caps how many clips go to the GPU per update.'
+                            ? 'Each imitation epoch uses every eligible training pair once, then evaluates held-out pairs. Batch size caps how many pairs go to the GPU per update.'
                             : 'Each SAC epoch uses every scored transition with a positive sampling weight once. Batch size caps how many transitions go to the GPU per update.'}</p>
                         <p id="driving-sampling-description">Sampling weights guide how labels are mixed across imitation and SAC training batches. A weight of zero excludes that label from training.</p>
                         <div className="driving-sampling-fields">
@@ -1303,8 +1380,9 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                         : imitating ? 'Imitation learning saves the best validation checkpoint. Critic and dynamics training save on completion.'
                             : 'SAC and dynamics training save on completion.'}</p>
                 {inputSource === 'live' ? <p className="driving-note">Training explores controls; use a practice session and reposition the car between episodes. A new policy starts untrained.</p>
-                    : <p className="driving-note">Replay samples every {recordedReplayIntervalMs(config.runtime.controlIntervalMs)} ms of video. Gaps reset observation history.
-                        {imitating && ' The first imitation forecast is one replay interval after the input frame.'}</p>}
+                    : <p className="driving-note">{imitating
+                        ? `Annotation training samples action targets every 100 ms. The first forecast is ${recordedReplayIntervalMs(config.runtime.controlIntervalMs)} ms after the input frame.`
+                        : `Replay samples every ${recordedReplayIntervalMs(config.runtime.controlIntervalMs)} ms of video. Gaps reset observation history.`}</p>}
             </section>
             {inputSource === 'live' && <section className="driving-card driving-shared-output" aria-label="Shared vJoy output">
                 <div className="driving-card-title"><h2>Steering wheel (vJoy)</h2><span>{connected ? 'Connected' : 'Disconnected'}</span></div>
@@ -1400,9 +1478,12 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                         : '—'}</dd>
                     <dt>Lap position</dt><dd>{lapPosition == null ? '—' : `${(lapPosition * 100).toFixed(1)}%`}</dd>
                     <dt>Driving vision</dt><dd>{DRIVING_VISION_WIDTH} × {DRIVING_VISION_HEIGHT} segmentation and relative depth{observation ? '' : ' · Waiting'}</dd>
-                    <dt>Model compute</dt><dd>{initializingGpu ? 'Preparing GPU…' : 'WebGPU · vision projection, GRU and training'}</dd>
+                    <dt>Model compute</dt><dd>{initializingGpu ? 'Preparing GPU…' : 'WebGPU · visual encoder, GRU and training'}</dd>
                 </dl>
-                <p className="driving-note">The policy uses a history of same-frame segmentation and relative depth along with telemetry, controls, aggression and relative map centerline samples when available. Car position coordinates and Track Vision’s position prediction are not policy inputs. Lap progress helps align the map centerline and score against the reference and target speeds.</p>
+                <p className="driving-note">{inputSource === 'live'
+                    ? `Live AI waits for the current frame and its ${DRIVING_HISTORY_FRAMES} consecutive predecessors.`
+                    : `Recorded training uses the current frame and up to ${DRIVING_HISTORY_FRAMES} consecutive predecessors.`}
+                    {' '}Each frame includes paired segmentation, relative depth and telemetry. Lap progress aligns the map centerline and supports reward scoring.</p>
             </section>
             {inputSource === 'live' && <section className="driving-card" aria-label="Reward signal">
                 <h2>Reward signal</h2>

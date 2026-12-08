@@ -48,3 +48,41 @@ it('requires disjoint pairs of aligned frames', () => {
     const frames = clip('only-source', 0, 6).map(frame => ({ ...frame, trainable: false }));
     expect(() => splitRecordedEpochs(frames)).toThrow(/positive sampling weight/);
 });
+
+it('keeps the history and later targets of scheduled examples together when possible', () => {
+    const frames = clip('only-source', 0, 30);
+    const partitions = splitRecordedEpochs(frames, [
+        { first: 0, last: 3, preferredLast: 7, trainable: true },
+        { first: 8, last: 11, preferredLast: 15, trainable: true },
+    ]);
+
+    expect(partitions.slice(0, 8)).toEqual(Array(8).fill('train'));
+    expect(partitions.slice(8)).toEqual(Array(22).fill('validation'));
+});
+
+it('keeps each example\'s history and first target when later targets overlap the cut', () => {
+    const frames = clip('only-source', 0, 30);
+    const partitions = splitRecordedEpochs(frames, [
+        { first: 0, last: 3, preferredLast: 9, trainable: true },
+        { first: 4, last: 7, preferredLast: 12, trainable: true },
+    ]);
+
+    expect(partitions.slice(0, 4)).toEqual(Array(4).fill('train'));
+    expect(partitions.slice(4)).toEqual(Array(26).fill('validation'));
+});
+
+it('requires disjoint scheduled spans even when additional frames could supply unrelated pairs', () => {
+    const frames = clip('only-source', 0, 30);
+    expect(() => splitRecordedEpochs(frames, [])).toThrow(/separate consecutive samples/);
+    expect(() => splitRecordedEpochs(frames, [
+        { first: 0, last: 4, trainable: true },
+        { first: 4, last: 8, trainable: true },
+    ])).toThrow(/separate consecutive samples/);
+
+    // A duplicate of an interior history frame creates a dependency on a later frame.
+    frames[1].telemetrySampleTime = frames[9].telemetrySampleTime;
+    expect(() => splitRecordedEpochs(frames, [
+        { first: 0, last: 3, trainable: true },
+        { first: 4, last: 7, trainable: true },
+    ])).toThrow(/separate consecutive samples/);
+});

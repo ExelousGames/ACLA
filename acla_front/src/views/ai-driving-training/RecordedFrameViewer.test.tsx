@@ -4,7 +4,7 @@ import { ReadableStream as NodeReadableStream } from 'stream/web';
 import trainingLabels from 'data/recorded-training-labels.json';
 import RecordedFrameViewer, { RecordedFrameViewerHandle, type RecordedDrivingFrame, type RecordedReplayFrame } from './RecordedFrameViewer';
 import { cloneConfig } from './driving-model-config';
-import { DRIVING_VISION_INPUTS, DRIVING_VISION_LABELS, RecordedDrivingVision, type DrivingVisionFrame } from './driving-vision';
+import { drivingVisionInputs, RecordedDrivingVision, type DrivingVisionFrame } from './driving-vision';
 import { parseRecordedDrivingSessionStream, type RecordedDrivingRow, type RecordedDrivingSession } from './recorded-driving-session';
 import type { TrainingAnnotation, TrainingSelection } from './RecordedTrainingRanges';
 
@@ -26,7 +26,8 @@ const parse = jest.mocked(parseRecordedDrivingSessionStream);
 const createVision = jest.mocked(RecordedDrivingVision.create);
 const detect = jest.fn<Promise<DrivingVisionFrame>, [HTMLCanvasElement]>();
 const dispose = jest.fn(async () => undefined);
-const visionFrame = { features: new Float32Array(DRIVING_VISION_INPUTS).fill(0.25) };
+const classNames = ['track', 'Car pack', 'Outfield asphalt road'];
+const visionFrame = { classNames, features: new Float32Array(drivingVisionInputs(classNames.length)).fill(0.25) };
 const telemetryStream = (name: string) => ({ name } as unknown as ReadableStream<Uint8Array>);
 const recordedRow = (index: number, timeSeconds: number, throttle: number, brake: number, gear: number): RecordedDrivingRow => ({
     index, timeSeconds, segment: 0, sample: { Physics_gas: throttle, Physics_brake: brake, Physics_gear: gear },
@@ -235,7 +236,7 @@ it('publishes only the latest playhead observation after vision inference comple
     expect(onFrame).toHaveBeenLastCalledWith(expect.objectContaining({ videoSeconds: 0.125 }));
     expect(detect).toHaveBeenCalledTimes(1);
 
-    const earlierVision = { features: new Float32Array(DRIVING_VISION_INPUTS).fill(0.75) };
+    const earlierVision = { classNames, features: new Float32Array(drivingVisionInputs(classNames.length)).fill(0.75) };
     await act(async () => { finish(earlierVision); });
     expect(detect).toHaveBeenCalledTimes(2);
     expect(onFrame).not.toHaveBeenCalledWith(expect.objectContaining({ vision: earlierVision }));
@@ -639,10 +640,15 @@ it('removes a folder video from the add-new picker as soon as its annotation is 
 it('inspects the segmentation and depth grids without a driving policy', async () => {
     render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={() => undefined} />);
     await loadVideo();
+    const channel = screen.getByLabelText('Vision channel');
+    expect(channel).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: 'Inspect current frame' }));
-    await screen.findByLabelText('Track observation grid');
+    await screen.findByLabelText('track observation grid');
+    expect(within(channel).getAllByRole('option').map((option) => option.textContent)).toEqual([...classNames, 'Relative depth']);
     expect(screen.getByAltText('Original recorded frame at 0:00.00')).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText('Vision channel'), { target: { value: String(DRIVING_VISION_LABELS.length - 1) } });
+    fireEvent.change(channel, { target: { value: '2' } });
+    expect(screen.getByLabelText('Outfield asphalt road observation grid')).toBeInTheDocument();
+    fireEvent.change(channel, { target: { value: String(classNames.length) } });
     expect(screen.getByLabelText('Relative depth observation grid')).toBeInTheDocument();
     expect(detect).toHaveBeenCalledTimes(1);
     await loadTelemetry();
@@ -1279,6 +1285,61 @@ it('keeps clip IDs stable within a clip and distinguishes same-label ranges', as
     expect(detect).not.toHaveBeenCalled();
 });
 
+it('replays consecutive recording frames around the scheduled imitation origins', async () => {
+    const ranges = [
+        { start: 0.2, end: 5.29 },
+        { start: 1, end: 6.1 },
+        { start: 1, end: 6.59 },
+        { start: 1, end: 6.6 },
+        { start: 1, end: 7.1 },
+    ];
+    const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', ranges);
+    mockAnnotationPicker([annotation]);
+    const regularTimes = Array.from({ length: 81 }, (_, index) => index / 10);
+    const pairedTimes = [...regularTimes, 0.16, 0.188, 0.903, 0.971, 0.989, 1.42, 1.466, 1.491, 1.922, 1.967]
+        .sort((first, second) => first - second);
+    // One history-only capture is missing. Another timestamp rounds differently in video and telemetry.
+    decodedTimes = pairedTimes.filter(time => time !== 1.922).map(time => time === 0.971 ? time + 0.9e-6 : time);
+    parse.mockResolvedValue({ ...recording, durationSeconds: 8,
+        rows: pairedTimes.map((time, index) => recordedRow(index, time, 0, 0, 2)) });
+    mockInput.mockImplementation(() => ({
+        getPrimaryVideoTrack: async () => ({ computeDuration: async () => 8.1 }),
+        dispose: disposeInput,
+    } as unknown as InstanceType<typeof media.Input>));
+    const ref = React.createRef<RecordedFrameViewerHandle>();
+    render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
+    fireEvent.change(screen.getByLabelText('Select annotation files for training'), {
+        target: { files: [new File(['{}'], annotation.name)] },
+    });
+    await screen.findByRole('checkbox', { name: /^drive\.json/ });
+
+    const clips = new Map<string, RecordedReplayFrame[]>();
+    await act(async () => ref.current!.replay(async (frame) => {
+        const frames = clips.get(frame.clipId!) ?? [];
+        frames.push(frame);
+        clips.set(frame.clipId!, frames);
+    }, new AbortController().signal, undefined, 250, { includeVision: false, imitation: true }));
+
+    const timesWithRole = (role: RecordedReplayFrame['imitationRole']) =>
+        Array.from(clips.values(), (frames) => frames.filter(({ imitationRole }) => imitationRole === role)
+            .map(({ videoSeconds }) => videoSeconds));
+    const firstHistory = [0.903, 0.971, 0.989];
+    const laterHistory = [1.42, 1.466, 1.491];
+    expect(timesWithRole('history')).toEqual([
+        [0.1, 0.16, 0.188], firstHistory, firstHistory,
+        [...firstHistory, ...laterHistory], [...firstHistory, ...laterHistory, 1.967],
+    ]);
+    expect(timesWithRole('origin')).toEqual([[0.2], [1], [1], [1, 1.5], [1, 1.5, 2]]);
+    expect(Array.from(clips.values(), (frames) => frames.filter(({ startsRange }) => startsRange)
+        .map(({ videoSeconds }) => videoSeconds))).toEqual([[0.1], [0.903], [0.903], [0.903], [0.903]]);
+    expect(Array.from(clips.values(), (frames) => frames.slice(-1)[0].videoSeconds)).toEqual([5.2, 6.1, 6.5, 6.6, 7.1]);
+    expect(timesWithRole('target').map((times) => times.length)).toEqual([50, 51, 55, 55, 59]);
+    expect(sampleAtTimestamps).toHaveBeenCalledTimes(1);
+    for (const frames of Array.from(clips.values())) {
+        expect(frames.every((frame, index) => index === 0 || frame.videoSeconds > frames[index - 1].videoSeconds)).toBe(true);
+    }
+});
+
 it('ignores an in-flight inspection after cancellation', async () => {
     let finish!: (value: DrivingVisionFrame) => void;
     detect.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
@@ -1288,7 +1349,7 @@ it('ignores an in-flight inspection after cancellation', async () => {
     await waitFor(() => expect(detect).toHaveBeenCalled());
     fireEvent.click(screen.getByRole('button', { name: 'Cancel inspection' }));
     await act(async () => { finish(visionFrame); });
-    expect(screen.queryByLabelText('Track observation grid')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('track observation grid')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Inspect current frame' })).toBeEnabled();
 });
 

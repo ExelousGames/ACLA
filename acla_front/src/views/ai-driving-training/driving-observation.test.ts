@@ -3,9 +3,10 @@ import { DrivingControlChanges } from './driving-control-changes';
 import { circuitMapFixture, brakingFixtureSpeed, brakingReferenceFixture, trainingFixture } from './training-fixtures';
 import { referenceSpeedTargets } from './driving-reference';
 import { getLiveMapReferenceLine } from 'views/live-session/live-map-reference';
-import { DrivingMemory, drivingMemoryInputs } from './driving-memory';
+import { DrivingMemory } from './driving-memory';
 import { cloneConfig, drivingFeatureSizes } from './driving-model-config';
 import { IMPACT_PENALTY_WEIGHT } from './driving-impact';
+import { drivingVisionInputs } from './driving-vision-frame';
 
 const { AccAdapter } = require('../../../electron/recording/readers/acc/acc-adapter');
 
@@ -217,7 +218,7 @@ it('uses telemetry and the encoded segmentation and depth from the capture time'
     expect(observation).toMatchObject({ gear: 3, rpm: 6000 });
     expect(observation.features.slice(57, 59)).toEqual([3 / 8, 6000 / 20000]);
     expect(observation.vision).toBe(vision.vision);
-    expect(observation.vision.features).toHaveLength(576);
+    expect(observation.vision.features).toHaveLength(drivingVisionInputs(observation.vision.classNames.length));
     expect(observation.vision.features.some((value) => value > 0)).toBe(true);
     expect(observation).not.toHaveProperty('camera');
     expect(observation.context).not.toHaveProperty('classes');
@@ -305,7 +306,7 @@ it.each(['telemetry', 'capture', 'pair', 'paused', 'pending-vision', 'invalid-vi
         if (fault === 'pair') delete vision.telemetry;
         if (fault === 'paused') live.telemetryStatus = 3;
         if (fault === 'pending-vision') delete vision.vision;
-        if (fault === 'invalid-vision') vision.vision = { features: new Float32Array(1) };
+        if (fault === 'invalid-vision') vision.vision = { ...vision.vision!, features: new Float32Array(1) };
         const result = readDrivingObservation(live, vision, fault === 'reference' ? null : referenceLap, 50, 1000, undefined, circuitMap);
         expect(result.observation).toBeUndefined();
         expect(Boolean(result.waitingForFreshInputs)).toBe(['telemetry', 'capture', 'pair', 'pending-vision'].includes(fault));
@@ -315,13 +316,13 @@ it.each(['missing', 'length', 'type', 'nonfinite', 'range'])('rejects %s vision 
     const { live, vision, referenceLap } = trainingFixture();
     if (fault === 'missing') delete vision.vision;
     if (fault === 'length') vision.vision!.features = new Float32Array(1);
-    if (fault === 'type') Object.assign(vision.vision!, { features: new Array(576).fill(0) });
+    if (fault === 'type') Object.assign(vision.vision!, { features: new Array(drivingVisionInputs(vision.vision!.classNames.length)).fill(0) });
     if (fault === 'nonfinite') vision.vision!.features[0] = NaN;
     if (fault === 'range') vision.vision!.features[0] = -0.1;
     expect(readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).error).toMatch(/segmentation and (relative )?depth/);
 });
 
-it('preserves adapted ACC axes and signs in capture-time policy inputs and driving memory', () => {
+it('preserves adapted ACC axes and signs in the current capture-time policy input', () => {
     const { live, vision, referenceLap } = trainingFixture();
     Object.assign(vision.telemetry!.currentTelemetry, new AccAdapter().adapt({ type: 'sample', broadcasting: {}, sharedMemory: {
         Physics: {
@@ -342,11 +343,9 @@ it('preserves adapted ACC axes and signs in capture-time policy inputs and drivi
     expect(observation.features.slice(60, 63)).toEqual([-0.3, 0.5, 0.2]);
     const memory = new DrivingMemory();
     memory.encode(observation);
-    const encoded = memory.encode({ ...observation, capturedAt: 1200, measuredAt: 1200 }).features;
-    expect(encoded.slice(2, 5)).toEqual([-0.12, 0.4, 0.025]);
-    expect(encoded[2 + 59]).toBe(0.125);
-    expect(encoded.slice(2 + 60, 2 + 63)).toEqual([-0.3, 0.5, 0.2]);
-    expect(encoded.slice(drivingMemoryInputs())).toEqual(observation.features);
+    const encoded = memory.encode({ ...observation, capturedAt: 1200, measuredAt: 1200 });
+    expect(encoded.history).toEqual([{ capturedAt: observation.capturedAt, vision: observation.vision }]);
+    expect(encoded.features).toEqual(observation.features);
 });
 
 it.each(['acc', 'iracing'] as const)('normalizes g-force in adapter XYZ order for %s using the configured scale', (game) => {

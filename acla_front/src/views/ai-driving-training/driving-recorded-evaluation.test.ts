@@ -1,7 +1,7 @@
 import { RecordedDrivingEvaluation } from './driving-recorded-evaluation';
 import type { DrivingPolicyInput } from './driving-memory';
 
-const input: DrivingPolicyInput = { features: [], vision: [], recordedHistory: [] };
+const input: DrivingPolicyInput = { features: [], vision: { classNames: [], features: new Float32Array(0) }, history: [] };
 const plan = [
     { timeSeconds: 0, action: { pedal: -1, steering: 0.5, gear: -1 } },
     { timeSeconds: 0.1, action: { pedal: 0, steering: -0.5, gear: 1 } },

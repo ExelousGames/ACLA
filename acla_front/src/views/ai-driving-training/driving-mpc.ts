@@ -163,11 +163,9 @@ export class DrivingDynamicsModel {
     checkpoint(): DrivingDynamicsState { return copyState(this.state); }
 
     encode({ features }: DynamicsInput, gear?: number): DrivingDynamicsObservation | undefined {
-        // An allowlist reads only current motion and relative map geometry. The
-        // memory prefix and reserved position slots never enter the dynamics model.
-        const start = features.length - this.observationInputs;
-        if (start < 0) return;
-        const motion = this.motionColumns.map((column) => column === undefined ? 0 : features[start + column]);
+        // An allowlist reads current motion and relative map geometry.
+        if (features.length !== this.observationInputs) return;
+        const motion = this.motionColumns.map((column) => column === undefined ? 0 : features[column]);
         const aggression = this.featureOffsets.get('aggression');
         const centerline = this.featureOffsets.get('centerline');
         const turns = [0, 0, 0];
@@ -175,7 +173,7 @@ export class DrivingDynamicsModel {
             // Only signed turning angles are retained. The map coordinates have
             // already been expressed as offsets from the sampled centerline.
             const steps = this.config.observation.centerlineStepsPerSide;
-            const forward = start + centerline + steps * 3;
+            const forward = centerline + steps * 3;
             const x = features[forward], z = features[forward + 2];
             [0.2, 0.5, 1].forEach((fraction, index) => {
                 const ahead = forward + Math.round((steps - 1) * fraction) * 3;
@@ -183,7 +181,7 @@ export class DrivingDynamicsModel {
                 turns[index] = Math.atan2(x * zAhead - z * xAhead, x * xAhead + z * zAhead) / Math.PI;
             });
         }
-        const context = [aggression === undefined ? 0 : features[start + aggression], ...turns];
+        const context = [aggression === undefined ? 0 : features[aggression], ...turns];
         if (![...motion, ...context].every(Number.isFinite)) return;
         const boundedMotion = motion.map((value) => clamp(value));
         const boundedContext = context.map((value) => clamp(value));

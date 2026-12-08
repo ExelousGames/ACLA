@@ -1,9 +1,8 @@
 import { DrivingGpuModel, GpuPolicyPass } from './driving-gpu-model';
 import { DrivingPolicy } from './driving-policy';
-import { cloneConfig, drivingPolicyInputs, drivingMemorySlots, drivingObservationInputs } from './driving-model-config';
-import { drivingMemoryInputs, drivingMemorySlotInputs } from './driving-memory';
+import { cloneConfig, drivingPolicyInputs, drivingObservationInputs } from './driving-model-config';
 import { drivingDemonstrationTargetStride, drivingRecordedTargetStride } from './driving-learning-shaders';
-import { DRIVING_VISION_INPUTS } from './driving-vision-frame';
+import { drivingVisionInputs } from './driving-vision-frame';
 
 function deferred<T>() {
     let resolve!: (value: T) => void, reject!: (error: Error) => void;
@@ -39,44 +38,50 @@ async function setup() {
     Object.defineProperty(navigator, 'gpu', { configurable: true,
         value: { requestAdapter: async () => ({ requestDevice: async () => device }) } });
     const config = cloneConfig();
+    config.segmentationLabels = ['pit lane', 'grass', 'car'];
     config.network.hiddenUnits = 2;
     config.network.cameraProjectionUnits = 32;
-    config.observation.features = ['vision', 'speed', 'centerline']; config.memory.features = ['vision', 'speed', 'centerline'];
-    config.memory.windowMs = 400;
+    config.observation.features = ['vision', 'speed', 'centerline'];
     const state = new DrivingPolicy({ game: 'acc', car: 'GT3', map: 'monza' }, drivingObservationInputs(config), () => 0.6, config).checkpoint().model;
     const model = await DrivingGpuModel.create(config, state);
     models.push(model);
-    const input = (history = true, distinct = false) => {
-        const bins = drivingMemorySlots(config), slot = drivingMemorySlotInputs(config);
-        const features = new Array(drivingObservationInputs(config) + drivingMemoryInputs(config)).fill(0);
-        const frame = { features: new Float32Array(DRIVING_VISION_INPUTS) };
-        const vision = Array.from({ length: bins + 1 }, (_, i) => i < bins && !history ? null
-            : distinct ? { features: frame.features.slice().fill((i + 1) / (bins + 1)) } : frame);
-        for (let i = 0; i < bins; i++) { features[i * slot] = Number(history); features[i * slot + 1] = (i + 1) / bins; }
-        return { features, vision };
+    const input = (historyCount = 3, distinct = false) => {
+        const features = new Array(drivingObservationInputs(config)).fill(0);
+        const frame = { classNames: config.segmentationLabels, features: new Float32Array(drivingVisionInputs(config.segmentationLabels.length)) };
+        const visionAt = (value: number) => distinct ? { ...frame, features: frame.features.slice().fill(value) } : frame;
+        const history = Array.from({ length: historyCount }, (_, i) => ({
+            capturedAt: 50 * (i + 1), vision: visionAt((i + 1) / (historyCount + 1)),
+        }));
+        return { features, vision: visionAt(1), history };
     };
     const allocations = () => [device.createBuffer.mock.calls.length, device.createBindGroup.mock.calls.length];
     const buffers = () => device.createBuffer.mock.results.filter(({ type }) => type === 'return').map(({ value }) => value);
     return { model, device, config, input, allocations, buffers, mapping, lost, compute };
 }
 
-it('projects each history frame in chronological order and never uploads RGB', async () => {
+it('convolves and projects the three history frames and current frame in chronological order', async () => {
     const { model, device, config, input, compute } = await setup();
-    const sample = input(true, true);
+    const sample = input(3, true);
+    sample.features[0] = 0.25;
     device.queue.writeBuffer.mockClear();
     const { pass } = await model.forward(sample);
-    expect(pass.steps).toBe(3);
-    expect(pass.vision).toHaveLength(3);
+    expect(pass.steps).toBe(4);
+    expect(pass.vision).toHaveLength(4);
     const uploaded = device.queue.writeBuffer.mock.calls
         .filter(([buffer]) => pass.vision.some(({ projection }) => projection.input === buffer))
         .map(([, , values]) => values);
-    expect(uploaded).toEqual([sample.vision[1]!.features, sample.vision[0]!.features, sample.vision[2]!.features]);
+    expect(uploaded).toEqual([...sample.history.map(({ vision }) => vision.features), sample.vision.features]);
     const offsets = device.queue.writeBuffer.mock.calls
         .filter(([buffer]) => pass.vision.some(({ offset }) => offset === buffer))
         .map(([, , values]) => values[0]);
-    expect(offsets).toEqual([2, 2 + drivingPolicyInputs(config), 2 + 2 * drivingPolicyInputs(config)]);
+    const width = drivingPolicyInputs(config);
+    expect(offsets).toEqual(Array.from({ length: 4 }, (_, step) => 2 + step * width));
+    const [, , recurrentInput] = device.queue.writeBuffer.mock.calls.find(([buffer]) => buffer === pass.features);
+    const speedColumn = 2 + config.network.cameraProjectionUnits;
+    expect(Array.from({ length: pass.steps }, (_, step) => recurrentInput[step * width + speedColumn]))
+        .toEqual([0, 0, 0, 0.25]);
     expect(compute.setPipeline.mock.calls.map(([pipeline]) => pipeline.label).filter((label) => label.startsWith('Driving camera')))
-        .toEqual(Array.from({ length: 3 }, () => ['Driving cameraProject', 'Driving cameraNormalize']).flat());
+        .toEqual(Array.from({ length: 4 }, () => ['Driving cameraConvolve', 'Driving cameraProject', 'Driving cameraNormalize']).flat());
     model.release(pass);
 });
 
@@ -86,49 +91,35 @@ const transition = { reward: 1, elapsedSeconds: 0.2, terminal: false,
     actions: [{ step: 0, weight: 0.25, action: { pedal: -0.2, steering: -0.2, gear: -1 }, gear: -1, gears: { max: 1 } },
         { step: 2, weight: 0.75, action: { pedal: -0.4, steering: -0.4, gear: 1 }, gear: 1, gears: { max: 1 } }] };
 
-it('queues predictions in episode order and does not remember a failed capture', async () => {
-    const { model, input, mapping } = await setup();
+it('builds a fresh recurrent state from the supplied window for every live prediction', async () => {
+    const { model, input, device, config } = await setup();
     const episode = {};
-    const frame = (capturedAt: number, historyTimes: [number, number] | [null, null]) => ({
-        ...input(historyTimes[0] !== null), recurrent: { episode, capturedAt, historyTimes },
+    const frame = (capturedAt: number, historyCount: number) => ({
+        ...input(historyCount), recurrent: { episode, capturedAt },
     });
-    const firstMap = deferred<void>();
-    mapping.mockImplementationOnce(() => firstMap.promise);
-    const first = model.forward(frame(200, [null, null]));
-    const second = model.forward(frame(450, [200, 50]));
-    expect(mapping).toHaveBeenCalledTimes(1);
-    firstMap.resolve();
-    model.release((await first).pass);
-    const next = (await second).pass;
-    expect(next.steps).toBe(1);
-    model.release(next);
-    const duplicate = (await model.forward(frame(450, [200, 50]))).pass;
-    expect(duplicate.steps).toBe(0);
-    model.release(duplicate);
-
-    mapping.mockRejectedValueOnce(new Error('Readback failed'));
-    await expect(model.forward(frame(600, [450, 200]))).rejects.toThrow('Readback failed');
-    const afterFailure = (await model.forward(frame(700, [600, 450]))).pass;
-    expect(afterFailure.steps).toBe(2);
-    model.release(afterFailure);
+    const sample = frame(450, 2);
+    for (const [observation, steps] of [[frame(200, 0), 1], [sample, 3], [sample, 3]] as const) {
+        device.createCommandEncoder.mockClear();
+        const { pass } = await model.forward(observation);
+        expect(pass.steps).toBe(steps);
+        const [{ value: commands }] = device.createCommandEncoder.mock.results;
+        expect(commands.clearBuffer).toHaveBeenCalledWith(pass.states, 0, config.network.hiddenUnits * 4);
+        model.release(pass);
+    }
 });
 
-it('evaluates recorded history from a fresh state without updating the recurrent cache', async () => {
-    const { model, config, input, device } = await setup();
+it('uses the same consecutive history for live and held-out evaluations', async () => {
+    const { model, input, device } = await setup();
     const episode = {};
-    const first = { ...input(false), recurrent: { episode, capturedAt: 100, historyTimes: [null, null] } };
-    model.release((await model.forward(first)).pass);
-
-    const second = { ...input(), recurrent: { episode, capturedAt: 200, historyTimes: [100, 0] },
-        recordedHistory: [{ capturedAt: 100, features: first.features.slice(-drivingObservationInputs(config)), vision: first.vision[2]! }] };
+    const sample = { ...input(3, true), recurrent: { episode, capturedAt: 200 } };
     device.queue.writeBuffer.mockClear();
-    await model.predictRecorded(second);
+    await model.predictRecorded(sample);
     const count = device.queue.writeBuffer.mock.calls.find(([, , values]) => values instanceof Uint32Array);
-    expect(Array.from(count?.[2] ?? [])).toEqual([2]);
+    expect(Array.from(count?.[2] ?? [])).toEqual([4]);
 
-    const sequential = await model.forward(second);
-    expect(sequential.pass.steps).toBe(1);
-    model.release(sequential.pass);
+    const live = await model.forward(sample);
+    expect(live.pass.steps).toBe(4);
+    model.release(live.pass);
 });
 
 it('uploads direction indices and current/next availability for sparse SAC credits', async () => {
@@ -172,7 +163,7 @@ it('uploads four directional targets with equal slot weights and masks unknown g
         { step: 0, action: { pedal: 0, steering: 0, gear: -1 } },
         { step: 1, action: { pedal: -0.75, steering: 0.125, gear: 1 } },
         { step: finalStep, action: { pedal: 0.5, steering: -0.25, gear: 1 }, gearWeight: 0 },
-    ], false, 'recorded');
+    ], 'recorded');
     const stride = drivingRecordedTargetStride;
     const target = device.queue.writeBuffer.mock.calls.map(([, , values]) => values).find((values) =>
         values instanceof Float32Array && values.length === config.actions.planTimesSeconds.length * stride);
@@ -199,7 +190,7 @@ it('retains signed action targets and the standard imitation shader outside reco
 it('uses recorded behavior at both critic states and only dispatches critic weight updates', async () => {
     const { model, input, device, compute, mapping } = await setup();
     const current = { input: input(), action: { pedal: -0.5, steering: 0.25, gear: 1 } };
-    const next = { input: input(false), action: { pedal: 0.75, steering: -0.25, gear: -1 } };
+    const next = { input: input(0), action: { pedal: 0.75, steering: -0.25, gear: -1 } };
     model.beginRecordedCriticSequence();
     model.learnRecordedCriticTransition({ ...current, reward: 1, elapsedSeconds: 0.25, next });
     model.learnRecordedCriticTransition({ ...next, reward: -2, elapsedSeconds: 0.5 });
@@ -251,11 +242,11 @@ it('retains distinct interpolation actions instead of replacing them with a plan
 it('reuses buffers and bind groups across predictions, training, history lengths and vision sharing', async () => {
     const { model, input, allocations, device } = await setup();
     const tick = async () => {
-        const { pass } = await model.forward(input(true, true));
-        model.learnTransition(pass, input(true, true), transition);
-        model.learnTransition(pass, input(false), { ...transition, terminal: true });
-        model.learnTargets(input(true, true), targets);
-        model.learnTargets(input(false), targets);
+        const { pass } = await model.forward(input(3, true));
+        model.learnTransition(pass, input(3, true), transition);
+        model.learnTransition(pass, input(0), { ...transition, terminal: true });
+        model.learnTargets(input(3, true), targets);
+        model.learnTargets(input(0), targets);
         model.learnTargets(input(), targets);
         model.release(pass);
         await model.weights();
@@ -271,7 +262,7 @@ it('keeps retained decisions exclusive and ignores stale duplicate releases', as
     const { model, input, device } = await setup();
     const first = (await model.forward(input())).pass;
     device.queue.writeBuffer.mockClear();
-    model.learnTargets(input(true, true), targets);
+    model.learnTargets(input(3, true), targets);
     const second = (await model.forward(input())).pass;
     const retained = [first.features, first.states, first.count, first.outputs,
         ...first.vision.flatMap(({ offset, projection }) => [offset, ...Object.values(projection)])];

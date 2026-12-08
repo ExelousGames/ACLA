@@ -1,71 +1,79 @@
-import { DrivingMemory, drivingMemoryInputs, drivingMemorySlotInputs } from './driving-memory';
+import { DrivingMemory } from './driving-memory';
 import { trainingFixture } from './training-fixtures';
-import { DRIVING_VISION_INPUTS } from './driving-vision-frame';
+import { drivingVisionInputs } from './driving-vision-frame';
 
 it('starts immediately with absent history and preserves all current inputs', () => {
     const { observation } = trainingFixture();
-    const features = new DrivingMemory().encode(observation).features;
-    expect(features.slice(0, drivingMemoryInputs())).toEqual(new Array(drivingMemoryInputs()).fill(0));
-    expect(features.slice(drivingMemoryInputs())).toEqual(observation.features);
+    const { features, history } = new DrivingMemory().encode(observation);
+    expect(history).toEqual([]);
+    expect(features).toEqual(observation.features);
 });
 
-it('retains every observation input in 17 history slots with 300 ms sampling and a partial oldest bin', () => {
+it.each([[1000, 1040, 1065, 1080, 1110], [1000, 1400, 1800, 2200, 2600]])(
+    'retains the latest three captures at timestamps %i, %i, %i, %i, %i', (...times) => {
+        const { observation } = trainingFixture();
+        const memory = new DrivingMemory();
+        const samples = times.map((capturedAt, i) => ({ ...observation, capturedAt,
+            vision: { ...observation.vision, features: observation.vision.features.map(() => i / 5) } }));
+        samples.slice(0, -1).forEach((sample) => memory.encode(sample));
+        const { history, features } = memory.encode(samples[4]);
+        expect(history).toEqual(samples.slice(1, -1).map(({ capturedAt, vision }) => ({ capturedAt, vision })));
+        expect(features).toEqual(samples[4].features);
+    });
+
+it('keeps the same three preceding captures when encoding a repeated capture', () => {
     const { observation } = trainingFixture();
     const memory = new DrivingMemory();
-    const samples = Array.from({ length: 18 }, (_, i) => ({ ...observation, capturedAt: i === 17 ? 6000 : 1000 + i * 300,
-        features: observation.features.map((_, j) => (i + j / observation.features.length) / 18) }));
-    let encoded: number[] = [];
-    samples.forEach((sample) => { encoded = memory.encode(sample).features; });
-    const slotInputs = observation.features.length + 2;
-    expect(encoded.length).toBe(17 * slotInputs + observation.features.length);
-    for (let slot = 0; slot < 17; slot++) {
-        expect(encoded.slice(slot * slotInputs, (slot + 1) * slotInputs))
-            .toEqual([1, (200 + slot * 300) / 5000, ...samples[16 - slot].features]);
+    for (const capturedAt of [1000, 1100, 1200, 1300]) memory.encode({ ...observation, capturedAt });
+    const current = { ...observation, capturedAt: 1400 };
+    for (const input of [memory.encode(current), memory.encode(current)]) {
+        expect(input.history.map(step => step.capturedAt)).toEqual([1100, 1200, 1300]);
     }
-    expect(encoded.slice(17 * slotInputs)).toEqual(samples[17].features);
 });
 
-it('uses elapsed time, retains exactly five seconds and expires older samples from the partial bin', () => {
-    const { observation } = trainingFixture();
-    const memory = new DrivingMemory();
-    memory.encode(observation);
-    for (let capturedAt = 1300; capturedAt <= 5800; capturedAt += 300) memory.encode({ ...observation, capturedAt });
-    const full = memory.encode({ ...observation, capturedAt: 6000 }).features;
-    expect(full).toHaveLength(17 * drivingMemorySlotInputs() + observation.features.length);
-    expect(full.slice(16 * drivingMemorySlotInputs(), 16 * drivingMemorySlotInputs() + 6)).toEqual([1, 1, ...observation.features.slice(0, 4)]);
-    const expired = memory.encode({ ...observation, capturedAt: 6001 }).features;
-    expect(expired.slice(16 * drivingMemorySlotInputs(), 17 * drivingMemorySlotInputs())).toEqual(new Array(drivingMemorySlotInputs()).fill(0));
-});
-
-it('uses the newest sample in each time bin without treating repeated images as history', () => {
+it('ignores repeated capture timestamps when recording later history', () => {
     const { observation } = trainingFixture();
     const memory = new DrivingMemory();
     const initial = memory.encode(observation);
     const repeated = memory.encode(observation);
     expect(repeated.features).toEqual(initial.features);
     expect(repeated.recurrent!.episode).toBe(initial.recurrent!.episode);
-    const recent = { ...observation, capturedAt: 1050, features: observation.features.map(() => 0.4) };
+    const recent = { ...observation, capturedAt: 1050 };
     memory.encode(recent);
-    const { features, recurrent } = memory.encode({ ...observation, capturedAt: 1300 });
+    const { history, recurrent } = memory.encode({ ...observation, capturedAt: 1300 });
     expect(recurrent!.episode).toBe(initial.recurrent!.episode);
     expect(recurrent!.capturedAt).toBe(1300);
-    expect(recurrent!.historyTimes).toEqual([1050, ...Array(16).fill(null)]);
-    expect(features.slice(0, 6)).toEqual([1, 250 / 5000, 0.4, 0.4, 0.4, 0.4]);
-    expect(features.slice(drivingMemorySlotInputs(), drivingMemoryInputs())).toEqual(new Array(drivingMemoryInputs() - drivingMemorySlotInputs()).fill(0));
+    expect(history.map(({ capturedAt }) => capturedAt)).toEqual([1000, 1050]);
 });
 
-it('copies the entire historical observation so later mutations cannot alter a learning input', () => {
+it('uses the supplied live captures and stops at a missing or disconnected frame', () => {
     const { observation } = trainingFixture();
     const memory = new DrivingMemory();
-    memory.encode(observation);
+    const { session, reference, context, vision } = observation;
+    const frame = (capturedAt: number) => ({ session, reference, context, vision, capturedAt, measuredAt: capturedAt });
+    memory.encode({ ...observation, ...frame(1000) });
+    const current = { ...observation, ...frame(1140) };
+    const preceding = [frame(1010), frame(1040), frame(1100)];
+    expect(memory.encode(current, preceding).history.map(step => step.capturedAt)).toEqual([1010, 1040, 1100]);
+    expect(memory.encode(current, [preceding[0], null, preceding[2]]).history.map(step => step.capturedAt)).toEqual([1100]);
+    expect(memory.encode(current, [preceding[0], { ...preceding[1], session: 'different' }, preceding[2]])
+        .history.map(step => step.capturedAt)).toEqual([1100]);
+    expect(memory.encode(current, [preceding[0], current]).history).toEqual([]);
+});
+
+it('copies current scalar features and stores only vision in history', () => {
+    const { observation } = trainingFixture();
+    const memory = new DrivingMemory();
+    const initial = memory.encode(observation);
     const original = observation.features.slice();
     observation.features.fill(0);
-    const encoded = memory.encode({ ...observation, capturedAt: 1200 }).features;
-    expect(encoded.slice(2, drivingMemorySlotInputs())).toEqual(original);
+    expect(initial.features).toEqual(original);
+    const { history } = memory.encode({ ...observation, capturedAt: 1200 });
+    expect(history).toEqual([{ capturedAt: observation.capturedAt, vision: initial.vision }]);
     memory.encode({ ...observation, capturedAt: 1400 });
     memory.reset();
-    expect(encoded.slice(2, drivingMemorySlotInputs())).toEqual(original);
-    expect(memory.encode({ ...observation, capturedAt: 1600 }).features.slice(0, drivingMemoryInputs()).every((v) => v === 0)).toBe(true);
+    expect(history).toEqual([{ capturedAt: observation.capturedAt, vision: initial.vision }]);
+    expect(memory.encode({ ...observation, capturedAt: 1600 }).history).toEqual([]);
 });
 
 it('retains segmentation and depth history and owns the feature vectors', () => {
@@ -75,16 +83,14 @@ it('retains segmentation and depth history and owns the feature vectors', () => 
     const first = memory.encode(observation);
     observation.vision.features.fill(0);
     const second = memory.encode({ ...observation, capturedAt: 1200,
-        vision: { features: observation.vision.features.slice() } });
-    expect(first.vision).toHaveLength(18);
-    expect(first.vision[17]!.features).toHaveLength(DRIVING_VISION_INPUTS);
-    expect(first.vision[17]!.features.every((value) => value === 1)).toBe(true);
-    expect(second.vision[0]).toBe(first.vision[17]);
-    expect(second.vision[17]!.features.every((value) => value === 0)).toBe(true);
-    expect(second.vision.slice(1, 17)).toEqual(new Array(16).fill(null));
+        vision: { ...observation.vision, features: observation.vision.features.slice() } });
+    expect(first.vision.features).toHaveLength(drivingVisionInputs(observation.vision.classNames.length));
+    expect(first.vision.features.every((value) => value === 1)).toBe(true);
+    expect(second.history).toHaveLength(1);
+    expect(second.history[0].vision).toBe(first.vision);
+    expect(second.vision.features.every((value) => value === 0)).toBe(true);
     memory.reset();
-    expect(memory.encode({ ...observation, capturedAt: 1400 }).vision.slice(0, 17))
-        .toEqual(new Array(17).fill(null));
+    expect(memory.encode({ ...observation, capturedAt: 1400 }).history).toEqual([]);
 });
 
 it.each(['session', 'reference', 'context', 'gap', 'clock', 'telemetry gap', 'telemetry clock', 'explicit reset'] as const)(
@@ -103,7 +109,6 @@ it.each(['session', 'reference', 'context', 'gap', 'clock', 'telemetry gap', 'te
         if (boundary === 'telemetry clock') next.measuredAt = 1000;
         if (boundary === 'explicit reset') memory.reset();
         const encoded = memory.encode(next);
-        expect(encoded.features.slice(0, drivingMemoryInputs()).every((value) => value === 0)).toBe(true);
+        expect(encoded.history).toEqual([]);
         expect(encoded.recurrent!.episode).not.toBe(previous.recurrent!.episode);
-        expect(encoded.recurrent!.historyTimes).toEqual(new Array(17).fill(null));
     });

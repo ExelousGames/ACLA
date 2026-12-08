@@ -12,7 +12,17 @@ export interface MeasuredRecordedEpochFrame {
     trainable: boolean;
 }
 
+export interface RecordedEpochExample {
+    /** Inclusive frame indexes for the history, origin and first usable target. */
+    first: number;
+    last: number;
+    /** Last usable target, used when a chronological cut can preserve full examples. */
+    preferredLast?: number;
+    trainable: boolean;
+}
+
 const VALIDATION_FRACTION = 0.2;
+type FrameBounds = { start: number; end: number };
 
 class FrameGroups {
     private readonly parents: number[];
@@ -40,7 +50,8 @@ function linkFrames<Key>(groups: FrameGroups, seen: Map<Key, number>, key: Key, 
     else groups.link(match, index);
 }
 
-function wholeSources(frames: readonly MeasuredRecordedEpochFrame[], target: number, totalTrainable: number) {
+function wholeSources(frames: readonly MeasuredRecordedEpochFrame[], examples: readonly RecordedEpochExample[],
+    target: number, totalTrainable: number) {
     const groups = new FrameGroups(frames.length);
     const videos = new Map<string, number>();
     const telemetry = new Map<string, number>();
@@ -50,27 +61,29 @@ function wholeSources(frames: readonly MeasuredRecordedEpochFrame[], target: num
     });
 
     const counts = new Map<number, { examples: number; trainable: number }>();
-    frames.forEach((frame, index) => {
+    frames.forEach((_, index) => {
         const root = groups.find(index);
-        const count = counts.get(root) ?? { examples: 0, trainable: 0 };
-        if (frame.consecutive && index > 0 && groups.find(index - 1) === root) {
-            count.examples++;
-            if (frame.trainable) count.trainable++;
-        }
-        counts.set(root, count);
+        if (!counts.has(root)) counts.set(root, { examples: 0, trainable: 0 });
     });
+    for (const { first, last, trainable } of examples) {
+        const root = groups.find(first);
+        if (groups.find(last) !== root) continue;
+        const count = counts.get(root)!;
+        count.examples++;
+        if (trainable) count.trainable++;
+    }
 
     const chosen = new Set<number>();
-    let examples = 0;
+    let heldOut = 0;
     let trainable = totalTrainable;
     // Follow selected-file order when counts tie, independent of temporary media URLs.
     const candidates = Array.from(counts).filter(([, count]) => count.examples > 0);
-    while (examples < target) {
+    while (heldOut < target) {
         let best: typeof candidates[number] | undefined;
-        let distance = chosen.size ? Math.abs(target - examples) : Infinity;
+        let distance = chosen.size ? Math.abs(target - heldOut) : Infinity;
         for (const candidate of candidates) {
             const [root, count] = candidate;
-            const difference = Math.abs(target - examples - count.examples);
+            const difference = Math.abs(target - heldOut - count.examples);
             if (!chosen.has(root) && count.trainable < trainable && difference < distance) {
                 best = candidate;
                 distance = difference;
@@ -78,7 +91,7 @@ function wholeSources(frames: readonly MeasuredRecordedEpochFrame[], target: num
         }
         if (!best) break;
         chosen.add(best[0]);
-        examples += best[1].examples;
+        heldOut += best[1].examples;
         trainable -= best[1].trainable;
     }
 
@@ -88,7 +101,7 @@ function wholeSources(frames: readonly MeasuredRecordedEpochFrame[], target: num
     return undefined;
 }
 
-function timeSplit(frames: readonly MeasuredRecordedEpochFrame[], target: number) {
+function timeSplit(frames: readonly MeasuredRecordedEpochFrame[], examples: readonly RecordedEpochExample[], target: number) {
     const groups = new FrameGroups(frames.length);
     const videoFrames = new Map<string, Map<number, number>>();
     const telemetrySamples = new Map<string, Map<number, number>>();
@@ -104,7 +117,7 @@ function timeSplit(frames: readonly MeasuredRecordedEpochFrame[], target: number
         }
     });
 
-    const bounds = new Map<number, { start: number; end: number }>();
+    const bounds = new Map<number, FrameBounds>();
     frames.forEach(({ videoSeconds }, index) => {
         const root = groups.find(index);
         const span = bounds.get(root) ?? { start: videoSeconds, end: videoSeconds };
@@ -113,7 +126,24 @@ function timeSplit(frames: readonly MeasuredRecordedEpochFrame[], target: number
         bounds.set(root, span);
     });
 
-    // Each pair can enter the prefix once its latest linked frame passes the cut.
+    const frameBounds = (index: number) => bounds.get(groups.find(index))!;
+    const hasLaterTargets = examples.some(({ last, preferredLast }) => preferredLast !== undefined && preferredLast > last);
+    const best = (hasLaterTargets ? chronologicalCut(examples, target, frameBounds, true) : undefined)
+        ?? chronologicalCut(examples, target, frameBounds, false);
+    if (!best) return undefined;
+    const { time, validationSuffix } = best;
+    return frames.map((_, index): RecordedEpochPartition | undefined => {
+        const { start, end } = frameBounds(index);
+        if (end <= time) return validationSuffix ? 'train' : 'validation';
+        if (start > time) return validationSuffix ? 'validation' : 'train';
+        // This raw frame or telemetry sample is reused at times on both sides.
+        return undefined;
+    });
+}
+
+function chronologicalCut(examples: readonly RecordedEpochExample[], target: number,
+    frameBounds: (index: number) => FrameBounds, preferFullExamples: boolean) {
+    // Each example can enter the prefix once its latest linked frame passes the cut.
     // It leaves the suffix as soon as its earliest linked frame reaches the cut.
     type Counts = { prefix: number; trainablePrefix: number; suffix: number; trainableSuffix: number };
     const events = new Map<number, Counts>();
@@ -123,21 +153,26 @@ function timeSplit(frames: readonly MeasuredRecordedEpochFrame[], target: number
         return event;
     };
     const totals: Counts = { prefix: 0, trainablePrefix: 0, suffix: 0, trainableSuffix: 0 };
-    frames.forEach(({ consecutive, trainable }, index) => {
-        if (!consecutive || index === 0) return;
-        const previous = bounds.get(groups.find(index - 1))!;
-        const current = bounds.get(groups.find(index))!;
-        const first = at(Math.min(previous.start, current.start));
-        const last = at(Math.max(previous.end, current.end));
-        first.suffix--;
-        last.prefix++;
+    for (const { first, last, preferredLast, trainable } of examples) {
+        let start = Infinity;
+        let end = -Infinity;
+        const endIndex = preferFullExamples ? preferredLast ?? last : last;
+        for (let index = first; index <= endIndex; index++) {
+            const span = frameBounds(index);
+            start = Math.min(start, span.start);
+            end = Math.max(end, span.end);
+        }
+        const firstEvent = at(start);
+        const lastEvent = at(end);
+        firstEvent.suffix--;
+        lastEvent.prefix++;
         totals.suffix++;
         if (trainable) {
-            first.trainableSuffix--;
-            last.trainablePrefix++;
+            firstEvent.trainableSuffix--;
+            lastEvent.trainablePrefix++;
             totals.trainableSuffix++;
         }
-    });
+    }
 
     let best: { time: number; validationSuffix: boolean; distance: number; trainable: number } | undefined;
     const consider = (time: number, validationSuffix: boolean, validation: number, trainable: number) => {
@@ -158,31 +193,19 @@ function timeSplit(frames: readonly MeasuredRecordedEpochFrame[], target: number
         consider(time, false, totals.prefix, totals.trainableSuffix);
     }
 
-    if (!best) return undefined;
-    const { time, validationSuffix } = best;
-    return frames.map((_, index): RecordedEpochPartition | undefined => {
-        const { start, end } = bounds.get(groups.find(index))!;
-        if (end <= time) return validationSuffix ? 'train' : 'validation';
-        if (start > time) return validationSuffix ? 'validation' : 'train';
-        // This raw frame or telemetry sample is reused at times on both sides.
-        return undefined;
-    });
+    return best;
 }
 
 /** Assign collected frames to fixed training and validation partitions. */
-export function splitRecordedEpochs(frames: readonly MeasuredRecordedEpochFrame[]): (RecordedEpochPartition | undefined)[] {
-    let examples = 0;
-    let trainable = 0;
-    frames.forEach((frame, index) => {
-        if (index === 0 || !frame.consecutive) return;
-        examples++;
-        if (frame.trainable) trainable++;
-    });
-    if (examples && !trainable) {
+export function splitRecordedEpochs(frames: readonly MeasuredRecordedEpochFrame[],
+    examples: readonly RecordedEpochExample[] = frames.flatMap(({ consecutive, trainable }, index) =>
+        index > 0 && consecutive ? [{ first: index - 1, last: index, trainable }] : [])): (RecordedEpochPartition | undefined)[] {
+    const trainable = examples.reduce((count, example) => count + Number(example.trainable), 0);
+    if (examples.length && !trainable) {
         throw new Error('The recording has no examples with a positive sampling weight. Adjust the sampling weights or select different annotations.');
     }
-    const target = Math.max(1, Math.round(examples * VALIDATION_FRACTION));
-    const partitions = wholeSources(frames, target, trainable) ?? timeSplit(frames, target);
+    const target = Math.max(1, Math.round(examples.length * VALIDATION_FRACTION));
+    const partitions = wholeSources(frames, examples, target, trainable) ?? timeSplit(frames, examples, target);
     if (!partitions) {
         throw new Error('Select more aligned footage to provide separate consecutive samples for training and validation.');
     }

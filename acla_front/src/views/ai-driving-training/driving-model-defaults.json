@@ -1,6 +1,7 @@
 {
+  "segmentationLabels": [],
   "network": {
-    "type": "track-vision-gru",
+    "type": "track-vision-cnn-gru",
     "cameraProjectionUnits": 256,
     "cameraLayerNorm": true,
     "gruLayerNorm": true,
@@ -22,16 +23,13 @@
     "rpmScale": 20000,
     "yawRateScale": 3.141592653589793,
     "gForceScale": 5,
-    "visionEncoding": "track-vision-segmentation-depth-12x6-v1",
+    "visionEncoding": "track-vision-segmentation-depth-64x36-v3",
     "centerlineEncoding": "fixed-map-resolution-relative-xyz",
     "centerlineStepsPerSide": 50,
     "centerlineScale": 100
   },
   "memory": {
-    "windowMs": 5000,
-    "intervalMs": 300,
-    "encoding": "newest-per-bin-presence-age",
-    "features": ["localVelocity", "speed", "game", "car", "map", "position", "controls", "gear", "rpm", "yawRate", "gForce", "vision", "centerline", "aggression", "referenceSpeed", "targetSpeed"]
+    "encoding": "consecutive-vision-frames"
   },
   "actions": {
     "planTimesSeconds": [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2, 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 2.7, 2.8, 2.9, 3, 3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 3.9, 4, 4.1, 4.2, 4.3, 4.4, 4.5, 4.6, 4.7, 4.8, 4.9, 5],

@@ -6,7 +6,9 @@ import { RecordedInputArchive, type RecordedInputReads } from './driving-recorde
 import { interleaveRecordedSamples } from './recorded-driving-balance';
 
 type ObservedAction = Omit<PlannedActionTarget, 'step'>;
-type PendingPlan<Origin> = { origin: Origin; capturedAt: number; nextStep: number; targets: PlannedActionTarget[] };
+type PendingPlan<Origin, Target = ObservedAction> = {
+    origin: Origin; capturedAt: number; nextStep: number; targets: (Target & { step: number })[];
+};
 type TrainingOrigin = { input: DrivingPolicyInput; category: RecordedSamplingCategory; clipId?: string };
 type RetainedPlan = { category: RecordedSamplingCategory; clipId?: string;
     read: (reads: RecordedInputReads) => Promise<RecordedPlanTarget> };
@@ -14,11 +16,11 @@ const RECORDED_PLAN_READ_CHUNK = 8;
 export const RECORDED_PLAN_TARGET_TOLERANCE_MS = 100;
 
 /** Match each forecast slot to the first future recorded action within its timestamp tolerance. */
-export class RecordedPlanAlignment<Origin> {
-    private pending: PendingPlan<Origin>[] = [];
+export class RecordedPlanAlignment<Origin, Target extends object = ObservedAction> {
+    private pending: PendingPlan<Origin, Target>[] = [];
 
     record({ recordedForecastTimes }: Pick<DrivingPolicy, 'recordedForecastTimes'>, origin: Origin | undefined,
-        target: ObservedAction, capturedAt: number) {
+        target: Target, capturedAt: number) {
         for (const plan of this.pending) {
             if (capturedAt <= plan.capturedAt) continue;
             while (plan.nextStep < recordedForecastTimes.length) {
@@ -42,7 +44,7 @@ export class RecordedPlanAlignment<Origin> {
     completeRange() { return this.takeCompleted(0); }
 
     private takeCompleted(slots: number) {
-        const completed: PendingPlan<Origin>[] = [];
+        const completed: PendingPlan<Origin, Target>[] = [];
         while (this.pending.length && this.pending[0].nextStep >= slots) {
             const plan = this.pending.shift()!;
             if (plan.targets.length) completed.push(plan);
@@ -96,10 +98,7 @@ export class DrivingPlanTraining {
         capturedAt: number, category: RecordedSamplingCategory = UNLABELED_RECORDED_SAMPLING_CATEGORY, clipId?: string) {
         let origin: TrainingOrigin | undefined;
         if (input && this.weights[category] > 0) {
-            const vision = input.vision.slice();
-            // Consecutive recorded history already owns the vision features used for these passes.
-            if (input.recordedHistory) vision.fill(null, 0, vision.length - 1);
-            origin = { input: { ...input, features: input.features.slice(), vision }, category, clipId };
+            origin = { input: { ...input, features: input.features.slice() }, category, clipId };
         }
         this.retain(this.alignment.record(policy, origin, target, capturedAt));
     }

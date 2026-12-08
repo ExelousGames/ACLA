@@ -5,9 +5,11 @@ import type { TopLapReferenceEntry } from 'services/topLapReferenceService';
 import type { CircuitMapDto } from 'views/circuit-maps/circuit-map-types';
 import type { LiveTelemetrySnapshot } from 'views/live-session/live-telemetry-store';
 import type { StandardTelemetrySample } from 'views/live-session/live-session-types';
+import type { DrivingHistoryCapture } from './driving-memory';
 import { DEFAULT_DRIVING_CONFIG, type DrivingModelConfig } from './driving-model-config';
 import { readDrivingObservation, readDrivingObservationMetadata, type ObservationMetadataResult, type ObservationResult } from './driving-observation';
-import type { DrivingVisionFrame } from './driving-vision';
+import { inspectDrivingReference } from './driving-reference';
+import { isDrivingVisionFrame, sameDrivingVisionLabels, type DrivingVisionFrame } from './driving-vision-frame';
 
 export interface RecordedDrivingRow {
     sample: StandardTelemetrySample;
@@ -30,6 +32,7 @@ export interface RecordedGearShift {
 }
 export type RecordedObservationResult = ObservationResult;
 export type RecordedObservationMetadataResult = ObservationMetadataResult;
+export type RecordedHistoryResult = { observation: DrivingHistoryCapture; error?: never } | { error: string; observation?: never };
 
 let nextSessionId = 0;
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
@@ -195,6 +198,30 @@ export function findRecordedTelemetryAtTime({ rows }: RecordedDrivingSession, vi
     return rows[firstFrameAfter(rows, videoSeconds + 1e-9) - 1] ?? null;
 }
 
+const recordedSessionKey = (session: RecordedDrivingSession, row: RecordedDrivingRow): string =>
+    JSON.stringify([session.id, row.segment, session.game, row.sample.Static_car_model, row.sample.Static_track]);
+const recordedError = (error: string): string => error.replace(/Live Map/g, 'Reference map').replace(/in Live Session/g, 'for this recording');
+
+/** Read a paired video predecessor with the metadata needed to detect sequence boundaries. */
+export function readRecordedDrivingHistory(session: RecordedDrivingSession, row: RecordedDrivingRow | null, vision: DrivingVisionFrame | undefined,
+    referenceLap: TopLapReferenceEntry | null, config: DrivingModelConfig, circuitMap: CircuitMapDto | null): RecordedHistoryResult {
+    if (!row) return { error: 'No telemetry is paired with this recorded frame. Choose another frame.' };
+    const { Static_car_model: car, Static_track: map, Graphics_status: status } = row.sample;
+    if (status !== ACC_STATUS.ACC_LIVE) {
+        return { error: 'This recorded telemetry sample is not marked as running (Graphics_status = 2).' };
+    }
+    if (!car || !map) return { error: 'Game, car and map are required.' };
+    if (!isDrivingVisionFrame(vision)) return { error: 'Invalid segmentation and depth features.' };
+    if (config.segmentationLabels.length && !sameDrivingVisionLabels(config.segmentationLabels, vision.classNames)) {
+        return { error: 'Track Vision segmentation labels or their order differ from this Kestrel checkpoint.' };
+    }
+    const { reference, error } = inspectDrivingReference(referenceLap, circuitMap);
+    if (!reference) return { error: recordedError(error) };
+    const capturedAt = row.timeSeconds * 1000;
+    return { observation: { capturedAt, measuredAt: capturedAt, session: recordedSessionKey(session, row), reference,
+        context: { game: session.game, car, map }, vision } };
+}
+
 /** Uses the recording's clock and vision features without touching the live telemetry store. */
 export function readRecordedDrivingObservation(session: RecordedDrivingSession, row: RecordedDrivingRow | null, vision: DrivingVisionFrame | undefined,
     referenceLap: TopLapReferenceEntry | null, aggression: number, config: DrivingModelConfig, circuitMap: CircuitMapDto | null,
@@ -220,8 +247,6 @@ export function readRecordedDrivingObservation(session: RecordedDrivingSession, 
     const frame = { capturedAt, vision, telemetry: snapshot };
     const readObservation = requireVision ? readDrivingObservation : readDrivingObservationMetadata;
     const result = readObservation(snapshot, frame, referenceLap, aggression, capturedAt, config, circuitMap);
-    if (!result.observation) return { error: result.error.replace(/Live Map/g, 'Reference map').replace(/in Live Session/g, 'for this recording') };
-    return { ...result,
-        observation: { ...result.observation,
-        session: JSON.stringify([session.id, row.segment, session.game, sample.Static_car_model, sample.Static_track]) } };
+    if (!result.observation) return { error: recordedError(result.error) };
+    return { ...result, observation: { ...result.observation, session: recordedSessionKey(session, row) } };
 }

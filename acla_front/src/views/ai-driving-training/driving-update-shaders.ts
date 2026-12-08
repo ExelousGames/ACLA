@@ -1,36 +1,7 @@
-import { DrivingModelConfig, drivingCameraInputs, drivingFeatureSizes, drivingPolicyInputs } from './driving-model-config';
+import { DrivingModelConfig } from './driving-model-config';
 
 export const drivingLearningRate = (config: DrivingModelConfig) =>
     Math.max(config.learning.actorRate, config.learning.criticRate, config.learning.demonstrationRate);
-
-const telemetryInputGains: Record<string, readonly number[]> = {
-    localVelocity: [5, 5, 5], speed: [5], controls: [2, 3, 6], gear: [8], rpm: [16], yawRate: [8], gForce: [5, 5, 5],
-};
-
-function recordedGruGainShader(config: DrivingModelConfig): string {
-    const sizes = drivingFeatureSizes(config);
-    const columns = new Map<number, number[]>();
-    let offset = 2; // Presence and age precede the observation groups.
-    for (const name of config.observation.features) {
-        (telemetryInputGains[name] ?? []).forEach((gain, index) => {
-            const matching = columns.get(gain);
-            if (matching) matching.push(offset + index);
-            else columns.set(gain, [offset + index]);
-        });
-        offset += name === 'vision' ? drivingCameraInputs(config) : sizes[name];
-    }
-    const stride = drivingPolicyInputs(config) + config.network.hiddenUnits + 1;
-    const cases = Array.from(columns, ([gain, indices]) =>
-        `case ${indices.map((index) => `${index}u`).join(', ')}: { return ${gain}.0; }`).join('\n        ');
-    return `
-fn recordedGruGain(index: u32) -> f32 {
-    switch (index % ${stride}u) {
-        ${cases}
-        default: { return 1.0; }
-    }
-}
-`;
-}
 
 /** Reduce every accumulated parameter gradient before writing any weights. */
 export function drivingUpdateShaders(config: DrivingModelConfig): Record<string, string> {
@@ -65,8 +36,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     weights[id.x] = clamp(weights[id.x] + delta, -${limit.toExponential()}f, ${limit.toExponential()}f);
 }`;
     const adamRate = config.learning.demonstrationRate.toExponential();
-    const gruGain = recordedGruGainShader(config);
-    const applyAdam = (limit: number, gru = false) => reduction + (gru ? gruGain : '') + `
+    const applyAdam = (limit: number) => reduction + `
 @group(0) @binding(0) var<storage, read_write> weights: array<f32>;
 @group(0) @binding(1) var<storage, read> gradient: array<f32>;
 @group(0) @binding(2) var<storage, read> stats: array<f32>;
@@ -80,14 +50,17 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lo
     let start = group.x * 256u;
     let end = min(start + 256u, arrayLength(&weights));
     var squares = 0.0;
-    if (stats[5] != 0.0 && stats[3] > 0.0) {
+    // Evaluate both storage reads before the branch. The inline guard skipped valid updates on WebGPU.
+    let finiteGradient = stats[5] != 0.0;
+    let positiveRate = stats[3] > 0.0;
+    if (finiteGradient && positiveRate) {
         for (var i = start + local; i < end; i += 64u) {
             let g = gradient[i] * stats[1];
             let m = 0.9 * firstMoment[i] + 0.1 * g;
             let v = 0.999 * secondMoment[i] + 0.001 * g * g;
             firstMoment[i] = m;
             secondMoment[i] = v;
-            let delta = ${gru ? 'recordedGruGain(i) * ' : ''}stats[3] * m * correction[2] / (sqrt(v * correction[3]) + 1e-8);
+            let delta = stats[3] * m * correction[2] / (sqrt(v * correction[3]) + 1e-8);
             let old = weights[i];
             let updated = clamp(old + delta, -${limit.toExponential()}f, ${limit.toExponential()}f);
             weights[i] = updated;
@@ -164,13 +137,6 @@ fn main() {
 }`,
         recordedAdamApply: applyAdam(config.learning.weightLimit),
         recordedAdamApplyNorm: applyAdam(Math.max(1, config.learning.weightLimit)),
-        recordedAdamApplyGru: applyAdam(config.learning.weightLimit, true),
-        recordedAdamConditionGru: gruGain + `
-@group(0) @binding(0) var<storage, read_write> gradient: array<f32>;
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-    if (id.x < arrayLength(&gradient)) { gradient[id.x] *= recordedGruGain(id.x); }
-}`,
         recordedAdamUpdateNorm: reduction + `
 @group(0) @binding(0) var<storage, read> partials: array<f32>;
 @group(0) @binding(1) var<storage, read_write> stats: array<f32>;

@@ -5,7 +5,7 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import AiDrivingTraining from './AiDrivingTraining';
 import { DrivingPolicy, emptyTrainingDocument } from './driving-policy';
 import { cloneConfig, DEFAULT_DRIVING_CONFIG, emptyRecordedSamplingWeights } from './driving-model-config';
-import { circuitMapFixture, trainingFixture } from './training-fixtures';
+import { circuitMapFixture, trainingFixture, withFixtureVision } from './training-fixtures';
 import { parseRecordedDrivingSession } from './recorded-driving-session';
 import type { RecordedDrivingFrame, RecordedFrameViewerHandle } from './RecordedFrameViewer';
 import { loadRecordedDrivingReferences } from './recorded-driving-reference';
@@ -28,9 +28,10 @@ jest.mock('./RecordedFrameViewer', () => {
             const totalFrames = mockFrames.length;
             let processedFrames = 0;
             onProgress?.({ recordingNumber: 1, recordingCount: 1, processedFrames, totalFrames });
-            for (const { vision, ...frame } of mockFrames) {
+            for (const { vision, imitationRole, ...frame } of mockFrames) {
                 if (signal.aborted) return;
-                await consume(mockReplayFrame({ ...frame, ...(options?.includeVision !== false && { vision }) }));
+                await consume(mockReplayFrame({ ...frame, ...(options?.includeVision !== false && { vision }),
+                    ...(options?.imitation && { imitationRole }) }));
                 processedFrames++;
                 onProgress?.({ recordingNumber: 1, recordingCount: 1, processedFrames, totalFrames });
             }
@@ -43,11 +44,11 @@ jest.mock('./RecordedFrameViewer', () => {
         }}>Load test recording</button>;
     }) };
 });
-const flush = async () => {
+const flush = async (turns = 80) => {
     const { setImmediate } = jest.requireActual('timers');
     await act(async () => {
         // jsdom reads archived training samples through FileReader on the real event loop.
-        for (let step = 0; step < 80; step++) await new Promise<void>((resolve) => setImmediate(resolve));
+        for (let step = 0; step < turns; step++) await new Promise<void>((resolve) => setImmediate(resolve));
     });
 };
 let savedJson: string;
@@ -138,11 +139,52 @@ it('trains and validates local recording without connecting or writing virtual c
     expect(window.virtualController!.apply).not.toHaveBeenCalled();
 });
 
+it('trains and validates sampled origins using preceding camera frames and later labels', async () => {
+    const { session: source, vision } = mockFrames[0];
+    const clip = (start: number, duration: number, origins: number[], history: number[][]) => {
+        const targets = new Set(Array.from({ length: duration + 1 }, (_, index) => (start + index) / 10));
+        const times = [0, ...Array.from(targets), ...history.flat()].sort((a, b) => a - b);
+        const session = parseRecordedDrivingSession(times.map(time => JSON.stringify({
+            ...source.rows[0].sample, Graphics_analyst_session_time: time,
+            Physics_steer_angle: time / 10,
+            ...(targets.has(time) ? {} : { Physics_local_velocity_x: undefined, Physics_gas: undefined }),
+        })).join('\n'), 'acc');
+        return session.rows.slice(1).map((row, index): RecordedDrivingFrame => ({
+            session, vision, telemetry: row, videoSeconds: row.timeSeconds, startsRange: index === 0, clipId: session.id,
+            imitationRole: origins.includes(row.timeSeconds) ? 'origin' : targets.has(row.timeSeconds) ? 'target' : 'history',
+        }));
+    };
+    const history = [[0.02, 0.06, 2.98], [3.41, 3.45, 3.48], [3.905, 3.951, 3.984]];
+    mockFrames = [...clip(30, 61, [3, 3.5, 4], history), ...clip(5, 3, [0.5], [[0.19, 0.39, 0.48]])];
+    // Omit the middle predecessor of the last origin to check that history stops at a missing raw frame.
+    mockFrames = mockFrames.filter(frame => frame.videoSeconds !== 3.951);
+    const learn = jest.spyOn(DrivingPolicy.prototype, 'learnRecordedBatchAsync');
+    const predict = jest.spyOn(DrivingPolicy.prototype, 'predictRecordedPlanAsync');
+    await loadRecording();
+    fireEvent.click(screen.getByRole('button', { name: 'Train from annotations' })); await flush(400);
+    expect(screen.getByText(/Completed\. Learning from recording.*3 training pairs/)).toBeInTheDocument();
+
+    const plans = learn.mock.calls.flatMap(([batch]) => batch)
+        .sort((a, b) => a.input.recurrent!.capturedAt - b.input.recurrent!.capturedAt);
+    expect(plans.map(({ input }) => input.recurrent!.capturedAt)).toEqual([3000, 3500, 4000]);
+    plans.forEach(({ input, targets }, index) => {
+        const expected = index === 2 ? history[index].slice(-1) : history[index];
+        expect(input.history.map(frame => Math.round(frame.capturedAt))).toEqual(expected.map(time => Math.round(time * 1000)));
+        expect(input.history).toEqual(input.history.map(({ capturedAt }) => ({ capturedAt, vision })));
+        expect(targets.map(target => target.step)).toEqual(Array.from({ length: 51 }, (_, step) => step));
+        expect(targets[0].action.steering).toBeCloseTo((31 + index * 5) / 100);
+        expect(targets[50].action.steering).toBeCloseTo((81 + index * 5) / 100);
+    });
+    expect(predict.mock.calls.map(([input]) => input.recurrent!.capturedAt)).toEqual([500]);
+    expect(predict.mock.calls[0][0].history.map(frame => frame.capturedAt)).toEqual([190, 390, 480]);
+    expect(screen.getByLabelText('Recorded training validation')).toHaveTextContent('1 plans · 3 labeled steps');
+});
+
 it('reports future-step errors and full-plan agreement from held-out footage for the best checkpoint', async () => {
     const configuration = JSON.parse(savedJson).configuration;
     configuration.actions.planTimesSeconds = [0, 0.1];
     const { observation } = trainingFixture();
-    const initial = new DrivingPolicy(observation.context, observation.features.length, () => 0.25, configuration).checkpoint();
+    const initial = new DrivingPolicy(observation.context, observation.features.length, () => 0.25, withFixtureVision(configuration)).checkpoint();
     initial.model.steps = 10;
     savedJson = JSON.stringify(initial);
     const validationFrames = mockFrames;
@@ -196,7 +238,7 @@ it('reports future-step errors and full-plan agreement from held-out footage for
 it('scores human driving and saves a critic-pretrained model through its own recorded action', async () => {
     const configuration = JSON.parse(savedJson).configuration;
     const fixture = trainingFixture();
-    const initial = new DrivingPolicy(fixture.observation.context, fixture.observation.features.length, () => 0.25, configuration).checkpoint();
+    const initial = new DrivingPolicy(fixture.observation.context, fixture.observation.features.length, () => 0.25, withFixtureVision(configuration)).checkpoint();
     savedJson = JSON.stringify(initial);
     const pretrainCritics = jest.spyOn(DrivingPolicy.prototype, 'pretrainRecordedCriticsAsync');
     const learnAnnotations = jest.spyOn(DrivingPolicy.prototype, 'learnRecordedBatchAsync');
@@ -242,7 +284,7 @@ it('trains and saves the SAC policy from recorded transitions when SAC is select
     configuration.recordedEpochCount = 2;
     configuration.recordedBatchSize = 3;
     const { observation } = trainingFixture();
-    const initial = new DrivingPolicy(observation.context, observation.features.length, () => 0.25, configuration).checkpoint();
+    const initial = new DrivingPolicy(observation.context, observation.features.length, () => 0.25, withFixtureVision(configuration)).checkpoint();
     initial.model.steps = 7;
     initial.model.criticPretrainingSteps = 2;
     savedJson = JSON.stringify(initial);
@@ -326,7 +368,7 @@ it('restores the saved model when recorded SAC training stops after its first ba
     const configuration = JSON.parse(savedJson).configuration;
     configuration.recordedBatchSize = 2;
     const { observation } = trainingFixture();
-    const initial = new DrivingPolicy(observation.context, observation.features.length, () => 0.25, configuration).checkpoint();
+    const initial = new DrivingPolicy(observation.context, observation.features.length, () => 0.25, withFixtureVision(configuration)).checkpoint();
     savedJson = JSON.stringify(initial);
     const trainBatch = DrivingPolicy.prototype.trainRecordedSacAsync;
     let releaseBatch!: () => void;
@@ -359,7 +401,7 @@ it('restores the saved model when recorded SAC training stops after its first ba
 it('fits recorded MPC dynamics without GPU initialization or changing the SAC checkpoint', async () => {
     const configuration = JSON.parse(savedJson).configuration;
     const { observation } = trainingFixture();
-    const initial = new DrivingPolicy(observation.context, observation.features.length, () => 0.25, configuration).checkpoint();
+    const initial = new DrivingPolicy(observation.context, observation.features.length, () => 0.25, withFixtureVision(configuration)).checkpoint();
     initial.model.steps = 7;
     savedJson = JSON.stringify(initial);
     const initializeGpu = jest.spyOn(DrivingPolicy.prototype, 'initializeGpu');
@@ -756,15 +798,21 @@ it.each([1, 4])('includes positively weighted labels once with batch size %d', a
     expect(screen.getByText(/Completed\. Learning from recording.*1 epoch completed/)).toBeInTheDocument();
 });
 
-it('trains on the telemetry paired with the image decoded during replay', async () => {
+it('trains on the exact vision features and telemetry paired during replay', async () => {
     const fixture = trainingFixture();
     const sample = (time: number, steering: number) => JSON.stringify({
         ...fixture.live.currentTelemetry, Graphics_analyst_session_time: time, Physics_steer_angle: steering,
     });
     const times = Array.from({ length: 10 }, (_, index) => index / 10);
     const session = parseRecordedDrivingSession(times.flatMap((time) => [sample(time, 0), sample(time + 0.025, 0.6)]).join('\n'), 'acc');
-    mockFrames = times.map((time, index) => ({ session, videoSeconds: time, telemetry: session.rows[2 * index],
-        vision: fixture.observation.vision }));
+    const depthIndex = fixture.observation.vision.features.length - 1;
+    const depthAtTime = new Map<number, number>();
+    mockFrames = times.map((time, index) => {
+        const features = fixture.observation.vision.features.slice();
+        features[depthIndex] = (index + 1) / 11;
+        depthAtTime.set(session.rows[2 * index + 1].timeSeconds * 1000, features[depthIndex]);
+        return { session, videoSeconds: time, telemetry: session.rows[2 * index], vision: { ...fixture.observation.vision, features } };
+    });
     mockReplayFrame = (frame) => {
         const telemetry = session.rows[frame.telemetry!.index + 1];
         return { ...frame, videoSeconds: telemetry.timeSeconds, telemetry };
@@ -776,7 +824,17 @@ it('trains on the telemetry paired with the image decoded during replay', async 
 
     expect(screen.getByText(/Completed\. Learning from recording.*8 samples.*1 epoch completed/)).toBeInTheDocument();
     expect(JSON.parse(savedJson).model.steps).toBe(6);
-    expect(learnBatch.mock.calls.flatMap(([batch]) => batch.map(({ targets }) => targets[0].action.steering))).toEqual(Array(6).fill(0.6));
+    expect(JSON.parse(savedJson).configuration.segmentationLabels).toEqual(fixture.observation.vision.classNames);
+    const plans = learnBatch.mock.calls.flatMap(([batch]) => batch);
+    expect(plans.map(({ targets }) => targets[0].action.steering)).toEqual(Array(6).fill(0.6));
+    for (const { input } of plans) {
+        expect(input.vision.features[depthIndex]).toBe(depthAtTime.get(input.recurrent!.capturedAt));
+        expect(input.vision.classNames).toEqual(fixture.observation.vision.classNames);
+        for (const { capturedAt, vision } of input.history) {
+            expect(vision.features[depthIndex]).toBe(depthAtTime.get(capturedAt));
+            expect(vision.classNames).toEqual(fixture.observation.vision.classNames);
+        }
+    }
 });
 
 it('collects usable vision and telemetry once before splitting and training', async () => {

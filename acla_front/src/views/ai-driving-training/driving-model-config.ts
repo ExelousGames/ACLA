@@ -1,5 +1,6 @@
 import trainingLabels from 'data/recorded-training-labels.json';
 import defaults from './driving-model-defaults.json';
+import { validDrivingVisionLabels } from './driving-vision-frame';
 
 export const UNLABELED_RECORDED_SAMPLING_CATEGORY = 'Unlabeled';
 export const RECORDED_SAMPLING_CATEGORIES: readonly string[] = [...trainingLabels, UNLABELED_RECORDED_SAMPLING_CATEGORY];
@@ -9,7 +10,9 @@ export const MAX_INFERENCE_PLAN_TOLERANCE = 2; // Difference between two control
 export type RecordedSamplingCategory = typeof RECORDED_SAMPLING_CATEGORIES[number];
 export type RecordedSamplingWeights = Record<RecordedSamplingCategory, number>;
 export type DrivingExplorationMode = 'random' | 'mpc';
-export type DrivingModelConfig = Omit<typeof defaults, 'recordedSamplingWeights' | 'learning'> & {
+export type DrivingModelConfig = Omit<typeof defaults, 'segmentationLabels' | 'recordedSamplingWeights' | 'learning'> & {
+    /** Segmentation model class names in class ID order. Empty until camera inputs are bound. */
+    segmentationLabels: string[];
     recordedSamplingWeights: RecordedSamplingWeights;
     learning: Omit<typeof defaults.learning, 'explorationMode'> & { explorationMode: DrivingExplorationMode };
 };
@@ -80,6 +83,7 @@ function migrateRecordedSamplingWeights(value: unknown): RecordedSamplingWeights
 
 export const DRIVING_ANALOG_AXES = 2;
 export const DRIVING_GRU_GATES = 3;
+export const DRIVING_HISTORY_FRAMES = 3;
 export const DRIVING_DEMONSTRATION_BACKLOG = 512;
 export const DRIVING_MIN_GEAR = -1;
 export const DRIVING_MAX_GEAR = 10;
@@ -106,6 +110,11 @@ export const drivingGearFromIndex = (index: number): DrivingTargetGear => index 
 
 export const recordedReplayIntervalMs = (controlIntervalMs: number): number => Math.max(100, controlIntervalMs);
 
+export function recordedForecastTimes({ runtime, actions }: DrivingModelConfig): number[] {
+    const leadMs = recordedReplayIntervalMs(runtime.controlIntervalMs);
+    return actions.planTimesSeconds.map(time => (leadMs + time * 1000) / 1000);
+}
+
 /** Match the signed pedal and steering output order. */
 export const drivingExplorationSigmas = (config: DrivingModelConfig): [number, number] =>
     [config.learning.pedalExplorationSigma, config.learning.steeringExplorationSigma];
@@ -120,7 +129,7 @@ const retiredLearningKeys = ['directedExplorationEnabled', 'directedSteeringMin'
     'directedSteeringSamples', 'directedPedalMin', 'directedPedalMax', 'directedPedalSamples',
     'maneuverExplorationEnabled', 'planTargetToleranceMs'] as const;
 
-export function readDrivingConfig(value: unknown): DrivingModelConfig {
+export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } = {}): DrivingModelConfig {
     const outputs = (value as Partial<DrivingModelConfig> | null)?.actions?.outputs;
     if (Array.isArray(outputs) && outputs.includes('throttle-tanh')) {
         throw new Error('This checkpoint uses separate throttle and brake outputs. Create a new model file to train the signed pedal policy.');
@@ -131,12 +140,43 @@ export function readDrivingConfig(value: unknown): DrivingModelConfig {
     if (Array.isArray(outputs) && (outputs.includes('gear-neutral-logit') || outputs.includes('gear-1-logit'))) {
         throw new Error('This checkpoint predicts individual gears. Choose New model to train with reverse and forward directions.');
     }
-    const saved = value as { observation?: { cameraEncoding?: unknown; centerlineEncoding?: unknown }; network?: { type?: unknown } } | null;
+    const saved = value as { observation?: { cameraEncoding?: unknown; centerlineEncoding?: unknown; visionEncoding?: unknown; features?: unknown };
+        memory?: { encoding?: unknown; intervalMs?: unknown; windowMs?: unknown; features?: unknown };
+        network?: { type?: unknown } } | null;
     if (saved?.observation?.cameraEncoding === 'rgb-bytes-cnn' || saved?.network?.type === 'cnn-gru') {
         throw new Error('This checkpoint uses the retired camera CNN. Create a new model file to train with Track Vision segmentation and depth.');
     }
     if (saved?.observation?.centerlineEncoding === 'map-resolution-relative-xyz') {
         throw new Error('This checkpoint uses the previous centerline encoding. Create a new model file to train with the fixed centerline window.');
+    }
+    if (saved?.observation?.visionEncoding === 'track-vision-segmentation-depth-64x36-v2') {
+        if (!allowLegacyBlank) {
+            throw new Error('This checkpoint uses grouped segmentation channels. Create a new model file to train with the segmentation model’s labels.');
+        }
+        value = { ...saved, segmentationLabels: [],
+            observation: { ...saved.observation, visionEncoding: defaults.observation.visionEncoding } };
+    }
+    const memory = saved?.memory;
+    if (memory?.encoding === 'newest-per-bin-presence-age') {
+        const { intervalMs, windowMs, features } = memory;
+        const validTiming = (ms: unknown): ms is number =>
+            typeof ms === 'number' && Number.isInteger(ms) && ms >= 1 && ms <= 30000;
+        const observationFeatures = saved?.observation?.features;
+        if (Object.keys(memory).length !== 4 || !validTiming(intervalMs) || !validTiming(windowMs)
+            || intervalMs > windowMs || windowMs > intervalMs * DRIVING_HISTORY_FRAMES
+            || !Array.isArray(observationFeatures) || !Array.isArray(features) || !features.length
+            || features.some((feature) => !observationFeatures.includes(feature)) || new Set(features).size !== features.length) {
+            throw new Error('Invalid or unsupported self-driving model configuration.');
+        }
+    }
+    if (memory?.encoding === 'consecutive-frames' || memory?.encoding === 'newest-per-bin-presence-age') {
+        if (memory.encoding === 'consecutive-frames' && Object.keys(memory).length !== 1) {
+            throw new Error('Invalid or unsupported self-driving model configuration.');
+        }
+        if (!allowLegacyBlank) {
+            throw new Error('This checkpoint uses historical telemetry. Choose New model to train with vision-only history.');
+        }
+        value = { ...value as object, memory: { ...defaults.memory } };
     }
     if (value && typeof value === 'object' && !Array.isArray(value)) {
         if ('recordedBatchCount' in value) {
@@ -185,10 +225,6 @@ export function readDrivingConfig(value: unknown): DrivingModelConfig {
     return value;
 }
 
-/** Include the oldest partial bin when the window is not an interval multiple. */
-export const drivingMemorySlots = (config = DEFAULT_DRIVING_CONFIG): number =>
-    Math.ceil(config.memory.windowMs / config.memory.intervalMs);
-
 export function drivingFeatureEncoding(config = DEFAULT_DRIVING_CONFIG): string {
     const observation = config.observation;
     return JSON.stringify([Object.keys(observation).sort().map((key) =>
@@ -197,7 +233,7 @@ export function drivingFeatureEncoding(config = DEFAULT_DRIVING_CONFIG): string 
 
 const reservedPositionFeatures = new Set(['position', 'referenceSpeed', 'targetSpeed']);
 
-/** These saved feature slots keep their dimensions for older checkpoints. */
+/** These reserved observation slots always contain zeros. */
 export function isReservedPositionFeature(name: string): boolean {
     return reservedPositionFeatures.has(name);
 }
@@ -215,7 +251,7 @@ export function drivingCameraInputs(config = DEFAULT_DRIVING_CONFIG): number {
     return config.network.cameraProjectionUnits;
 }
 
-/** A single GRU timestep, including presence and normalized age. */
+/** The shared GRU timestep width for the current observation and earlier vision frames. */
 export function drivingPolicyInputs(config = DEFAULT_DRIVING_CONFIG): number {
     const sizes: Record<string, number> = { ...drivingFeatureSizes(config), vision: drivingCameraInputs(config) };
     return 2 + config.observation.features.reduce((sum, name) => sum + sizes[name], 0);
@@ -230,9 +266,13 @@ export function drivingObservationInputs(config = DEFAULT_DRIVING_CONFIG): numbe
 export function validateDrivingConfig(value: unknown): asserts value is DrivingModelConfig {
     const invalid = () => { throw new Error('Invalid or unsupported self-driving model configuration.'); };
     const shape = (actual: any, expected: any, path = ''): void => {
+        if (path === 'segmentationLabels') {
+            if (!validDrivingVisionLabels(actual)) invalid();
+            return;
+        }
         if (Array.isArray(expected)) {
             if (!Array.isArray(actual) || !actual.length) return invalid();
-            if (path === 'observation.features' || path === 'memory.features') {
+            if (path === 'observation.features') {
                 if (actual.some((name) => !defaults.observation.features.includes(name)) || new Set(actual).size !== actual.length) invalid();
             } else if (path === 'actions.planTimesSeconds') {
                 if (actual.length > MAX_DRIVING_PLAN_STEPS || actual[0] !== 0 || actual.some((n, i) => typeof n !== 'number'
@@ -281,9 +321,6 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
         || l.reverseSteeringExploration > 1
         || [c.reward.steeringChangeWeight, c.reward.throttleChangeWeight, c.reward.brakeChangeWeight].some((weight) => weight > 1)
         || l.sequenceSeconds <= 0 || l.sequenceSeconds > 30
-        || !integer(c.memory.intervalMs, 1, 30000) || !integer(c.memory.windowMs, 1, 30000)
-        || c.memory.intervalMs > c.memory.windowMs || !integer(drivingMemorySlots(c), 1, 100)
-        || c.memory.features.some((name) => !o.features.includes(name))
         || c.network.initialActionBias.some((n) => Math.abs(n) > l.weightLimit)
         || c.network.initialOutputWeightScale > l.weightLimit
         || !integer(c.actions.shiftPulseMs, 1, 1000)

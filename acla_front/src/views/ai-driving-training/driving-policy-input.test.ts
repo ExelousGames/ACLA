@@ -2,74 +2,68 @@ import { cloneConfig, drivingCameraInputs, drivingFeatureSizes, drivingPolicyInp
 import { DrivingMemory } from './driving-memory';
 import { assembleDrivingInput } from './driving-policy-input';
 import { DrivingPolicy, emptyTrainingDocument, readTrainingDocument } from './driving-policy';
-import { trainingFixture } from './training-fixtures';
+import { trainingFixture, withFixtureVision } from './training-fixtures';
 
-it('processes sparse history chronologically, aligning custom feature layouts and vision', () => {
-    const config = cloneConfig();
-    config.memory.features = ['controls', 'gForce', 'speed'];
+it('processes earlier vision frames in chronological order and uses telemetry at the current step', () => {
+    const config = withFixtureVision();
     const { observation } = trainingFixture();
     const memory = new DrivingMemory(config);
     const frame = (capturedAt: number, speed: number) => {
         const features = observation.features.slice(); features[3] = speed;
         features.splice(60, 3, speed, -speed, speed * 2);
-        return { ...observation, capturedAt, features };
+        const vision = { ...observation.vision, features: observation.vision.features.slice() };
+        vision.features[0] = speed;
+        return { ...observation, capturedAt, features, vision };
     };
     memory.encode(frame(1000, 0.1));
     memory.encode(frame(1400, 0.2));
-    const input = assembleDrivingInput(memory.encode(frame(1600, 0.3)), config);
+    const sample = memory.encode(frame(1600, 0.3));
+    const input = assembleDrivingInput({ ...sample, history: sample.history.map((historyFrame) => ({
+        ...historyFrame, features: observation.features,
+    })) }, config);
     const width = drivingPolicyInputs(config);
     expect(input.steps).toBe(3);
-    expect([input.features[5], input.features[width + 5], input.features[2 * width + 5]]).toEqual([0.1, 0.2, 0.3]);
+    expect([input.features[5], input.features[width + 5], input.features[2 * width + 5]]).toEqual([0, 0, 0.3]);
     expect(Array.from({ length: input.steps }, (_, i) => input.features.slice(i * width + 62, i * width + 65)))
-        .toEqual([[0.1, -0.1, 0.2], [0.2, -0.2, 0.4], [0.3, -0.3, 0.6]]);
-    expect([input.features[1], input.features[width + 1], input.features[2 * width + 1]]).toEqual([600 / 5000, 200 / 5000, 0]);
-    expect(input.features.slice(2, 5)).toEqual([0, 0, 0]);
-    expect(input.visionFrames).toHaveLength(1);
-    expect(input.visionFrames[0].offset).toBeGreaterThan(2 * width);
+        .toEqual([[0, 0, 0], [0, 0, 0], [0.3, -0.3, 0.6]]);
+    expect(Array.from({ length: input.steps }, (_, index) => input.features.slice(index * width, index * width + 2)))
+        .toEqual([[1, 0], [1, 0], [1, 0]]);
+    expect(input.features.slice(2, width)).toEqual(new Array(width - 2).fill(0));
+    expect(input.features.slice(width + 2, 2 * width)).toEqual(new Array(width - 2).fill(0));
+    expect(input.features.slice(2 * width + 2, 2 * width + 5)).toEqual(observation.features.slice(0, 3));
+    expect(input.visionFrames.map(({ offset }) => offset)).toEqual([65, width + 65, 2 * width + 65]);
+    expect(input.visionFrames.map(({ frame }) => frame.features[0])).toEqual([0.1, 0.2, 0.3].map(Math.fround));
     memory.reset();
     expect(assembleDrivingInput(memory.encode(frame(1800, 0.4)), config).steps).toBe(1);
 });
 
-it('assembles all 17 history bins and the current observation into 18 chronological GRU steps', () => {
-    const config = cloneConfig(), { observation } = trainingFixture();
+it('assembles three earlier captures and the current observation into four chronological GRU steps', () => {
+    const config = withFixtureVision(), { observation } = trainingFixture();
     const memory = new DrivingMemory(config);
-    for (let capturedAt = 1000; capturedAt <= 5800; capturedAt += 300) memory.encode({ ...observation, capturedAt });
-    const input = assembleDrivingInput(memory.encode({ ...observation, capturedAt: 6000 }), config);
+    for (const capturedAt of [1000, 1040, 1065, 1080]) memory.encode({ ...observation, capturedAt });
+    const input = assembleDrivingInput(memory.encode({ ...observation, capturedAt: 1110 }), config);
     const width = drivingPolicyInputs(config);
-    expect(input.steps).toBe(18);
-    expect(input.visionFrames).toHaveLength(18);
-    expect(Array.from({ length: input.steps }, (_, i) => input.features[i * width + 1]))
-        .toEqual([...Array.from({ length: 17 }, (_, i) => (5000 - i * 300) / 5000), 0]);
+    expect(input.steps).toBe(4);
+    expect(input.visionFrames).toHaveLength(4);
+    expect(input.visionFrames.map(({ offset }) => offset)).toEqual([65, width + 65, 2 * width + 65, 3 * width + 65]);
 });
 
-it('passes centerline through custom current, memory and recorded history layouts while zeroing reserved slots', () => {
-    const config = cloneConfig(), { observation } = trainingFixture();
+it('passes the current centerline through custom feature layouts and keeps reserved slots at zero', () => {
+    const config = withFixtureVision(), { observation } = trainingFixture();
     config.observation.features = ['position', 'speed', 'vision', 'centerline', 'targetSpeed', 'gear', 'referenceSpeed'];
-    config.memory.features = ['gear', 'referenceSpeed', 'position', 'targetSpeed', 'centerline', 'speed'];
-    const memory = new DrivingMemory(config, true);
+    const memory = new DrivingMemory(config);
     const cameraInputs = drivingCameraInputs(config), centerlineWidth = drivingFeatureSizes(config).centerline;
     const makeFrame = (capturedAt: number, speed: number, gear: number, route: number) => ({
         ...observation, capturedAt, features: [route, -route, speed, ...new Array(centerlineWidth).fill(route), route, gear, -route],
     });
-    const expected = (age: number, speed: number, gear: number, route: number) => [1, age, 0, 0, speed,
+    const expected = (speed: number, gear: number, route: number) => [1, 0, 0, 0, speed,
         ...new Array(cameraInputs).fill(0), ...new Array(centerlineWidth).fill(route), 0, gear, 0];
     memory.encode(makeFrame(1000, 0.3, 0.1, 0.8));
     const input = memory.encode(makeFrame(1200, 0.5, 0.2, -0.9));
     const assembled = assembleDrivingInput(input, config);
     expect(assembled.steps).toBe(2);
-    const current = expected(0, 0.5, 0.2, -0.9);
-    expect(assembled.features).toEqual([...expected(200 / config.memory.windowMs, 0.3, 0.1, 0.8), ...current]);
-    expect(assembled.visionFrames.map(({ offset }) => offset)).toEqual([drivingPolicyInputs(config) + 5]);
-
-    const recurrent = assembleDrivingInput(input, config, 1000);
-    expect(recurrent.steps).toBe(1);
-    expect(recurrent.features).toEqual(current);
-    expect(recurrent.visionFrames.map(({ offset }) => offset)).toEqual([5]);
-
-    const recorded = assembleDrivingInput(input, config, -Infinity, input.recordedHistory);
-    expect(recorded.steps).toBe(2);
-    expect(recorded.features).toEqual([...expected(0, 0.3, 0.1, 0.8), ...current]);
-    expect(recorded.visionFrames.map(({ offset }) => offset)).toEqual([5, drivingPolicyInputs(config) + 5]);
+    expect(assembled.features).toEqual([...expected(0, 0, 0), ...expected(0.5, 0.2, -0.9)]);
+    expect(assembled.visionFrames.map(({ offset }) => offset)).toEqual([5, drivingPolicyInputs(config) + 5]);
 });
 
 it('rejects old configurations and missing or malformed projection or GRU weights without migration', () => {
@@ -98,11 +92,32 @@ it('rejects old configurations and missing or malformed projection or GRU weight
 });
 
 it.each(['length', 'nonfinite vision', 'range', 'nonfinite telemetry'])('rejects malformed GPU input: %s', (fault) => {
-    const { observation } = trainingFixture(), config = cloneConfig();
+    const { observation } = trainingFixture(), config = withFixtureVision();
     const input = new DrivingMemory(config).encode(observation);
-    const frame = input.vision[input.vision.length - 1]!;
+    const { vision: frame } = input;
     if (fault === 'nonfinite telemetry') input.features[0] = NaN;
     else if (fault === 'length') frame.features = new Float32Array(3);
     else frame.features[0] = fault === 'range' ? 1.1 : NaN;
     expect(() => assembleDrivingInput(input, config)).toThrow(/observation/);
+});
+
+it('rejects equal-sized vision histories with reordered segmentation labels', () => {
+    const { observation } = trainingFixture();
+    const config = withFixtureVision();
+    const memory = new DrivingMemory(config);
+    const different = { ...observation.vision, classNames: [...observation.vision.classNames].reverse() };
+    memory.encode({ ...observation, vision: different });
+    const input = memory.encode({ ...observation, capturedAt: observation.capturedAt + 100 });
+    expect(() => assembleDrivingInput(input, config)).toThrow(/labels or their order/);
+});
+
+it('rejects unordered, repeated, and oversized observation histories', () => {
+    const { observation } = trainingFixture();
+    const config = withFixtureVision();
+    const memory = new DrivingMemory(config);
+    for (const capturedAt of [1000, 1040, 1065]) memory.encode({ ...observation, capturedAt });
+    const input = memory.encode({ ...observation, capturedAt: 1080 });
+    expect(() => assembleDrivingInput({ ...input, history: [...input.history].reverse() }, config)).toThrow(/observation history/);
+    expect(() => assembleDrivingInput({ ...input, history: [input.history[0], input.history[0]] }, config)).toThrow(/observation history/);
+    expect(() => assembleDrivingInput({ ...input, history: [...input.history, input.history[2]] }, config)).toThrow(/observation history/);
 });

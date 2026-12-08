@@ -159,11 +159,11 @@ map/reference during inference discards the pending position prediction.
 The browser loads segmentation predictions and prototypes from its separate
 segmentation graph. The standalone `train-position` export supplies car-local position deltas.
 
-Self-driving training uses camera pixels and paired telemetry, including normalized lap
-position, plus reference speed targets. Position-model offsets are not policy inputs
-and do not affect self-driving rewards. A position model is not required for self-driving.
-Earlier self-driving checkpoints with reference-offset inputs are incompatible; choose
-**New model** on the training page to select a file and retrain.
+Kestrel self-driving uses a 64 × 36 grid for each segmentation class in model label order
+and a relative depth grid from the same frame, along with paired telemetry and relative map centerline samples. Normalized lap
+progress aligns the map centerline and supports reward scoring. The Track Vision position
+detector can stay off during self-driving. Choose **New model** on the training page to
+retrain checkpoints that used grouped segmentation channels.
 The complete model is saved to a user-selected JSON file. Browser model saves,
 including numbered legacy checkpoints, are deleted without migration.
 

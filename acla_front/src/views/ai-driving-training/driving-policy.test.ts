@@ -197,7 +197,7 @@ it('creates and restores 51 action slots spanning five seconds at 100 ms interva
     policy.dispose();
 });
 
-it('drops retired maneuver experience when restoring and saving the model weights', async () => {
+it('rejects checkpoints with retired maneuver experience', () => {
     const { observation, policy } = setup();
     const checkpoint = policy.checkpoint();
     const legacy = { ...checkpoint, model: { ...checkpoint.model, maneuverExperience: [{
@@ -205,11 +205,7 @@ it('drops retired maneuver experience when restoring and saving the model weight
         features: Array(15).fill(0), name: 'baseline', score: 1.4,
     }] } };
 
-    expect(readTrainingDocument(legacy)).toEqual(checkpoint);
-    const restored = DrivingPolicy.restore(legacy);
-    await restored.initializeGpu();
-    expect(await restored.checkpointAsync()).toEqual(checkpoint);
-    restored.dispose();
+    expect(() => readTrainingDocument(legacy)).toThrow(/checkpoint/);
     policy.dispose();
 });
 
@@ -276,7 +272,7 @@ it.each([-1, 1])('predicts and learns direction %s', async (gear) => {
     expect(decision.plan.every((step) => step.action.gear === gear)).toBe(true);
     expect(decision.plan[0].gearProbabilities).toHaveLength(2);
     await policy.learnDemonstrationAsync(input, decision.plan[0].action);
-    expect(gpu.learnTargets).toHaveBeenCalledWith(input, [{ step: 0, action: { pedal: 0, steering: 0, gear } }], true, 'standard');
+    expect(gpu.learnTargets).toHaveBeenCalledWith(input, [{ step: 0, action: { pedal: 0, steering: 0, gear } }], 'standard');
     policy.releaseDecision(decision);
 });
 
@@ -599,8 +595,8 @@ it('sends raw demonstration and delayed targets straight to GPU learning without
     await policy.learnDemonstrationAsync(input, action);
     const targets = [{ step: 6, action }];
     await policy.learnPlannedActionsAsync(input, targets);
-    expect(gpu.learnTargets).toHaveBeenNthCalledWith(1, input, [{ step: 0, action }], true, 'standard');
-    expect(gpu.learnTargets).toHaveBeenNthCalledWith(2, input, targets, false, 'standard');
+    expect(gpu.learnTargets).toHaveBeenNthCalledWith(1, input, [{ step: 0, action }], 'standard');
+    expect(gpu.learnTargets).toHaveBeenNthCalledWith(2, input, targets, 'standard');
     expect(gpu.forward).not.toHaveBeenCalled();
     expect(gpu.weights).not.toHaveBeenCalled();
     expect(policy.steps).toBe(1);
@@ -623,19 +619,19 @@ it('sends both recorded target types to the recorded loss, including neutral ste
     await policy.learnDemonstrationAsync(input, neutralSteering, 'recorded');
     await policy.learnPlannedActionsAsync(input, future, 'recorded');
     expect(gpu.learnTargets).toHaveBeenNthCalledWith(1, input,
-        [{ step: 0, action: neutralSteering }], true, 'recorded');
-    expect(gpu.learnTargets).toHaveBeenNthCalledWith(2, input, future, false, 'recorded');
+        [{ step: 0, action: neutralSteering }], 'recorded');
+    expect(gpu.learnTargets).toHaveBeenNthCalledWith(2, input, future, 'recorded');
     expect(policy.steps).toBe(1);
 });
 
-it('counts a grouped recorded plan once without replacing a past recurrent snapshot', async () => {
+it('counts a grouped recorded plan once', async () => {
     const { policy, input } = setup();
     await policy.initializeGpu();
     const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
     const targets = [0, 1, 8].map((step) => ({ step, action }));
     await policy.learnRecordedPlanAsync(input, targets);
     expect(gpu.learnTargets).toHaveBeenCalledTimes(1);
-    expect(gpu.learnTargets).toHaveBeenCalledWith(input, targets, false, 'recorded');
+    expect(gpu.learnTargets).toHaveBeenCalledWith(input, targets, 'recorded');
     expect(policy.steps).toBe(1);
 });
 
@@ -663,7 +659,7 @@ it('commits recorded optimizer batches together and rolls back interrupted sampl
     expect(committed.model.gruWeights[0][0]).not.toBe(cancelled.model.gruWeights[0][0]);
 });
 
-it('ignores obsolete fitted heads when restoring the native weights and step count', async () => {
+it('rejects checkpoints with obsolete fitted heads', () => {
     const { policy } = setup();
     policy.steps = 37;
     const checkpoint = policy.checkpoint();
@@ -671,11 +667,7 @@ it('ignores obsolete fitted heads when restoring the native weights and step cou
         recordedControlHeads: [{ featureEncoding: 'vehicle-motion-v1' }],
         recordedShiftHeads: [{ featureEncoding: 'vehicle-shift-v1' }],
     } };
-    expect(readTrainingDocument(oldCheckpoint)).toEqual(checkpoint);
-    const restored = DrivingPolicy.restore(oldCheckpoint);
-    await restored.initializeGpu();
-    expect(await restored.checkpointAsync()).toEqual(checkpoint);
-    restored.dispose();
+    expect(() => readTrainingDocument(oldCheckpoint)).toThrow(/checkpoint/);
 });
 
 it.each([false, true])('sends reward and every executed plan slot to GPU actor/critic learning (terminal=%s)', async (terminal) => {

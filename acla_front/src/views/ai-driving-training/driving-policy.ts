@@ -1,14 +1,15 @@
 import { DrivingAction, DrivingObservation } from './driving-observation';
 import { DrivingPolicyInput } from './driving-memory';
-import { cloneConfig, DEFAULT_DRIVING_CONFIG, DRIVING_ANALOG_AXES, DRIVING_FORWARD_TARGET, DRIVING_GRU_GATES, DRIVING_MIN_GEAR, DrivingModelConfig, drivingCameraInputs, drivingExplorationSigmas, drivingFeatureEncoding, drivingGearFromIndex, drivingGearIndex, drivingObservationInputs, drivingPolicyInputs, isDrivingTargetGear, readDrivingConfig, recordedReplayIntervalMs, validateDrivingConfig } from './driving-model-config';
+import { cloneConfig, DEFAULT_DRIVING_CONFIG, DRIVING_ANALOG_AXES, DRIVING_FORWARD_TARGET, DRIVING_GRU_GATES, DRIVING_MIN_GEAR, DrivingModelConfig, drivingCameraInputs, drivingExplorationSigmas, drivingFeatureEncoding, drivingGearFromIndex, drivingGearIndex, drivingObservationInputs, drivingPolicyInputs, isDrivingTargetGear, readDrivingConfig, recordedForecastTimes, validateDrivingConfig } from './driving-model-config';
 import { DrivingExploration, DrivingExplorationSample, gearExplorationBucket } from './driving-exploration';
 import { DrivingGpuModel, GpuPolicyPass } from './driving-gpu-model';
 import { DrivingRolloutInterval, drivingSequenceTargets } from './driving-rollout';
-import { DRIVING_VISION_INPUTS } from './driving-vision-frame';
+import { DRIVING_CAMERA_CONV_OUTPUTS, drivingCameraConvInputs, DRIVING_CAMERA_FILTERS,
+    sameDrivingVisionLabels, validDrivingVisionLabels } from './driving-vision-frame';
 import { DrivingDynamicsModel, readDrivingDynamicsState, type DrivingDynamicsObservation, type DrivingDynamicsState,
     type DrivingDynamicsCommand, type DrivingMpcLimits } from './driving-mpc';
 
-type ObservationLayout = Pick<DrivingObservation, 'features' | 'featureEncoding'>;
+type ObservationLayout = Pick<DrivingObservation, 'features' | 'featureEncoding'> & Partial<Pick<DrivingObservation, 'vision'>>;
 
 /** Largest available direction: -1 for reverse only or 1 for both directions. */
 export interface GearAvailability { max: number }
@@ -84,11 +85,13 @@ export interface PlanStepCredit {
     appliedAt?: number;
 }
 export interface PolicyModelState {
-    /** Creation context retained for checkpoint compatibility; not a restriction on live inputs. */
+    /** Game, car and map used when training started. */
     context: DrivingObservation['context'];
     inputs: number;
     steps: number;
     criticPretrainingSteps?: number;
+    /** One row per filter, with input-channel-major kernel values followed by a bias. */
+    cameraConvolutionWeights: number[][];
     cameraProjectionWeights: number[][];
     /** LayerNorm rows are [gain, bias] and are present when enabled. */
     cameraNormWeights?: number[][];
@@ -100,7 +103,7 @@ export interface PolicyModelState {
     dynamics?: DrivingDynamicsState;
 }
 
-export type DrivingEncoderWeights = Pick<PolicyModelState, 'cameraProjectionWeights'
+export type DrivingEncoderWeights = Pick<PolicyModelState, 'cameraConvolutionWeights' | 'cameraProjectionWeights'
     | 'cameraNormWeights' | 'gruNormWeights' | 'gruWeights'>;
 export interface DrivingSacWeights {
     /** Learned log spread at reference sigma 0.05; configured exploration scales it. */
@@ -130,8 +133,7 @@ export interface DrivingTrainingDocument {
     model: PolicyModelState | null;
 }
 export interface PolicyCheckpoint extends DrivingTrainingDocument { model: PolicyModelState }
-export type PolicyWeights = Pick<PolicyModelState, 'cameraProjectionWeights' | 'cameraNormWeights'
-    | 'gruNormWeights' | 'gruWeights' | 'outputWeights' | 'sac'>;
+export type PolicyWeights = DrivingEncoderWeights & Pick<PolicyModelState, 'outputWeights' | 'sac'>;
 
 export function emptyTrainingDocument(configuration = DEFAULT_DRIVING_CONFIG): DrivingTrainingDocument {
     return { format: 'kestrel-self-driving-model', algorithm: 'soft-actor-critic', configuration: cloneConfig(configuration), model: null };
@@ -143,7 +145,7 @@ export function readTrainingDocument(value: unknown): DrivingTrainingDocument {
         || Object.keys(data).some((key) => !['format', 'algorithm', 'configuration', 'model'].includes(key))
         || !Object.prototype.hasOwnProperty.call(data, 'model')) throw new Error('Invalid or incompatible self-driving model checkpoint.');
     if (data.model !== null) return DrivingPolicy.restore(data).checkpoint();
-    return emptyTrainingDocument(readDrivingConfig(data.configuration));
+    return emptyTrainingDocument(readDrivingConfig(data.configuration, { allowLegacyBlank: true }));
 }
 
 /** Hybrid SAC with Track Vision frame history and a signed pedal action plan. */
@@ -167,15 +169,14 @@ export class DrivingPolicy {
     private get criticOutput() { return this.planTimes.length * this.actionOutputs; }
     /** Execution offsets after live control takes over, not offsets from a recorded observation. */
     get planTimes() { return this.configuration.actions.planTimesSeconds; }
-    /** Recorded targets begin one replay interval after the input; no output learns the input frame's action. */
+    /** Recorded targets begin after the input by the configured replay lead time. */
     readonly recordedForecastTimes: readonly number[];
     constructor(readonly context: DrivingObservation['context'], readonly observationInputs: number,
         private random: () => number = Math.random, configuration = DEFAULT_DRIVING_CONFIG, restoredWeights?: PolicyWeights,
         restoredDynamics?: DrivingDynamicsState) {
         validateDrivingConfig(configuration);
         this.configuration = cloneConfig(configuration);
-        const leadMs = recordedReplayIntervalMs(configuration.runtime.controlIntervalMs);
-        this.recordedForecastTimes = this.planTimes.map(time => (leadMs + time * 1000) / 1000);
+        this.recordedForecastTimes = recordedForecastTimes(this.configuration);
         this.dynamics = new DrivingDynamicsModel(this.configuration, restoredDynamics);
         this.exploration = new DrivingExploration(this.configuration, () => this.random());
         this.context = { game: context.game, car: context.car, map: context.map };
@@ -190,9 +191,9 @@ export class DrivingPolicy {
         const units = configuration.network.hiddenUnits, limit = configuration.learning.weightLimit;
         // These SAC arrays only seed or restore the GPU model.
         const projected = drivingCameraInputs(configuration);
-        const cameraProjectionWeights = Array.from({ length: projected }, () =>
-            Array.from({ length: DRIVING_VISION_INPUTS + 1 }, (_, i) => i === DRIVING_VISION_INPUTS ? 0
-                : Math.max(-limit, Math.min(limit, (random() * 2 - 1) * Math.sqrt(6 / (DRIVING_VISION_INPUTS + projected))))));
+        const cameraConvolutionWeights = this.seedCameraConvolutions(configuration.segmentationLabels.length);
+        const cameraProjectionWeights = this.seedVisualWeights(projected, DRIVING_CAMERA_CONV_OUTPUTS,
+            Math.sqrt(6 / (DRIVING_CAMERA_CONV_OUTPUTS + projected)));
         const gruRows = DRIVING_GRU_GATES * units;
         const gruWeights = Array.from({ length: gruRows }, (_, row) =>
             Array.from({ length: inputs + units + 1 }, (_, column) => {
@@ -204,7 +205,7 @@ export class DrivingPolicy {
         const outputWeights = Array.from({ length: this.criticOutput + 1 }, (_, i) => Array.from({ length: this.configuration.network.hiddenUnits + 1 },
             (_, j) => i === this.criticOutput ? 0 : j === this.configuration.network.hiddenUnits ? this.configuration.network.initialActionBias[i % this.actionOutputs]
                 : (random() * 2 - 1) * this.configuration.network.initialOutputWeightScale));
-        const encoder: DrivingEncoderWeights = { cameraProjectionWeights, gruWeights };
+        const encoder: DrivingEncoderWeights = { cameraConvolutionWeights, cameraProjectionWeights, gruWeights };
         if (configuration.network.cameraLayerNorm) {
             encoder.cameraNormWeights = [Array(projected).fill(1), Array(projected).fill(0)];
         }
@@ -223,6 +224,33 @@ export class DrivingPolicy {
         } };
     }
 
+    private seedVisualWeights(rows: number, columns: number, scale: number): number[][] {
+        const { weightLimit } = this.configuration.learning;
+        return Array.from({ length: rows }, () => Array.from({ length: columns + 1 }, (_, column) => column === columns ? 0
+            : Math.max(-weightLimit, Math.min(weightLimit, (this.random() * 2 - 1) * scale))));
+    }
+
+    private seedCameraConvolutions(classCount: number): number[][] {
+        const inputs = drivingCameraConvInputs(classCount);
+        return this.seedVisualWeights(DRIVING_CAMERA_FILTERS, inputs, Math.sqrt(3 / inputs));
+    }
+
+    /** Bind a fresh or dynamics-only policy to the model's ordered class names before camera training. */
+    bindSegmentationLabels(labels: readonly string[]): void {
+        if (!labels.length || !validDrivingVisionLabels(labels)) throw new Error('Invalid driving segmentation model labels.');
+        if (this.disposed) throw new Error('The driving model has been released.');
+        const existing = this.configuration.segmentationLabels;
+        if (sameDrivingVisionLabels(existing, labels)) return;
+        if (existing.length) throw new Error('Segmentation model labels differ from the saved driving model.');
+        if (!this.initialWeights || this.gpuInitialization || this.steps || this.criticPretrainingSteps) {
+            throw new Error('Segmentation model labels must be set before training the driving policy.');
+        }
+        const convolution = this.seedCameraConvolutions(labels.length);
+        this.initialWeights.cameraConvolutionWeights = convolution;
+        this.initialWeights.sac.targetEncoder.cameraConvolutionWeights = convolution.map((row) => row.slice());
+        this.configuration.segmentationLabels = [...labels];
+    }
+
     matches(observation: ObservationLayout): boolean {
         return this.inputMismatches(observation).length === 0;
     }
@@ -235,6 +263,10 @@ export class DrivingPolicy {
         }
         if (observation.featureEncoding !== drivingFeatureEncoding(this.configuration)) {
             differences.push('Input encoding differs from the model JSON. Read live inputs using this model’s configuration.');
+        }
+        const { segmentationLabels } = this.configuration;
+        if (observation.vision && segmentationLabels.length && !sameDrivingVisionLabels(segmentationLabels, observation.vision.classNames)) {
+            differences.push('Segmentation model labels differ from the saved driving model.');
         }
         return differences;
     }
@@ -430,13 +462,8 @@ export class DrivingPolicy {
         await this.learnTargetsAsync(input, [{ step: 0, action }], true, objective);
     }
 
-    observeDemonstration(input: DrivingPolicyInput) {
-        this.requireGpu().observeDemonstration(input);
-    }
-
     async learnRecordedPlanAsync(input: DrivingPolicyInput, targets: PlannedActionTarget[]): Promise<void> {
-        // The replay has already advanced its recurrent state while collecting these targets.
-        await this.learnTargetsAsync(input, targets, true, 'recorded', false);
+        await this.learnTargetsAsync(input, targets, true, 'recorded');
     }
 
     async learnRecordedBatchAsync(batch: readonly RecordedPlanTarget[], active: () => boolean): Promise<boolean> {
@@ -538,11 +565,11 @@ export class DrivingPolicy {
     }
 
     private async learnTargetsAsync(input: DrivingPolicyInput, targets: PlannedActionTarget[], countStep: boolean,
-        objective: DrivingImitationObjective = 'standard', rememberState = countStep) {
+        objective: DrivingImitationObjective = 'standard') {
         const gpu = this.requireGpu();
         if (!targets.length) return;
         this.validateTargets(targets);
-        gpu.learnTargets(input, targets, rememberState, objective);
+        gpu.learnTargets(input, targets, objective);
         if (countStep) this.steps++;
     }
 
@@ -586,6 +613,7 @@ export class DrivingPolicy {
             context: { ...this.context }, inputs: this.inputs, steps: this.steps,
             ...(this.criticPretrainingSteps > 0 && { criticPretrainingSteps: this.criticPretrainingSteps }),
             ...(this.dynamicsTrainingSteps > 0 && { dynamics: this.dynamics.checkpoint() }),
+            cameraConvolutionWeights: this.initialWeights.cameraConvolutionWeights.map((row) => row.slice()),
             cameraProjectionWeights: this.initialWeights.cameraProjectionWeights.map((row) => row.slice()),
             ...(this.initialWeights.cameraNormWeights && { cameraNormWeights: this.initialWeights.cameraNormWeights.map((row) => row.slice()) }),
             ...(this.initialWeights.gruNormWeights && { gruNormWeights: this.initialWeights.gruNormWeights.map((row) => row.slice()) }),
@@ -615,36 +643,33 @@ export class DrivingPolicy {
         const matrix = (rows: unknown, height: number, width: number, limit = config.learning.weightLimit) => Array.isArray(rows) && rows.length === height
             && rows.every((row) => Array.isArray(row) && row.length === width && row.every((v) => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= limit));
         const gruRows = DRIVING_GRU_GATES * config.network.hiddenUnits;
+        const encoderKeys = ['cameraConvolutionWeights', 'cameraProjectionWeights', 'cameraNormWeights', 'gruNormWeights', 'gruWeights'];
         const validEncoder = (encoder: DrivingEncoderWeights) => encoder
-            && !Object.keys(encoder).some((key) => !['cameraProjectionWeights', 'cameraNormWeights', 'gruNormWeights', 'gruWeights'].includes(key))
-            && matrix(encoder.cameraProjectionWeights, drivingCameraInputs(config), DRIVING_VISION_INPUTS + 1)
+            && matrix(encoder.cameraConvolutionWeights, DRIVING_CAMERA_FILTERS, drivingCameraConvInputs(config.segmentationLabels.length) + 1)
+            && matrix(encoder.cameraProjectionWeights, drivingCameraInputs(config), DRIVING_CAMERA_CONV_OUTPUTS + 1)
             && matrix(encoder.gruWeights, gruRows, drivingPolicyInputs(config) + config.network.hiddenUnits + 1)
             && (config.network.cameraLayerNorm ? matrix(encoder.cameraNormWeights, 2, drivingCameraInputs(config), Math.max(1, config.learning.weightLimit)) : encoder.cameraNormWeights === undefined)
             && (config.network.gruLayerNorm ? matrix(encoder.gruNormWeights, 2, gruRows, Math.max(1, config.learning.weightLimit)) : encoder.gruNormWeights === undefined);
         const units = config.network.hiddenUnits, actionCount = config.actions.outputs.length;
         const criticSize = units * (units + actionCount + 1) + units + 1;
-        // Allow retired fitted controls and maneuver experience when loading older checkpoints.
-        if (!data || Object.keys(data).some((key) => !['context', 'inputs', 'steps', 'criticPretrainingSteps', 'cameraProjectionWeights', 'cameraNormWeights', 'gruNormWeights', 'gruWeights', 'outputWeights', 'recordedControlHeads', 'recordedShiftHeads', 'sac', 'maneuverExperience', 'dynamics'].includes(key))
+        if (!data || Object.keys(data).some((key) => !['context', 'inputs', 'steps', 'criticPretrainingSteps', 'outputWeights', 'sac', 'dynamics', ...encoderKeys].includes(key))
             || !Number.isInteger(data.inputs) || data.inputs < 1
             || !Number.isSafeInteger(data.steps) || data.steps < 0
             || (data.criticPretrainingSteps !== undefined && (!Number.isSafeInteger(data.criticPretrainingSteps) || data.criticPretrainingSteps < 0))
             || !data.context || !['game', 'car', 'map'].every((key) => typeof (data.context as any)[key] === 'string' && (data.context as any)[key].length > 0)
             || Object.keys(data.context).some((key) => !['game', 'car', 'map'].includes(key))
             || data.inputs !== drivingPolicyInputs(config)
-            || !matrix(data.cameraProjectionWeights, drivingCameraInputs(config), DRIVING_VISION_INPUTS + 1)
-            || (config.network.cameraLayerNorm ? !matrix(data.cameraNormWeights, 2, drivingCameraInputs(config), Math.max(1, config.learning.weightLimit))
-                : data.cameraNormWeights !== undefined)
-            || (config.network.gruLayerNorm ? !matrix(data.gruNormWeights, 2, gruRows, Math.max(1, config.learning.weightLimit))
-                : data.gruNormWeights !== undefined)
-            || !matrix(data.gruWeights, gruRows, data.inputs + config.network.hiddenUnits + 1)
+            || !validEncoder(data)
             || !matrix(data.outputWeights, config.actions.planTimesSeconds.length * actionCount + 1, units + 1)
             || !data.sac || Object.keys(data.sac).some((key) => !['logStds', 'criticWeights', 'targetCriticWeights', 'targetEncoder'].includes(key))
             || !Array.isArray(data.sac.logStds) || data.sac.logStds.length !== config.actions.planTimesSeconds.length * DRIVING_ANALOG_AXES
             || !data.sac.logStds.every((v) => typeof v === 'number' && Number.isFinite(v) && v >= -7 && v <= 1)
             || !matrix(data.sac.criticWeights, 2, criticSize) || !matrix(data.sac.targetCriticWeights, 2, criticSize)
-            || !validEncoder(data.sac.targetEncoder)) return invalid();
+            || !validEncoder(data.sac.targetEncoder)
+            || Object.keys(data.sac.targetEncoder).some((key) => !encoderKeys.includes(key))) return invalid();
         const dynamics = data.dynamics === undefined ? undefined : readDrivingDynamicsState(data.dynamics, config);
         const policy = new DrivingPolicy(data.context, drivingObservationInputs(config), Math.random, config, {
+            cameraConvolutionWeights: data.cameraConvolutionWeights.map((row) => row.slice()),
             cameraProjectionWeights: data.cameraProjectionWeights.map((row) => row.slice()),
             ...(data.cameraNormWeights && { cameraNormWeights: data.cameraNormWeights.map((row) => row.slice()) }),
             ...(data.gruNormWeights && { gruNormWeights: data.gruNormWeights.map((row) => row.slice()) }),

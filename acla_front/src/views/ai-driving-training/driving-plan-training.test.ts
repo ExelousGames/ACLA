@@ -7,7 +7,7 @@ const policy = { recordedForecastTimes: Array.from({ length: 31 }, (_, index) =>
 const steadyTarget = { action: { pedal: 0, steering: 0, gear: 1 } };
 
 function frame(marker = 0): DrivingPolicyInput {
-    return { features: [marker], vision: [{ features: Float32Array.of(0.1, 0.2, 0.3) }] };
+    return { features: [marker], vision: { classNames: ['track'], features: Float32Array.of(0.1, 0.2, 0.3) }, history: [] };
 }
 
 async function collect<T>(source: AsyncIterable<T>) {
@@ -84,11 +84,11 @@ it('keeps partial plans within their original ranges and drops origins without f
 
 it('preserves archived vision and feature bytes when plans are read in later epochs', async () => {
     const training = new DrivingPlanTraining();
-    const current = frame(42).vision[0]!;
-    const previous = frame().vision[0]!;
-    const recurrent = { episode: {}, capturedAt: 1000, historyTimes: [900] };
-    const original: DrivingPolicyInput = { features: [42], vision: [previous, current],
-        recordedHistory: [{ capturedAt: 900, features: [17], vision: previous }], recurrent };
+    const current = frame(42).vision;
+    const previous = frame().vision;
+    const recurrent = { episode: {}, capturedAt: 1000 };
+    const original: DrivingPolicyInput = { features: [42], vision: current,
+        history: [{ capturedAt: 900, vision: previous }], recurrent };
     training.record(policy, original, steadyTarget, 1000);
     training.record(policy, undefined, steadyTarget, 1100);
     training.completeRange();
@@ -99,16 +99,16 @@ it('preserves archived vision and feature bytes when plans are read in later epo
     const [first] = await readValidation(training);
     const input = first.plans[0].input;
     expect(input.features).toEqual([42]);
-    expect(input.vision).toEqual([null, frame().vision[0]]);
-    expect(input.recordedHistory).toEqual([{ capturedAt: 900, features: [17], vision: frame().vision[0] }]);
+    expect(input.vision).toEqual(frame().vision);
+    expect(input.history).toEqual([{ capturedAt: 900, vision: frame().vision }]);
     expect(input.recurrent).toBe(recurrent);
     input.features[0] = 99;
-    input.vision[1]!.features[0] = 99;
-    input.recordedHistory![0].vision.features[0] = 99;
+    input.vision.features[0] = 99;
+    input.history[0].vision.features[0] = 99;
 
     const [second] = await readValidation(training);
-    expect(second.plans[0].input).toEqual({ features: [42], vision: [null, frame().vision[0]],
-        recordedHistory: [{ capturedAt: 900, features: [17], vision: frame().vision[0] }], recurrent });
+    expect(second.plans[0].input).toEqual({ features: [42], vision: frame().vision,
+        history: [{ capturedAt: 900, vision: frame().vision }], recurrent });
 });
 
 it('uses the same ordered validation examples once each with a short final batch', async () => {
@@ -238,7 +238,7 @@ it('retains all origins with and without clip identities beyond the old sampling
     for (const marker of markers) {
         const clip = marker < 300 ? undefined : `clip-${marker}`;
         const capturedAt = 1000 + marker * 100;
-        training.record(policy, { features: [marker], vision }, steadyTarget, capturedAt, 'Unlabeled', clip);
+        training.record(policy, { features: [marker], vision, history: [] }, steadyTarget, capturedAt, 'Unlabeled', clip);
         if (clip) {
             training.record(policy, undefined, steadyTarget, capturedAt + 100);
             training.completeRange();

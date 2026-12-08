@@ -1,12 +1,14 @@
-import { DrivingMemory } from './driving-memory';
+import { DrivingMemory, type DrivingHistoryCapture } from './driving-memory';
 import { DrivingObservation, type DrivingObservationMetadata, encodeDrivingAction } from './driving-observation';
-import { DrivingPlanTraining, RECORDED_PLAN_TARGET_TOLERANCE_MS } from './driving-plan-training';
+import { DrivingPlanTraining, RecordedPlanAlignment, RECORDED_PLAN_TARGET_TOLERANCE_MS } from './driving-plan-training';
 import { RecordedDrivingEvaluation, type RecordedPlanDiagnostics, type RecordedValidationMetrics } from './driving-recorded-evaluation';
-import type { RecordedEpochPartition } from './driving-recorded-epochs';
+import type { RecordedEpochExample, RecordedEpochPartition } from './driving-recorded-epochs';
 import type { DrivingPolicy } from './driving-policy';
-import { drivingTargetGear, recordedReplayIntervalMs, type DrivingModelConfig, type RecordedSamplingWeights } from './driving-model-config';
+import { DRIVING_HISTORY_FRAMES, drivingTargetGear, recordedForecastTimes, recordedReplayIntervalMs,
+    type DrivingModelConfig, type RecordedSamplingWeights } from './driving-model-config';
 import { recordedSamplingCategory } from './recorded-driving-balance';
 import type { RecordedObservationResult } from './recorded-driving-session';
+import type { RecordedImitationRole } from './RecordedFrameViewer';
 
 export interface RecordedReplayProgress {
     samples: number;
@@ -45,6 +47,49 @@ export function isConsecutiveRecordedObservation(previous: DrivingObservationMet
         && (movement === undefined || Math.min(movement, 1 - movement) <= runtime.maxPositionJump);
 }
 
+interface RecordedImitationFrame {
+    observation: Pick<DrivingObservationMetadata, 'capturedAt' | 'session' | 'reference'>;
+    consecutive: boolean;
+    clipLabel?: string;
+    clipId?: string;
+    imitationRole?: RecordedImitationRole;
+    telemetryIndex?: number;
+}
+
+/** Identify the paired observations a split needs to keep together for each forecast origin. */
+export function recordedImitationExamples(frames: readonly RecordedImitationFrame[], config: DrivingModelConfig) {
+    const policy = { recordedForecastTimes: recordedForecastTimes(config) };
+    const alignment = new RecordedPlanAlignment<{ index: number; first: number; trainable: boolean }, { index: number }>();
+    const examples: (RecordedEpochExample & { origin: number })[] = [];
+    const retain = (plans: ReturnType<typeof alignment.completeRange>) => {
+        for (const { origin, targets } of plans) {
+            examples.push({ origin: origin.index, first: origin.first, last: targets[0].index,
+                preferredLast: targets[targets.length - 1].index, trainable: origin.trainable });
+        }
+    };
+    frames.forEach(({ observation, consecutive, clipLabel, imitationRole }, index) => {
+        if (imitationRole === 'history') return;
+        if (!consecutive) retain(alignment.completeRange());
+        const origin = imitationRole === 'origin' ? { index, first: firstRecordedHistoryFrame(frames, index),
+            trainable: config.recordedSamplingWeights[recordedSamplingCategory(clipLabel)] > 0 } : undefined;
+        retain(alignment.record(policy, origin, { index }, observation.capturedAt));
+    });
+    retain(alignment.completeRange());
+    return examples;
+}
+
+function firstRecordedHistoryFrame(frames: readonly RecordedImitationFrame[], origin: number): number {
+    let first = origin;
+    while (first > 0 && origin - first < DRIVING_HISTORY_FRAMES) {
+        const before = frames[first - 1], next = frames[first];
+        if (before.telemetryIndex === undefined || before.telemetryIndex + 1 !== next.telemetryIndex
+            || before.clipId !== next.clipId || before.observation.session !== next.observation.session
+            || before.observation.reference !== next.observation.reference) break;
+        first--;
+    }
+    return first;
+}
+
 /** Fit demonstrations and score a fixed holdout after each epoch. */
 export class RecordedDrivingReplay {
     readonly progress: RecordedReplayProgress = { samples: 0, skipped: 0 };
@@ -55,9 +100,11 @@ export class RecordedDrivingReplay {
     private previous?: { observation: DrivingObservation; clipId?: string };
 
     constructor(private policy: DrivingPolicy, private samplingWeights?: RecordedSamplingWeights) {
-        this.memory = new DrivingMemory(policy.configuration, true);
+        this.memory = new DrivingMemory(policy.configuration);
         this.plans = new DrivingPlanTraining(samplingWeights);
     }
+
+    get trainingPairs() { return this.plans.size; }
 
     startRange(active = () => true) {
         if (!active()) return;
@@ -133,7 +180,8 @@ export class RecordedDrivingReplay {
     }
 
     async consume(result: RecordedObservationResult, active = () => true, clipLabel?: string, clipId?: string,
-        partition: RecordedEpochPartition = 'train'): Promise<void> {
+        partition: RecordedEpochPartition = 'train', imitationRole: RecordedImitationRole = 'origin',
+        preceding?: readonly DrivingHistoryCapture[]): Promise<void> {
         if (!active()) return;
         if (partition !== this.partition) {
             this.startRange(active);
@@ -150,9 +198,10 @@ export class RecordedDrivingReplay {
             || !isConsecutiveRecordedObservation(this.previous.observation, observation, this.policy.configuration))) {
             this.startRange(active);
         }
-        const input = this.memory.encode(observation);
+        const input = this.memory.encode(observation, preceding, { historyByFrame: preceding !== undefined });
         const hasPrevious = this.previous !== undefined;
         this.previous = { observation, clipId };
+        if (imitationRole === 'history') return;
 
         // Neutral can occur between engaged gears. Its controls still provide analog targets.
         const direction = observation.gearAvailable === false ? undefined : drivingTargetGear(observation.gear);
@@ -160,7 +209,7 @@ export class RecordedDrivingReplay {
         const target = { action, gearWeight: direction === undefined ? 0 : 1 };
         const plans = partition === 'train' ? this.plans : this.validation;
         const category = partition === 'train' && this.samplingWeights ? recordedSamplingCategory(clipLabel) : undefined;
-        plans.record(this.policy, input, target, observation.capturedAt, category, clipId);
+        plans.record(this.policy, imitationRole === 'origin' ? input : undefined, target, observation.capturedAt, category, clipId);
         if (hasPrevious) this.progress.samples++;
     }
 }

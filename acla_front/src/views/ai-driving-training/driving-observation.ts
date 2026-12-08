@@ -4,13 +4,14 @@ import { DEFAULT_DRIVING_CONFIG, drivingFeatureEncoding, drivingFeatureSizes, is
 import type { TopLapReferenceEntry } from 'services/topLapReferenceService';
 import { selectLiveMapReference } from 'views/live-session/live-map-reference';
 import { DrivingReference, inspectDrivingReference, normalizedAggression, ReferenceSpeedTargets, referenceSpeedTargets } from './driving-reference';
-import { isDrivingVisionFrame, type DrivingVisionFrame } from './driving-vision-frame';
+import { isDrivingVisionFrame, sameDrivingVisionLabels, type DrivingVisionFrame } from './driving-vision-frame';
 import { detectDrivingImpact, DrivingImpact, ImpactSample, IMPACT_PENALTY_WEIGHT } from './driving-impact';
 import type { CircuitMapDto } from 'views/circuit-maps/circuit-map-types';
 import { detectDrivingOffTrack, OFF_TRACK_PENALTY_PER_SECOND, ON_TRACK_REWARD_PER_SECOND } from './driving-off-track';
 import { drivingCenterlineInput } from './driving-centerline';
 import type { ControllerAction } from './virtual-controller';
 import type { BlockedMotionPenalties } from './driving-blocked-motion';
+import type { DrivingHistoryCapture } from './driving-memory';
 import { ControlChanges, DrivingControlChanges } from './driving-control-changes';
 
 export { PEDAL_CHANGE_REFERENCE_MS } from './driving-control-changes';
@@ -87,7 +88,11 @@ type ObservationReading<T> = ({
     /** Startup may retry a delayed telemetry/camera delivery after loading model weights. */
     waitingForFreshInputs?: boolean;
 };
-export type ObservationResult = ObservationReading<DrivingObservation>;
+export type ObservationResult = ObservationReading<DrivingObservation> & {
+    /** Preceding vision captures with metadata for checking continuity. An unusable capture breaks the sequence. */
+    historicalObservations?: readonly (LiveDrivingHistoryCapture | null)[];
+};
+export type LiveDrivingHistoryCapture = DrivingHistoryCapture & Pick<DrivingObservation, 'normalizedPosition'>;
 export type ObservationMetadataResult = ObservationReading<DrivingObservationMetadata>;
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 const lapProgress = (value: unknown): number | null => finite(value) && value >= 0 && value <= 1 ? value : null;
@@ -109,6 +114,9 @@ export function readDrivingObservation(live: LiveTelemetrySnapshot, frame: Drivi
     if (!frame?.vision) return { error: 'Waiting for segmentation and relative depth from the same capture.',
         waitingForFreshInputs: true, telemetry: result.telemetry };
     if (!isDrivingVisionFrame(frame.vision)) return { error: 'Invalid segmentation and depth features.', telemetry: result.telemetry };
+    if (config.segmentationLabels.length && !sameDrivingVisionLabels(config.segmentationLabels, frame.vision.classNames)) {
+        return { error: 'Track Vision segmentation labels or their order differ from this Kestrel checkpoint.', telemetry: result.telemetry };
+    }
     return { ...result, observation: { ...result.observation, vision: frame.vision } };
 }
 

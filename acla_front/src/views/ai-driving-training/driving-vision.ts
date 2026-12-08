@@ -3,54 +3,56 @@ import type { TrackVisionFrame, VisionResult } from 'views/live-session/track-vi
 import { VISION_INPUT_SIZE } from 'views/live-session/track-vision/vision-config';
 import { readDepthValues } from 'views/live-session/track-vision/vision-gpu-depth';
 import { readSegmentInstances } from 'views/live-session/track-vision/vision-gpu-segments';
-import { isCarInteriorLabel, isTrackLabel } from 'views/live-session/track-vision/vision-labels';
 import { letterbox } from 'views/live-session/track-vision/yolo-segmentation';
-import { DRIVING_VISION_CHANNELS, DRIVING_VISION_HEIGHT, DRIVING_VISION_INPUTS, DRIVING_VISION_WIDTH,
+import { DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH, drivingVisionInputs, validDrivingVisionLabels,
     type DrivingVisionFrame } from './driving-vision-frame';
 
 export * from './driving-vision-frame';
 
 const GRID_PIXELS = DRIVING_VISION_WIDTH * DRIVING_VISION_HEIGHT;
-const DEPTH_CHANNEL = DRIVING_VISION_CHANNELS - 1;
 const RECORDED_CONFIDENCE = 0.5;
-
-function maskChannel(value: string | undefined): number {
-    const label = value?.trim().toLowerCase().replace(/\s+/g, ' ');
-    if (isTrackLabel(label)) return 0;
-    if (label === 'curb' || label === 'kerb') return 1;
-    if (label && ['grass', 'sand', 'gravel', 'runoff', 'run-off', 'outfield asphalt road'].includes(label)) return 2;
-    if (label && ['car', 'cars', 'vehicle', 'vehicles', 'race car', 'racecar', 'opponent', 'opponent car', 'car pack'].includes(label)) return 3;
-    if (label && ['fence', 'wall', 'barrier', 'guardrail', 'guard rail', 'tire barrier', 'tyre barrier'].includes(label)) return 4;
-    if (isCarInteriorLabel(label)) return 5;
-    return 6;
-}
 
 type VisionCapture = Pick<TrackVisionFrame, 'width' | 'height' | 'detections'>;
 
-function captureBins(capture: VisionCapture, result: VisionResult) {
+function axisCoverage(size: number, start: number, length: number, bins: number) {
+    return Array.from({ length: bins }, (_, bin) => {
+        const left = Math.max(0, (start + length * bin / bins) * size);
+        const right = Math.min(size, (start + length * (bin + 1) / bins) * size);
+        const offset = Math.floor(left);
+        const weights = Array.from({ length: Math.ceil(right) - offset }, (_, i) => {
+            const pixel = offset + i;
+            return Math.min(right, pixel + 1) - Math.max(left, pixel);
+        });
+        return { offset, weights };
+    });
+}
+
+/** Weight source pixels by their overlap with each cell in capture space. */
+function visitCaptureGrid(capture: VisionCapture, result: VisionResult,
+    visit: (cell: number, pixel: number, weight: number) => void) {
     const { width, height } = result;
-    if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
-        throw new Error(`Invalid ${result.task} grid for driving.`);
-    }
     const letterboxRect = () => {
         const { padX, padY, resizedWidth, resizedHeight } = letterbox(capture.width, capture.height, VISION_INPUT_SIZE);
         return [padX, padY, resizedWidth, resizedHeight].map((value) => value / VISION_INPUT_SIZE);
     };
     const [left, top, captureWidth, captureHeight] = result.imageRect ?? letterboxRect();
-    const axisBins = (size: number, start: number, length: number, bins: number) => Int32Array.from({ length: size }, (_, i) => {
-        const position = ((i + 0.5) / size - start) / length;
-        return position >= 0 && position < 1 ? Math.floor(position * bins) : -1;
-    });
-    const columns = axisBins(width, left, captureWidth, DRIVING_VISION_WIDTH);
-    const rows = axisBins(height, top, captureHeight, DRIVING_VISION_HEIGHT);
-    const bins = new Int32Array(width * height).fill(-1);
-    for (let y = 0; y < height; y++) {
-        if (rows[y] < 0) continue;
-        for (let x = 0; x < width; x++) {
-            if (columns[x] >= 0) bins[y * width + x] = rows[y] * DRIVING_VISION_WIDTH + columns[x];
+    if (![left, top, captureWidth, captureHeight].every(Number.isFinite) || captureWidth <= 0 || captureHeight <= 0) {
+        throw new Error(`Invalid ${result.task} capture rectangle for driving.`);
+    }
+    const columns = axisCoverage(width, left, captureWidth, DRIVING_VISION_WIDTH);
+    const rows = axisCoverage(height, top, captureHeight, DRIVING_VISION_HEIGHT);
+    for (let y = 0; y < rows.length; y++) {
+        const row = rows[y];
+        for (let x = 0; x < columns.length; x++) {
+            const column = columns[x], cell = y * DRIVING_VISION_WIDTH + x;
+            for (let dy = 0; dy < row.weights.length; dy++) {
+                const pixel = (row.offset + dy) * width + column.offset;
+                for (let dx = 0; dx < column.weights.length; dx++) {
+                    visit(cell, pixel + dx, row.weights[dy] * column.weights[dx]);
+                }
+            }
         }
     }
-    return bins;
 }
 
 /** Encode both same-frame predictions in capture space, independent of their model resolutions. */
@@ -62,42 +64,58 @@ export function encodeDrivingVisionFrame(capture: VisionCapture): DrivingVisionF
     if (!Number.isInteger(capture.width) || !Number.isInteger(capture.height) || capture.width <= 0 || capture.height <= 0) {
         throw new Error('Invalid capture size for driving vision.');
     }
-    const { instances } = segment, { values: depths } = depth;
-    if (!depths) throw new Error('Driving is waiting for relative depth values.');
-    const segmentBins = captureBins(capture, segment);
-    const depthBins = captureBins(capture, depth);
-    if (depths.length !== depthBins.length) throw new Error('The driving depth grid does not match its dimensions.');
-
-    const features = new Float32Array(DRIVING_VISION_INPUTS);
-    const channelsByLabel = segment.classNames.map(maskChannel);
-    const masks = new Uint8Array(segmentBins.length);
-    for (const { classId, mask } of instances) {
-        if (mask.length !== masks.length) throw new Error('The driving segmentation mask does not match its dimensions.');
-        const bit = 1 << (channelsByLabel[classId] ?? DEPTH_CHANNEL - 1);
-        for (let i = 0; i < mask.length; i++) if (mask[i]) masks[i] |= bit;
-    }
-    const segmentCounts = new Uint32Array(GRID_PIXELS);
-    for (let i = 0; i < segmentBins.length; i++) {
-        const bin = segmentBins[i];
-        if (bin < 0) continue;
-        segmentCounts[bin]++;
-        for (let channel = 0; masks[i] && channel < DEPTH_CHANNEL; channel++) {
-            if (masks[i] & (1 << channel)) features[channel * GRID_PIXELS + bin]++;
+    for (const { task, width, height } of [segment, depth]) {
+        if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+            throw new Error(`Invalid ${task} grid for driving.`);
         }
     }
-    const depthCounts = new Uint32Array(GRID_PIXELS);
-    for (let i = 0; i < depthBins.length; i++) {
-        const bin = depthBins[i], value = depths[i];
-        if (bin < 0 || !Number.isFinite(value) || value <= 0 || value > 1) continue;
-        features[DEPTH_CHANNEL * GRID_PIXELS + bin] += value;
-        depthCounts[bin]++;
+    const { classNames, instances } = segment, { values: depths } = depth;
+    if (!validDrivingVisionLabels(classNames) || !classNames.length) {
+        throw new Error('Driving requires valid labels from the segmentation model.');
     }
-    if (!depthCounts.some((count) => count > 0)) throw new Error('No usable relative depth values were found for driving.');
-    for (let channel = 0; channel < DRIVING_VISION_CHANNELS; channel++) {
-        const counts = channel === DEPTH_CHANNEL ? depthCounts : segmentCounts;
-        for (let i = 0; i < GRID_PIXELS; i++) features[channel * GRID_PIXELS + i] /= counts[i] || 1;
+    if (!depths) throw new Error('Driving is waiting for relative depth values.');
+    if (depths.length !== depth.width * depth.height) throw new Error('The driving depth grid does not match its dimensions.');
+
+    const depthChannel = classNames.length;
+    const samples = new Float64Array(drivingVisionInputs(depthChannel));
+    const segmentPixels = segment.width * segment.height;
+    // A pixel can belong to overlapping classes. Additional words keep class IDs above 31 distinct.
+    const wordsPerPixel = Math.ceil(classNames.length / 32);
+    const masks = new Uint32Array(segmentPixels * wordsPerPixel);
+    for (const { classId, mask } of instances) {
+        if (!Number.isInteger(classId) || classId < 0 || classId >= classNames.length) continue;
+        if (mask.length !== segmentPixels) throw new Error('The driving segmentation mask does not match its dimensions.');
+        const word = Math.floor(classId / 32), bit = 1 << (classId % 32);
+        for (let i = 0; i < mask.length; i++) if (mask[i]) masks[i * wordsPerPixel + word] |= bit;
     }
-    return { features };
+    const segmentCoverage = new Float64Array(GRID_PIXELS);
+    visitCaptureGrid(capture, segment, (cell, pixel, weight) => {
+        segmentCoverage[cell] += weight;
+        for (let word = 0; word < wordsPerPixel; word++) {
+            let covered = masks[pixel * wordsPerPixel + word];
+            while (covered) {
+                const bit = covered & -covered;
+                const classId = word * 32 + (31 - Math.clz32(bit));
+                samples[classId * GRID_PIXELS + cell] += weight;
+                covered &= ~bit;
+            }
+        }
+    });
+    const depthCoverage = new Float64Array(GRID_PIXELS);
+    visitCaptureGrid(capture, depth, (cell, pixel, weight) => {
+        const value = depths[pixel];
+        if (!Number.isFinite(value) || value <= 0 || value > 1) return;
+        samples[depthChannel * GRID_PIXELS + cell] += weight * value;
+        depthCoverage[cell] += weight;
+    });
+    if (!depthCoverage.some((weight) => weight > 0)) throw new Error('No usable relative depth values were found for driving.');
+    const features = new Float32Array(samples.length);
+    for (let channel = 0; channel <= depthChannel; channel++) {
+        const coverage = channel === depthChannel ? depthCoverage : segmentCoverage;
+        const offset = channel * GRID_PIXELS;
+        for (let i = 0; i < GRID_PIXELS; i++) features[offset + i] = samples[offset + i] / (coverage[i] || 1);
+    }
+    return { classNames: [...classNames], features };
 }
 
 export async function readDrivingVisionFrame(capture: VisionCapture): Promise<DrivingVisionFrame> {

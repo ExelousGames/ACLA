@@ -2,10 +2,10 @@ import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, use
 import { createPortal } from 'react-dom';
 import type { VideoSample } from 'mediabunny';
 import { isDesktopGame, type DesktopGame } from 'contexts/DesktopGameContext';
-import { recordedReplayIntervalMs, type DrivingModelConfig } from './driving-model-config';
-import { DRIVING_VISION_HEIGHT, DRIVING_VISION_LABELS, DRIVING_VISION_WIDTH, RecordedDrivingVision,
+import { DRIVING_HISTORY_FRAMES, recordedReplayIntervalMs, type DrivingModelConfig } from './driving-model-config';
+import { DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH, RecordedDrivingVision,
     type DrivingVisionFrame } from './driving-vision';
-import { findRecordedFrameTelemetry, findRecordedGearShifts, parseRecordedDrivingSessionStream,
+import { findRecordedFrameTelemetry, findRecordedGearShifts, findRecordedTelemetryAtTime, parseRecordedDrivingSessionStream,
     type RecordedDrivingRow, type RecordedDrivingSession } from './recorded-driving-session';
 import RecordedTimeline from './RecordedTimeline';
 import RecordedTrainingRanges, { timestamp, TrainingAnnotation, TrainingRange, TrainingRangeDraft, TrainingSelection } from './RecordedTrainingRanges';
@@ -15,6 +15,14 @@ const MIN_PLAYBACK_SPEED = 0.25;
 const MAX_PLAYBACK_SPEED = 2;
 const PLAYBACK_SPEED_STEP = 0.25;
 const RECENT_REPLAY_FRAMES = 64;
+const IMITATION_FRAME_SECONDS = 0.1;
+const IMITATION_ORIGIN_INTERVAL_FRAMES = 5;
+const IMITATION_INITIAL_CLIP_SECONDS = 5.1;
+const REPLAY_TIME_TOLERANCE_SECONDS = 1e-7;
+const PAIRED_FRAME_SEEK_TOLERANCE_SECONDS = 1e-6;
+
+export type RecordedImitationRole = 'history' | 'origin' | 'target';
+type ReplayFrameRequest = { time: number; imitationRole?: RecordedImitationRole; rowIndex?: number };
 
 export interface RecordedReplayFrame {
     session: RecordedDrivingSession;
@@ -29,6 +37,8 @@ export interface RecordedReplayFrame {
     clipLabel?: string;
     /** Identifies the original video interval, including across replay gaps. */
     clipId?: string;
+    /** An origin can also label earlier plans in the same clip. */
+    imitationRole?: RecordedImitationRole;
 }
 export interface RecordedDrivingFrame extends RecordedReplayFrame {
     vision?: DrivingVisionFrame;
@@ -43,7 +53,7 @@ export interface RecordedFrameViewerHandle {
     countTrainingClips(): number;
     replay(consume: (frame: RecordedDrivingFrame) => Promise<void>, signal: AbortSignal,
         onProgress?: (position: RecordedReplayPosition) => void, controlIntervalMs?: number,
-        options?: { includeVision?: boolean }): Promise<void>;
+        options?: { includeVision?: boolean; imitation?: boolean }): Promise<void>;
 }
 interface Props {
     configuration: DrivingModelConfig;
@@ -105,6 +115,34 @@ const alignedRange = (duration: number, session: RecordedDrivingSession): Traini
     const end = Math.min(duration - 0.001, session.durationSeconds);
     return Number.isFinite(duration) && end >= 0 ? { start: 0, end } : null;
 };
+
+function imitationFrameRequests(recording: RecordedDrivingSession, times: readonly number[], duration: number): ReplayFrameRequest[] {
+    const { rows } = recording;
+    const extraSeconds = Math.max(0, duration - IMITATION_INITIAL_CLIP_SECONDS + REPLAY_TIME_TOLERANCE_SECONDS);
+    const extraOrigins = Math.floor(extraSeconds / (IMITATION_ORIGIN_INTERVAL_FRAMES * IMITATION_FRAME_SECONDS));
+    const lastOriginFrame = extraOrigins * IMITATION_ORIGIN_INTERVAL_FRAMES;
+    const roles = new Map<number, RecordedImitationRole>();
+    times.forEach((time, offset) => {
+        const row = findRecordedTelemetryAtTime(recording, time);
+        if (!row) return;
+        const origin = offset <= lastOriginFrame && offset % IMITATION_ORIGIN_INTERVAL_FRAMES === 0;
+        if (origin) {
+            roles.set(row.index, 'origin');
+            for (let back = 1; back <= DRIVING_HISTORY_FRAMES && row.index >= back; back++) {
+                const previous = rows[row.index - back];
+                if (previous.segment !== row.segment) break;
+                if (!roles.has(previous.index)) roles.set(previous.index, 'history');
+            }
+        } else if (roles.get(row.index) !== 'origin') roles.set(row.index, 'target');
+    });
+    return Array.from(roles).sort(([first], [second]) => first - second).map(([rowIndex, imitationRole]) => {
+        const { timeSeconds } = rows[rowIndex];
+        const nextTime = rows[rowIndex + 1]?.timeSeconds ?? Infinity;
+        // The decoder seeks at or before the request. Account for telemetry rounding without reaching the next frame.
+        const time = timeSeconds + Math.min(PAIRED_FRAME_SEEK_TOLERANCE_SECONDS, (nextTime - timeSeconds) / 2);
+        return { time, rowIndex, imitationRole };
+    });
+}
 
 function watchPresentedVideoFrames(player: HTMLVideoElement, onFrame: () => void) {
     let frame: { position: number; mediaTime: number } | undefined;
@@ -217,7 +255,11 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
     const [error, setError] = useState('');
     const [previewVisionError, setPreviewVisionError] = useState('');
     const [inspection, setInspection] = useState<{ vision: DrivingVisionFrame; image: string; time: number } | null>(null);
-    const [channel, setChannel] = useState(0);
+    const [selectedLabel, setSelectedLabel] = useState<string | null>('');
+    const visionLabels = inspection?.vision.classNames ?? [];
+    const channel = selectedLabel === null ? visionLabels.length : Math.max(0, visionLabels.indexOf(selectedLabel));
+    const isDepthChannel = channel === visionLabels.length;
+    const channelLabel = isDepthChannel ? 'Relative depth' : visionLabels[channel];
     const locked = props.disabled || Boolean(busy) || loadingTelemetry;
     const queued = useMemo(() => annotations.filter((item) => included.includes(item.id)), [annotations, included]);
     const replayReady = queued.length > 0;
@@ -384,12 +426,12 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         }
     };
     const replay: RecordedFrameViewerHandle['replay'] = async (consume, signal, onProgress,
-        controlIntervalMs = current.current.configuration.runtime.controlIntervalMs, { includeVision = true } = {}) => {
+        controlIntervalMs = current.current.configuration.runtime.controlIntervalMs, { includeVision = true, imitation = false } = {}) => {
         if (!replayReady) throw new Error('Select at least one training annotation with footage.');
         await runOperation('Replaying recordings', async (active) => {
             const { ALL_FORMATS, Input, UrlSource, VideoSampleSink } = await import('mediabunny');
             const recent = new Map<string, DrivingVisionFrame>();
-            const step = recordedReplayIntervalMs(controlIntervalMs) / 1000;
+            const step = imitation ? IMITATION_FRAME_SECONDS : recordedReplayIntervalMs(controlIntervalMs) / 1000;
             let pairedFrames = 0;
             for (let recordingIndex = 0; recordingIndex < queued.length; recordingIndex++) {
                 checkAbort(active);
@@ -412,24 +454,27 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                         const overlap = alignedRange(await track.computeDuration(), recording);
                         checkAbort(active);
                         if (!overlap) throw new Error('The video and telemetry timelines do not overlap.');
-                        const scheduled = new Map<number, { count: number; frame?: RecordedDrivingFrame | null }>();
+                        const scheduled = new Map<number, { count: number; rowIndex?: number; frame?: RecordedDrivingFrame | null }>();
                         const clips = (ranges ?? [{ ...overlap, label: fullRecordingLabel }]).map((range, index) => {
                             const start = Math.max(range.start, overlap.start), end = Math.min(range.end, overlap.end);
-                            if (end - start < step - 1e-7) {
+                            const duration = end - start;
+                            if (duration < step - REPLAY_TIME_TOLERANCE_SECONDS) {
                                 throw new Error(`Range ${index + 1} needs at least ${step} s of aligned video and telemetry.`);
                             }
-                            const frameCount = Math.floor((end - start + 1e-7) / step) + 1;
+                            const frameCount = Math.floor((duration + REPLAY_TIME_TOLERANCE_SECONDS) / step) + 1;
                             const clipId = JSON.stringify([videoUrl, telemetryUrl,
                                 ranges === null ? null : [range.start, range.end]]);
-                            const times = Array.from({ length: frameCount }, (_, offset) => Math.min(start + offset * step, end));
-                            for (const time of times) {
+                            const times = Array.from({ length: frameCount }, (_, index) => Math.min(start + index * step, end));
+                            const requests: ReplayFrameRequest[] = imitation
+                                ? imitationFrameRequests(recording, times, duration) : times.map(time => ({ time }));
+                            for (const { time, rowIndex } of requests) {
                                 const target = scheduled.get(time);
                                 if (target) target.count++;
-                                else scheduled.set(time, { count: 1 });
+                                else scheduled.set(time, { count: 1, rowIndex });
                             }
-                            return { times, clipLabel: range.label, clipId };
+                            return { requests, clipLabel: range.label, clipId };
                         });
-                        const totalFrames = clips.reduce((total, clip) => total + clip.times.length, 0);
+                        const totalFrames = clips.reduce((total, clip) => total + clip.requests.length, 0);
                         let processedFrames = 0;
                         const reportProgress = () => onProgress?.({ recordingNumber: recordingIndex + 1,
                             recordingCount: queued.length, processedFrames, totalFrames });
@@ -438,9 +483,10 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                         // Decode shared targets in time order, and release each pair after its last clip uses it.
                         const times = Array.from(scheduled.keys()).sort((a, b) => a - b);
                         const clipOrder = (function* () {
-                            for (const { times: clipTimes, clipLabel, clipId } of clips) {
-                                for (let index = 0; index < clipTimes.length; index++) {
-                                    yield { time: clipTimes[index], clipLabel, clipId, startsClip: index === 0 };
+                            for (const { requests, clipLabel, clipId } of clips) {
+                                for (let index = 0; index < requests.length; index++) {
+                                    const { time, imitationRole } = requests[index];
+                                    yield { time, clipLabel, clipId, startsClip: index === 0, imitationRole };
                                 }
                             }
                         })();
@@ -453,7 +499,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                                 checkAbort(active);
                                 target.frame = null;
                                 const telemetry = sample && findRecordedFrameTelemetry(recording, sample.timestamp);
-                                if (sample && telemetry) {
+                                if (sample && telemetry && (target.rowIndex === undefined || telemetry.index === target.rowIndex)) {
                                     const videoSeconds = telemetry.timeSeconds;
                                     const frame = { session: recording, telemetry, videoSeconds };
                                     if (includeVision) {
@@ -476,18 +522,23 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
 
                             while (!pending.done) {
                                 checkAbort(active);
-                                const { time, clipLabel, clipId, startsClip } = pending.value;
+                                const { time, clipLabel, clipId, startsClip, imitationRole } = pending.value;
                                 const pendingTarget = scheduled.get(time)!;
                                 const frame = pendingTarget.frame;
                                 if (frame === undefined) break;
                                 pending = clipOrder.next();
                                 if (--pendingTarget.count === 0) scheduled.delete(time);
-                                if (!frame) { startsRange = true; continue; }
+                                startsRange ||= startsClip;
+                                if (!frame) {
+                                    if (imitationRole !== 'history') startsRange = true;
+                                    continue;
+                                }
                                 await consume({ ...frame, recordingId: item.id, recordingName: name, sourceId: videoUrl,
-                                    telemetrySourceId: telemetryUrl, startsRange: startsRange || startsClip, clipId,
+                                    telemetrySourceId: telemetryUrl, startsRange, clipId,
+                                    ...(imitationRole ? { imitationRole } : {}),
                                     ...(clipLabel ? { clipLabel } : {}) });
                                 startsRange = false;
-                                pairedFrames++;
+                                if (imitationRole !== 'history') pairedFrames++;
                             }
                         }
                     } finally {
@@ -815,8 +866,12 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                 save={() => { void saveSelection(); }} />}
             <h3>Driving vision inspection</h3>
             <div className="recorded-settings">
-                <label>Vision channel<select value={channel} disabled={locked} onChange={(event) => setChannel(Number(event.target.value))}>
-                    {DRIVING_VISION_LABELS.map((label, index) => <option key={label} value={index}>{label}</option>)}
+                <label>Vision channel<select value={inspection ? channel : ''} disabled={locked || !inspection}
+                    onChange={(event) => setSelectedLabel(visionLabels[Number(event.target.value)] ?? null)}>
+                    {inspection ? <>
+                        {visionLabels.map((label, index) => <option key={label} value={index}>{label}</option>)}
+                        <option value={visionLabels.length}>Relative depth</option>
+                    </> : <option value="">Inspect a frame to load channels</option>}
                 </select></label>
             </div>
             <div className="driving-buttons"><button disabled={locked || !duration} onClick={() => { void inspect(); }}>Inspect current frame</button>
@@ -825,10 +880,10 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
             {inspection && <>
                 <div className="recorded-feature-images">
                     <figure><img src={inspection.image} alt={`Original recorded frame at ${timestamp(inspection.time)}`} /><figcaption>Original image · {timestamp(inspection.time)}</figcaption></figure>
-                    <figure><canvas ref={heatmap} aria-label={`${DRIVING_VISION_LABELS[channel]} observation grid`} />
-                        <figcaption>{DRIVING_VISION_LABELS[channel]} · {DRIVING_VISION_WIDTH} × {DRIVING_VISION_HEIGHT}</figcaption></figure>
+                    <figure><canvas ref={heatmap} aria-label={`${channelLabel} observation grid`} />
+                        <figcaption>{channelLabel} · {DRIVING_VISION_WIDTH} × {DRIVING_VISION_HEIGHT}</figcaption></figure>
                 </div>
-                <p className="driving-note">{channel === DRIVING_VISION_LABELS.length - 1
+                <p className="driving-note">{isDepthChannel
                     ? 'Brighter cells have higher normalized relative depth.'
                     : 'Brighter cells have higher coverage for the selected segment.'}</p>
             </>}

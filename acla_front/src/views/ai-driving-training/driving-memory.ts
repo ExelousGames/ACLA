@@ -1,45 +1,37 @@
-import { DrivingObservation } from './driving-observation';
-import { DEFAULT_DRIVING_CONFIG, drivingFeatureSizes, drivingMemorySlots } from './driving-model-config';
+import type { DrivingObservation } from './driving-observation';
+import { DEFAULT_DRIVING_CONFIG, DRIVING_HISTORY_FRAMES } from './driving-model-config';
 import type { DrivingVisionFrame } from './driving-vision-frame';
 
-export const RECORDED_BPTT_STEPS = 8;
+export const DRIVING_SEQUENCE_STEPS = DRIVING_HISTORY_FRAMES + 1;
 
-interface RecordedDrivingStep {
-    capturedAt: number;
-    features: readonly number[];
-    vision: DrivingVisionFrame;
+interface DrivingHistoryFrame {
+    readonly capturedAt: number;
+    readonly vision: DrivingVisionFrame;
 }
+
+type DrivingCaptureBoundary = Pick<DrivingObservation, 'capturedAt' | 'measuredAt' | 'session' | 'reference' | 'context'>;
+export type DrivingHistoryCapture = DrivingCaptureBoundary & Pick<DrivingObservation, 'vision'>;
 
 export interface DrivingPolicyInput {
     features: number[];
-    /** Historical perception in bin order, followed by the current frame. */
-    vision: (DrivingVisionFrame | null)[];
-    /** Consecutive full observations before the current recorded frame, oldest first. */
-    recordedHistory?: readonly RecordedDrivingStep[];
-    /** Capture timestamps and episode identity used to advance recurrent state. */
+    vision: DrivingVisionFrame;
+    /** Consecutive vision frames before the current capture, oldest first. */
+    history: readonly DrivingHistoryFrame[];
+    /** Current capture time and episode identity for diagnostics and exploration. */
     recurrent?: {
         readonly episode: object;
         readonly capturedAt: number;
-        readonly historyTimes: readonly (number | null)[];
     };
 }
 
-export const drivingMemorySlotInputs = (config = DEFAULT_DRIVING_CONFIG) => {
-    const sizes = drivingFeatureSizes(config);
-    return 2 + config.memory.features.reduce((sum, name) => sum + sizes[name], 0);
-};
-export const drivingMemoryInputs = (config = DEFAULT_DRIVING_CONFIG) =>
-    drivingMemorySlots(config) * drivingMemorySlotInputs(config);
-
-/** A timestamped history shared by inference, the critic and recorded training.
- * Defaults retain the complete observation; saved models keep their declared feature layout. */
+/** Keep consecutive vision frames for live inference and training. */
 export class DrivingMemory {
-    private frames: { capturedAt: number; features: number[]; vision: DrivingVisionFrame; recordedFeatures?: number[] }[] = [];
+    private frames: DrivingHistoryFrame[] = [];
     private visionCopies = new WeakMap<DrivingVisionFrame, DrivingVisionFrame>();
-    private last?: DrivingObservation;
+    private last?: DrivingCaptureBoundary;
     private episode = {};
 
-    constructor(private config = DEFAULT_DRIVING_CONFIG, private recordedTraining = false) {}
+    constructor(private readonly config = DEFAULT_DRIVING_CONFIG) {}
 
     reset() {
         this.frames = [];
@@ -48,62 +40,56 @@ export class DrivingMemory {
         this.episode = {};
     }
 
-    encode(observation: DrivingObservation): DrivingPolicyInput {
+    /** Explicit predecessors are supplied oldest first, with gaps represented by null. */
+    encode(observation: DrivingObservation, preceding?: readonly (DrivingHistoryCapture | null)[],
+        { historyByFrame = false } = {}): DrivingPolicyInput {
         const previous = this.last;
-        if (previous) {
-            const captureGap = observation.capturedAt - previous.capturedAt;
-            const telemetryGap = observation.measuredAt - previous.measuredAt;
-            const maxGap = this.config.runtime.maxTransitionSeconds * 1000;
-            if (captureGap < 0 || captureGap > maxGap || (captureGap > 0 && (telemetryGap < 0 || telemetryGap > maxGap))
-                || observation.session !== previous.session || observation.reference !== previous.reference
-                || JSON.stringify(observation.context) !== JSON.stringify(previous.context)) this.reset();
-        }
+        if (previous && this.crossesBoundary(previous, observation)) this.reset();
 
-        this.frames = this.frames.filter((frame) => observation.capturedAt - frame.capturedAt <= this.config.memory.windowMs);
-        const slotInputs = drivingMemorySlotInputs(this.config);
-        const history = new Array(drivingMemoryInputs(this.config)).fill(0);
-        const slots = drivingMemorySlots(this.config);
-        const visionHistory: (DrivingVisionFrame | null)[] = new Array(slots).fill(null);
-        const historyTimes: (number | null)[] = new Array(slots).fill(null);
-        // Newest sample per elapsed-time bin; missing bins stay explicitly absent.
-        for (let i = this.frames.length - 1; i >= 0; i--) {
-            const frame = this.frames[i];
-            const age = observation.capturedAt - frame.capturedAt;
-            if (age <= 0) continue;
-            const bin = Math.ceil(age / this.config.memory.intervalMs) - 1;
-            const offset = bin * slotInputs;
-            if (history[offset]) continue;
-            history[offset] = 1;
-            history[offset + 1] = age / this.config.memory.windowMs;
-            historyTimes[bin] = frame.capturedAt;
-            frame.features.forEach((value, j) => { history[offset + 2 + j] = value; });
-            if (this.config.memory.features.includes('vision')) visionHistory[bin] = frame.vision;
+        const { capturedAt, measuredAt, session, reference, context } = observation;
+        // The caller can supply exact predecessors when the source has them.
+        const history = preceding
+            ? this.captureHistory(observation, preceding, historyByFrame)
+            : this.frames.filter((frame) => frame.capturedAt < capturedAt).slice(-DRIVING_HISTORY_FRAMES);
+        const vision = this.copyVision(observation.vision);
+        if (preceding || this.last?.capturedAt !== capturedAt) {
+            this.frames = [...history, { capturedAt, vision }];
+            this.last = { capturedAt, measuredAt, session, reference, context };
         }
-        // Own one immutable copy per capture, shared by every history/plan that needs it.
-        let vision = this.visionCopies.get(observation.vision);
+        return { features: observation.features.slice(), vision, history,
+            recurrent: { episode: this.episode, capturedAt } };
+    }
+
+    private crossesBoundary(previous: DrivingCaptureBoundary, next: DrivingCaptureBoundary, historyByFrame = false) {
+        const captureGap = next.capturedAt - previous.capturedAt;
+        const telemetryGap = next.measuredAt - previous.measuredAt;
+        const maxGap = this.config.runtime.maxTransitionSeconds * 1000;
+        return captureGap < 0 || (captureGap > 0 && telemetryGap < 0)
+            || (!historyByFrame && (captureGap > maxGap || (captureGap > 0 && telemetryGap > maxGap)))
+            || next.session !== previous.session || next.reference !== previous.reference
+            || next.context.game !== previous.context.game || next.context.car !== previous.context.car
+            || next.context.map !== previous.context.map;
+    }
+
+    private captureHistory(observation: DrivingHistoryCapture, preceding: readonly (DrivingHistoryCapture | null)[], historyByFrame: boolean) {
+        const history: DrivingHistoryFrame[] = [];
+        let next = observation;
+        for (let i = preceding.length - 1; i >= 0 && history.length < DRIVING_HISTORY_FRAMES; i--) {
+            const frame = preceding[i];
+            if (!frame || frame.capturedAt >= next.capturedAt || this.crossesBoundary(frame, next, historyByFrame)) break;
+            history.push({ capturedAt: frame.capturedAt, vision: this.copyVision(frame.vision) });
+            next = frame;
+        }
+        return history.reverse();
+    }
+
+    private copyVision(frame: DrivingVisionFrame) {
+        // Share one snapshot of the vision buffers across every policy input using the capture.
+        let vision = this.visionCopies.get(frame);
         if (!vision) {
-            vision = { features: observation.vision.features.slice() };
-            this.visionCopies.set(observation.vision, vision);
+            vision = { classNames: frame.classNames.slice(), features: frame.features.slice() };
+            this.visionCopies.set(frame, vision);
         }
-        const recordedHistory = this.recordedTraining ? this.frames.slice(-RECORDED_BPTT_STEPS)
-            .filter(({ capturedAt }) => capturedAt < observation.capturedAt).slice(1 - RECORDED_BPTT_STEPS)
-            .map(({ capturedAt, vision, recordedFeatures }) => ({ capturedAt, vision, features: recordedFeatures! })) : undefined;
-        if (!this.last || observation.capturedAt > this.last.capturedAt) {
-            const features = observation.features;
-            const sizes = drivingFeatureSizes(this.config);
-            const groups: Record<string, number[]> = {};
-            let offset = 0;
-            this.config.observation.features.forEach((name) => {
-                groups[name] = features.slice(offset, offset + sizes[name]);
-                offset += sizes[name];
-            });
-            this.frames.push({ capturedAt: observation.capturedAt, vision,
-                features: this.config.memory.features.flatMap((name) => groups[name]),
-                ...(this.recordedTraining && { recordedFeatures: features.slice() }) });
-            this.last = observation;
-        }
-        return { features: [...history, ...observation.features], vision: [...visionHistory, vision],
-            ...(recordedHistory && { recordedHistory }),
-            recurrent: { episode: this.episode, capturedAt: observation.capturedAt, historyTimes } };
+        return vision;
     }
 }

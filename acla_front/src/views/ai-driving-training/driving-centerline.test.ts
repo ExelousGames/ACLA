@@ -77,6 +77,7 @@ it('uses the selected map resolution and preserves offsets larger than the input
 it('uses capture-time lap progress and carries centerline inputs through chronological model history', () => {
     const { live, vision, referenceLap, circuitMap } = trainingFixture();
     const config = cloneConfig();
+    config.segmentationLabels = [...vision.vision!.classNames];
     const read = () => readDrivingObservation(live, vision, referenceLap, 50, vision.capturedAt, config, circuitMap).observation!;
     // The live telemetry can be newer than the sample paired with the capture.
     live.currentTelemetry = { ...live.currentTelemetry, Graphics_normalized_car_position: 0.75,
@@ -160,7 +161,6 @@ it.each(['old layout', 'missing feature', 'wrong encoding', 'wrong steps', 'zero
         const observation: any = document.configuration.observation;
         if (fault === 'old layout' || fault === 'missing feature') {
             observation.features = observation.features.filter((name: string) => name !== 'centerline');
-            document.configuration.memory.features = document.configuration.memory.features.filter((name) => name !== 'centerline');
         }
         if (fault === 'old layout') {
             delete observation.centerlineEncoding;

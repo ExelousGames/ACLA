@@ -285,7 +285,7 @@ steps that neither execute nor contribute to a blend receive no actor gradient.
 
 By default, the SAC critics use up to **5 seconds** of observed rewards after each
 acknowledged action. To change this window for an existing model, set
-`configuration.learning.sequenceSeconds` in its JSON file. The five-second
+`configuration.learning.sequenceSeconds` in its JSON file. The model's three-frame
 observation history supplies past context independently of this training window.
 Collection retains observation inputs and acknowledged actions,
 rewards, and capture/execution timestamps. Rewards are
@@ -327,38 +327,30 @@ segmentation and relative depth from the same Track Vision capture.
 The centerline input uses 50 samples behind and 50 ahead of the capture-time lap
 progress. Points are spaced one map-resolution step apart and encoded as offsets
 from the map centerline at that lap progress.
-G-force retains the telemetry adapter's axis order, signs and gravity contribution,
-and is included in both the current observation and the five-second history.
-The visual input is a **12 × 6 grid** in capture coordinates. Each cell contains
-mask coverage for track, curb, runoff, traffic, barrier, cockpit and other objects,
-plus mean relative depth (unitless). The encoder excludes the models' letterbox
-padding before pooling each channel. A learned linear projection maps the resulting
-576 values to 256 visual features by default. There is no RGB CNN in the policy;
-the segmentation and depth networks run separately and are not updated by driving
-training. Live driving waits for fresh outputs from both models, and does not use
-reconstructed scenes, Track Vision's position model or the car's XYZ coordinates.
-A 128-unit GRU carries hidden state across predictions in an episode. Each prediction
-processes the current observation and any history bins captured after the last saved
-state. An episode starts with zero hidden state. The GRU sits between the combined
-features and the action head, following the recurrent actor in
-[Sony AI's vision-based GT7 research](https://arxiv.org/html/2504.09021#S3.SS4).
-During training, the GRU warms up on the stored observation window, seeded by the most
-recent saved state before that window. If a seed has aged out of the bounded GPU
-buffer, the warm-up starts from zero. The existing history bins supply the burn-in,
-following the study's use of stored state with recurrent warm-up.
-[GT7 training and ablation](https://arxiv.org/html/2504.09021#S4.SS2)
-Live actor–critic and recorded action-plan training both backpropagate
-through the sequence, updating the learned visual projection as well as GRU input
-weights, recurrent weights and gate biases. Visual gradients accumulate across
-the timesteps that use the shared projection.
+G-force retains the telemetry adapter's axis order, signs and gravity contribution.
+The current frame supplies vision and scalar inputs. Each of the three preceding
+frames supplies only its segmentation and relative depth features.
+The policy uses one **64 × 36 mask-coverage grid** per class in the loaded segmentation
+model's label list, in class-ID order, followed by a mean relative depth grid (unitless).
+Pooling excludes the models' letterbox padding. Kestrel saves the ordered class list
+with its weights and requires the same list for training and inference.
+Eight learned 4 × 4 filters with stride 4 and tanh activation produce eight 16 × 9 feature
+maps per frame. A learned dense projection compresses those maps to 256 visual features
+by default. The segmentation and depth networks supply the policy's visual inputs and run
+with frozen weights during driving training. Live driving waits for fresh outputs from both.
+
+A 128-unit GRU processes the observation sequence from oldest to newest, starting
+from zero hidden state for every prediction. Live actor–critic and recorded action-plan
+training backpropagate through the sequence, updating the shared convolution and projection
+weights along with the GRU weights and biases.
 Policy/GRU inference, learning-gradient calculations, backpropagation and weight
 updates run on a hardware WebGPU device. The CPU sends recorded plan targets or
 reward, elapsed time and the sampled actions with per-slot execution weights. The GPU calculates target transforms,
 masked gear probabilities, the TD advantage and clipped gradients without intermediate
 readbacks. Weights, activations and training predictions stay on the GPU. Control
 decisions read the small action/value output.
-Repeated perception frames share the projected activations within a decision.
-Sequence training replays stored feature grids using that batch's projection weights.
+Repeated perception frames share the encoded features within a decision.
+Sequence training replays stored feature grids using that batch's encoder weights.
 Saving the model reads the current trained weights back after the entire training tick.
 SAC training and inference require WebGPU and report an error if it is unavailable.
 Human driving and recorded dynamics-only training are available without WebGPU.
@@ -371,19 +363,15 @@ are observation features; the checkpoint's `model.context` records where the mod
 created and does not restrict reuse. Existing compatible model files keep their learned
 weights. Stop the current episode after switching combinations, prepare fresh telemetry,
 Track Vision outputs and a matching Live Map reference lap, then restart training or evaluation
-with the same model file. Input layout and encoding must still match the saved configuration.
+with the same model file. Input layout and encoding must match the saved configuration.
+Choose **New model** to train a policy with vision-only history. Checkpoints trained
+with telemetry history are incompatible with this input encoding.
 
-New models receive up to five seconds of observations, including game/car/map, telemetry,
-controls and visual feature grids, in 17 elapsed-time bins
-of 300 ms (the oldest bin spans the final 200 ms), using the newest observation in each
-bin, followed by the current observation. Each history slot has presence and
-age inputs; missing bins are skipped when assembling the GRU sequence. The same
-visual encoding and learned projection are used for current and historical frames.
-Saved configurations declare
-the history features.
-History and recurrent state reset on start/stop, human/AI handover, invalid inputs, session/reference/context
-changes, backwards timestamps and gaps over 1.5 seconds. Select **New model** and
-retrain from scratch; older RGB/CNN model files are not compatible.
+Live driving uses the current Track Vision frame and the three immediately preceding
+frames in capture order, oldest first. AI controls stay neutral while this sequence fills.
+Recorded imitation uses the same sequence layout with up to three consecutive recorded frames before each forecast origin.
+All frames use the same visual encoder. Invalid inputs, a human/AI handover, a session or
+reference change, backwards timestamps, or a gap over 1.5 seconds interrupt the sequence.
 Heading, pitch and roll angles are not required for training or used as policy features.
 Telemetry is paired with the image before inference;
 stale or mismatched sessions are rejected. New policies have a 128-unit GRU,
@@ -427,10 +415,6 @@ squared position changes during that movement, each scaled by `100 ms / elapsedM
 All three weights default to 0.05. AI training scores acknowledged commands across plan
 steps and replacements.
 The three penalties appear under **Reward signal**.
-
-Compatible SAC checkpoints from the previous reward scheme load with the new pedal
-weights. Loading divides the old timing weight by 100 to match the new scale and
-drops the obsolete acceleration tolerance.
 
 The normalized-position progress reward uses the signed lap-position change, corrected
 for start/finish crossings, divided by elapsed telemetry seconds. Progress is capped
@@ -526,21 +510,23 @@ All three local velocity and g-force components and yaw rate must be present in 
 
 In **Recorded session**, select saved annotations and choose **Train from annotations**
 to teach the policy to imitate the recorded driver. Each epoch makes one shuffled
-pass through the eligible training clips. Each clip contains the observation history
-for one forecast origin within a saved range. **Recorded batch size** caps the number
-of those clips sent to the GPU in one optimizer update. The final batch can be smaller.
-**Recorded epochs** sets the number of passes. New models default to 8 clips per batch
+pass through the eligible training pairs. **Recorded batch size** caps the number
+of pairs sent to the GPU in one optimizer update. The final batch can be smaller.
+**Recorded epochs** sets the number of passes. New models default to 8 pairs per batch
 and 10 epochs. Each labeled action uses separate
 imitation loss terms for throttle, brake, left steering, and right steering.
-The opposing terms update the existing signed pedal and steering outputs, so
-this change does not require a new model file. Gear still uses its own categorical loss.
+The opposing terms update the signed pedal and steering outputs. Gear uses a
+categorical loss.
 
-Recorded training collects video frames and their timestamp-matched telemetry in one
-pass. It runs segmentation and depth on each matched frame and uses the resulting
-observations to build the training and validation sets. For each input frame, the
-policy forecasts controls and direction starting one replay interval later
-(100 ms by default). With default settings the forecast steps span +0.1 s through
-+5.1 s relative to the input frame, independently of the live execution clock.
+Annotation training collects video frames and their timestamp-matched telemetry in one
+pass. A training pair uses the origin frame and its matched telemetry, along with vision
+from up to three immediately preceding recorded frames, regardless of their spacing.
+It samples future controls every 100 ms.
+Clips up to 5.1 s have one forecast origin at the clip start. Every full additional 0.5 s adds a pair
+with the origin advanced by 0.5 s. For example, a 6.1 s clip has origins at 0 s,
+0.5 s, and 1.0 s. Segmentation and depth supply the vision observations for each pair.
+With default settings the forecast steps span +0.1 s through +5.1 s relative to the
+input frame, independently of the live execution clock.
 Training and held-out validation use the same future targets. Recorded neutral
 frames supply pedal and steering labels, and the next engaged gear can teach a
 shift from neutral into forward or reverse. Current controls and measured gear are context.
@@ -556,15 +542,16 @@ an annotation. Preview, training, and evaluation read the recorded pair directly
 Under **Recorded training settings**, **Sampling weights** guide how labels are
 mixed across batches for **Train from annotations** and **Train with SAC**. Set the
 percentages to a total of 100% and choose **Save sampling weights**. A weight of zero
-excludes that label from these training batches. Each eligible imitation clip appears
-once per epoch. Imitation validation uses all eligible clips in the holdout regardless
+excludes that label from these training batches. Each eligible training pair appears
+once per epoch. Imitation validation uses all eligible pairs in the holdout regardless
 of label weights.
 
 Training aims to hold out about 20% of the aligned examples for validation. It
 prefers whole recordings that don't share video or telemetry with the training set.
-If that isn't possible, it uses a chronological split and resets history and plan
-targets at the split. Both sets need consecutive aligned samples. The same holdout
-is scored after every epoch, without updating the model. The app shows mean absolute
+When training and validation share a source, the chronological split keeps each
+usable pair's history and first label together. Targets can end at the split when
+the full windows overlap. Both sets need usable pairs. The same holdout is scored
+after every epoch, without updating the model. The app shows mean absolute
 errors for throttle, brake, left, and right separately, plus direction accuracy when
 an engaged gear is available. Held-out plan diagnostics report full-plan agreement and
 per-step errors and agreement across the forecast horizon.
@@ -578,9 +565,7 @@ An annotation set to use the full recording counts as one clip.
 The label list comes from [`recorded-training-labels.json`](src/data/recorded-training-labels.json).
 Labels removed from that list are treated as **Unlabeled** without dropping their clips.
 The progress bar switches from recording progress to epoch and batch progress once
-updates begin. Checkpoints saved with a batches-per-epoch setting load with their
-saved batch size and epoch count and use full passes on the next training run.
-Checkpoints from before recorded epochs require a new model.
+updates begin.
 
 ### Train with SAC from a recorded session
 
@@ -619,17 +604,19 @@ Each model file contains `format`, `algorithm`, `configuration`, and `model`.
 The desktop dialogs label these files **Kestrel self driving model** and default to
 `kestrel-self-driving-model.json`. The `format` is `kestrel-self-driving-model`.
 `configuration` owns the ordered input features and their normalization/encodings,
-the segmentation/depth feature encoding and projection size,
-history feature selection and timing, GRU size and layer normalization,
+the ordered segmentation labels, vision feature encoding and projection size,
+the consecutive-frame input encoding, GRU size and layer normalization,
 action plan times, shift timing, exploration and learning parameters, reward
 parameters, input freshness limits, checkpoint frequency, and aggression.
 `model` owns the game/car/track, per-timestep input count, learning step count,
-linear projection weights (`cameraProjectionWeights`: output rows, channel-major
-visual feature columns and a final bias),
+convolution weights (`cameraConvolutionWeights`: one row per filter, with channel-major
+kernel values and a final bias), dense projection weights (`cameraProjectionWeights`:
+one row per output, with filter-major activation values and a final bias),
 GRU weights (`gruWeights` with update, reset and candidate row blocks, each with
 input, previous hidden state and bias columns), optional GRU normalization scales and
 offsets (`gruNormWeights`), the actor output matrix (`outputWeights`),
-and the SAC parameters (`sac`), including the online and target critic weights.
+and the SAC parameters (`sac`), including the online and target critic weights and the
+target encoder weights.
 If present, `criticPretrainingSteps` counts the recorded samples used to fit the
 critics, separately from the policy's learning steps.
 An untrained document has `model: null`.
@@ -644,9 +631,7 @@ The app remembers the selected path while it is running; after restarting, use
 **Open model** to select it again. Model files require the desktop app.
 Validation checks supported encodings, finite values, resource limits, timing,
 feature names/order and the matrix dimensions derived from the configuration.
-If your checkpoint predicted individual gears, choose **New model** and retrain.
-Checkpoints with speed-dependent centerline sampling require a new model file
-because their weights were trained on the old sampling geometry.
+Select **New model** to retrain checkpoints that used grouped segmentation channels.
 Model files must specify `learning.sequenceSeconds`. Training uses the saved duration.
 
 Models are never saved in browser local storage. The old `acla.self-driving.model`,

@@ -3,8 +3,8 @@ import { mockDrivingGpu } from './driving-gpu-test-model';
 import { cloneConfig, DEFAULT_DRIVING_CONFIG, DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, DRIVING_MAX_GEAR, drivingCameraInputs,
     drivingGearIndex, drivingObservationInputs, drivingPolicyInputs, emptyRecordedSamplingWeights,
     RECORDED_SAMPLING_CATEGORIES, validateDrivingConfig } from './driving-model-config';
-import { DrivingMemory, drivingMemoryInputs } from './driving-memory';
-import { DRIVING_VISION_INPUTS } from './driving-vision-frame';
+import { DrivingMemory } from './driving-memory';
+import { DRIVING_CAMERA_CONV_OUTPUTS, drivingCameraConvInputs, DRIVING_CAMERA_FILTERS, DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH } from './driving-vision-frame';
 import { DrivingPolicy, emptyTrainingDocument, readTrainingDocument } from './driving-policy';
 import { drivingReward, readDrivingObservation, NEUTRAL } from './driving-observation';
 import { DrivingPlanTraining } from './driving-plan-training';
@@ -178,6 +178,9 @@ it.each([
 });
 
 it.each([
+    (c: any) => { delete c.model.cameraConvolutionWeights; },
+    (c: any) => { c.model.cameraConvolutionWeights[0].pop(); },
+    (c: any) => { c.model.cameraConvolutionWeights[0][0] = Infinity; },
     (c: any) => { delete c.model.sac; },
     (c: any) => { c.model.sac.logStds[0] = NaN; },
     (c: any) => { c.model.sac.logStds[0] = -8; },
@@ -185,6 +188,8 @@ it.each([
     (c: any) => { c.model.sac.criticWeights.pop(); },
     (c: any) => { c.model.sac.targetCriticWeights[0].pop(); },
     (c: any) => { delete c.model.sac.targetEncoder; },
+    (c: any) => { delete c.model.sac.targetEncoder.cameraConvolutionWeights; },
+    (c: any) => { c.model.sac.targetEncoder.cameraConvolutionWeights.pop(); },
     (c: any) => { c.model.sac.targetEncoder.gruWeights[0][0] = Infinity; },
     (c: any) => { delete c.model.sac.targetEncoder.cameraNormWeights; },
 ])('requires complete valid SAC online and target weights %#', (change) => {
@@ -211,17 +216,66 @@ it.each([
     expect(() => validateDrivingConfig(config)).toThrow(/configuration/);
 });
 
-it('keeps the segmentation and depth grid and projects it to 256 visual GRU inputs', () => {
+it('convolves both 64 × 36 segmentation and depth before projecting to 256 visual GRU inputs', () => {
     const config = cloneConfig();
+    const { observation } = trainingFixture();
+    config.segmentationLabels = [...observation.vision.classNames];
     expect(() => validateDrivingConfig(config)).not.toThrow();
     expect(drivingCameraInputs(config)).toBe(256);
     expect(drivingPolicyInputs(config)).toBe(drivingObservationInputs(config) + 256 + 2);
-    const { observation } = trainingFixture();
-    const saved = new DrivingPolicy(observation.context, observation.features.length).checkpoint();
-    expect(saved.model).not.toHaveProperty('cameraWeights');
-    expect(saved.model.sac.targetEncoder).not.toHaveProperty('cameraWeights');
+    const saved = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    expect([DRIVING_VISION_WIDTH, DRIVING_VISION_HEIGHT]).toEqual([64, 36]);
+    expect(saved.model.cameraConvolutionWeights).toHaveLength(DRIVING_CAMERA_FILTERS);
+    const columns = drivingCameraConvInputs(config.segmentationLabels.length) + 1;
+    expect(saved.model.cameraConvolutionWeights.every((row) => row.length === columns)).toBe(true);
+    expect(saved.model.sac.targetEncoder.cameraConvolutionWeights).toEqual(saved.model.cameraConvolutionWeights);
     expect(saved.model.cameraProjectionWeights).toHaveLength(256);
-    expect(saved.model.cameraProjectionWeights.every((row) => row.length === DRIVING_VISION_INPUTS + 1)).toBe(true);
+    expect(saved.model.cameraProjectionWeights.every((row) => row.length === DRIVING_CAMERA_CONV_OUTPUTS + 1)).toBe(true);
+    expect(readTrainingDocument(JSON.parse(JSON.stringify(saved)))).toEqual(saved);
+    saved.configuration.segmentationLabels.push('new class');
+    expect(() => DrivingPolicy.restore(saved)).toThrow(/checkpoint/);
+});
+
+it('migrates blank model files from grouped segmentation and rejects grouped weights', () => {
+    const config = cloneConfig();
+    config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
+    const blank = emptyTrainingDocument(config);
+    const oldConfig = JSON.parse(JSON.stringify(config));
+    oldConfig.observation.visionEncoding = 'track-vision-segmentation-depth-64x36-v2';
+    delete oldConfig.segmentationLabels;
+    expect(readTrainingDocument({ ...blank, configuration: oldConfig })).toEqual(blank);
+
+    const { observation } = trainingFixture();
+    const saved = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    expect(() => DrivingPolicy.restore({ ...saved, configuration: oldConfig })).toThrow(/grouped segmentation channels/);
+});
+
+it('binds ordered visual labels without replacing previously trained telemetry dynamics', async () => {
+    const config = cloneConfig();
+    config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
+    const { observation } = trainingFixture();
+    const policy = new DrivingPolicy(observation.context, observation.features.length, Math.random, config);
+    const input = new DrivingMemory(config).encode(observation);
+    const encoded = policy.encodeDynamicsObservation(input, 1)!;
+    await policy.trainRecordedDynamicsAsync([{ input: encoded, next: encoded, action: { pedal: 0.4, steering: 0.1, gear: 1 },
+        reward: 0.5, elapsedSeconds: 0.1 }], () => true);
+
+    const unbound = DrivingPolicy.restore(policy.checkpoint());
+    const before = unbound.checkpoint();
+    expect(before.configuration.segmentationLabels).toEqual([]);
+    expect(before.model.dynamics?.steps).toBe(1);
+    const labels = observation.vision.classNames;
+    unbound.bindSegmentationLabels(labels);
+    expect(unbound.matches(observation)).toBe(true);
+    const wrongOrder = [...labels].reverse();
+    expect(unbound.matches({ ...observation, vision: { ...observation.vision, classNames: wrongOrder } })).toBe(false);
+    expect(() => unbound.bindSegmentationLabels(wrongOrder)).toThrow(/labels differ/);
+
+    const saved = unbound.checkpoint();
+    expect(saved.configuration.segmentationLabels).toEqual(labels);
+    expect(saved.model.dynamics).toEqual(before.model.dynamics);
+    expect(saved.model.outputWeights).toEqual(before.model.outputWeights);
+    expect(readTrainingDocument(saved)).toEqual(saved);
 });
 
 it('starts fresh normalization parameters and round-trips their learned values', async () => {
@@ -235,6 +289,8 @@ it('starts fresh normalization parameters and round-trips their learned values',
     expect(initial.model.cameraNormWeights).toEqual([[1, 1, 1, 1], [0, 0, 0, 0]]);
     expect(initial.model.gruNormWeights).toEqual([Array(9).fill(1), [1, 1, 1, 0, 0, 0, 0, 0, 0]]);
     expect(initial.model.gruWeights.every((row) => row[row.length - 1] === 0)).toBe(true);
+    initial.model.cameraConvolutionWeights[0][0] = 0.15;
+    initial.model.sac.targetEncoder.cameraConvolutionWeights[0][0] = -0.25;
     initial.model.cameraNormWeights![0][0] = 1.2;
     initial.model.gruNormWeights![1][0] = -0.1;
     expect(policy.checkpoint().model.cameraNormWeights![0][0]).toBe(1);
@@ -292,15 +348,12 @@ it.each([
     expect(() => readTrainingDocument(document)).toThrow(/configuration/);
 });
 
-it('rebuilds the whole observation, memory, network and plan from a non-default JSON document', async () => {
+it('rebuilds the observation, network and plan from a non-default JSON document', () => {
     const config = cloneConfig();
     config.observation.features.reverse();
     config.observation.velocityScale = 50;
     config.observation.categoryBits = 8;
     config.network.cameraProjectionUnits = 8;
-    config.memory.windowMs = 600;
-    config.memory.intervalMs = 300;
-    config.memory.features = ['speed', 'localVelocity', 'vision'];
     config.network.hiddenUnits = 7;
     config.actions.planTimesSeconds = [0, 0.3, 1.2];
     config.aggression = 75;
@@ -311,9 +364,9 @@ it('rebuilds the whole observation, memory, network and plan from a non-default 
     expect(observation.features.slice(-3)).toEqual([0.02, 0.6, 0]);
     const memory = new DrivingMemory(config);
     memory.encode(observation);
-    const features = memory.encode({ ...observation, capturedAt: 1300 });
-    expect(features.features).toHaveLength(observation.features.length + 2 * (2 + 1 + 3));
-    expect(features.features.slice(0, 6)).toEqual([1, 0.5, 0.3, 0.02, 0.6, 0]);
+    const input = memory.encode({ ...observation, capturedAt: 1300 });
+    expect(input.features).toEqual(observation.features);
+    expect(input.history).toEqual([{ capturedAt: observation.capturedAt, vision: observation.vision }]);
     const original = new DrivingPolicy(observation.context, observation.features.length, () => 0.6, config);
     const json = JSON.stringify(original.checkpoint());
     const restored = DrivingPolicy.restore(JSON.parse(json));
@@ -323,6 +376,34 @@ it('rebuilds the whole observation, memory, network and plan from a non-default 
     expect(restored.planTimes).toEqual([0, 0.3, 1.2]);
     expect(restored.checkpoint()).toEqual(JSON.parse(json));
     expect(restored.checkpoint()).not.toHaveProperty('version');
+});
+
+it.each([
+    { encoding: 'consecutive-frames' },
+    { encoding: 'newest-per-bin-presence-age', intervalMs: 300, windowMs: 600, features: ['speed', 'vision'] },
+])('upgrades blank documents and rejects saved weights using historical telemetry (%j)', (memory) => {
+    const { observation } = trainingFixture();
+    const config = cloneConfig();
+    config.network.hiddenUnits = 2;
+    const blank = emptyTrainingDocument(config);
+    const legacy = { ...blank, configuration: { ...blank.configuration, memory } };
+    const stored = JSON.stringify(legacy);
+    expect(readTrainingDocument(legacy)).toEqual(blank);
+    expect(JSON.stringify(legacy)).toBe(stored);
+    const { model } = new DrivingPolicy(observation.context, observation.features.length, () => 0.6, config).checkpoint();
+    expect(() => readTrainingDocument({ ...legacy, model })).toThrow(/historical telemetry/);
+    expect(() => DrivingPolicy.restore({ ...legacy, model })).toThrow(/historical telemetry/);
+});
+
+it.each([
+    { windowMs: 0 }, { intervalMs: 0 }, { intervalMs: 901 }, { intervalMs: 299 },
+    { features: ['referenceOffset'] }, { features: ['speed', 'speed'] }, { extra: true },
+])('rejects malformed legacy memory settings %#', (overrides) => {
+    const document = JSON.parse(JSON.stringify(emptyTrainingDocument()));
+    document.configuration.memory = {
+        encoding: 'newest-per-bin-presence-age', intervalMs: 300, windowMs: 900, features: ['speed'], ...overrides,
+    };
+    expect(() => readTrainingDocument(document)).toThrow(/configuration/);
 });
 
 it('detects different feature meaning or ordering even when the vector length is unchanged', () => {
@@ -756,7 +837,7 @@ it('omits instability settings and rejects model JSON that still includes them',
 
 it.each([
     (c: any) => { c.observation.features.push('referenceOffset'); },
-    (c: any) => { c.memory.features.push('referenceOffset'); },
+    (c: any) => { c.memory.features = ['referenceOffset']; },
     (c: any) => { c.observation.referenceFrame = 'car-local-right-forward-up'; },
     (c: any) => { c.observation.referenceOffsetScale = 20; },
     (c: any) => { c.reward.proximityScale = 3; },
@@ -766,7 +847,6 @@ it.each([
 ])('rejects removed reference-error model settings without migration %#', (change) => {
     const document = emptyTrainingDocument();
     expect(document.configuration.observation.features).not.toContain('referenceOffset');
-    expect(document.configuration.memory.features).not.toContain('referenceOffset');
     change(document.configuration);
     const original = JSON.stringify(document);
     expect(() => readTrainingDocument(document)).toThrow(/configuration/);
@@ -779,17 +859,20 @@ it.each([
     (c: any) => { c.observation.categoryEncoding = 'unknown'; },
     (c: any) => { c.observation.features[0] = 'unknown'; },
     (c: any) => { c.observation.features[0] = c.observation.features[1]; },
+    (c: any) => { c.segmentationLabels = ['track', 'track']; },
+    (c: any) => { c.segmentationLabels = ['']; },
+    (c: any) => { delete c.segmentationLabels; },
     (c: any) => { c.observation.gForceScale = 0; },
     (c: any) => { c.network.type = 'lstm'; },
+    (c: any) => { c.network.type = 'track-vision-gru'; },
     (c: any) => { c.network.cameraProjectionUnits = 0; },
     (c: any) => { c.network.cameraProjectionUnits = 257; },
     (c: any) => { c.network.cameraProjectionUnits = 1.5; },
     (c: any) => { c.observation.visionEncoding = 'unsupported'; },
+    (c: any) => { c.observation.visionEncoding = 'track-vision-segmentation-depth-12x6-v1'; },
     (c: any) => { c.network.hiddenUnits = 0; },
-    (c: any) => { c.memory.windowMs = 0; },
-    (c: any) => { c.memory.intervalMs = 0; },
-    (c: any) => { c.memory.intervalMs = c.memory.windowMs + 1; },
-    (c: any) => { c.memory.windowMs = 30000; c.memory.intervalMs = 299; },
+    (c: any) => { c.memory.encoding = 'unsupported'; },
+    (c: any) => { c.memory.windowMs = 900; },
     (c: any) => { c.actions.planTimesSeconds = [0, 1, 0.5]; },
     (c: any) => { c.actions.outputs.reverse(); },
     (c: any) => { c.learning.pedalExplorationSigma = 0; },
@@ -825,11 +908,9 @@ it('initializes weights within a small JSON weight limit', () => {
     expect(() => DrivingPolicy.restore(policy.checkpoint())).not.toThrow();
 });
 
-it('runs the control loop with saved memory dimensions and pulse duration', async () => {
+it('runs the control loop with the saved pulse duration', async () => {
     jest.useFakeTimers();
     const config = cloneConfig();
-    config.memory.windowMs = 400;
-    config.memory.intervalMs = 100;
     config.actions.shiftPulseMs = 50;
     config.runtime.controlIntervalMs = 50;
     let now = 1000;
@@ -847,12 +928,16 @@ it('runs the control loop with saved memory dimensions and pulse duration', asyn
     const decide = jest.spyOn(policy, 'decideAsync');
     const initialize = jest.spyOn(policy, 'initializeGpu');
     const controller = { connect: jest.fn(), disconnect: jest.fn(), apply: jest.fn().mockResolvedValue(undefined) };
-    const loop = new DrivingTrainingLoop(new DrivingControlOutput(controller), () => ({ observation }), () => undefined, () => now);
+    const read = () => ({ observation, historicalObservations: [150, 100, 50].map((age) => ({
+        ...observation, capturedAt: observation.capturedAt - age, measuredAt: observation.measuredAt - age,
+    })) });
+    const loop = new DrivingTrainingLoop(new DrivingControlOutput(controller), read, () => undefined, () => now);
     const flush = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
     try {
         await loop.start(policy, false); await flush();
         expect(loop.state.action.shiftUp).toBe(true);
-        expect(decide.mock.calls[0][0].features).toHaveLength(observation.features.length + drivingMemoryInputs(config));
+        expect(decide.mock.calls[0][0].features).toEqual(observation.features);
+        expect(decide.mock.calls[0][0].history.map(({ capturedAt }) => capturedAt)).toEqual([850, 900, 950]);
         now = 1050;
         jest.advanceTimersByTime(50); await flush();
         expect(loop.state.action.shiftUp).toBe(false);

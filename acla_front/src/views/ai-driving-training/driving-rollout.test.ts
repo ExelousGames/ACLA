@@ -10,6 +10,8 @@ import { ManualControls } from './driving-control';
 import { trainingFixture } from './training-fixtures';
 
 const flush = async () => { for (let i = 0; i < 100; i++) await Promise.resolve(); };
+const sampleInput = (marker: number) => ({ features: [marker],
+    vision: { classNames: [], features: new Float32Array(0) }, history: [] });
 beforeEach(() => { jest.useFakeTimers(); mockDrivingGpu(); });
 afterEach(() => { jest.restoreAllMocks(); jest.useRealTimers(); });
 
@@ -49,8 +51,8 @@ it('keeps the full multi-step return when identical controls have multiple ackno
 });
 
 it('includes the terminal reward and retains the original input and executed controls', () => {
-    const oldInput = { features: [0], vision: [] }, input = { features: [1], vision: [] };
-    const next = { features: [2], vision: [] }, terminal = { features: [3], vision: [] };
+    const oldInput = sampleInput(0), input = sampleInput(1);
+    const next = sampleInput(2), terminal = sampleInput(3);
     const decision = { input: oldInput, plan: [{ latent: [0, 0, 0] }] } as unknown as PolicyDecision;
     const action = { pedal: 0.4, steering: 0.3, gear: 4 };
     const credits = [{ step: 0, weight: 1, action, gear: 4, gears: { max: 10 } }];
@@ -71,7 +73,7 @@ it('includes the terminal reward and retains the original input and executed con
 });
 
 it('stops accumulating at a missing interval and bootstraps from the last contiguous observation', () => {
-    const next = { features: [1], vision: [] }, finalInput = { features: [2], vision: [] };
+    const next = sampleInput(1), finalInput = sampleInput(2);
     const samples = [{ decision: {} as PolicyDecision, credits: [], rewardShare: 1 }];
     const targets = drivingSequenceTargets([
         { startedAt: 1000, endedAt: 1200, reward: 1, next, samples },
@@ -87,14 +89,17 @@ function setup(sequenceSeconds = 4) {
     config.network.hiddenUnits = 2;
     config.network.cameraProjectionUnits = 2;
     const policy = new DrivingPolicy(fixture.observation.context, fixture.observation.features.length, () => 0.1, config);
-    let now = 1000, input: ObservationResult = { observation: fixture.observation };
+    const withHistory = (observation: DrivingObservation): ObservationResult => ({ observation,
+        historicalObservations: [60, 40, 20].map((age) => ({ ...observation,
+            capturedAt: observation.capturedAt - age, measuredAt: observation.measuredAt - age })) });
+    let now = 1000, input = withHistory(fixture.observation);
     const controller = { apply: jest.fn().mockResolvedValue(undefined), connect: jest.fn(), disconnect: jest.fn() };
     const manual = jest.fn<Promise<ManualControls | null>, []>().mockResolvedValue({ action: NEUTRAL, toggleControl: false });
     const loop = new DrivingTrainingLoop(new DrivingControlOutput(controller), () => input, jest.fn(), () => now, manual);
     const frame = async (at: number, offTrack = false, motion?: Pick<DrivingObservation, 'localVelocity' | 'speed'>) => {
         now = at;
-        input = { observation: { ...fixture.observation, capturedAt: at, measuredAt: at,
-            normalizedPosition: 0.25 + (at - 1000) / 1e6, offTrack, ...motion } };
+        input = withHistory({ ...fixture.observation, capturedAt: at, measuredAt: at,
+            normalizedPosition: 0.25 + (at - 1000) / 1e6, offTrack, ...motion });
         jest.advanceTimersByTime(100); await flush();
     };
     return { policy, loop, controller, manual, frame, invalid: async () => {

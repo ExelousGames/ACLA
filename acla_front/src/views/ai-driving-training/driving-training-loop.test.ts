@@ -2,12 +2,12 @@ import { mockDrivingGpu } from './driving-gpu-test-model';
 import { DrivingGpuModel } from './driving-gpu-model';
 import { DrivingTrainingLoop } from './driving-training-loop';
 import { DrivingPolicy, PlanStepCredit, PolicyDecision } from './driving-policy';
-import { drivingControllerAction, NEUTRAL, ObservationResult, readDrivingObservation } from './driving-observation';
+import { drivingControllerAction, type DrivingObservation, NEUTRAL, ObservationResult, readDrivingObservation } from './driving-observation';
 import { circuitMapFixture, trainingFixture } from './training-fixtures';
 import { normalizedAggression, referenceSpeedTargets } from './driving-reference';
 import { ManualControls } from './driving-control';
 import { DrivingControlOutput } from './driving-control-output';
-import { DrivingMemory, DrivingPolicyInput, drivingMemoryInputs, drivingMemorySlotInputs } from './driving-memory';
+import { DrivingMemory, DrivingPolicyInput } from './driving-memory';
 import { cloneConfig, DRIVING_GEAR_COUNT, DRIVING_MIN_GEAR, drivingGearIndex } from './driving-model-config';
 import { DrivingImpactMonitor } from './driving-impact-monitor';
 
@@ -344,9 +344,14 @@ it.each(['stop', 'handoff', 'invalid', 'gap'] as const)('discards unfinished pla
     await run.loop.stop();
 });
 
+function recentHistory(observation: DrivingObservation) {
+    return [60, 40, 20].map((age) => ({ ...observation,
+        capturedAt: observation.capturedAt - age, measuredAt: observation.measuredAt - age }));
+}
+
 function setup(withManual = false, readImpact?: ConstructorParameters<typeof DrivingTrainingLoop>[5]) {
     const fixture = trainingFixture();
-    let input: ObservationResult = { observation: fixture.observation };
+    let input: ObservationResult = { observation: fixture.observation, historicalObservations: recentHistory(fixture.observation) };
     let now = 1000;
     const controller = { connect: jest.fn(), disconnect: jest.fn(), apply: jest.fn().mockResolvedValue(undefined) };
     const publish = jest.fn();
@@ -356,7 +361,11 @@ function setup(withManual = false, readImpact?: ConstructorParameters<typeof Dri
     const loop = new DrivingTrainingLoop(new DrivingControlOutput(controller), () => input, publish, () => now, withManual ? manual : undefined, readImpact);
     return { fixture, controller, policy, loop, publish, manual,
         input: (next: ObservationResult, time: number, measuredAt = next.observation?.capturedAt) => {
-            input = next.observation ? { ...next, observation: { ...next.observation, measuredAt: measuredAt! } } : next;
+            if (next.observation) {
+                const observation = { ...next.observation, measuredAt: measuredAt! };
+                input = { ...next, observation, historicalObservations: 'historicalObservations' in next
+                    ? next.historicalObservations : recentHistory(observation) };
+            } else input = next;
             now = time;
         } };
 }
@@ -575,7 +584,8 @@ it.each([true, false])('reuses learned weights in a new game, car and map after 
 
 async function plannedDecision(run: ReturnType<typeof setup>, direction = 1) {
     await run.policy.initializeGpu();
-    const decision = await run.policy.decideAsync(new DrivingMemory(run.policy.configuration).encode(run.fixture.observation), false);
+    const { observation } = run.fixture;
+    const decision = await run.policy.decideAsync(new DrivingMemory(run.policy.configuration).encode(observation, recentHistory(observation)), false);
     decision.plan.forEach((slot, step) => {
         slot.action = { pedal: Math.min(0.98, 0.2 + step * 0.02), steering: direction * Math.min(0.98, (step + 1) * 0.02), gear: 1 };
         slot.latent = [Math.atanh(slot.action.pedal), Math.atanh(slot.action.steering)];
@@ -1770,9 +1780,9 @@ it.each([true, false])('profiles model work on fresh AI cycles and retains it wh
     let elapsed = 0;
     jest.spyOn(performance, 'now').mockImplementation(() => elapsed);
     const encode = DrivingMemory.prototype.encode;
-    jest.spyOn(DrivingMemory.prototype, 'encode').mockImplementation(function (this: DrivingMemory, observation) {
+    jest.spyOn(DrivingMemory.prototype, 'encode').mockImplementation(function (this: DrivingMemory, ...args) {
         elapsed += 2;
-        return encode.call(this, observation);
+        return encode.apply(this, args);
     });
     const decide = run.policy.decideAsync.bind(run.policy);
     jest.spyOn(run.policy, 'decideAsync').mockImplementation(async (...args) => { elapsed += 7; return holdGear(await decide(...args)); });
@@ -1785,11 +1795,11 @@ it.each([true, false])('profiles model work on fresh AI cycles and retains it wh
     jest.mocked(gpu.finishTraining).mockImplementation(async () => {
         elapsed += 17;
         expect(run.loop.getModelTimingSnapshot()).toMatchObject({ currentStage: 'learningWait', stageElapsedMs: 17,
-            stages: { learning: 11 }, historyLength: 1 });
+            stages: { learning: 11 }, historyLength: 3 });
     });
     const first = run.loop.getModelTimingSnapshot();
     expect(first).toMatchObject({ capturedAt: 1000, training: train, source: 'ai', state: 'complete', currentStage: null,
-        stages: { inference: 7, control: 3 }, totalMs: 10, historyLength: 0 });
+        stages: { inference: 7, control: 3 }, totalMs: 10, historyLength: 3 });
     expect(first?.stages.learning).toBeUndefined();
     expect(first?.stages.learningWait).toBeUndefined();
     jest.advanceTimersByTime(200); await flush();
@@ -1797,7 +1807,7 @@ it.each([true, false])('profiles model work on fresh AI cycles and retains it wh
     run.input({ observation: { ...run.fixture.observation, capturedAt: 1200 } }, 1200);
     jest.advanceTimersByTime(200); await flush();
     const second = run.loop.getModelTimingSnapshot();
-    expect(second).toMatchObject({ capturedAt: 1200, state: 'complete', totalMs: train ? 38 : 7, historyLength: 1 });
+    expect(second).toMatchObject({ capturedAt: 1200, state: 'complete', totalMs: train ? 38 : 7, historyLength: 3 });
     expect(second?.stages.control).toBe(train ? 3 : 0); // Evaluation keeps the agreeing plan.
     expect(second?.stages.learning).toBe(train ? 11 : undefined);
     expect(second?.stages.learningWait).toBe(train ? 17 : undefined);
@@ -1811,7 +1821,7 @@ it.each([true, false])('profiles model work on fresh AI cycles and retains it wh
     expect(run.loop.getModelTimingSnapshot()).toMatchObject({ capturedAt: 1400, training: false, state: 'complete' });
     expect(run.loop.getModelTimingSnapshot()?.stages.learning).toBeUndefined();
     expect(run.loop.getModelTimingSnapshot()?.stages.learningWait).toBeUndefined();
-    expect(run.loop.getModelTimingSnapshot()?.historyLength).toBe(0);
+    expect(run.loop.getModelTimingSnapshot()?.historyLength).toBe(3);
     await run.loop.stop();
 });
 
@@ -1826,7 +1836,7 @@ it('retains separate CPU and wait timings when GPU completion fails', async () =
     run.input({ observation: { ...run.fixture.observation, capturedAt: 1200 } }, 1200);
     jest.advanceTimersByTime(200); await flush();
     expect(run.loop.getModelTimingSnapshot()).toMatchObject({ state: 'incomplete', currentStage: null,
-        stages: { learning: 0, learningWait: 19 }, totalMs: 19, historyLength: 1 });
+        stages: { learning: 0, learningWait: 19 }, totalMs: 19, historyLength: 3 });
     expect(run.loop.getModelTimingSnapshot()?.stages.inference).toBe(0); // Inference preceded the failed learning wait.
     expect(run.loop.state).toMatchObject({ mode: 'idle', status: 'GPU lost' });
 });
@@ -1864,7 +1874,7 @@ it.each([true, false])('scores progress once per fresh frame without reference-l
         episodeReward += run.loop.state.reward!.total;
         expect(run.loop.state.episodeReward).toBeCloseTo(episodeReward);
         expect(learn.mock.calls.slice(-1)).toEqual(train ? [[expect.anything(), run.loop.state.reward!.total,
-            expect.objectContaining({ features: expect.any(Array), vision: expect.any(Array) }), 0.2, expect.any(Array)]] : []);
+            expect.objectContaining({ features: expect.any(Array), history: expect.any(Array) }), 0.2, expect.any(Array)]] : []);
         const reward = run.loop.state.reward;
         jest.advanceTimersByTime(100); await flush();
         expect(run.loop.state.reward).toBe(reward); // Repeated images do not count reward again.
@@ -1934,30 +1944,41 @@ it.each([true, false])('learns and reports reward without a yaw reversal penalty
     await run.loop.stop();
 });
 
-it.each([true, false])('passes five seconds of history to decisions and critic learning (training=%s)', async (train) => {
+it.each([true, false])('passes three history frames to decisions and critic learning (training=%s)', async (train) => {
     const run = setup();
     run.policy = new DrivingPolicy(run.fixture.observation.context, run.fixture.observation.features.length, () => 0.1);
     const decide = jest.spyOn(run.policy, 'decideAsync');
     const learn = collectedTransitions(run.policy);
+    const captures = [...recentHistory(run.fixture.observation), run.fixture.observation];
+    const publish = (observation: DrivingObservation) => {
+        run.input({ observation, historicalObservations: captures.slice(-3) }, observation.capturedAt);
+        captures.push(observation);
+    };
     run.loop.start(run.policy, train); await flush();
-    const first = await decide.mock.results[0].value;
-    expect(first.input.features.slice(0, drivingMemoryInputs())).toEqual(new Array(drivingMemoryInputs()).fill(0));
+    const first: PolicyDecision = await decide.mock.results[0].value;
+    expect(first.input.history.map(({ capturedAt }) => capturedAt)).toEqual([940, 960, 980]);
     for (let capturedAt = 1200; capturedAt <= 6000; capturedAt += 200) {
         const features = run.fixture.observation.features.slice();
-        features[3] = 0.5;
-        run.input({ observation: { ...run.fixture.observation, capturedAt, features } }, capturedAt);
+        features[3] = capturedAt / 10000;
+        const vision = { ...run.fixture.observation.vision, features: run.fixture.observation.vision.features.slice() };
+        vision.features[0] = capturedAt / 10000;
+        publish({ ...run.fixture.observation, capturedAt, measuredAt: capturedAt, features, vision });
         jest.advanceTimersByTime(200); await flush();
     }
     const current = decide.mock.calls[decide.mock.calls.length - 1][0];
-    expect(current.features[16 * drivingMemorySlotInputs() + 1]).toBe(1); // Oldest input is exactly five seconds old.
-    expect(current.features.slice(16 * drivingMemorySlotInputs() + 2, 17 * drivingMemorySlotInputs()))
-        .toEqual(run.fixture.observation.features);
+    expect(current.history.map(({ capturedAt }) => capturedAt)).toEqual([5400, 5600, 5800]);
+    expect(current.history.map(({ vision }) => vision.features[0])).toEqual(
+        Array.from(new Float32Array([0.54, 0.56, 0.58])));
+    current.history.forEach((frame) => expect(frame).not.toHaveProperty('features'));
+    expect(current.features[3]).toBe(0.6);
     expect(learn).toHaveBeenCalledTimes(train ? 25 : 0);
     expect(learn.mock.calls[0]?.[0]).toBe(train ? first : undefined);
     expect(learn.mock.calls[learn.mock.calls.length - 1]?.[2]).toEqual(train ? current : undefined);
-    run.input({ observation: { ...run.fixture.observation, capturedAt: 6200 } }, 6200);
+    publish({ ...run.fixture.observation, capturedAt: 6200, measuredAt: 6200 });
     jest.advanceTimersByTime(200); await flush();
-    expect(decide.mock.calls[decide.mock.calls.length - 1][0].features[16 * drivingMemorySlotInputs() + 5]).toBe(0.5);
+    const next = decide.mock.calls[decide.mock.calls.length - 1][0];
+    expect(next.history.map(({ capturedAt }) => capturedAt)).toEqual([5600, 5800, 6000]);
+    expect(next.history[0].vision.features[0]).toBeCloseTo(0.56);
     await run.loop.stop();
 });
 
@@ -1969,7 +1990,7 @@ it.each(['stop', 'handoff', 'invalid', 'gap'] as const)('discards history after 
     run.loop.start(run.policy, false); await flush();
     run.input({ observation: { ...run.fixture.observation, capturedAt: 1200 } }, 1200);
     jest.advanceTimersByTime(200); await flush();
-    expect(decide.mock.calls[decide.mock.calls.length - 1][0].features[0]).toBe(1);
+    expect(decide.mock.calls[decide.mock.calls.length - 1][0].history).toHaveLength(3);
     if (boundary === 'stop') await run.loop.stop();
     if (boundary === 'handoff') {
         run.loop.setControlSource('manual');
@@ -1981,10 +2002,21 @@ it.each(['stop', 'handoff', 'invalid', 'gap'] as const)('discards history after 
         jest.advanceTimersByTime(100); await flush();
     }
     const capturedAt = boundary === 'gap' ? 2800 : 1400;
-    run.input({ observation: { ...run.fixture.observation, capturedAt } }, capturedAt);
+    const observations = Array.from({ length: 4 }, (_, i) => ({ ...run.fixture.observation,
+        capturedAt: capturedAt + i * 200, measuredAt: capturedAt + i * 200 }));
+    const previousCount = decide.mock.calls.length;
+    run.input({ observation: observations[0], historicalObservations: [] }, capturedAt);
     if (boundary === 'stop') run.loop.start(run.policy, false);
     jest.advanceTimersByTime(200); await flush();
-    expect(decide.mock.calls[decide.mock.calls.length - 1][0].features.slice(0, drivingMemoryInputs()).every((value) => value === 0)).toBe(true);
+    expect(decide).toHaveBeenCalledTimes(previousCount);
+    expect(run.loop.state.action).toEqual(NEUTRAL);
+    for (let i = 1; i < observations.length; i++) {
+        run.input({ observation: observations[i], historicalObservations: observations.slice(0, i) }, observations[i].capturedAt);
+        jest.advanceTimersByTime(200); await flush();
+        expect(decide).toHaveBeenCalledTimes(previousCount + Number(i === 3));
+    }
+    expect(decide.mock.calls[previousCount][0].history.map((frame) => frame.capturedAt))
+        .toEqual(observations.slice(0, 3).map((frame) => frame.capturedAt));
     await run.loop.stop();
 });
 
@@ -2227,7 +2259,7 @@ it.each([true, false])('routes manual control through vJoy between images withou
     expect(decide).toHaveBeenCalledTimes(2);
     const [firstInputAfterReturn] = decide.mock.calls[1];
     expect(firstInputAfterReturn.recurrent?.capturedAt).toBe(1500);
-    expect(firstInputAfterReturn.features.slice(0, drivingMemoryInputs()).every((value) => value === 0)).toBe(true);
+    expect(firstInputAfterReturn.history.map(({ capturedAt }) => capturedAt)).toEqual([1440, 1460, 1480]);
     expect(learn).not.toHaveBeenCalled(); // No mixed-driver transition on return either.
     expect(await run.policy.checkpointAsync()).toEqual(before);
     await run.loop.stop();
@@ -2258,7 +2290,7 @@ it('waits for fresh AI inputs after acknowledging neutral on return from human c
     expect(decide).toHaveBeenCalledTimes(1);
     const [input] = decide.mock.calls[0];
     expect(input.recurrent?.capturedAt).toBe(1200);
-    expect(input.features.slice(0, drivingMemoryInputs()).every((value) => value === 0)).toBe(true);
+    expect(input.history.map(({ capturedAt }) => capturedAt)).toEqual([1140, 1160, 1180]);
     expect(learn).not.toHaveBeenCalled();
     await run.loop.stop();
 });
@@ -2511,10 +2543,9 @@ it('waits for the effect of an acknowledged action and learns only once per new 
     expect(reward.timing).toBeCloseTo(-0.084);
     expect(reward.progress).toBeGreaterThan(0);
     expect(reward.total).toBeCloseTo(-0.059 + reward.steeringChange + reward.throttleChange + reward.brakeChange);
-    const memory = new DrivingMemory();
-    memory.encode(run.fixture.observation);
+    const next = { ...run.fixture.observation, capturedAt: 1200, measuredAt: 1200 };
     expect(learn).toHaveBeenLastCalledWith(expect.anything(), reward.total,
-        memory.encode({ ...run.fixture.observation, capturedAt: 1200 }), 0.2, expect.any(Array));
+        new DrivingMemory().encode(next, recentHistory(next)), 0.2, expect.any(Array));
     expect(run.loop.state.episodeReward).toBe(reward.total);
     jest.advanceTimersByTime(100); await flush();
     expect(run.policy.steps).toBe(1);
@@ -2538,7 +2569,7 @@ it.each([true, false].flatMap((train) => [0.248, 0.25].map((normalizedPosition) 
     expect(reward.total).toBeCloseTo(reward.progress + reward.timing + reward.steeringChange + reward.throttleChange + reward.brakeChange);
     expect(run.loop.state.episodeReward).toBe(reward.total);
     expect(learn.mock.calls.slice(-1)).toEqual(train ? [[expect.anything(), reward.total,
-        expect.objectContaining({ features: expect.any(Array), vision: expect.any(Array) }), 0.2, expect.any(Array)]] : []);
+        expect.objectContaining({ features: expect.any(Array), history: expect.any(Array) }), 0.2, expect.any(Array)]] : []);
     await run.loop.stop();
 });
 
@@ -2568,7 +2599,7 @@ it.each([true, false].flatMap((train) => [40, 160].map((speed) => ({ train, spee
         episodeReward += reward.total;
         expect(run.loop.state.episodeReward).toBeCloseTo(episodeReward);
         expect(learn.mock.calls.slice(-1)).toEqual(train ? [[expect.anything(), reward.total,
-            expect.objectContaining({ features: expect.any(Array), vision: expect.any(Array) }), 0.2, expect.any(Array)]] : []);
+            expect.objectContaining({ features: expect.any(Array), history: expect.any(Array) }), 0.2, expect.any(Array)]] : []);
     }
     expect(learn).toHaveBeenCalledTimes(train ? throttles.length : 0);
     await run.loop.stop();
@@ -2626,12 +2657,12 @@ it.each((['ai', 'manual'] as const).flatMap((source) => [true, false].map((train
         action: source === 'ai' ? NEUTRAL : manual.action, reward: null });
     expect(run.loop.state.status).toContain(source === 'ai' ? 'Lap position jumped' : 'learning off');
     expect((await run.policy.checkpointAsync())).toEqual(before);
-    run.input({ observation: { ...run.fixture.observation, capturedAt: 1100 } }, 1100);
+    run.input({ observation: { ...run.fixture.observation, capturedAt: 1150 } }, 1150);
     jest.advanceTimersByTime(50); await flush();
     expect(run.loop.state.status).not.toContain('Lap position jumped');
     expect(run.loop.state.action).not.toEqual(NEUTRAL);
     expect((await run.policy.checkpointAsync())).toEqual(before);
-    run.input({ observation: { ...run.fixture.observation, capturedAt: 1200 } }, 1200);
+    run.input({ observation: { ...run.fixture.observation, capturedAt: 1250 } }, 1250);
     jest.advanceTimersByTime(50); await flush();
     expect(run.policy.steps).toBe(train && source === 'ai' ? 1 : 0);
     expect((await run.policy.checkpointAsync())).toEqual(train && source === 'ai' ? expect.not.objectContaining(before) : before);
@@ -2891,9 +2922,9 @@ it.each([true, false])('attributes reward to the action’s aggression while the
     expect(run.loop.state.reward!.speedComparison?.target).toBeCloseTo(99.2);
     expect(run.loop.state.reward!.speedComparison?.targetAcceleration).toBeCloseTo(-0.8 / 0.72);
     expect(run.loop.state.reward!.timing).toBeCloseTo(0);
-    const memory = new DrivingMemory();
-    memory.encode(withAggression(0, 1000, 0.25));
-    expect(decide).toHaveBeenLastCalledWith(memory.encode(next), train, expect.anything(), { throttleLimited: false, currentGear: observation.gear });
+    const latest = { ...next, measuredAt: next.capturedAt };
+    expect(decide).toHaveBeenLastCalledWith(new DrivingMemory().encode(latest, recentHistory(latest)), train,
+        expect.anything(), { throttleLimited: false, currentGear: observation.gear });
     expect(learn).toHaveBeenCalledTimes(train ? 1 : 0);
     expect(learn.mock.calls[0]?.[0].input.features.slice(-3)[0]).toBe(train ? -1 : undefined);
     expect((await run.policy.checkpointAsync())).toEqual(train ? expect.not.objectContaining(before) : before);

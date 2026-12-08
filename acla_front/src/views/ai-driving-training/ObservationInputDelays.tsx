@@ -96,6 +96,6 @@ function TimingDetails({ snapshot, telemetryMaxAgeMs, visionMaxAgeMs }: TimingDe
         <p className="driving-note">Training CPU preparation / submission measures work through the last SAC learning submission.
             GPU completion wait measures the subsequent wait for queued work, including scheduling delays.
             Inference includes visual feature projection, policy evaluation and output readback.
-            History length counts populated history bins before the current observation.</p>
+            History length counts consecutive frames before the current observation.</p>
     </>;
 }

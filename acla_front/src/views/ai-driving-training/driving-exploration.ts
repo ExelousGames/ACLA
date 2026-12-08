@@ -1,4 +1,4 @@
-import { DrivingPolicyInput, drivingMemoryInputs } from './driving-memory';
+import type { DrivingPolicyInput } from './driving-memory';
 import { DRIVING_ANALOG_AXES, DrivingModelConfig, drivingExplorationFrequencies, drivingExplorationSigmas, drivingFeatureSizes,
     isReservedPositionFeature } from './driving-model-config';
 
@@ -18,7 +18,7 @@ export function gearExplorationBucket(planSeconds: number, frequency: number) {
  * The bias keeps exploration alive at rest; bounded features limit its variance. */
 function explorationFeatures(input: DrivingPolicyInput, config: DrivingModelConfig): number[] {
     const sizes = drivingFeatureSizes(config), groups: number[][] = [];
-    let offset = drivingMemoryInputs(config);
+    let offset = 0;
     for (const name of config.observation.features) {
         const size = sizes[name];
         if (size && !['game', 'car', 'map'].includes(name)) {

@@ -14,9 +14,6 @@ function setup(batchSize = 2, epochCount = 1) {
     const configuration = cloneConfig();
     configuration.recordedBatchSize = batchSize;
     configuration.recordedEpochCount = epochCount;
-    configuration.memory.windowMs = 300;
-    configuration.memory.intervalMs = 100;
-    configuration.memory.features = ['speed', 'vision'];
     configuration.actions.planTimesSeconds = [0, 0.1, 0.2, 0.3];
     const learnRecordedPlanAsync = jest.fn(async (_input: DrivingPolicyInput, _targets: PlannedActionTarget[]) => undefined);
     const fake = {
@@ -180,20 +177,21 @@ it('never uses a partition boundary as a target or recurrent history', async () 
     await replay.finish();
 
     expect(learned().map(([input, targets]) => [input.recurrent!.capturedAt, targets.length])).toEqual([[1000, 1]]);
-    expect(fake.predictRecordedPlanAsync).toHaveBeenCalledWith(expect.objectContaining({ recordedHistory: [], recurrent: expect.objectContaining({ capturedAt: 1200 }) }));
+    expect(fake.predictRecordedPlanAsync).toHaveBeenCalledWith(expect.objectContaining({ history: [], recurrent: expect.objectContaining({ capturedAt: 1200 }) }));
 });
 
 it('builds identical recorded model inputs when only the car’s XYZ coordinates change', () => {
     const config = cloneConfig();
     const { live, observation, referenceLap, circuitMap } = trainingFixture();
+    config.segmentationLabels = [...observation.vision.classNames];
     const featuresAt = (x: number, y: number, z: number) => {
         const session = parseRecordedDrivingSession([0, 0.1].map(time => JSON.stringify({ ...live.currentTelemetry,
             Graphics_analyst_session_time: time, Graphics_car_coordinates: Array(60).fill({ x, y, z }),
         })).join('\n'), 'acc');
-        const memory = new DrivingMemory(config, true);
+        const memory = new DrivingMemory(config);
         const inputs = session.rows.map(row => memory.encode(readRecordedDrivingObservation(session, row,
             observation.vision, referenceLap, 50, config, circuitMap).observation!));
-        return assembleDrivingInput(inputs[1], config, -Infinity, inputs[1].recordedHistory).features;
+        return assembleDrivingInput(inputs[1], config).features;
     };
     expect(featuresAt(500000, -375, 17)).toEqual(featuresAt(-123, 4, 98700));
 });
@@ -212,7 +210,7 @@ it('keeps zero-weight origins in recurrent history and uses their controls for o
     expect(fake.learnRecordedPlanAsync).not.toHaveBeenCalled();
     await finish(replay);
     expect(learned().map(([input]) => input.recurrent?.capturedAt)).toEqual([1000, 1200]);
-    expect(learned()[1][0].recurrent?.historyTimes).toEqual([1100, 1000, null]);
+    expect(learned()[1][0].history.map(({ capturedAt }) => capturedAt)).toEqual([1000, 1100]);
     const targets = learned()[0][1];
     expect(targets.map(({ step }) => step)).toEqual([0, 1, 2]);
     expect(targets[1].action.pedal).toBe(0.4);
@@ -234,14 +232,13 @@ it('learns next-sample controls and drive direction from the earlier observation
     const [[firstInput, firstTargets], [secondInput, secondTargets]] = learned();
     expect(firstInput.recurrent?.capturedAt).toBe(first.capturedAt);
     expect(secondInput.recurrent?.capturedAt).toBe(second.capturedAt);
-    expect(firstInput.features.slice(0, 9)).toEqual(new Array(9).fill(0));
-    expect(secondInput.features.slice(0, 3)).toEqual([1, 1 / 3, first.speed / fake.configuration.observation.speedScale]);
-    expect(firstInput.vision.slice(0, 3)).toEqual([null, null, null]);
-    expect(secondInput.recordedHistory?.[0].vision).toEqual(first.vision);
-    expect(secondInput.recordedHistory?.[0].vision).not.toBe(first.vision);
-    expect(firstInput.recordedHistory).toEqual([]);
-    expect(secondInput.recordedHistory).toEqual([{ capturedAt: first.capturedAt, features: first.features, vision: first.vision }]);
-    expect(secondInput.vision[0]).toBeNull();
+    expect(firstInput.features).toEqual(first.features);
+    expect(secondInput.features).toEqual(second.features);
+    expect(firstInput.vision).toEqual(first.vision);
+    expect(secondInput.history[0].vision).not.toBe(first.vision);
+    expect(firstInput.history).toEqual([]);
+    expect(secondInput.history).toEqual([{ capturedAt: first.capturedAt, vision: first.vision }]);
+    expect(secondInput.vision).toEqual(second.vision);
     const brake = { action: { pedal: -0.6, steering: -0.4, gear: 1 }, gearWeight: 1 };
     const accelerate = { action: { pedal: 0.15, steering: 0.25, gear: 1 }, gearWeight: 1 };
     expect(firstTargets).toEqual([{ step: 0, ...brake }, { step: 1, ...accelerate }]);
@@ -371,7 +368,7 @@ it.each(['gap', 'capture gap above tolerance', 'session', 'reference', 'position
         await finish();
         expect(fake.learnRecordedPlanAsync).toHaveBeenCalledTimes(2);
         expect(fake.learnRecordedBatchAsync).toHaveBeenCalledTimes(1);
-        expect(learned()[1][0].vision.slice(0, 3)).toEqual([null, null, null]);
+        expect(learned()[1][0].history).toEqual([]);
         expect(learned().map(([, targets]) => targets.map(({ step }) => step))).toEqual([[0], [0]]);
     });
 
@@ -396,7 +393,7 @@ it('keeps history and future targets across missing lap position samples', async
     expect(replay.progress).toMatchObject({ samples: 3, skipped: 0 });
     const calls = learned();
     expect(calls.map(([, targets]) => targets.map(({ step }) => step))).toEqual([[0, 1], [0]]);
-    expect(calls[1][0].recurrent?.historyTimes).toEqual([1000, null, null]);
+    expect(calls[1][0].history.map(({ capturedAt }) => capturedAt)).toEqual([1000]);
 });
 
 it('counts invalid inputs and incompatible samples as skipped and does not bridge them', async () => {
@@ -462,14 +459,14 @@ it('uses the controls and gear measured at each held-out observation as forecast
     await evaluate();
 
     const inputs = fake.predictRecordedPlanAsync.mock.calls.map(([input]) => input);
-    expect(inputs.map(({ features }) => features.slice(-5))).toEqual([
+    expect(inputs.map(({ features }) => features)).toEqual([
         first.features,
         second.features,
         [0.8, 0.9, 0, 0.3, 0.2],
     ]);
-    expect(inputs[1].recordedHistory?.[0].features).toEqual(first.features);
-    expect(inputs[1].vision[inputs[1].vision.length - 1]).toEqual(second.vision);
-    expect(inputs[2].recordedHistory).toEqual([]);
+    expect(inputs[1].history).toEqual([{ capturedAt: first.capturedAt, vision: first.vision }]);
+    expect(inputs[1].vision).toEqual(second.vision);
+    expect(inputs[2].history).toEqual([]);
 });
 
 it('reports later action errors and keeps complete plans within their held-out clip', async () => {
