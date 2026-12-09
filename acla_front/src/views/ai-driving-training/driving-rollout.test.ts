@@ -236,7 +236,7 @@ it.each(['ui', 'controller'] as const)('flushes only AI-owned samples on %s hand
     const endpoint = decide.mock.calls[decide.mock.calls.length - 1][0];
     const action = { pedal: 0.5, steering: 0.2 };
     const manualAction = drivingControllerAction(action);
-    run.manual.mockResolvedValue({ action: manualAction, toggleControl: control === 'controller' });
+    run.manual.mockResolvedValue({ action: manualAction, toggleControl: false });
     if (control === 'ui') run.loop.setControlSource('manual');
     await run.frame(3100);
     expect(run.loop.state.source).toBe('manual');
@@ -268,7 +268,7 @@ it.each(['ui', 'controller'] as const)('flushes only AI-owned samples on %s hand
     await run.loop.stop();
 });
 
-it.each(['partial', 'full'] as const)('finishes a pending %s AI batch before granting human control', async (batch) => {
+it.each(['partial', 'full'] as const)('finishes a pending %s AI batch while the human drives', async (batch) => {
     const run = setup(), trainBatch = jest.spyOn(run.policy, 'trainBatchAsync');
     await run.loop.start(run.policy, true); await flush();
     const before = await run.policy.checkpointAsync();
@@ -280,12 +280,12 @@ it.each(['partial', 'full'] as const)('finishes a pending %s AI batch before gra
     });
     await run.frame(2000); await run.frame(3000);
     if (batch === 'full') { await run.frame(4000); await run.frame(5000); }
-    run.loop.setControlSource('manual'); await flush();
     const action = { pedal: -0.7, steering: -0.2 };
-    run.manual.mockResolvedValue({ action: drivingControllerAction(action), toggleControl: false });
+    const manualAction = drivingControllerAction(action);
+    run.manual.mockResolvedValue({ action: manualAction, toggleControl: false });
     await run.frame(5100); await run.frame(5200);
-    expect(run.loop.state.source).toBeNull();
-    expect(run.controller.apply).toHaveBeenLastCalledWith(NEUTRAL);
+    expect(run.loop.state).toMatchObject({ source: 'manual', action: manualAction, finishingHandoff: true });
+    expect(run.controller.apply).toHaveBeenLastCalledWith(expect.objectContaining(manualAction));
     let saved = false;
     const checkpoint = run.policy.checkpointAsync().then((value) => { saved = true; return value; });
     await flush(); expect(saved).toBe(false);

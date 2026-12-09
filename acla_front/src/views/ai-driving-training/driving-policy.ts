@@ -14,6 +14,7 @@ type ObservationLayout = Pick<DrivingObservation, 'features' | 'featureEncoding'
 /** Largest available direction: -1 for reverse only or 1 for both directions. */
 export interface GearAvailability { max: number }
 const allGears: GearAvailability = { max: DRIVING_FORWARD_TARGET };
+const LIVE_REPLAY_SLICE_MS = 8;
 export interface PlannedAction {
     timeSeconds: number;
     action: DrivingAction;
@@ -415,6 +416,7 @@ export class DrivingPolicy {
     /** Bounded off-policy replay stores multi-step returns with CPU observations
      * and executed controls, without retaining behavior activations. */
     async learnSequenceAsync(sequence: DrivingRolloutInterval[], next: DrivingPolicyInput, active = () => true): Promise<void> {
+        const startedAt = performance.now();
         const gpu = this.requireGpu(), steps = this.steps;
         const targets = drivingSequenceTargets(sequence, this.configuration.learning, next);
         if (!targets.length || !active()) return;
@@ -438,13 +440,23 @@ export class DrivingPolicy {
         }
         if (!batch.length) return;
         gpu.beginSequence(next);
+        let sliceMs = performance.now() - startedAt;
         let commit = false;
         try {
             for (const target of batch) {
+                // WebGPU command encoding is synchronous. Yield a task so the controller
+                // can poll between replay samples without splitting the optimizer batch.
+                if (sliceMs >= LIVE_REPLAY_SLICE_MS) {
+                    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+                    sliceMs = 0;
+                }
                 if (!active()) return;
+                const sampleStartedAt = performance.now();
                 const sampleWeight = 0.5 ** ((newestActionAt - target.appliedAt) / halfLifeMs);
-                await this.learnAsync({ input: target.input, plan: [] }, target.reward, target.next, target.elapsedSeconds,
+                const learning = this.learnAsync({ input: target.input, plan: [] }, target.reward, target.next, target.elapsedSeconds,
                     target.actions, target.terminal, target.nextGears, target.originInput, sampleWeight);
+                sliceMs += performance.now() - sampleStartedAt;
+                await learning;
             }
             commit = active();
         } finally {

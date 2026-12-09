@@ -43,7 +43,8 @@ it('reports signed control errors and counts available gear labels', async () =>
         { step: 2, action: { pedal: 1, steering: 0.25, gear: 1 } },
     ]);
 
-    const { byStep, totals } = evaluation.diagnostics!;
+    const [{ clipLabel, byStep, totals }] = evaluation.diagnostics!.byClipLabel;
+    expect(clipLabel).toBeNull();
     expect(byStep.map(({ timeSeconds }) => timeSeconds)).toEqual([0, 0.1, 0.3]);
     expect(byStep[0].pedalBias).toBeCloseTo(1.2);
     expect(byStep[0].steeringBias).toBe(-0.125);
@@ -63,13 +64,13 @@ it('requires tolerance and exact drive direction at every labeled action to pass
     const wrongGear = { step: 1, action: { ...targets[1].action, gear: -1 } };
 
     evaluation.scorePlan(plan, targets.slice(0, 1));
-    expect(evaluation.diagnostics?.byStep[2].actionTargets).toBe(0);
+    expect(evaluation.diagnostics?.byClipLabel[0].byStep[2].actionTargets).toBe(0);
     evaluation.scorePlan(plan, [targets[0], { ...targets[1], gearWeight: 0 }, targets[2]]);
     evaluation.scorePlan(plan, [targets[0], atTolerance, targets[2]]);
     evaluation.scorePlan(plan, [targets[0], wrongGear, targets[2]]);
 
-    expect(evaluation.diagnostics).toMatchObject({ totalPlans: 4, completePlans: 2, matchingPlans: 1,
-        totals: { actionTargets: 10, gearTargets: 9, gearMatches: 8, matchedActions: 8 } });
+    expect(evaluation.diagnostics?.byClipLabel).toMatchObject([{ clipLabel: null, totalPlans: 4, completePlans: 2, matchingPlans: 1,
+        totals: { actionTargets: 10, gearTargets: 9, gearMatches: 8, matchedActions: 8 } }]);
 });
 
 it('ignores empty and cancelled samples and omits unavailable gear accuracy', async () => {

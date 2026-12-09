@@ -872,6 +872,35 @@ it('bounds replay, retains adjacent states and executed actions, and discards ca
     policy.dispose();
 });
 
+it('lets a controller task run between live replay samples after the time budget expires', async () => {
+    const { policy, input } = setup(0, { replayCapacity: 2, replayBatchSize: 2 });
+    await policy.initializeGpu();
+    const decision = await policy.decideAsync(input, false);
+    policy.releaseDecision(decision);
+    const interval = (reward: number, startedAt: number) => ({ startedAt, endedAt: startedAt + 200, reward, input, next: input,
+        samples: [{ decision, rewardShare: 1, credits: [{ step: 0, weight: 1, gear: action.gear, gears, action }] }] });
+    await policy.learnSequenceAsync([interval(1, 1000)], input);
+
+    const clock = jest.spyOn(performance, 'now').mockReturnValue(0);
+    const order: string[] = [];
+    const learn = policy.learnAsync.bind(policy);
+    jest.spyOn(policy, 'learnAsync')
+        .mockImplementationOnce((...args) => {
+            const encoded = learn(...args);
+            clock.mockReturnValue(10);
+            setTimeout(() => order.push('controller'), 0);
+            return encoded;
+        })
+        .mockImplementationOnce(async (...args) => {
+            order.push('second sample');
+            await learn(...args);
+        });
+    await policy.learnSequenceAsync([interval(2, 1200)], input);
+    expect(order).toEqual(['controller', 'second sample']);
+    expect(policy.steps).toBe(3);
+    policy.dispose();
+});
+
 it.each([1, 4])('recomputes live replay weights by acknowledged action time (batch size %s)', async (replayBatchSize) => {
     const { policy, input } = setup(0, { replayCapacity: 4, replayBatchSize, sequenceSeconds: 1 });
     await policy.initializeGpu();

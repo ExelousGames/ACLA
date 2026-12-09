@@ -30,9 +30,13 @@ def serve(controller, commands, emit_message=emit, physical=None):
             controller.reset()
         emit_message({"type": "ready"})
         while True:
+            pump_physical = controller is None and physical is not None
             try:
-                command = commands.get(timeout=0.05)
+                command = commands.get(timeout=0.005 if pump_physical else 0.05)
             except queue.Empty:
+                if pump_physical:
+                    # Collect short presses between IPC reads without delaying vJoy output.
+                    physical.pump()
                 continue
             if command is None:
                 break

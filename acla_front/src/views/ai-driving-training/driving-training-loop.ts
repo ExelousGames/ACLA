@@ -23,15 +23,16 @@ export interface TrainingState {
     status: string;
     action: ControllerAction;
     plan: PlannedAction[] | null;
-    /** Null while stopped or while exploration learning finishes with the controls neutral. */
+    /** Null while stopped or finishing a stopped training session. */
     source: ControlSource | null;
+    finishingHandoff: boolean;
     steps: number;
     episodeReward: number;
     reward: DrivingReward | null;
 }
 export const initialTrainingState: TrainingState = {
     mode: 'idle', status: 'Connect vJoy, then choose human driving or prepare the AI inputs.', action: NEUTRAL,
-    source: null, steps: 0, episodeReward: 0, reward: null, plan: null,
+    source: null, finishingHandoff: false, steps: 0, episodeReward: 0, reward: null, plan: null,
 };
 
 interface TrainingSample {
@@ -65,6 +66,7 @@ export class DrivingTrainingLoop {
     private lastInferenceFrame = -Infinity;
     private generation = 0;
     private controlBusy = false;
+    private physicalBusy = false;
     private modelLease?: ControlLease;
     private modelWork?: Promise<void>;
     private handoffWork?: Promise<void>;
@@ -91,7 +93,7 @@ export class DrivingTrainingLoop {
 
     constructor(private output: DrivingControlOutput, private read: () => ObservationResult,
         private publish: (state: TrainingState) => void, private now = Date.now,
-        private readManual?: () => Promise<ManualControls | null>,
+        private readManual?: (owner: ControlSource) => Promise<ManualControls | null>,
         private readImpact?: (previous: DrivingObservation, current: DrivingObservation) => DrivingImpact | undefined) {}
 
     setProfilingEnabled(enabled: boolean) {
@@ -119,7 +121,7 @@ export class DrivingTrainingLoop {
     }
 
     setControlSource(source: ControlSource) {
-        if (!this.state.source) return;
+        if (!this.state.source || (source === 'ai' && this.state.finishingHandoff)) return;
         if (source === 'ai') {
             if (!this.policy) throw new Error('Start training or run a trained model before handing control to AI.');
             const input = this.read();
@@ -156,7 +158,8 @@ export class DrivingTrainingLoop {
 
     private begin(policy?: DrivingPolicy, train = false, boundary?: DrivingObservation, trainingTarget: DrivingTrainingTarget = 'standard') {
         const humanDriving = this.state.mode === 'manual';
-        if ((!humanDriving && (this.state.mode !== 'idle' || this.controlBusy || this.modelLease || this.handoffWork)) || (humanDriving && !policy)) {
+        if ((!humanDriving && (this.state.mode !== 'idle' || this.controlBusy || this.physicalBusy || this.modelLease || this.handoffWork))
+            || (humanDriving && !policy)) {
             throw new Error('Stop the current session before starting another.');
         }
         clearInterval(this.timer);
@@ -196,7 +199,8 @@ export class DrivingTrainingLoop {
         this.activePlan = undefined;
         this.modelRevision++;
         this.modelTiming?.finish(false);
-        this.state = { ...this.state, mode: 'finishing', status: 'Finishing training…', action: NEUTRAL, source: null, plan: null };
+        this.state = { ...this.state, mode: 'finishing', status: 'Finishing training…', action: NEUTRAL, source: null,
+            finishingHandoff: false, plan: null };
         this.finishing = this.output.release().then(async () => {
             if (generation !== this.generation) return;
             await this.finishBufferedTraining(policy);
@@ -218,7 +222,8 @@ export class DrivingTrainingLoop {
         this.discardPrevious();
         this.lease = undefined;
         this.memory.reset();
-        this.state = { ...this.state, mode: 'idle', status, steps, action: NEUTRAL, source: null, plan: null };
+        this.state = { ...this.state, mode: 'idle', status, steps, action: NEUTRAL, source: null,
+            finishingHandoff: false, plan: null };
         this.policy = undefined;
         this.publish(this.state);
     }
@@ -235,7 +240,8 @@ export class DrivingTrainingLoop {
     }
 
     private driverStatus() {
-        if (this.state.source === 'manual') return 'Human control • learning off';
+        if (this.state.source === 'manual') return this.state.finishingHandoff
+            ? 'Human control • finishing earlier AI learning' : 'Human control • learning off';
         if (this.state.mode === 'training' && this.trainingTarget === 'dynamics-only') return 'AI control • dynamics training';
         return this.state.mode === 'training' ? 'AI control • soft actor–critic' : 'AI control • fixed policy';
     }
@@ -263,40 +269,35 @@ export class DrivingTrainingLoop {
         this.activePlan = undefined;
     }
 
-    private changeSource(source: ControlSource) {
+    private changeSource(source: ControlSource, firstAction?: ControllerAction) {
         if (source === this.state.source) return;
+        const lease = this.output.acquire(source);
+        const firstWrite = firstAction && lease.apply(firstAction);
         const learning = source === 'manual' && this.policy && this.state.mode === 'training'
-            ? this.finishBufferedTraining(this.policy) : undefined;
+            ? this.finishBufferedTraining(this.policy, firstWrite) : undefined;
         this.modelRevision++;
         this.modelTiming?.finish(false);
         this.selector.source = source;
         this.discardPrevious();
         this.memory.reset();
         this.shiftReleaseAt = 0;
+        // Drain captured AI training independently of the human's controller lease.
+        this.grantControl(source, lease, Boolean(learning));
         if (learning) {
-            this.lease = undefined;
-            this.state = { ...this.state, source: null, action: NEUTRAL, plan: null, reward: null,
-                status: 'Finishing exploration learning before human takeover…' };
-            void this.completeHumanTakeover(learning);
-            this.publish(this.state);
-            return;
+            const generation = this.generation;
+            void learning.then(() => {
+                if (generation !== this.generation || !this.state.finishingHandoff) return;
+                this.state = { ...this.state, finishingHandoff: false };
+                this.state.status = this.driverStatus();
+                this.publish(this.state);
+            });
         }
-        this.grantControl(source);
+        return firstWrite;
     }
 
-    private async completeHumanTakeover(learning: Promise<void>) {
-        const generation = this.generation;
-        try {
-            await Promise.all([this.output.release(), learning]);
-            if (generation === this.generation && this.state.mode === 'training') this.grantControl('manual');
-        } catch (error) {
-            if (generation === this.generation) await this.stop(error instanceof Error ? error.message : 'Controller failed.');
-        }
-    }
-
-    private grantControl(source: ControlSource) {
+    private grantControl(source: ControlSource, lease: ControlLease, finishingHandoff: boolean) {
         const returningToAI = this.state.source === 'manual' && source === 'ai';
-        const lease = this.lease = this.output.acquire(source);
+        this.lease = lease;
         this.controlChangedAt = this.now();
         if (returningToAI) {
             // A queued manual write can outlast the ownership change. Wait for the
@@ -308,12 +309,12 @@ export class DrivingTrainingLoop {
                 if (lease === this.lease) return this.stop(error instanceof Error ? error.message : 'Controller failed.');
             });
         }
-        this.state = { ...this.state, source, action: NEUTRAL, plan: null, reward: null };
+        this.state = { ...this.state, source, finishingHandoff, action: NEUTRAL, plan: null, reward: null };
         this.state.status = this.driverStatus();
         this.publish(this.state);
     }
 
-    private finishBufferedTraining(policy: DrivingPolicy) {
+    private finishBufferedTraining(policy: DrivingPolicy, firstManualWrite?: Promise<boolean>) {
         const pending = this.handoffWork ?? (this.modelLease && this.modelWork);
         const batches = this.consequences.finish();
         if (!pending && !batches.length) return;
@@ -322,6 +323,9 @@ export class DrivingTrainingLoop {
         let work!: Promise<void>;
         work = (async () => {
             try {
+                // Give vJoy the triggering input before submitting any buffered training.
+                // The control path handles write errors and cancels this work if necessary.
+                if (firstManualWrite) await firstManualWrite.catch(() => undefined);
                 await pending;
                 if (!active()) return;
                 for (const batch of batches) {
@@ -373,45 +377,71 @@ export class DrivingTrainingLoop {
         return true;
     }
 
+    private async pollPhysical(policy: DrivingPolicy | undefined, readInputError: () => string | undefined) {
+        let lease = this.lease;
+        if (this.physicalBusy || !lease) return false;
+        this.physicalBusy = true;
+        const generation = this.generation;
+        try {
+            const manual = this.readManual ? await this.readManual(this.selector.source) : null;
+            if (generation !== this.generation || lease !== this.lease) return false;
+            const selected = this.selector.select(manual, () => Boolean(policy && !this.state.finishingHandoff && !readInputError()));
+            const firstWrite = this.changeSource(selected.source, selected.action);
+            lease = this.lease;
+            if (!lease || !selected.action) return Boolean(lease);
+
+            const newShift = selected.action.shiftUp || selected.action.shiftDown;
+            let action = selected.action;
+            if (!firstWrite) {
+                // A fresh pull interrupts the old pulse so rapid pulls remain distinct presses.
+                if (newShift && (this.state.action.shiftUp || this.state.action.shiftDown)
+                    && !await this.releasePaddles(lease)) return false;
+                action = { ...action,
+                    shiftUp: Boolean(this.state.action.shiftUp || action.shiftUp),
+                    shiftDown: Boolean(this.state.action.shiftDown || action.shiftDown) };
+            }
+            if (!await (firstWrite ?? lease.apply(action)) || generation !== this.generation || lease !== this.lease) return false;
+            if (newShift) this.shiftReleaseAt = this.now() + this.config.actions.shiftPulseMs;
+            const inputError = readInputError();
+            const status = this.driverStatus();
+            this.state = { ...this.state, action, status: inputError ? `${status} • ${inputError}` : status };
+            this.publish(this.state);
+            return false;
+        } catch (error) {
+            if (generation === this.generation && lease === this.lease) await this.stop(error instanceof Error ? error.message : 'Controller failed.');
+            return false;
+        } finally { this.physicalBusy = false; }
+    }
+
     private async tick(policy?: DrivingPolicy) {
-        if (this.controlBusy || this.installingPlan || this.state.mode === 'idle') return;
+        if (!this.lease) return;
+        let sampled: { input: ObservationResult; error?: string } | undefined;
+        const readInputs = () => {
+            if (!sampled) {
+                const input = policy ? this.read() : { error: 'AI not started.' };
+                sampled = { input, error: policy ? this.observationError(input) : undefined };
+            }
+            return sampled;
+        };
+        if (this.controlBusy) {
+            // AI writes may be waiting on vJoy. Keep sampling for takeover so the
+            // human command can revoke the AI lease and be queued immediately.
+            if (this.readManual && this.state.source === 'ai') await this.pollPhysical(policy, () => readInputs().error);
+            return;
+        }
         this.controlBusy = true;
         const generation = this.generation;
         let lease = this.lease;
         try {
-            // Release paddles on the control clock, even if no new image has arrived.
-            if (lease && (this.state.action.shiftUp || this.state.action.shiftDown) && this.now() >= this.shiftReleaseAt) {
+            // Keep the shift pulse on the output clock even if the next physical read stalls.
+            if (!this.installingPlan && (this.state.action.shiftUp || this.state.action.shiftDown) && this.now() >= this.shiftReleaseAt) {
                 this.planWrite = this.releasePaddles(lease);
                 if (!await this.planWrite) return;
             }
-            const manual = this.readManual ? await this.readManual() : null;
-            if (generation !== this.generation || lease !== this.lease || this.installingPlan) return;
-            if (!lease) {
-                // Keep checking the controller and consuming button edges during takeover.
-                this.selector.select(manual, false);
-                return;
-            }
-            const input: ObservationResult = policy ? this.read() : { error: 'AI not started.' };
-            const inputError = policy ? this.observationError(input) : undefined;
-            const selected = this.selector.select(manual, Boolean(policy && !inputError));
-            this.changeSource(selected.source);
+            if ((this.readManual || this.state.source === 'manual') && !await this.pollPhysical(policy, () => readInputs().error)) return;
             lease = this.lease;
-            if (!lease) return;
-            if (selected.source === 'manual') {
-                const newShift = selected.action!.shiftUp || selected.action!.shiftDown;
-                // A fresh pull interrupts the old pulse so rapid pulls remain distinct presses.
-                if (newShift && (this.state.action.shiftUp || this.state.action.shiftDown)
-                    && !await this.releasePaddles(lease)) return;
-                const action = { ...selected.action!,
-                    shiftUp: Boolean(this.state.action.shiftUp || selected.action!.shiftUp),
-                    shiftDown: Boolean(this.state.action.shiftDown || selected.action!.shiftDown) };
-                if (!await lease.apply(action) || generation !== this.generation || lease !== this.lease) return;
-                if (newShift) this.shiftReleaseAt = this.now() + this.config.actions.shiftPulseMs;
-                const status = this.driverStatus();
-                this.state = { ...this.state, action, status: inputError ? `${status} • ${inputError}` : status };
-                this.publish(this.state);
-                return;
-            }
+            if (generation !== this.generation || !lease || this.state.source !== 'ai' || this.installingPlan) return;
+            const { input, error: inputError } = readInputs();
             if (this.controlChangedAt === Infinity) return;
             if (inputError || !input.observation) {
                 // Keep polling with the same policy, but discard the interrupted transition.

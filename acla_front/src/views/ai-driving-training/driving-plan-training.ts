@@ -9,9 +9,11 @@ type ObservedAction = Omit<PlannedActionTarget, 'step'>;
 type PendingPlan<Origin, Target = ObservedAction> = {
     origin: Origin; capturedAt: number; nextStep: number; targets: (Target & { step: number })[];
 };
-type TrainingOrigin = { input: DrivingPolicyInput; category: RecordedSamplingCategory; clipId?: string };
-type RetainedPlan = { category: RecordedSamplingCategory; clipId?: string;
-    read: (reads: RecordedInputReads) => Promise<RecordedPlanTarget> };
+type ClipLabel = string | null;
+type TrainingOrigin = { input: DrivingPolicyInput; category: RecordedSamplingCategory; clipId?: string; clipLabel?: ClipLabel };
+type RetainedPlanTarget = RecordedPlanTarget & { clipLabels?: readonly ClipLabel[] };
+type RetainedPlan = { category: RecordedSamplingCategory; clipId?: string; clipLabels?: ClipLabel[];
+    read: (reads: RecordedInputReads) => Promise<RetainedPlanTarget> };
 const RECORDED_PLAN_READ_CHUNK = 8;
 export const RECORDED_PLAN_TARGET_TOLERANCE_MS = 100;
 
@@ -55,7 +57,7 @@ export class RecordedPlanAlignment<Origin, Target extends object = ObservedActio
 
 async function readBatch(batch: RetainedPlan[], active: () => boolean) {
     const reads: RecordedInputReads = new Map();
-    const plans: RecordedPlanTarget[] = [];
+    const plans: RetainedPlanTarget[] = [];
     for (let offset = 0; offset < batch.length && active(); offset += RECORDED_PLAN_READ_CHUNK) {
         const chunk = batch.slice(offset, offset + RECORDED_PLAN_READ_CHUNK);
         plans.push(...await Promise.all(chunk.map(plan => plan.read(reads))));
@@ -85,7 +87,7 @@ async function* readBatches(source: Iterable<RetainedPlan>, batchSize: number, a
 export class DrivingPlanTraining {
     private alignment = new RecordedPlanAlignment<TrainingOrigin>();
     private retained: RetainedPlan[] = [];
-    private clipOrigins = new Map<RecordedSamplingCategory, Map<string, Set<number>>>();
+    private clipOrigins = new Map<RecordedSamplingCategory, Map<string, Map<number, RetainedPlan>>>();
     private archive = new RecordedInputArchive();
 
     constructor(private weights: RecordedSamplingWeights = {
@@ -95,10 +97,11 @@ export class DrivingPlanTraining {
     get size() { return this.retained.length; }
 
     record(policy: Pick<DrivingPolicy, 'recordedForecastTimes'>, input: DrivingPolicyInput | undefined, target: ObservedAction,
-        capturedAt: number, category: RecordedSamplingCategory = UNLABELED_RECORDED_SAMPLING_CATEGORY, clipId?: string) {
+        capturedAt: number, category: RecordedSamplingCategory = UNLABELED_RECORDED_SAMPLING_CATEGORY, clipId?: string,
+        clipLabel?: ClipLabel) {
         let origin: TrainingOrigin | undefined;
         if (input && this.weights[category] > 0) {
-            origin = { input: { ...input, features: input.features.slice() }, category, clipId };
+            origin = { input: { ...input, features: input.features.slice() }, category, clipId, clipLabel };
         }
         this.retain(this.alignment.record(policy, origin, target, capturedAt));
     }
@@ -106,18 +109,36 @@ export class DrivingPlanTraining {
     completeRange() { this.retain(this.alignment.completeRange()); }
 
     private retain(completed: PendingPlan<TrainingOrigin>[]) {
-        for (const { origin: { input, category, clipId }, targets, capturedAt } of completed) {
-            if (clipId !== undefined) {
-                let clips = this.clipOrigins.get(category);
-                if (!clips) this.clipOrigins.set(category, clips = new Map());
-                let origins = clips.get(clipId);
-                if (!origins) clips.set(clipId, origins = new Set());
-                if (origins.has(capturedAt)) continue;
-                origins.add(capturedAt);
+        for (const { origin: { input, category, clipId, clipLabel }, targets, capturedAt } of completed) {
+            const origins = clipId === undefined ? undefined : this.originsForClip(category, clipId);
+            const duplicate = origins?.get(capturedAt);
+            if (duplicate) {
+                // The same clip can appear in several annotations with distinct labels.
+                if (clipLabel !== undefined) {
+                    const labels = duplicate.clipLabels ??= [];
+                    if (!labels.includes(clipLabel)) labels.push(clipLabel);
+                }
+                continue;
             }
             const readInput = this.archive.archive(input);
-            this.retained.push({ category, clipId, read: async (reads) => ({ input: await readInput(reads), targets }) });
+            const retained: RetainedPlan = { category, clipId,
+                async read(reads) {
+                    const plan = { input: await readInput(reads), targets };
+                    return this.clipLabels ? { ...plan, clipLabels: this.clipLabels.slice() } : plan;
+                },
+            };
+            if (clipLabel !== undefined) retained.clipLabels = [clipLabel];
+            this.retained.push(retained);
+            origins?.set(capturedAt, retained);
         }
+    }
+
+    private originsForClip(category: RecordedSamplingCategory, clipId: string) {
+        let clips = this.clipOrigins.get(category);
+        if (!clips) this.clipOrigins.set(category, clips = new Map());
+        let origins = clips.get(clipId);
+        if (!origins) clips.set(clipId, origins = new Map());
+        return origins;
     }
 
     /** Visit every eligible plan once, using category weights to interleave shuffled clips. */

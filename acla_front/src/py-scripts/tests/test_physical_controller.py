@@ -76,6 +76,40 @@ class PhysicalControllerTests(unittest.TestCase):
         self.assertEqual(self.api.SDL_WasInit(self.api.SDL_INIT_VIDEO), self.api.SDL_INIT_VIDEO)
         self.assertFalse(self.api.SDL_GetKeyboardFocus())  # No visible/focused SDL window.
 
+    def test_records_a_button_tap_between_snapshot_reads_once(self):
+        handle, _ = self.attach(buttons=2)
+        before, = self.devices()
+        self.assertEqual(before['buttonPressCounts'], [0, 0])
+
+        self.api.SDL_JoystickSetVirtualButton(handle, 1, 1)
+        self.reader.pump()
+        self.reader.pump()
+        self.api.SDL_JoystickSetVirtualButton(handle, 1, 0)
+        self.reader.pump()
+
+        after, = self.devices()
+        self.assertEqual(after['buttons'], [False, False])
+        self.assertEqual(after['buttonPressCounts'], [0, 1])
+        self.assertEqual(after['buttonPressEpoch'], before['buttonPressEpoch'])
+        self.assertEqual(before['buttonPressCounts'], [0, 0])
+        again, = self.devices()
+        self.assertEqual(again['buttonPressCounts'], [0, 1])
+
+    def test_records_only_new_hat_directions_using_the_mapped_button_indices(self):
+        handle, _ = self.attach(buttons=2, hats=1)
+        self.api.SDL_JoystickSetVirtualHat(handle, 0, self.api.SDL_HAT_UP)
+        before, = self.devices()
+        self.assertEqual(before['buttonPressCounts'], [0] * 6)
+
+        self.api.SDL_JoystickSetVirtualHat(handle, 0, self.api.SDL_HAT_RIGHTUP)
+        self.reader.pump()
+        self.api.SDL_JoystickSetVirtualHat(handle, 0, self.api.SDL_HAT_CENTERED)
+        self.reader.pump()
+
+        after, = self.devices()
+        self.assertFalse(any(after['buttons']))
+        self.assertEqual(after['buttonPressCounts'], [0, 0, 0, 1, 0, 0])
+
     def test_excludes_vjoy_by_name_and_hardware_id(self):
         self.attach(name=b'Test vJoy Device')
         self.attach(name=b'Test renamed output', vendor=0x1234, product=0xBEAD)
@@ -120,13 +154,18 @@ class PhysicalControllerTests(unittest.TestCase):
 
     def test_hardware_path_preserves_mapping_after_reconnect(self):
         with patch.object(self.api, 'SDL_JoystickPath', return_value=b'usb:test-device'):
-            _, instance = self.attach()
+            first, instance = self.attach(buttons=1)
+            self.devices()
+            self.api.SDL_JoystickSetVirtualButton(first, 0, 1)
             before, = self.devices()
+            self.assertEqual(before['buttonPressCounts'], [1])
             self.detach(instance)
             self.assertEqual(self.devices(), [])
-            self.attach()
+            self.attach(buttons=1)
             after, = self.devices()
             self.assertEqual(before['id'], after['id'])
+            self.assertNotEqual(before['buttonPressEpoch'], after['buttonPressEpoch'])
+            self.assertEqual(after['buttonPressCounts'], [0])
 
     def test_scans_beyond_the_old_sixteen_device_limit(self):
         for index in range(18):

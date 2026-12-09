@@ -13,14 +13,21 @@ type ActionDiagnostics = {
     matchedActions: number;
 };
 
-export interface RecordedPlanDiagnostics {
-    tolerance: number;
+type ClipLabelPlanDiagnostics = {
+    clipLabel: string | null;
     totalPlans: number;
     completePlans: number;
     matchingPlans: number;
     totals: ActionDiagnostics;
     byStep: (ActionDiagnostics & { timeSeconds: number })[];
+};
+
+export interface RecordedPlanDiagnostics {
+    tolerance: number;
+    byClipLabel: ClipLabelPlanDiagnostics[];
 }
+
+const UNLABELED_CLIP: readonly (string | null)[] = [null];
 
 function emptyActionTotals(): ActionDiagnostics {
     return { actionTargets: 0, pedalError: 0, pedalBias: 0, steeringError: 0, steeringBias: 0,
@@ -59,10 +66,7 @@ export class RecordedDrivingEvaluation {
     private rightError = 0;
     private gearWeight = 0;
     private gearErrors = 0;
-    private totals = emptyActionTotals();
-    private byStep: { timeSeconds: number; totals: ActionDiagnostics }[] = [];
-    private completePlans = 0;
-    private matchingPlans = 0;
+    private byClipLabel = new Map<string | null, ClipLabelPlanDiagnostics>();
 
     constructor(private readonly policy: Pick<DrivingPolicy, 'predictRecordedPlanAsync'>, private readonly tolerance?: number) {}
 
@@ -84,23 +88,35 @@ export class RecordedDrivingEvaluation {
 
     get diagnostics(): RecordedPlanDiagnostics | undefined {
         if (this.tolerance === undefined) return undefined;
-        return { tolerance: this.tolerance, totalPlans: this.samples, completePlans: this.completePlans,
-            matchingPlans: this.matchingPlans, totals: summarizeActions(this.totals),
-            byStep: this.byStep.map(({ timeSeconds, totals }) => ({ timeSeconds, ...summarizeActions(totals) })) };
+        const byClipLabel = Array.from(this.byClipLabel.values())
+            .sort((a, b) => Number(a.clipLabel === null) - Number(b.clipLabel === null)
+                || (a.clipLabel ?? '').localeCompare(b.clipLabel ?? ''))
+            .map(group => ({ ...group, totals: summarizeActions(group.totals),
+                byStep: group.byStep.map(step => ({ timeSeconds: step.timeSeconds, ...summarizeActions(step) })) }));
+        return { tolerance: this.tolerance, byClipLabel };
     }
 
-    async consume(input: DrivingPolicyInput, targets: readonly PlannedActionTarget[], active = () => true): Promise<void> {
+    async consume(input: DrivingPolicyInput, targets: readonly PlannedActionTarget[], active = () => true,
+        clipLabels?: readonly (string | null)[]): Promise<void> {
         if (!targets.length || !active()) return;
         const plan = await this.policy.predictRecordedPlanAsync(input);
-        if (active()) this.scorePlan(plan, targets);
+        if (active()) this.scorePlan(plan, targets, clipLabels);
     }
 
-    scorePlan(plan: readonly PlannedAction[], targets: readonly PlannedActionTarget[]) {
+    private diagnosticsFor(clipLabel: string | null, plan: readonly PlannedAction[]): ClipLabelPlanDiagnostics {
+        let group = this.byClipLabel.get(clipLabel);
+        if (!group) {
+            group = { clipLabel, totalPlans: 0, completePlans: 0, matchingPlans: 0, totals: emptyActionTotals(),
+                byStep: plan.map(({ timeSeconds }) => ({ timeSeconds, ...emptyActionTotals() })) };
+            this.byClipLabel.set(clipLabel, group);
+        }
+        return group;
+    }
+
+    scorePlan(plan: readonly PlannedAction[], targets: readonly PlannedActionTarget[], clipLabels = UNLABELED_CLIP) {
         if (!targets.length) return;
         const { tolerance } = this;
-        if (tolerance !== undefined && !this.byStep.length) {
-            this.byStep = plan.map(({ timeSeconds }) => ({ timeSeconds, totals: emptyActionTotals() }));
-        }
+        const groups = tolerance === undefined ? [] : clipLabels.map(label => this.diagnosticsFor(label, plan));
         const allSteps = tolerance !== undefined && targets.length === plan.length ? new Set<number>() : undefined;
         let planMatches = true;
         for (const { step, action, gearWeight = 1 } of targets) {
@@ -121,23 +137,28 @@ export class RecordedDrivingEvaluation {
             if (tolerance !== undefined) {
                 const knownGear = gearWeight > 0;
                 const matched = knownGear && gearMatches && pedalError <= tolerance && steeringError <= tolerance;
-                for (const totals of [this.totals, this.byStep[step].totals]) {
-                    totals.actionTargets++;
-                    totals.pedalError += pedalError;
-                    totals.pedalBias += pedalBias;
-                    totals.steeringError += steeringError;
-                    totals.steeringBias += steeringBias;
-                    totals.gearTargets += Number(knownGear);
-                    totals.gearMatches += Number(knownGear && gearMatches);
-                    totals.matchedActions += Number(matched);
+                for (const group of groups) {
+                    for (const totals of [group.totals, group.byStep[step]]) {
+                        totals.actionTargets++;
+                        totals.pedalError += pedalError;
+                        totals.pedalBias += pedalBias;
+                        totals.steeringError += steeringError;
+                        totals.steeringBias += steeringBias;
+                        totals.gearTargets += Number(knownGear);
+                        totals.gearMatches += Number(knownGear && gearMatches);
+                        totals.matchedActions += Number(matched);
+                    }
                 }
                 if (knownGear) allSteps?.add(step);
                 planMatches = planMatches && matched;
             }
         }
-        if (allSteps?.size === plan.length) {
-            this.completePlans++;
-            if (planMatches) this.matchingPlans++;
+        for (const group of groups) {
+            group.totalPlans++;
+            if (allSteps?.size === plan.length) {
+                group.completePlans++;
+                if (planMatches) group.matchingPlans++;
+            }
         }
         this.actionTargets += targets.length;
         this.samples++;

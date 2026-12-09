@@ -439,9 +439,9 @@ it('scores held-out observations against strictly future actions, including part
     expect(evaluation?.steeringError).toBeCloseTo(0.6 / 3);
     expect(evaluation?.gearAccuracy).toBeCloseTo(2 / 3);
     expect(evaluation?.score).toBeCloseTo(1.9 / 9);
-    expect(diagnostics).toMatchObject({ totalPlans: 2, completePlans: 0, matchingPlans: 0,
+    expect(diagnostics?.byClipLabel).toMatchObject([{ clipLabel: null, totalPlans: 2, completePlans: 0, matchingPlans: 0,
         byStep: [{ timeSeconds: 0.1, actionTargets: 2, matchedActions: 2 }, { timeSeconds: 0.2, actionTargets: 1, matchedActions: 0 },
-            { timeSeconds: 0.3, actionTargets: 0 }, { timeSeconds: 0.4, actionTargets: 0 }] });
+            { timeSeconds: 0.3, actionTargets: 0 }, { timeSeconds: 0.4, actionTargets: 0 }] }]);
     expect(best).toEqual({ epoch: 1, evaluation, diagnostics });
 });
 
@@ -469,22 +469,42 @@ it('uses the controls and gear measured at each held-out observation as forecast
     expect(inputs[2].history).toEqual([]);
 });
 
-it('reports later action errors and keeps complete plans within their held-out clip', async () => {
-    const { replay, frame, evaluate } = setup();
-    for (let index = 0; index < 8; index++) {
-        const clipId = index < 5 ? 'first' : 'second';
-        const controls = index === 3 ? { throttle: 0, brake: 0.5, steering: 0.2 } : { throttle: 0.5, brake: 0, steering: 0.2 };
-        await replay.consume({ observation: frame(1000 + index * 100, { controls, gear: 3 }) }, undefined, 'Chicane', clipId, 'validation');
+it('groups held-out plans by clip label while scoring shared plans only once', async () => {
+    const { fake, replay, frame, evaluate } = setup();
+    const clips = [
+        { start: 0, end: 5, clipId: 'first', label: 'Chicane' },
+        { start: 5, end: 8, clipId: 'second', label: 'Chicane' },
+        { start: 0, end: 5, clipId: 'first', label: 'Traffic' },
+    ];
+    for (const { start, end, clipId, label } of clips) {
+        for (let index = start; index < end; index++) {
+            const controls = index === 3 ? { throttle: 0, brake: 0.5, steering: 0.2 } : { throttle: 0.5, brake: 0, steering: 0.2 };
+            await replay.consume({ observation: frame(1000 + index * 100, { controls, gear: 3 }) }, undefined, label, clipId, 'validation');
+        }
     }
-    const { diagnostics } = await evaluate();
+    const { evaluation, diagnostics } = await evaluate();
 
-    expect(diagnostics).toMatchObject({ totalPlans: 6, completePlans: 1, matchingPlans: 0,
+    expect(fake.predictRecordedPlanAsync.mock.calls.map(([input]) => input.recurrent!.capturedAt)).toEqual([1000, 1100, 1200, 1300, 1500, 1600]);
+    expect(evaluation).toMatchObject({ samples: 6, actionTargets: 13 });
+    expect(diagnostics?.byClipLabel).toHaveLength(2);
+    expect(diagnostics?.byClipLabel.find(({ clipLabel }) => clipLabel === 'Chicane')).toMatchObject({
+        totalPlans: 6, completePlans: 1, matchingPlans: 0,
         byStep: [
-            { actionTargets: 6, pedalBias: 1 / 6 },
-            { actionTargets: 4, pedalBias: 1 / 4 },
-            { actionTargets: 2, pedalBias: 1 / 2 },
-            { actionTargets: 1, pedalBias: 0, matchedActions: 1 },
-        ] });
+            { timeSeconds: 0.1, actionTargets: 6, pedalBias: 1 / 6 },
+            { timeSeconds: 0.2, actionTargets: 4, pedalBias: 1 / 4 },
+            { timeSeconds: 0.3, actionTargets: 2, pedalBias: 1 / 2 },
+            { timeSeconds: 0.4, actionTargets: 1, pedalBias: 0, matchedActions: 1 },
+        ],
+    });
+    expect(diagnostics?.byClipLabel.find(({ clipLabel }) => clipLabel === 'Traffic')).toMatchObject({
+        totalPlans: 4, completePlans: 1, matchingPlans: 0,
+        byStep: [
+            { timeSeconds: 0.1, actionTargets: 4, pedalBias: 1 / 4 },
+            { timeSeconds: 0.2, actionTargets: 3, pedalBias: 1 / 3 },
+            { timeSeconds: 0.3, actionTargets: 2, pedalBias: 1 / 2 },
+            { timeSeconds: 0.4, actionTargets: 1, pedalBias: 0, matchedActions: 1 },
+        ],
+    });
 });
 
 it('measures the full distance between opposite signed commands', async () => {

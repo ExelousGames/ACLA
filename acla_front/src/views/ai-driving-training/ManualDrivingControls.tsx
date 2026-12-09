@@ -5,10 +5,10 @@ const MAPPING_KEY = 'acla.self-driving.manual-mapping.v1';
 const AXES = ['steering', 'throttle', 'brake'] as const;
 const BUTTONS = ['shiftUp', 'shiftDown', 'toggleControl'] as const;
 const LABELS = { steering: 'Steering', throttle: 'Throttle', brake: 'Brake', shiftUp: 'Shift up',
-    shiftDown: 'Shift down', toggleControl: 'Take over / Return to AI' };
+    shiftDown: 'Shift down', toggleControl: 'Return to AI' };
 const DETECTION_PROMPTS = { steering: 'Turn the wheel to the right or move your steering stick right.', throttle: 'Press the throttle pedal or trigger fully.',
     brake: 'Press the brake pedal or trigger fully.', shiftUp: 'Press your shift up button or paddle.',
-    shiftDown: 'Press your shift down button or paddle.', toggleControl: 'Press the button to switch between human and AI control.' };
+    shiftDown: 'Press your shift down button or paddle.', toggleControl: 'Press the button to return control to AI.' };
 
 function savedMapping(): ManualMapping {
     try {
@@ -24,14 +24,15 @@ function savedMapping(): ManualMapping {
     } catch { return {}; }
 }
 
-export interface ManualDrivingControlsHandle { read(): Promise<ManualControls | null> }
+export interface ManualDrivingControlsHandle { read(owner: ControlSource): Promise<ManualControls | null> }
 
 const ManualDrivingControls = forwardRef<ManualDrivingControlsHandle, {
     connected: boolean; running: boolean; source: ControlSource | null; onSourceChange(source: ControlSource): void;
     testing?: boolean; aiActive?: boolean; aiReady?: boolean; finishing?: boolean;
 }>(function ManualDrivingControls({ connected, running, source, onSourceChange, testing = false, aiActive = running, aiReady = true, finishing = false }, ref) {
     const [mapping, setMapping] = useState(savedMapping);
-    const [enabled, setEnabled] = useState(false);
+    const [disarmed, setDisarmed] = useState(false);
+    const disarmedRef = useRef(false);
     const [devices, setDevices] = useState<PhysicalController[]>([]);
     const [error, setError] = useState('');
     const [detecting, setDetecting] = useState<keyof ManualMapping | null>(null);
@@ -39,23 +40,61 @@ const ManualDrivingControls = forwardRef<ManualDrivingControlsHandle, {
     const [scan, setScan] = useState(0);
     const [scanning, setScanning] = useState(true);
     const mounted = useRef(false);
+    const liveRead = useRef<Promise<PhysicalController[]> | null>(null);
     useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
-    const readDevices = async () => {
+    const setTakeoverDisarmed = useCallback((next: boolean) => {
+        disarmedRef.current = next;
+        setDisarmed(next);
+    }, []);
+    const hasAxisBindings = AXES.every((axis) => mapping[axis]);
+    let preview: ManualControls | undefined, mappingError = '';
+    try { preview = mapManualControls(devices, mapping); }
+    catch (reason) { mappingError = reason instanceof Error ? reason.message : 'Check the controller mapping.'; }
+    const controlsDetected = Boolean(preview);
+    useEffect(() => {
+        if (!controlsDetected) setTakeoverDisarmed(false);
+    }, [controlsDetected, setTakeoverDisarmed]);
+
+    useImperativeHandle(ref, () => ({ read: async (owner) => {
         const api = window.virtualController;
-        if (!api?.readPhysicalControls) throw new Error('Controller takeover requires the updated Windows desktop app.');
-        const result = await api.readPhysicalControls();
-        if (mounted.current) { setDevices(result); setError(''); }
-        return result;
-    };
-    useImperativeHandle(ref, () => ({ read: async () => {
-        if (!enabled) return null;
-        return mapManualControls(await readDevices(), mapping);
+        if (!hasAxisBindings || !api?.readPhysicalControls || (owner === 'ai' && detecting !== null)) return null;
+        const monitoringOnly = owner === 'ai' && (!controlsDetected || disarmedRef.current);
+        if (monitoringOnly && liveRead.current) return null;
+        const readMapped = async () => {
+            let result: PhysicalController[];
+            try {
+                liveRead.current ??= api.readPhysicalControls!().finally(() => { liveRead.current = null; });
+                result = await liveRead.current;
+                if (mounted.current) { setDevices(result); setError(''); }
+            } catch (reason) {
+                if (mounted.current) {
+                    setDevices([]); setError(reason instanceof Error ? reason.message : 'Cannot read the controller.');
+                    setTakeoverDisarmed(false);
+                }
+                if (owner === 'manual') throw reason;
+                return null;
+            }
+            try {
+                const controls = mapManualControls(result, mapping);
+                return owner === 'manual' || !disarmedRef.current ? controls : null;
+            } catch (reason) {
+                if (mounted.current) setTakeoverDisarmed(false);
+                if (owner === 'manual') {
+                    throw new Error(`${reason instanceof Error ? reason.message : 'Cannot read the controller.'} Controls released.`);
+                }
+                return null;
+            }
+        };
+        if (!monitoringOnly) return readMapped();
+        // Keep detecting hot-plugged controllers without making AI wait for an inactive reader.
+        void readMapped();
+        return null;
     } }));
 
     const changeMapping = useCallback((next: ManualMapping | ((current: ManualMapping) => ManualMapping)) => {
-        setMapping(next); setEnabled(false); setDetectionMessage('');
-    }, []);
+        setMapping(next); setTakeoverDisarmed(false); setDetectionMessage('');
+    }, [setTakeoverDisarmed]);
     useEffect(() => {
         try { localStorage.setItem(MAPPING_KEY, JSON.stringify(mapping)); }
         catch { setError('Controller mapping could not be saved on this device.'); }
@@ -121,27 +160,24 @@ const ManualDrivingControls = forwardRef<ManualDrivingControlsHandle, {
 
     const detectButton = (key: keyof ManualMapping) => <button type="button" aria-label={`Detect ${LABELS[key].toLowerCase()}`}
         disabled={!devices.length || detecting !== null} onClick={() => {
-            setEnabled(false); setDetectionMessage(''); setDetecting(key);
+            setDetectionMessage(''); setDetecting(key);
         }}>{detecting === key ? 'Detecting…' : 'Detect'}</button>;
-    let preview: ManualControls | undefined, mappingError = '';
-    try { preview = mapManualControls(devices, mapping); }
-    catch (reason) { mappingError = reason instanceof Error ? reason.message : 'Check the controller mapping.'; }
+    const armed = controlsDetected && !disarmed && detecting === null;
     const humanDriving = source === 'manual';
-    const takeoverPending = running && source === null;
-    const liveDevices = !testing && (!running || enabled);
+    const liveDevices = !testing && (!running || (hasAxisBindings && !finishing));
 
     return <section className="driving-card driving-manual" aria-label="Human takeover">
-        <div className="driving-card-title"><h2>Human takeover</h2><span>{finishing ? 'Control released' : takeoverPending ? 'Takeover pending' : running ? humanDriving ? 'You are driving' : 'AI is driving' : enabled && preview ? 'Ready' : 'Set up your controls'}</span></div>
+        <div className="driving-card-title"><h2>Human takeover</h2><span>{finishing ? 'Control released' : running ? humanDriving ? 'You are driving' : 'AI is driving' : controlsDetected ? 'Controls detected' : 'Set up your controls'}</span></div>
         <p>Drive through the same vJoy wheel as the AI. Human driving works without a model, telemetry or screen capture.</p>
         <div className="driving-buttons">
-            <button type="button" className="driving-primary" aria-pressed={enabled}
-                disabled={running || testing || !connected || detecting !== null || (!enabled && !preview)}
-                onClick={() => setEnabled((current) => !current)}>
-                {enabled && <span aria-hidden="true">✓&nbsp;</span>}Enable controller takeover</button>
-            <button className="driving-primary" disabled={!connected || testing || takeoverPending || (humanDriving
-                ? !running || !aiActive || !aiReady : !enabled || !preview)}
-                onClick={() => onSourceChange(humanDriving ? 'ai' : 'manual')}>
-                {humanDriving ? 'Return to AI' : running ? 'Take over' : 'Start human driving'}</button>
+            <button type="button" className="driving-primary" aria-pressed={armed}
+                disabled={humanDriving || finishing || testing || !connected || detecting !== null || !controlsDetected}
+                onClick={() => setTakeoverDisarmed(!disarmedRef.current)}>
+                {armed && <span aria-hidden="true">✓&nbsp;</span>}Enable take over</button>
+            {humanDriving && <button type="button" className="driving-primary" disabled={!connected || !running || testing || !aiActive || !aiReady}
+                onClick={() => onSourceChange('ai')}>Return to AI</button>}
+            {!running && !humanDriving && <button type="button" className="driving-primary" disabled={!connected || testing || detecting !== null || !controlsDetected}
+                onClick={() => onSourceChange('manual')}>Start human driving</button>}
         </div>
         <p>Connect your wheelbase and pedals, then map each control below. Pedals can use the wheelbase’s axes or a separate USB device. Center steering and release pedals and buttons before clicking Detect.</p>
         <div className="driving-card-title"><h3>Wheelbase &amp; pedals</h3>
@@ -164,10 +200,10 @@ const ManualDrivingControls = forwardRef<ManualDrivingControlsHandle, {
             </li>)}
         </ul>}
         <p className="driving-note">For MOZA, check that the wheelbase and pedals respond in Pit House. Pedals connected through the base may appear under the wheelbase name. Detect steering, throttle and brake individually to identify their axes.</p>
-        {!connected && <p className="driving-note">You can detect and map controls now. Connect the shared vJoy output before enabling takeover.</p>}
+        {!connected && <p className="driving-note">You can detect and map controls now. Connect the shared vJoy output before driving.</p>}
         <fieldset disabled={running || testing}>
             <legend>Physical controller mapping</legend>
-            {(detecting || detectionMessage) && <p role="status" aria-label="Controller detection">{detecting ? `${LABELS[detecting]}: ${DETECTION_PROMPTS[detecting]} Move only this control; keep a button pressed until detected.` : detectionMessage}</p>}
+            {(detecting || detectionMessage) && <p role="status" aria-label="Controller detection">{detecting ? `${LABELS[detecting]}: ${DETECTION_PROMPTS[detecting]} Use only this control.` : detectionMessage}</p>}
             {detecting && <button type="button" onClick={() => { setDetecting(null); setDetectionMessage('Detection cancelled.'); }}>Cancel detection</button>}
             {AXES.map((key) => <div className="driving-manual-axis" key={key}>
                 <label htmlFor={`manual-${key}`}>{LABELS[key]}</label>
@@ -204,7 +240,8 @@ const ManualDrivingControls = forwardRef<ManualDrivingControlsHandle, {
             </React.Fragment>)}</div>
         </fieldset>
         {(error || (devices.length > 0 && !detecting && mappingError)) && <p className="driving-error">{error || mappingError}</p>}
-        <p className="driving-note">Takeover stays active until you return control to AI. Map the Take over / Return to AI button to switch while the simulator has focus. Each press switches control once; release before pressing again. Returning to AI requires an active AI session with ready inputs. Steering, pedals and mapped shift buttons all pass through the same vJoy device; keep the simulator bound to vJoy. Invert pedals if their preview is 1 at rest. Calibrate axis ranges in Windows controller settings.</p>
+        <p className="driving-note">Takeover arms automatically when your mapped controls are detected. While AI is driving, steer or press either pedal to take control. Enable take over only arms or disarms this feature; it does not switch drivers.</p>
+        <p className="driving-note">You stay in control until you return it to AI. Use Return to AI here or map a controller button to return while the simulator has focus. Returning requires an active AI session with ready inputs. An axis held during the return must go back to rest before it can trigger another takeover. Keep the simulator bound to vJoy. Invert pedals if their preview is 1 at rest, and calibrate axis ranges in Windows controller settings.</p>
         <p className="driving-note">Live learning is off while you drive. A mapped controller disconnect releases controls. Manual shifts use one press per paddle pull with no cooldown. Steering passes through without a dead zone.</p>
     </section>;
 });

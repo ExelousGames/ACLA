@@ -132,9 +132,9 @@ export class RecordedDrivingReplay {
             await onProgress?.(status);
             const validation = new RecordedDrivingEvaluation(this.policy, actions.planAgreementTolerance);
             for await (const { plans } of this.validation.batches(8, active)) {
-                for (const { input, targets } of plans) {
+                for (const { input, targets, clipLabels } of plans) {
                     if (!active()) return;
-                    await validation.consume(input, targets, active);
+                    await validation.consume(input, targets, active, clipLabels);
                 }
                 if (active()) await onProgress?.({ ...status, evaluation: validation.metrics });
             }
@@ -209,7 +209,8 @@ export class RecordedDrivingReplay {
         const target = { action, gearWeight: direction === undefined ? 0 : 1 };
         const plans = partition === 'train' ? this.plans : this.validation;
         const category = partition === 'train' && this.samplingWeights ? recordedSamplingCategory(clipLabel) : undefined;
-        plans.record(this.policy, imitationRole === 'origin' ? input : undefined, target, observation.capturedAt, category, clipId);
+        plans.record(this.policy, imitationRole === 'origin' ? input : undefined, target, observation.capturedAt, category,
+            clipId, partition === 'validation' ? clipLabel?.trim() || null : undefined);
         if (hasPrevious) this.progress.samples++;
     }
 }

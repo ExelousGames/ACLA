@@ -35,6 +35,14 @@ class ControllerTests(unittest.TestCase):
                 serve(None, commands, lambda _: None, physical=physical)
             physical.close.assert_called_once()
 
+    def test_physical_only_bridge_pumps_between_snapshot_requests(self):
+        physical, commands = Mock(), Mock()
+        physical.read.return_value = []
+        commands.get.side_effect = [{"type": "read-physical", "id": 1}, queue.Empty,
+                                    {"type": "read-physical", "id": 2}, None]
+        serve(None, commands, lambda _: None, physical=physical)
+        self.assertEqual(physical.mock_calls, [call.read(), call.pump(), call.read(), call.close()])
+
     def test_reports_physical_setup_failure_without_requiring_vjoy(self):
         with patch.object(sys, "argv", ["virtual_controller.py", "--physical-only"]), \
                 patch("virtual_controller.PhysicalControllers", side_effect=RuntimeError('SDL missing')), \

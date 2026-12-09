@@ -1986,7 +1986,6 @@ it.each(['stop', 'handoff', 'invalid', 'gap'] as const)('discards history after 
     const run = setup(true);
     run.policy = new DrivingPolicy(run.fixture.observation.context, run.fixture.observation.features.length, () => 0.1);
     const decide = jest.spyOn(run.policy, 'decideAsync');
-    run.manual.mockResolvedValue({ action: { throttle: 0.5, brake: 0, steering: 0 }, toggleControl: false });
     run.loop.start(run.policy, false); await flush();
     run.input({ observation: { ...run.fixture.observation, capturedAt: 1200 } }, 1200);
     jest.advanceTimersByTime(200); await flush();
@@ -2020,7 +2019,7 @@ it.each(['stop', 'handoff', 'invalid', 'gap'] as const)('discards history after 
     await run.loop.stop();
 });
 
-it.each(['inference', 'learning'] as const)('latches physical takeover and waits for pending AI %s before applying human controls', async (stage) => {
+it.each(['inference', 'learning'] as const)('applies physical takeover while AI %s is still pending', async (stage) => {
     const run = setup(true);
     run.policy = new DrivingPolicy(run.fixture.observation.context, run.fixture.observation.features.length, () => 0.1);
     run.manual.mockResolvedValue({ action: NEUTRAL, toggleControl: false });
@@ -2037,29 +2036,54 @@ it.each(['inference', 'learning'] as const)('latches physical takeover and waits
         jest.advanceTimersByTime(50); await flush();
     }
     const action = { throttle: 0, brake: 1, steering: -0.6 };
-    run.manual.mockResolvedValue({ action, toggleControl: true });
+    run.manual.mockResolvedValue({ action, toggleControl: false });
     jest.advanceTimersByTime(50); await flush();
-    expect(run.loop.state).toMatchObject({ source: null, action: NEUTRAL, plan: null });
-    expect(run.loop.state.status).toMatch(/finishing exploration learning/i);
-    expect(run.controller.apply).toHaveBeenLastCalledWith(NEUTRAL);
-    expect(run.controller.apply).not.toHaveBeenCalledWith(expect.objectContaining(action));
-    const writes = run.controller.apply.mock.calls.length;
-    const currentAction = { ...action, steering: 0.3 };
-    run.manual.mockResolvedValue({ action: currentAction, toggleControl: true });
-    jest.advanceTimersByTime(50); await flush();
-    finish(); await flush();
-    expect(run.controller.apply).toHaveBeenCalledTimes(writes);
+    expect(run.loop.state).toMatchObject({ source: 'manual', action, plan: null, finishingHandoff: true });
+    expect(run.controller.apply).toHaveBeenLastCalledWith(expect.objectContaining(action));
+    run.loop.setControlSource('ai');
     expect(run.loop.state.source).toBe('manual');
+    const currentAction = { ...action, steering: 0.3 };
+    run.manual.mockResolvedValue({ action: currentAction, toggleControl: false });
     jest.advanceTimersByTime(50); await flush();
     expect(run.controller.apply).toHaveBeenLastCalledWith(expect.objectContaining(currentAction));
-    expect(run.loop.state).toMatchObject({ source: 'manual', action: currentAction, plan: null });
+    const writes = run.controller.apply.mock.calls.length;
+    finish(); await flush();
+    expect(run.controller.apply).toHaveBeenCalledTimes(writes);
+    expect(run.loop.state).toMatchObject({ source: 'manual', action: currentAction, plan: null, finishingHandoff: false });
+    await run.loop.stop();
+});
+
+it('waits for the first physical takeover command to be acknowledged before submitting buffered training', async () => {
+    const run = setup(true);
+    run.policy.configuration.learning.sequenceSeconds = 1;
+    run.manual.mockResolvedValue({ action: NEUTRAL, toggleControl: false });
+    const learn = jest.spyOn(run.policy, 'learnSequenceAsync');
+    await run.loop.start(run.policy, true); await flush();
+    run.input({ observation: { ...run.fixture.observation, capturedAt: 1200 } }, 1200);
+    jest.advanceTimersByTime(100); await flush();
+    expect(learn).not.toHaveBeenCalled();
+
+    const action = { steering: -0.45, throttle: 0.2, brake: 0.6, shiftUp: false, shiftDown: false };
+    let acknowledge!: () => void;
+    run.controller.apply.mockResolvedValueOnce(undefined)
+        .mockImplementationOnce(() => new Promise<void>((resolve) => { acknowledge = resolve; }));
+    const writes = run.controller.apply.mock.calls.length;
+    run.manual.mockResolvedValue({ action, toggleControl: false });
+    jest.advanceTimersByTime(20); await flush();
+    expect(run.controller.apply.mock.calls.slice(writes)).toEqual([[NEUTRAL], [action]]);
+    expect(run.loop.state.source).toBe('manual');
+    expect(learn).not.toHaveBeenCalled();
+
+    acknowledge(); await flush();
+    expect(run.loop.state).toMatchObject({ source: 'manual', action });
+    expect(learn).toHaveBeenCalledTimes(1);
     await run.loop.stop();
 });
 
 it.each(['takeover', 'Stop', 'Stop during takeover'])('finishes the in-flight, queued and partial exploration batches on %s', async (end) => {
     const run = setup(true);
     run.policy.configuration.learning.sequenceSeconds = 0.4;
-    run.manual.mockResolvedValue({ action: { ...NEUTRAL, brake: 1 }, toggleControl: false });
+    run.manual.mockResolvedValue({ action: NEUTRAL, toggleControl: false });
     const sequences = jest.spyOn(run.policy, 'learnSequenceAsync');
     await run.loop.start(run.policy, true); await flush();
     const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
@@ -2073,36 +2097,41 @@ it.each(['takeover', 'Stop', 'Stop during takeover'])('finishes the in-flight, q
         jest.advanceTimersByTime(100); await flush();
     }
     expect(sequences).toHaveBeenCalledTimes(1);
-    if (end !== 'Stop') run.loop.setControlSource('manual');
+    const action = { ...NEUTRAL, brake: 1 };
+    if (end !== 'Stop') {
+        run.manual.mockResolvedValue({ action, toggleControl: false });
+        jest.advanceTimersByTime(20); await flush();
+        expect(run.controller.apply).toHaveBeenLastCalledWith(expect.objectContaining(action));
+    }
     const stopped = end === 'takeover' ? undefined : run.loop.finishTraining();
     if (stopped) expect(run.loop.finishTraining()).toBe(stopped);
-    run.loop.setControlSource('manual');
     await flush();
-    expect(run.controller.apply).toHaveBeenLastCalledWith(NEUTRAL);
+    expect(run.controller.apply).toHaveBeenLastCalledWith(stopped ? NEUTRAL : expect.objectContaining(action));
     const writes = run.controller.apply.mock.calls.length;
+    const publications = run.publish.mock.calls.length;
     run.input({ error: 'Camera disconnected.' }, 1700);
     jest.advanceTimersByTime(100); await flush();
     finishFirst(); await flush();
     expect(sequences.mock.calls.map(([sequence]) => sequence.map(({ startedAt, endedAt }) => [startedAt, endedAt])))
         .toEqual([[[1000, 1200], [1200, 1400]], [[1200, 1400], [1400, 1600]], [[1400, 1600]]]);
-    expect(run.loop.state.source).toBeNull();
-    expect(run.controller.apply).toHaveBeenCalledTimes(writes);
+    expect(run.loop.state.source).toBe(stopped ? null : 'manual');
+    expect(run.controller.apply).toHaveBeenCalledTimes(writes + Number(!stopped));
     finishLast(); await flush();
     await stopped;
-    expect(run.loop.state).toMatchObject({ source: stopped ? null : 'manual', steps: run.policy.steps, action: NEUTRAL,
-        mode: stopped ? 'idle' : 'training' });
+    expect(run.loop.state).toMatchObject({ source: stopped ? null : 'manual', steps: run.policy.steps,
+        action: stopped ? NEUTRAL : action, mode: stopped ? 'idle' : 'training' });
     jest.advanceTimersByTime(50); await flush();
     if (stopped) {
         expect(run.controller.apply).toHaveBeenCalledTimes(writes);
-        expect(run.publish.mock.calls.some(([state]) => state.source === 'manual')).toBe(false);
+        expect(run.publish.mock.calls.slice(publications).some(([state]) => state.source === 'manual')).toBe(false);
     } else expect(run.controller.apply).toHaveBeenLastCalledWith(expect.objectContaining({ brake: 1 }));
     await run.loop.stop();
 });
 
-it.each(['stop', 'disconnect', 'learning failure'] as const)('cancels a pending takeover on %s', async (reason) => {
+it.each(['stop', 'disconnect', 'learning failure'] as const)('releases human control while AI learning drains on %s', async (reason) => {
     const run = setup(true);
     run.policy.configuration.learning.sequenceSeconds = 1;
-    run.manual.mockResolvedValue({ action: { ...NEUTRAL, brake: 1 }, toggleControl: false });
+    run.manual.mockResolvedValue({ action: NEUTRAL, toggleControl: false });
     await run.loop.start(run.policy, true); await flush();
     run.input({ observation: { ...run.fixture.observation, capturedAt: 1200 } }, 1200);
     jest.advanceTimersByTime(100); await flush();
@@ -2111,8 +2140,11 @@ it.each(['stop', 'disconnect', 'learning failure'] as const)('cancels a pending 
     jest.mocked(gpu.finishTraining).mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
         finish = resolve; fail = reject;
     }));
-    run.loop.setControlSource('manual'); await flush();
-    expect(run.loop.state).toMatchObject({ mode: 'training', source: null });
+    const action = { ...NEUTRAL, brake: 1 };
+    run.manual.mockResolvedValue({ action, toggleControl: false });
+    jest.advanceTimersByTime(20); await flush();
+    expect(run.loop.state).toMatchObject({ mode: 'training', source: 'manual', action, finishingHandoff: true });
+    const publications = run.publish.mock.calls.length;
     if (reason === 'stop') await run.loop.stop();
     if (reason === 'disconnect') {
         run.manual.mockRejectedValue(new Error('Mapped controller disconnected.'));
@@ -2122,7 +2154,7 @@ it.each(['stop', 'disconnect', 'learning failure'] as const)('cancels a pending 
     else finish();
     await flush();
     expect(run.loop.state).toMatchObject({ mode: 'idle', source: null, action: NEUTRAL });
-    expect(run.publish.mock.calls.some(([state]) => state.source === 'manual')).toBe(false);
+    expect(run.publish.mock.calls.slice(publications).some(([state]) => state.source === 'manual')).toBe(false);
     expect(run.controller.apply).toHaveBeenLastCalledWith(NEUTRAL);
 });
 
@@ -2185,31 +2217,61 @@ it('keeps human control through observation loss without processing live inputs 
     expect(await run.policy.checkpointAsync()).toEqual(before);
 });
 
-it('accepts human takeover on the same tick that AI observations disappear', async () => {
+it.each([{ steering: -0.2 }, { throttle: 0.5 }, { brake: 1 }])(
+    'accepts takeover from %j on the same tick that AI observations disappear', async (axis) => {
     const run = setup(true);
     run.loop.start(run.policy, true); await flush();
-    const manual = { action: { throttle: 0, brake: 1, steering: 0.2 }, toggleControl: true };
+    const manual = { action: { ...NEUTRAL, ...axis }, toggleControl: false };
     run.manual.mockResolvedValue(manual);
     run.input({ error: 'Telemetry disconnected.' }, 1100);
-    jest.advanceTimersByTime(50); await flush();
+    jest.advanceTimersByTime(20); await flush();
     expect(run.loop.state).toMatchObject({ source: 'manual', mode: 'training', action: manual.action });
+    expect(run.controller.apply).toHaveBeenLastCalledWith(expect.objectContaining(manual.action));
     expect(run.policy.steps).toBe(0);
     await run.loop.stop();
 });
 
-it('revokes an AI write immediately when a UI takeover races with its acknowledgement', async () => {
+it('revokes an AI plan while its first output acknowledgement is still pending', async () => {
     const run = setup(true);
     const manual = { action: { throttle: 0, brake: 1, steering: -0.2 }, toggleControl: false };
-    run.manual.mockResolvedValue(manual);
     let acknowledge!: () => void;
     run.controller.apply.mockImplementationOnce(() => new Promise<void>((resolve) => { acknowledge = resolve; }));
     run.loop.start(run.policy, true); await flush();
-    run.loop.setControlSource('manual');
+    expect(acknowledge).toBeDefined();
+    run.manual.mockResolvedValue(manual);
+    jest.advanceTimersByTime(20); await flush();
+    expect(run.loop.state).toMatchObject({ source: 'manual', action: NEUTRAL, plan: null });
     acknowledge(); await flush();
-    expect(run.loop.state).toMatchObject({ source: 'manual', action: NEUTRAL });
-    jest.advanceTimersByTime(50); await flush();
     expect(run.controller.apply).toHaveBeenLastCalledWith(expect.objectContaining(manual.action));
+    expect(run.loop.state).toMatchObject({ source: 'manual', action: manual.action, plan: null });
     expect(run.policy.steps).toBe(0);
+    await run.loop.stop();
+});
+
+it('latches a brief physical input while an active AI plan command awaits acknowledgment', async () => {
+    const run = setup(true);
+    run.manual.mockResolvedValue({ action: NEUTRAL, toggleControl: false });
+    await run.loop.start(run.policy, false); await flush();
+    expect(run.loop.state.plan).not.toBeNull();
+
+    let acknowledge!: () => void;
+    run.controller.apply.mockImplementationOnce(() => new Promise<void>((resolve) => { acknowledge = resolve; }));
+    run.input({ observation: run.fixture.observation }, 1020);
+    jest.advanceTimersByTime(20); await flush();
+    expect(acknowledge).toBeDefined();
+    const writes = run.controller.apply.mock.calls.length;
+
+    const action = { steering: 0, throttle: 0, brake: 0.65, shiftUp: false, shiftDown: false };
+    run.manual.mockResolvedValueOnce({ action, toggleControl: false });
+    jest.advanceTimersByTime(20); await flush();
+    expect(run.loop.state.source).toBe('manual');
+    expect(run.loop.state.plan).toBeNull();
+    expect(run.controller.apply).toHaveBeenCalledTimes(writes);
+    jest.advanceTimersByTime(20); await flush();
+
+    acknowledge(); await flush();
+    expect(run.controller.apply.mock.calls.slice(writes, writes + 2)).toEqual([[NEUTRAL], [action]]);
+    expect(run.loop.state.source).toBe('manual');
     await run.loop.stop();
 });
 
@@ -2230,14 +2292,13 @@ it.each([true, false])('routes manual control through vJoy between images withou
     const decide = jest.spyOn(run.policy, 'decideAsync');
     const manual = { action: { throttle: 0.8, brake: 0.1, steering: -0.6 }, toggleControl: false };
     const before = (await run.policy.checkpointAsync());
-    run.manual.mockResolvedValue(manual);
     await run.loop.start(run.policy, train); await flush();
     const timing = run.loop.getModelTimingSnapshot();
     const tick = async (capturedAt: number, time = capturedAt) => {
         run.input({ observation: { ...run.fixture.observation, capturedAt } }, time);
         jest.advanceTimersByTime(100); await flush();
     };
-    run.manual.mockResolvedValue({ ...manual, toggleControl: true });
+    run.manual.mockResolvedValue(manual);
     await tick(1000, 1100); // Takeover must work without waiting for the next image.
     expect(run.loop.state).toMatchObject({ source: 'manual', action: manual.action, reward: null });
     expect(run.controller.apply).toHaveBeenLastCalledWith(expect.objectContaining(manual.action));
@@ -2300,7 +2361,6 @@ it.each([true, false])('collects delayed AI observations across repeated handoff
     run.policy = new DrivingPolicy(run.fixture.observation.context, run.fixture.observation.features.length, () => 0.1);
     const learn = collectedTransitions(run.policy);
     const trainBatch = jest.spyOn(run.policy, 'trainBatchAsync');
-    run.manual.mockResolvedValue({ action: { throttle: 0.6, brake: 0, steering: 0.1 }, toggleControl: false });
     const frame = async (capturedAt: number, time = capturedAt) => {
         const paired = { ...run.fixture.live, receivedAt: capturedAt, sampleIndex: capturedAt,
             currentTelemetry: { ...run.fixture.live.currentTelemetry, Physics_speed_kmh: 100 + capturedAt / 1000 } };
@@ -2317,6 +2377,7 @@ it.each([true, false])('collects delayed AI observations across repeated handoff
     for (const source of ['manual', 'ai', 'manual', 'ai'] as const) {
         run.input({ observation: { ...run.fixture.observation, capturedAt: time } }, time);
         run.loop.setControlSource(source);
+        if (source === 'manual') run.manual.mockResolvedValue({ action: { throttle: 0.6, brake: 0, steering: 0.1 }, toggleControl: false });
         await flush();
         const steps = run.policy.steps;
         const retainedTransitions = learn.mock.calls.length;
@@ -2373,7 +2434,7 @@ it.each((['ai', 'manual'] as const).flatMap((source) =>
     'preserves $fault validation across a long gap under $source control', async ({ source, fault }) => {
     const run = setup(true);
     run.policy = new DrivingPolicy(run.fixture.observation.context, run.fixture.observation.features.length, () => 0.1);
-    run.manual.mockResolvedValue({ action: { throttle: 0.5, brake: 0, steering: 0 }, toggleControl: false });
+    if (source === 'manual') run.manual.mockResolvedValue({ action: { throttle: 0.5, brake: 0, steering: 0 }, toggleControl: false });
     run.loop.start(run.policy, true); await flush();
     if (source === 'manual') run.loop.setControlSource(source);
     run.input({ observation: { ...run.fixture.observation, capturedAt: 1100 } }, 1100);
@@ -2429,7 +2490,7 @@ it('cancels a pending physical input read when Stop is pressed', async () => {
     run.manual.mockImplementation(() => new Promise((done) => { resolve = done; }));
     await run.loop.start(run.policy, true);
     await run.loop.stop();
-    resolve({ action: { throttle: 1, brake: 0, steering: 1 }, toggleControl: true });
+    resolve({ action: { throttle: 1, brake: 0, steering: 1 }, toggleControl: false });
     await flush();
     expect(run.controller.apply).toHaveBeenCalledTimes(1);
     expect(run.controller.apply).toHaveBeenLastCalledWith(NEUTRAL);
@@ -2438,7 +2499,7 @@ it('cancels a pending physical input read when Stop is pressed', async () => {
 
 it('pulses each human paddle pull once until released and pressed again', async () => {
     const run = setup(true);
-    const input = { action: { throttle: 0.4, brake: 0, steering: 0, shiftUp: true }, toggleControl: true };
+    const input = { action: { throttle: 0.4, brake: 0, steering: 0, shiftUp: true }, toggleControl: false };
     run.manual.mockResolvedValue(input);
     run.loop.start(run.policy, true); await flush();
     expect(run.loop.state.action.shiftUp).toBe(true);
@@ -2454,6 +2515,22 @@ it('pulses each human paddle pull once until released and pressed again', async 
     jest.advanceTimersByTime(100); await flush();
     expect(run.loop.state.action.shiftUp).toBe(true);
     await run.loop.stop();
+});
+
+it('releases a due paddle pulse without waiting for the next physical sample', async () => {
+    const run = setup(true);
+    const input = { action: { ...NEUTRAL, shiftUp: true }, toggleControl: false };
+    run.manual.mockResolvedValue(input);
+    run.loop.startManual(); await flush();
+    expect(run.loop.state.action.shiftUp).toBe(true);
+    let resolve!: (input: ManualControls) => void;
+    run.manual.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+    run.input({ observation: run.fixture.observation }, 1200);
+    jest.advanceTimersByTime(50); await flush();
+    expect(resolve).toBeDefined();
+    expect(run.controller.apply).toHaveBeenLastCalledWith({ ...NEUTRAL, shiftUp: false, shiftDown: false });
+    await run.loop.stop();
+    resolve(input); await flush();
 });
 
 it.each((['manual', 'training', 'evaluation'] as const).flatMap((mode) =>
@@ -2498,9 +2575,9 @@ it('accepts a human paddle immediately after taking over during an AI shift puls
     run.manual.mockResolvedValue({ action: NEUTRAL, toggleControl: false });
     await run.loop.start(run.policy, true); await flush();
     expect(run.loop.state.action.shiftUp).toBe(true);
-    const action = { ...NEUTRAL, shiftUp: false, shiftDown: true };
+    const action = { ...NEUTRAL, brake: 0.5, shiftUp: false, shiftDown: true };
     run.input({ observation: run.fixture.observation }, 1020);
-    run.manual.mockResolvedValue({ action, toggleControl: true });
+    run.manual.mockResolvedValue({ action, toggleControl: false });
     jest.advanceTimersByTime(20); await flush();
     expect(run.loop.state).toMatchObject({ source: 'manual', action });
     expect(run.controller.apply).toHaveBeenLastCalledWith(action);
@@ -2510,7 +2587,7 @@ it('accepts a human paddle immediately after taking over during an AI shift puls
 it('does not learn from a failed manual write or a handover across a session boundary', async () => {
     const run = setup(true);
     const learn = jest.spyOn(run.policy, 'trainBatchAsync');
-    run.manual.mockResolvedValue({ action: { throttle: 1, brake: 0, steering: 1 }, toggleControl: true });
+    run.manual.mockResolvedValue({ action: { throttle: 1, brake: 0, steering: 1 }, toggleControl: false });
     run.loop.start(run.policy, true); await flush();
     run.controller.apply.mockRejectedValueOnce(new Error('Write failed.'));
     run.input({ observation: { ...run.fixture.observation, capturedAt: 1100 } }, 1100);
@@ -2647,8 +2724,10 @@ it.each((['ai', 'manual'] as const).flatMap((source) => [true, false].map((train
     'handles a lap-position jump under $source control (training=$train)', async ({ source, train }) => {
     const run = setup(true);
     const manual = { action: { throttle: 0.3, brake: 0, steering: 0.1 }, toggleControl: false };
-    run.manual.mockResolvedValue(manual);
-    if (source === 'manual') { run.loop.startManual(); await flush(); }
+    if (source === 'manual') {
+        run.manual.mockResolvedValue(manual);
+        run.loop.startManual(); await flush();
+    }
     run.loop.start(run.policy, train); await flush();
     const before = (await run.policy.checkpointAsync());
     run.input({ observation: { ...run.fixture.observation, capturedAt: 1050, normalizedPosition: 0.5 } }, 1050);

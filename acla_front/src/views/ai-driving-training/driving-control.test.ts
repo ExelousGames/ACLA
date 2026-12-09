@@ -12,6 +12,12 @@ const mapping: ManualMapping = {
     toggleControl: { deviceId: 'wheel', button: 2 },
 };
 
+function wheelWithPressCount(count: number, epoch = 'wheel-session'): PhysicalController {
+    return { ...devices[0], buttonPressEpoch: epoch, buttonPressCounts: [0, 0, count, 0] };
+}
+
+const neutral = { action: { steering: 0, throttle: 0, brake: 0 }, toggleControl: false };
+
 it.each<[number, number, boolean]>([[0, 0.8, false], [1, 0.2, true], [0.5, 0.9, false], [0.5, 0.1, true]])(
     'detects axis movement from %s to %s and infers inversion %s', (start, end, inverted) => {
         const before: PhysicalController[] = [{ ...devices[1], axes: { axis1: start } }, devices[0]];
@@ -34,6 +40,12 @@ it('detects one new button press by device identity, ignoring held, released and
     expect(detectButtonBinding(pressed, devices)).toBeNull();
     expect(detectButtonBinding(devices, [{ ...devices[0], buttons: [true, true, false, false] }])).toBeNull();
     expect(detectButtonBinding([], pressed)).toBeNull();
+});
+
+it('maps a tap released between detection reads and ignores counts from a reconnected controller', () => {
+    const previous = [wheelWithPressCount(3)];
+    expect(detectButtonBinding(previous, [wheelWithPressCount(4)])).toEqual({ deviceId: 'wheel', button: 2 });
+    expect(detectButtonBinding(previous, [wheelWithPressCount(4, 'new-session')])).toBeNull();
 });
 
 it('maps separate pedals, axis inversion and calibrated steering without changing the model observation', () => {
@@ -59,44 +71,70 @@ it('rejects unplugged devices, unavailable axes/buttons and conflicting handover
     expect(() => mapManualControls(devices, { ...mapping, toggleControl: mapping.shiftUp })).toThrow(/different button/);
 });
 
-it('latches takeover until explicit return, detects paddle edges and suppresses opposing shifts', () => {
+it.each([['steering', -0.2], ['steering', 0.2], ['throttle', 0.15], ['brake', 0.12]] as const)(
+    'takes over on the first active %s sample (%s), even without valid AI inputs', (axis, value) => {
+        const selector = new DrivingControlSelector();
+        const action = { ...neutral.action, [axis]: value };
+        expect(selector.select({ ...neutral, action }, false)).toEqual({ source: 'manual', action: { ...action, shiftUp: false, shiftDown: false } });
+        expect(selector.select(neutral).source).toBe('manual');
+    });
+
+it('ignores axis jitter and button-only input while AI has control', () => {
+    const selector = new DrivingControlSelector();
+    expect(selector.select({ action: { steering: -0.01, throttle: 0.01, brake: 0.01, shiftUp: true }, toggleControl: true }))
+        .toEqual({ source: 'ai', action: undefined });
+    expect(selector.select(neutral).source).toBe('ai');
+});
+
+it('passes through small manual movements, detects paddle edges and suppresses opposing shifts', () => {
     const selector = new DrivingControlSelector();
     const input = mapManualControls(devices, mapping);
-    expect(selector.select(input).source).toBe('ai');
-    expect(selector.select({ ...input, toggleControl: true }).source).toBe('manual');
     expect(selector.select(input).source).toBe('manual');
-    const shifted = { ...input, action: { ...input.action, shiftUp: true } };
-    expect(selector.select(shifted).action!.shiftUp).toBe(true);
+    const shifted = { ...input, action: { ...neutral.action, steering: 0.001, shiftUp: true } };
+    expect(selector.select(shifted).action).toMatchObject({ steering: 0.001, shiftUp: true });
     expect(selector.select(shifted).action!.shiftUp).toBe(false);
     expect(selector.select({ ...shifted, action: { ...shifted.action, shiftDown: true } }).action)
         .toMatchObject({ shiftUp: false, shiftDown: false });
     expect(() => selector.select(null)).toThrow(/unavailable/);
-    expect(selector.select({ ...input, toggleControl: true }).source).toBe('ai');
-    expect(selector.select(input).source).toBe('ai');
 });
 
-it('switches once per physical press in both directions, including while the button is held', () => {
+it('keeps already-held axes from retaking control after an explicit return, without blocking other axes', () => {
     const selector = new DrivingControlSelector();
     const input = mapManualControls(devices, mapping);
-    const pressed = mapManualControls([{ ...devices[0], buttons: [false, false, true, false] }, devices[1]], mapping);
-    expect(pressed.toggleControl).toBe(true);
-    expect(selector.select(pressed).source).toBe('manual');
-    expect(selector.select(pressed).source).toBe('manual');
     expect(selector.select(input).source).toBe('manual');
-    expect(selector.select(pressed).source).toBe('ai');
-    expect(selector.select(pressed).source).toBe('ai');
+    selector.source = 'ai';
     expect(selector.select(input).source).toBe('ai');
-    expect(selector.select(pressed).source).toBe('manual');
+    // Return only the brake to rest, then use it again with steering and throttle still held.
+    expect(selector.select({ ...input, action: { ...input.action, brake: 0 } }).source).toBe('ai');
+    expect(selector.select(input).source).toBe('manual');
 });
 
-it('allows takeover without AI observations and consumes blocked return presses until released', () => {
+it('leaves idle axes armed when returning and consumes blocked hardware return presses until released', () => {
     const selector = new DrivingControlSelector();
-    const input = mapManualControls(devices, mapping);
+    const input = { ...neutral, action: { ...neutral.action, throttle: 0.3 } };
     const pressed = { ...input, toggleControl: true };
-    expect(selector.select(pressed, false).source).toBe('manual');
-    selector.select(input, false);
+    expect(selector.select(input, false).source).toBe('manual');
     expect(selector.select(pressed, false).source).toBe('manual');
     expect(selector.select(pressed, true).source).toBe('manual');
     selector.select(input);
     expect(selector.select(pressed).source).toBe('ai');
+    expect(selector.select(pressed).source).toBe('ai');
+    expect(selector.select({ ...pressed, action: { ...pressed.action, brake: 0.3 } }).source).toBe('manual');
+});
+
+it('uses captured taps only for returning to AI, once per press', () => {
+    const selector = new DrivingControlSelector();
+    const read = (count: number, active = false, epoch?: string) => {
+        const controls = mapManualControls([wheelWithPressCount(count, epoch), devices[1]], mapping);
+        return active ? controls : { ...controls, action: neutral.action };
+    };
+    expect(selector.select(read(5)).source).toBe('ai'); // Presses made before the session.
+    expect(selector.select(read(6)).source).toBe('ai');
+    expect(selector.select(read(6, true)).source).toBe('manual');
+    expect(selector.select(read(6)).source).toBe('manual');
+    expect(selector.select(read(7), false).source).toBe('manual');
+    expect(selector.select(read(7)).source).toBe('manual');
+    expect(selector.select(read(8)).source).toBe('ai');
+    expect(selector.select(read(20, false, 'new-session')).source).toBe('ai');
+    expect(selector.select(read(21, false, 'new-session')).source).toBe('ai');
 });

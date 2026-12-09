@@ -1,8 +1,12 @@
-import React from 'react';
+import React, { useId, useState } from 'react';
 import type { RecordedPlanDiagnostics } from './driving-recorded-evaluation';
 
 function countRatio(count: number, total: number) {
     return `${count.toLocaleString()} / ${total.toLocaleString()}`;
+}
+
+function fullPlanMatches(count: number, total: number) {
+    return total ? `${countRatio(count, total)} (${(count / total * 100).toFixed(1)}%)` : 'No complete plans';
 }
 
 function signed(value: number) {
@@ -12,25 +16,46 @@ function signed(value: number) {
 }
 
 export default function RecordedPlanDiagnosticsPanel({ diagnostics }: { diagnostics: RecordedPlanDiagnostics }) {
-    const { tolerance, totalPlans, completePlans, matchingPlans, totals, byStep } = diagnostics;
-    const matchRate = completePlans ? ` (${(matchingPlans / completePlans * 100).toFixed(1)}%)` : '';
+    const { tolerance, byClipLabel } = diagnostics;
+    const [selectedLabel, setSelectedLabel] = useState<string | null>();
+    const selected = byClipLabel.find(({ clipLabel }) => clipLabel === selectedLabel) ?? byClipLabel[0];
+    const titleId = useId();
+    const keyId = useId();
+    const stepsId = useId();
+    if (!selected) return null;
 
-    return <section className="driving-plan-diagnostics" aria-labelledby="recorded-plan-diagnostics-title">
-        <h3 id="recorded-plan-diagnostics-title">Recorded action-plan diagnostics</h3>
-        <dl className="driving-details">
-            <dt>Full plans matched</dt>
-            <dd>{completePlans ? countRatio(matchingPlans, completePlans) + matchRate : 'No complete plans'}</dd>
-            <dt>Plans with labels for every control</dt><dd>{countRatio(completePlans, totalPlans)}</dd>
-            <dt>Actions matched on all controls</dt><dd>{countRatio(totals.matchedActions, totals.gearTargets)}</dd>
-        </dl>
-        <p id="recorded-plan-diagnostics-key" className="driving-note">
-            Every action in a matching plan must have the correct driving direction and pedal and steering within ±{tolerance}.
+    return <section className="driving-plan-diagnostics" aria-labelledby={titleId}>
+        <h3 id={titleId}>Recorded action-plan diagnostics</h3>
+        <div className="driving-plan-diagnostics-scroll driving-plan-diagnostics-overview" role="region" aria-label="Clip label results" tabIndex={0}>
+            <table aria-label="Recorded action-plan results by clip label" aria-describedby={keyId}>
+                <thead><tr>
+                    <th scope="col">Clip label</th>
+                    <th scope="col">Full plans matched</th>
+                    <th scope="col">Complete plans</th>
+                    <th scope="col">Actions matched on all controls</th>
+                </tr></thead>
+                <tbody>{byClipLabel.map(({ clipLabel, matchingPlans, completePlans, totalPlans, totals }) => <tr key={clipLabel ?? ''}>
+                    <th scope="row">{clipLabel ?? 'Unlabeled'}</th>
+                    <td>{fullPlanMatches(matchingPlans, completePlans)}</td>
+                    <td>{countRatio(completePlans, totalPlans)}</td>
+                    <td>{countRatio(totals.matchedActions, totals.gearTargets)}</td>
+                </tr>)}</tbody>
+            </table>
+        </div>
+        <p id={keyId} className="driving-note">
+            Complete plans have a recorded target for every control at every forecast time. A full plan matches when each step has the correct driving direction
+            and pedal and steering within ±{tolerance}.
             Direction and all-control counts use steps with an engaged gear. Neutral frames still contribute pedal and steering errors.
-            Bias is predicted minus recorded.
-            Positive pedal bias means more throttle or less brake. Forecast times are relative to the input frame, which is never scored against its own action.
+            Bias is predicted minus recorded. Positive pedal bias means more throttle or less brake. Forecast times are relative to the input frame.
         </p>
+        {byClipLabel.length > 1 ? <label className="driving-plan-diagnostics-select">
+            Clip label for forecast steps
+            <select value={selected.clipLabel ?? ''} aria-controls={stepsId} onChange={(event) => setSelectedLabel(event.target.value || null)}>
+                {byClipLabel.map(({ clipLabel }) => <option key={clipLabel ?? ''} value={clipLabel ?? ''}>{clipLabel ?? 'Unlabeled'}</option>)}
+            </select>
+        </label> : <h4>Forecast steps for {selected.clipLabel ?? 'Unlabeled'}</h4>}
         <div className="driving-plan-diagnostics-scroll" role="region" aria-label="Per-step results" tabIndex={0}>
-            <table aria-label="Recorded action-plan steps" aria-describedby="recorded-plan-diagnostics-key">
+            <table id={stepsId} aria-label="Recorded action-plan steps" aria-describedby={keyId}>
                 <thead><tr>
                     <th scope="col">Forecast time</th>
                     <th scope="col">Labeled actions</th>
@@ -41,7 +66,7 @@ export default function RecordedPlanDiagnosticsPanel({ diagnostics }: { diagnost
                     <th scope="col">Direction match</th>
                     <th scope="col">All controls match</th>
                 </tr></thead>
-                <tbody>{byStep.map((step) => <tr key={step.timeSeconds}>
+                <tbody>{selected.byStep.map((step) => <tr key={step.timeSeconds}>
                     <th scope="row">{step.timeSeconds} s</th>
                     <td>{step.actionTargets.toLocaleString()}</td>
                     <td>{step.actionTargets ? signed(step.pedalBias) : '—'}</td>

@@ -508,7 +508,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     lastDynamicsSaveStep.current = dynamicsSteps;
                     void save();
                 }
-            }, Date.now, () => manualControls.current?.read() ?? Promise.resolve(null),
+            }, Date.now, (owner) => manualControls.current?.read(owner) ?? Promise.resolve(null),
             (previous, current) => monitor.between(previous, current));
             loop.current.setProfilingEnabled(profilingEnabledRef.current);
         }
@@ -945,7 +945,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         if (inputSourceRef.current !== 'live' || !connected || testTimer.current) return;
         try {
             if (source === 'manual' && loop.current?.state.mode === 'idle') loop.current.startManual();
-            else loop.current?.setControlSource(source);
+            else if (source === 'ai') loop.current?.setControlSource(source);
         } catch (reason) { setError(errorMessage(reason)); }
     };
     const chooseModel = async (mode: 'new' | 'open') => {
@@ -1119,7 +1119,8 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 onFrame={updateRecordedFrame} onBusyChange={setViewerBusy} onReplayReadyChange={setReplayReady}
                 onReplaySelectionChange={clearReplaySelectionResults} />}
             {inputSource === 'live' && <ManualDrivingControls ref={manualControls} connected={connected} running={running} source={state.source}
-                finishing={finishing} testing={Boolean(testMode.current)} aiActive={aiActive} aiReady={Boolean(observation && !mismatched)} onSourceChange={changeSource} />}
+                finishing={finishing} testing={Boolean(testMode.current)} aiActive={aiActive}
+                aiReady={Boolean(observation && !mismatched && !state.finishingHandoff)} onSourceChange={changeSource} />}
             <section className="driving-card driving-ai-input" aria-label="AI driver">
                 <div className="driving-card-title"><h2>AI driver</h2><span>{inputSource === 'recorded'
                     ? activeRewardTraining?.status ?? (replaying ? 'Recorded replay' : 'Offline')

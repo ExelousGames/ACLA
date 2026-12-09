@@ -137,31 +137,30 @@ game controller settings. Pedals connected through the wheelbase may share its d
 entry; separately connected USB pedals appear as another device. Detect steering,
 throttle and brake individually instead of assuming fixed axis numbers. The live-axis
 meters work before any bindings are saved.
-Map shift paddles and one **Take over / Return to AI** button to switch while the simulator
-has focus. Each press switches control once; release before pressing again. The UI offers
-one button that changes between **Take over** and **Return to AI**. Existing mappings use
-the previous Take over binding, or the Return to AI binding if no Take over binding was saved.
-Check the live axis values,
-invert pedals if they read 1 at rest, and calibrate ranges in Windows controller
-settings. Connect the shared vJoy output, enable controller takeover, then choose **Start human driving** to drive
-without a model, telemetry or screen capture. You can also enable takeover before
-starting AI training or evaluation. Mappings save
-locally; enabling takeover is explicit each time the page opens.
+Takeover arms automatically when the mapped steering, throttle and brake are detected.
+While AI is driving, movement on any of those controls hands over to you on the next
+controller sample. **Enable take over** only arms or disarms this behavior; clicking it
+doesn't switch drivers. To return control to AI, use **Return to AI** on screen or map
+an optional **Return to AI** button for use while the simulator has focus. The previous
+combined Take over / Return to AI binding now only returns control to AI.
+Check the live axis values, invert pedals if they read 1 at rest, and calibrate ranges in
+Windows controller settings. Mappings save locally. Connect the shared vJoy output and
+choose **Start human driving** to drive without a model, telemetry or screen capture.
 
 Steering passes through linearly with no dead zone. Each fresh paddle pull produces
 a separate shift press with no cooldown, including rapid repeated or alternating shifts.
 
-During live AI training, requesting takeover ends exploration. If learning is pending,
-vJoy holds neutral while the model finishes its current update and trains on the
-buffered rewards, including the last partially observed window. Human controls
-become active when that work finishes. Pressing **Stop** during a handoff keeps
-the wheel neutral, finishes the pending training, and saves the model.
+During live AI training, takeover ends exploration and gives you control without
+waiting for pending learning. The model finishes its current update and trains on the
+buffered AI rewards, including the last partially observed window, in the background.
+Pressing **Stop** releases the controls, finishes pending training, and saves the model.
 Takeover is latched and owns steering, both pedals and shifts until an explicit
 return to AI. Starting training or evaluation while you are driving arms the AI
 and keeps human ownership; use **Return to AI** when ready. A return requires an
-active AI session with matching, valid observations. A blocked return press is consumed;
-release and press again when AI is ready. Recovery of missing observations never
-transfers ownership automatically.
+active AI session with matching, valid observations and no pending handoff learning.
+Release a held steering or pedal input after returning to AI before using that axis
+to take over again. A blocked return press is consumed; release and press again when
+AI is ready. Recovery of missing observations never transfers ownership automatically.
 An input-only native bridge discovers physical controllers without opening vJoy.
 It polls SDL joystick input (HID, DirectInput and XInput) while the
 simulator has focus, and excludes vJoy input devices to prevent feedback. It exposes

@@ -128,7 +128,8 @@ it('trains and validates local recording without connecting or writing virtual c
     )).toHaveLength(2);
     expect(aiDriver.queryByRole('progressbar', { name: 'Annotation training progress' })).not.toBeInTheDocument();
     expect(aiDriver.queryByRole('button', { name: 'Evaluate annotations' })).not.toBeInTheDocument();
-    expect(aiDriver.getByRole('region', { name: 'Recorded action-plan diagnostics' })).toBeInTheDocument();
+    const diagnostics = within(aiDriver.getByRole('region', { name: 'Recorded action-plan diagnostics' }));
+    expect(diagnostics.getByRole('rowheader', { name: 'Unlabeled' })).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Driving aggression'), { target: { value: '73' } }); await flush();
     expect(JSON.parse(savedJson).configuration.aggression).toBe(73);
     expect(pretrainCritics).not.toHaveBeenCalled();
@@ -180,26 +181,30 @@ it('trains and validates sampled origins using preceding camera frames and later
     expect(screen.getByLabelText('Recorded training validation')).toHaveTextContent('1 plans · 3 labeled steps');
 });
 
-it('reports future-step errors and full-plan agreement from held-out footage for the best checkpoint', async () => {
+it('reports future-step errors and full-plan agreement by held-out clip label for the best checkpoint', async () => {
     const configuration = JSON.parse(savedJson).configuration;
     configuration.actions.planTimesSeconds = [0, 0.1];
     const { observation } = trainingFixture();
     const initial = new DrivingPolicy(observation.context, observation.features.length, () => 0.25, withFixtureVision(configuration)).checkpoint();
     initial.model.steps = 10;
     savedJson = JSON.stringify(initial);
-    const validationFrames = mockFrames;
-    const { session: validationSession, vision } = validationFrames[0];
+    const { session, vision } = mockFrames[0];
+    const validationSession = parseRecordedDrivingSession(Array.from({ length: 9 }, (_, index) => JSON.stringify({
+        ...session.rows[0].sample, Graphics_analyst_session_time: index / 10,
+        Physics_gas: index < 2 || index >= 6 ? 0 : 0.5,
+        Physics_brake: index >= 6 ? 0.5 : [0.75, 0.5][index] ?? 0,
+        Physics_steer_angle: index >= 6 ? 0.4 : [-0.3, 0.2][index] ?? 0,
+    })).join('\n'), 'acc');
     const trainingSession = parseRecordedDrivingSession(Array.from({ length: 12 }, (_, index) => JSON.stringify({
         ...validationSession.rows[0].sample, Graphics_analyst_session_time: index / 10,
         Physics_gas: 1, Physics_steer_angle: 0.9,
     })).join('\n'), 'acc');
     mockFrames = [...trainingSession.rows.map((row) => ({
         session: trainingSession, recordingId: 'training-source', videoSeconds: row.timeSeconds, telemetry: row, vision,
-    })), ...validationFrames.map((frame) => ({ ...frame, recordingId: 'validation-source' }))];
-    validationSession.rows.forEach((row, index) => {
-        row.sample = { ...row.sample, Physics_gas: index < 2 ? 0 : 0.5,
-            Physics_brake: [0.75, 0.5][index] ?? 0, Physics_steer_angle: [-0.3, 0.2][index] ?? 0 };
-    });
+    })), ...validationSession.rows.map((row, index) => ({
+        session: validationSession, recordingId: 'validation-source', videoSeconds: row.timeSeconds, telemetry: row, vision,
+        clipLabel: index < 6 ? 'Chicane' : 'Hairpin', clipId: index < 6 ? 'first-clip' : 'second-clip', startsRange: index === 6,
+    }))];
     jest.spyOn(DrivingPolicy.prototype, 'predictRecordedPlanAsync').mockImplementation(async function (this: DrivingPolicy) {
         return this.recordedForecastTimes.map((timeSeconds) => ({
             timeSeconds, action: { pedal: 0.5, steering: 0, gear: 1 },
@@ -211,11 +216,15 @@ it('reports future-step errors and full-plan agreement from held-out footage for
     expect(screen.getByText(/^Completed\. Learning from recording/)).toBeInTheDocument();
     const validation = within(screen.getByLabelText('Recorded training validation'));
     expect(validation.getByText('Best checkpoint saved (starting checkpoint)')).toBeInTheDocument();
-    expect(validation.getAllByText(/5 plans · 9 labeled steps · pedal MAE 0\.111 · steering MAE 0\.022/)).toHaveLength(2);
+    expect(validation.getAllByText(/7 plans · 12 labeled steps · pedal MAE 0\.333 · steering MAE 0\.117/)).toHaveLength(2);
 
     const diagnostics = within(screen.getByRole('region', { name: 'Recorded action-plan diagnostics' }));
-    expect(diagnostics.getByText('3 / 4 (75.0%)')).toBeInTheDocument();
-    expect(diagnostics.getByText('4 / 5', { selector: 'dd' })).toBeInTheDocument();
+    const comparison = within(diagnostics.getByRole('table', { name: 'Recorded action-plan results by clip label' }));
+    expect(comparison.getAllByRole('rowheader').map((label) => label.textContent)).toEqual(['Chicane', 'Hairpin']);
+    expect(within(comparison.getByRole('row', { name: /^Chicane/ })).getAllByRole('cell').map((cell) => cell.textContent))
+        .toEqual(['3 / 4 (75.0%)', '4 / 5', '8 / 9']);
+    expect(within(comparison.getByRole('row', { name: /^Hairpin/ })).getAllByRole('cell').map((cell) => cell.textContent))
+        .toEqual(['0 / 1 (0.0%)', '1 / 2', '0 / 3']);
     expect(diagnostics.queryByText(/throttle on brak/i)).not.toBeInTheDocument();
     expect(diagnostics.queryByText('Throttle on coasting steps')).not.toBeInTheDocument();
     expect(diagnostics.queryByText('Mean pedal near recorded full throttle')).not.toBeInTheDocument();
@@ -229,6 +238,12 @@ it('reports future-step errors and full-plan agreement from held-out footage for
         .toEqual(['5', '+0.200', '0.200', '-0.040', '0.040', '5 / 5', '4 / 5']);
     expect(within(rows[2]).getAllByRole('cell').map((cell) => cell.textContent))
         .toEqual(['4', '0.000', '0.000', '0.000', '0.000', '4 / 4', '4 / 4']);
+    fireEvent.change(diagnostics.getByRole('combobox', { name: 'Clip label for forecast steps' }), { target: { value: 'Hairpin' } });
+    const hairpinRows = within(diagnostics.getByRole('table', { name: 'Recorded action-plan steps' })).getAllByRole('row');
+    expect(within(hairpinRows[1]).getAllByRole('cell').map((cell) => cell.textContent))
+        .toEqual(['2', '+1.000', '1.000', '-0.400', '0.400', '2 / 2', '0 / 2']);
+    expect(within(hairpinRows[2]).getAllByRole('cell').map((cell) => cell.textContent))
+        .toEqual(['1', '+1.000', '1.000', '-0.400', '0.400', '1 / 1', '0 / 1']);
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: 'Load test recording' }));

@@ -56,13 +56,14 @@ it.each([false, true])('detects and maps MOZA controls before vJoy connects (sep
     expect(screen.getByLabelText(`${pedalDevice.name} axis7 input`)).toHaveAttribute('value', '0.8');
     expect(screen.getByLabelText('Manual throttle preview')).toHaveTextContent('0.000');
     expect(screen.getByLabelText('Manual brake preview')).toHaveTextContent('0.800');
-    expect(screen.getByRole('button', { name: 'Enable controller takeover' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Enable take over' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Start human driving' })).toBeDisabled();
     expect(window.virtualController!.connect).not.toHaveBeenCalled();
     expect(window.virtualController!.apply).not.toHaveBeenCalled();
     view.rerender(<ManualDrivingControls {...props} />);
     await flush();
-    expect(screen.getByRole('button', { name: 'Enable controller takeover' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Enable take over' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Enable take over' })).toHaveAttribute('aria-pressed', 'true');
 });
 
 it('refreshes the detected device list on demand and automatically on unplug', async () => {
@@ -111,7 +112,7 @@ it('detects and saves axes, pedal inversion and every button across separate dev
     expect(screen.getByLabelText('Manual steering preview')).toHaveTextContent('0.000');
     expect(screen.getByLabelText('Manual throttle preview')).toHaveTextContent('0.000');
     expect(screen.getByLabelText('Manual brake preview')).toHaveTextContent('0.800');
-    const labels = ['shift up', 'shift down', 'take over / return to AI'];
+    const labels = ['shift up', 'shift down', 'return to AI'];
     for (let index = 0; index < labels.length; index++) {
         devices[0].buttons.fill(false);
         await detect(labels[index]);
@@ -126,16 +127,15 @@ it('detects and saves axes, pedal inversion and every button across separate dev
         toggleControl: { deviceId: 'wheel', button: 2 },
     };
     expect(JSON.parse(localStorage.getItem(MAPPING_KEY)!)).toEqual(expected);
-    expect(screen.getByRole('button', { name: 'Enable controller takeover' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Enable take over' })).toBeEnabled();
     view.unmount();
     render(<ManualDrivingControls {...props} />);
     await flush();
     expect(screen.getByRole('combobox', { name: 'Throttle' })).toHaveValue(JSON.stringify(['pedals', 'axis1']));
     expect(screen.getByRole('checkbox', { name: 'Invert throttle' })).toBeChecked();
-    expect(screen.getByRole('combobox', { name: 'Take over / Return to AI button' })).toHaveValue(JSON.stringify(['wheel', 2]));
-    expect(screen.queryByRole('combobox', { name: 'Take over button' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('combobox', { name: 'Return to AI button' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Enable controller takeover' })).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByRole('combobox', { name: 'Return to AI button' })).toHaveValue(JSON.stringify(['wheel', 2]));
+    expect(screen.queryByRole('combobox', { name: 'Take over / Return to AI button' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Enable take over' })).toHaveAttribute('aria-pressed', 'true');
 });
 
 it.each([
@@ -151,8 +151,8 @@ it.each([
     localStorage.setItem(MAPPING_KEY, JSON.stringify({ ...axes, ...bindings }));
     render(<ManualDrivingControls {...props} />);
     await flush();
-    expect(screen.getByRole('combobox', { name: 'Take over / Return to AI button' })).toHaveValue('');
-    expect(screen.getByRole('button', { name: 'Enable controller takeover' })).toBeDisabled();
+    expect(screen.getByRole('combobox', { name: 'Return to AI button' })).toHaveValue('');
+    expect(screen.getByRole('button', { name: 'Enable take over' })).toBeDisabled();
     expect(JSON.parse(localStorage.getItem(MAPPING_KEY)!)).toEqual({});
 });
 
@@ -165,7 +165,7 @@ it.each(['x', 'y', 'z', 'r', 'u', 'v'])('requires remapping saved legacy axis %s
     render(<ManualDrivingControls {...props} />);
     await flush();
     expect(screen.getByRole('combobox', { name: 'Steering' })).toHaveValue('');
-    expect(screen.getByRole('button', { name: 'Enable controller takeover' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Enable take over' })).toBeDisabled();
     expect(JSON.parse(localStorage.getItem(MAPPING_KEY)!)).toEqual({});
 });
 
@@ -184,32 +184,33 @@ it('detects a newly connected gamepad and restores extended axis and button bind
         await poll();
         devices[0].axes[axis] = axis === 'axis0' ? 0.5 : 0;
     }
-    await detect('take over / return to AI');
+    await detect('return to AI');
     devices[0].buttons[67] = true;
     await poll();
-    expect(screen.getByRole('button', { name: 'Enable controller takeover' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Enable take over' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Enable take over' })).toHaveAttribute('aria-pressed', 'true');
     view.unmount();
     render(<ManualDrivingControls {...props} />);
     await flush();
     expect(screen.getByRole('combobox', { name: 'Brake' })).toHaveValue(JSON.stringify(['sdl:pad:usb1', 'axis9']));
-    expect(screen.getByRole('combobox', { name: 'Take over / Return to AI button' })).toHaveValue(JSON.stringify(['sdl:pad:usb1', 67]));
+    expect(screen.getByRole('combobox', { name: 'Return to AI button' })).toHaveValue(JSON.stringify(['sdl:pad:usb1', 67]));
     expect(screen.getByLabelText('Manual throttle preview')).toHaveTextContent('0.000');
     expect(screen.getByLabelText('Manual brake preview')).toHaveTextContent('0.000');
-    expect(screen.getByRole('button', { name: 'Enable controller takeover' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Enable take over' })).toBeEnabled();
 });
 
 it('requires releasing and pressing a button that was held before detection', async () => {
     devices[0].buttons[2] = true;
     render(<ManualDrivingControls {...props} />);
     await flush();
-    await detect('take over / return to AI');
+    await detect('return to AI');
     await poll();
-    expect(screen.getByRole('combobox', { name: 'Take over / Return to AI button' })).toHaveValue('');
+    expect(screen.getByRole('combobox', { name: 'Return to AI button' })).toHaveValue('');
     devices[0].buttons[2] = false;
     await poll();
     devices[0].buttons[2] = true;
     await poll();
-    expect(screen.getByRole('combobox', { name: 'Take over / Return to AI button' })).toHaveValue(JSON.stringify(['wheel', 2]));
+    expect(screen.getByRole('combobox', { name: 'Return to AI button' })).toHaveValue(JSON.stringify(['wheel', 2]));
 });
 
 it('disables takeover and other mapping changes while detecting', async () => {
@@ -220,10 +221,9 @@ it('disables takeover and other mapping changes while detecting', async () => {
     }));
     render(<ManualDrivingControls {...props} />);
     await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Enable controller takeover' }));
+    expect(screen.getByRole('button', { name: 'Enable take over' })).toHaveAttribute('aria-pressed', 'true');
     await detect('steering');
-    expect(screen.getByRole('button', { name: 'Enable controller takeover' })).toHaveAttribute('aria-pressed', 'false');
-    expect(screen.getByRole('button', { name: 'Enable controller takeover' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Enable take over' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Detect throttle' })).toBeDisabled();
     expect(screen.getByRole('combobox', { name: 'Brake' })).toBeDisabled();
     expect(screen.getByRole('checkbox', { name: 'Invert throttle' })).toBeDisabled();

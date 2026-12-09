@@ -1115,12 +1115,15 @@ it.each([
     expect(JSON.parse(files.get(MODEL_PATH)!)).toEqual(checkpoint);
 });
 
-it('maps physical controls and switches vJoy ownership with one UI button or one controller button', async () => {
-    const device = { id: 'wheel', name: 'Test wheel', axes: { axis0: 0.75, axis1: 0.8, axis2: 0.1 }, buttons: [false, false] };
+it('arms takeover on detection and gives vJoy ownership to steering, throttle or brake on the next read', async () => {
+    const device = { id: 'wheel', name: 'Test wheel', axes: { axis0: 0.5, axis1: 0.8, axis2: 0 }, buttons: [false, false],
+        buttonPressEpoch: 'wheel-session', buttonPressCounts: [0, 0] };
     window.virtualController!.readPhysicalControls = jest.fn().mockResolvedValue([device]);
     await renderTraining();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    expect(screen.getByRole('button', { name: 'Enable controller takeover' })).toBeDisabled();
+    const enableTakeover = screen.getByRole('button', { name: 'Enable take over' });
+    expect(enableTakeover).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Enable controller takeover' })).not.toBeInTheDocument();
     for (const [label, axis] of [['Steering', 'axis0'], ['Throttle', 'axis1'], ['Brake', 'axis2']]) {
         fireEvent.change(screen.getByRole('combobox', { name: label }), { target: { value: JSON.stringify(['wheel', axis]) } });
     }
@@ -1128,54 +1131,114 @@ it('maps physical controls and switches vJoy ownership with one UI button or one
     fireEvent.click(screen.getByRole('checkbox', { name: 'Invert throttle' }));
     expect(screen.getByLabelText('Manual throttle preview')).toHaveTextContent('0.200');
     expect(JSON.parse(localStorage.getItem('acla.self-driving.manual-mapping.v1')!).throttle.inverted).toBe(true);
-    fireEvent.change(screen.getByRole('combobox', { name: 'Take over / Return to AI button' }), { target: { value: JSON.stringify(['wheel', 0]) } });
-    fireEvent.click(screen.getByRole('button', { name: 'Enable controller takeover' }));
-    const handoverButton = screen.getByRole('button', { name: 'Start human driving' });
-    expect(screen.queryByRole('button', { name: 'Return to AI' })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole('combobox', { name: 'Return to AI button' }), { target: { value: JSON.stringify(['wheel', 0]) } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Shift up button' }), { target: { value: JSON.stringify(['wheel', 1]) } });
+    expect(enableTakeover).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByLabelText('Current control owner')).toHaveTextContent('No driver');
+    device.axes.axis1 = 1;
     mockInput = { observation: trainingFixture(Date.now()).observation };
     act(() => { jest.advanceTimersByTime(250); }); await flush();
     fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
     expect(screen.getByRole('combobox', { name: 'Steering' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Take over' })).toBe(handoverButton);
-    const capturedAt = Date.now() + 100;
-    mockInput = { observation: { ...mockInput.observation!, capturedAt, measuredAt: capturedAt } };
-    act(() => { jest.advanceTimersByTime(100); }); await flush();
-    const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
-    let finishLearning!: () => void;
-    jest.mocked(gpu.finishTraining).mockImplementationOnce(() => new Promise<void>((resolve) => { finishLearning = resolve; }));
-    fireEvent.click(handoverButton); await flush();
-    expect(screen.getByText(/finishing exploration learning before human takeover/i)).toBeInTheDocument();
-    expect(screen.getByLabelText('Current control owner')).toHaveTextContent('No driver');
-    expect(handoverButton).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled();
-    finishLearning(); await flush();
-    expect(screen.getByLabelText('Current control owner')).toHaveTextContent('Human');
-    expect(handoverButton).toBeEnabled();
-    act(() => { jest.advanceTimersByTime(50); }); await flush();
-    expect(screen.getByText('You are driving')).toBeInTheDocument();
-    expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({
-        throttle: expect.closeTo(0.2), brake: 0.1, steering: expect.closeTo(0.5),
-    }));
-    expect(screen.getByRole('button', { name: 'Return to AI' })).toBe(handoverButton);
     expect(screen.queryByRole('button', { name: 'Take over' })).not.toBeInTheDocument();
-    fireEvent.click(handoverButton);
-    act(() => { jest.advanceTimersByTime(50); }); await flush();
-    expect(screen.getByText('AI is driving')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Take over' })).toBe(handoverButton);
-    device.buttons[0] = true;
-    act(() => { jest.advanceTimersByTime(50); }); await flush();
-    expect(screen.getByRole('button', { name: 'Return to AI' })).toBe(handoverButton);
-    act(() => { jest.advanceTimersByTime(50); }); await flush();
-    expect(screen.getByText('You are driving')).toBeInTheDocument();
-    device.buttons[0] = false;
-    act(() => { jest.advanceTimersByTime(50); }); await flush();
-    device.buttons[0] = true;
-    act(() => { jest.advanceTimersByTime(50); }); await flush();
-    expect(screen.getByRole('button', { name: 'Take over' })).toBe(handoverButton);
-    act(() => { jest.advanceTimersByTime(50); }); await flush();
-    expect(screen.getByText('AI is driving')).toBeInTheDocument();
+
+    const tick = async () => { act(() => { jest.advanceTimersByTime(20); }); await flush(); };
+    const owner = screen.getByLabelText('Current control owner');
+    device.buttonPressCounts[0]++;
+    device.buttons[1] = true;
+    await tick();
+    expect(owner).toHaveTextContent('AI');
+    device.buttons[1] = false;
+
+    fireEvent.click(enableTakeover);
+    expect(enableTakeover).toHaveAttribute('aria-pressed', 'false');
+    device.axes.axis0 = 0.75;
+    await tick();
+    expect(owner).toHaveTextContent('AI');
+    device.axes.axis0 = 0.5;
+    fireEvent.click(enableTakeover);
+    expect(enableTakeover).toHaveAttribute('aria-pressed', 'true');
+    await tick();
+    expect(owner).toHaveTextContent('AI');
+
+    device.axes.axis0 = 0.75;
+    await tick();
+    expect(owner).toHaveTextContent('Human');
+    expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ steering: 0.5, throttle: 0, brake: 0 }));
+
+    // The mapped button can hand back to AI from the simulator, even between reads.
+    device.buttonPressCounts[0]++;
+    await tick();
+    expect(owner).toHaveTextContent('AI');
+    await tick();
+    expect(owner).toHaveTextContent('AI');
+
+    // Steering can remain held after the return without blocking a new pedal input.
+    device.axes.axis1 = 0.8;
+    await tick();
+    expect(owner).toHaveTextContent('Human');
+    expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ steering: 0.5, throttle: expect.closeTo(0.2), brake: 0 }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Return to AI' })); await flush();
+    await tick();
+    expect(owner).toHaveTextContent('AI');
+    device.axes.axis2 = 0.65;
+    await tick();
+    expect(owner).toHaveTextContent('Human');
+    expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ brake: 0.65 }));
+
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
-    expect(screen.getByRole('button', { name: 'Start human driving' })).toBe(handoverButton);
+    expect(owner).toHaveTextContent('No driver');
+    expect(screen.getByRole('button', { name: 'Start human driving' })).toBeEnabled();
+    expect(window.virtualController!.apply).toHaveBeenLastCalledWith({ throttle: 0, brake: 0, steering: 0 });
+});
+
+it('arms a mapped controller detected during AI training and releases vJoy if it disconnects under human control', async () => {
+    const device = { id: 'wheel', name: 'Test wheel', axes: { axis0: 0.5, axis1: 0, axis2: 0 }, buttons: [] };
+    const readControls = jest.fn().mockResolvedValue([]);
+    window.virtualController!.readPhysicalControls = readControls;
+    localStorage.setItem('acla.self-driving.manual-mapping.v1', JSON.stringify({
+        steering: { deviceId: 'wheel', axis: 'axis0', inverted: false },
+        throttle: { deviceId: 'wheel', axis: 'axis1', inverted: false },
+        brake: { deviceId: 'wheel', axis: 'axis2', inverted: false },
+    }));
+    mockInput = { observation: trainingFixture(Date.now()).observation };
+    await renderTraining();
+    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
+    let finishDetection!: (devices: typeof device[]) => void;
+    readControls.mockImplementationOnce(() => new Promise((resolve) => { finishDetection = resolve; }));
+    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    const owner = screen.getByLabelText('Current control owner');
+    const enableTakeover = screen.getByRole('button', { name: 'Enable take over' });
+    const tick = async () => { act(() => { jest.advanceTimersByTime(20); }); await flush(); };
+    expect(owner).toHaveTextContent('AI');
+    expect(enableTakeover).toHaveAttribute('aria-pressed', 'false');
+
+    // A slow controller discovery must not hold up AI output while takeover is unarmed.
+    const writesBeforeDetection = (window.virtualController!.apply as jest.Mock).mock.calls.length;
+    await tick();
+    expect((window.virtualController!.apply as jest.Mock).mock.calls.length).toBeGreaterThan(writesBeforeDetection);
+    readControls.mockResolvedValue([device]);
+    finishDetection([device]); await flush();
+    expect(enableTakeover).toHaveAttribute('aria-pressed', 'true');
+    expect(owner).toHaveTextContent('AI');
+
+    readControls.mockResolvedValue([]);
+    await tick();
+    expect(enableTakeover).toHaveAttribute('aria-pressed', 'false');
+    expect(owner).toHaveTextContent('AI');
+    readControls.mockResolvedValue([device]);
+    await tick();
+    expect(enableTakeover).toHaveAttribute('aria-pressed', 'true');
+
+    device.axes.axis2 = 0.8;
+    await tick();
+    expect(owner).toHaveTextContent('Human');
+    expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ brake: 0.8 }));
+
+    readControls.mockResolvedValue([]);
+    await tick();
+    expect(owner).toHaveTextContent('No driver');
     expect(window.virtualController!.apply).toHaveBeenLastCalledWith({ throttle: 0, brake: 0, steering: 0 });
 });
 
@@ -1191,8 +1254,10 @@ it('starts human driving without AI inputs, arms training without stealing contr
     expect(screen.getByLabelText('Current control owner')).toHaveTextContent('No driver');
     expect(screen.getByRole('heading', { name: 'Human takeover' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Enable controller takeover' }));
+    const enableTakeover = screen.getByRole('button', { name: 'Enable take over' });
+    expect(enableTakeover).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByRole('button', { name: 'Start training' })).toBeDisabled();
+    fireEvent.click(enableTakeover); // Disarming automatic takeover doesn't prevent standalone human driving.
     fireEvent.click(screen.getByRole('button', { name: 'Start human driving' })); await flush();
     expect(screen.getByLabelText('Current control owner')).toHaveTextContent('Human');
     expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ throttle: 0.6, brake: 0.1, steering: 0 }));
@@ -1235,7 +1300,7 @@ it('locks human driving during a calibration test and returns to no driver on ca
     }));
     await renderTraining();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Enable controller takeover' }));
+    expect(screen.getByRole('button', { name: 'Enable take over' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByRole('button', { name: 'Start human driving' })).toBeEnabled();
     fireEvent.click(screen.getByRole('button', { name: 'Test throttle in 5 seconds' })); await flush();
     expect(screen.getByRole('button', { name: 'Start human driving' })).toBeDisabled();
