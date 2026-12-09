@@ -68,6 +68,19 @@
 .driving-details { display: grid; grid-template-columns: auto 1fr; gap: 12px 18px; font-size: 13px; margin-top: 22px; }
 .driving-details dt { color: #a3adb7; }
 .driving-details dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+.driving-centerline { margin: 20px 0 0; font-size: 12px; }
+.driving-centerline figcaption { margin-bottom: 8px; color: #dbebe2; }
+.driving-centerline svg { display: block; box-sizing: border-box; width: 100%; height: 180px; border: 1px solid var(--lp-border, #303441); border-radius: 6px; background: #12161f; }
+.driving-centerline polyline { fill: none; stroke-width: 2px; stroke-linecap: round; stroke-linejoin: round; }
+.driving-centerline-behind { stroke: #a3adb7; stroke-dasharray: 4 4; }
+.driving-centerline-ahead { stroke: var(--lp-green, #00e676); }
+.driving-centerline-origin { fill: #12161f; stroke: #edf3f2; stroke-width: 1.5px; }
+.driving-centerline-key { display: flex; flex-wrap: wrap; gap: 6px 14px; list-style: none; padding: 0; margin: 8px 0 0; color: #a3adb7; }
+.driving-centerline-key li { display: flex; align-items: center; gap: 5px; }
+.driving-centerline-key li::before { content: ''; display: inline-block; }
+.driving-centerline-behind-key::before { width: 12px; border-top: 2px dashed #a3adb7; }
+.driving-centerline-ahead-key::before { width: 12px; border-top: 2px solid var(--lp-green, #00e676); }
+.driving-centerline-origin-key::before { width: 5px; height: 5px; border: 1px solid #edf3f2; border-radius: 50%; }
 .driving-plan-diagnostics { margin-top: 22px; }
 .driving-plan-diagnostics h3 { margin: 0; font-size: 14px; }
 .driving-plan-diagnostics h4, .driving-plan-diagnostics-select { margin: 16px 0 0; font-size: 13px; }

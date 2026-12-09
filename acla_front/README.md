@@ -323,9 +323,11 @@ yaw rate (rad/s, normalized by π and clamped to ±1), g-force XYZ
 (in g, divided by `gForceScale`, default 5, and clamped to ±1), current
 steering/pedals, current gear, engine RPM, map centerline offsets, aggression, and
 segmentation and relative depth from the same Track Vision capture.
-The centerline input uses 50 samples behind and 50 ahead of the capture-time lap
-progress. Points are spaced one map-resolution step apart and encoded as offsets
-from the map centerline at that lap progress.
+The centerline input uses 50 samples behind and 50 ahead. Kestrel anchors the
+window at capture-time lap progress and samples every 5 m along the 3D centerline,
+spanning 250 m each way and wrapping at start/finish. The model receives relative
+XYZ offsets from the centerline at the anchor. The AI observation inputs panel
+displays a map of the sampled centerline.
 G-force retains the telemetry adapter's axis order, signs and gravity contribution.
 The current frame supplies vision and scalar inputs. Each of the three preceding
 frames supplies only its segmentation and relative depth features.

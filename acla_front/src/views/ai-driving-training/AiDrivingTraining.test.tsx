@@ -125,6 +125,8 @@ it('shows unavailable centerline and position diagnostics while the model inputs
     await renderTraining();
     expect(screen.getByText('All model inputs ready')).toBeInTheDocument();
     expect(getDefinition('Centerline')).toHaveTextContent('Unavailable');
+    expect(screen.getByText('The model receives zero centerline offsets while the map centerline is unavailable.')).toBeInTheDocument();
+    expect(screen.queryByRole('img', { name: 'Centerline input map (X/Y)' })).not.toBeInTheDocument();
     for (const label of ['Reference speed', 'Aggression target speed', 'Lap position']) {
         expect(getDefinition(label)).toHaveTextContent('—');
     }
@@ -146,6 +148,12 @@ it('passes the Live Map and boundaries to observations and displays centerline a
     await renderTraining();
     expect(mockRead).toHaveBeenLastCalledWith(fixture.live, screenFrame(fixture), referenceLap, 50, expect.any(Number), expect.anything(), circuitMap);
     expect(getDefinition('Centerline')).toHaveTextContent(/^50 samples behind · 50 samples ahead$/);
+    const centerlineMap = screen.getByRole('img', { name: 'Centerline input map (X/Y)' });
+    const lines = centerlineMap.querySelectorAll('polyline');
+    expect(lines).toHaveLength(2);
+    lines.forEach((line) => expect(line.getAttribute('points')?.split(' ')).toHaveLength(50));
+    expect(lines[0].getAttribute('points')).not.toBe(lines[1].getAttribute('points'));
+    expect(screen.queryByRole('slider', { name: 'Inspect centerline sample' })).not.toBeInTheDocument();
     expect(screen.getByLabelText('Off-track detection')).toHaveTextContent('Waiting for a scored transition.');
     expect(getDefinition('On-track reward').textContent).toBe('0');
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();

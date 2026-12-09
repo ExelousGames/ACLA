@@ -8,19 +8,20 @@ import { emptyTrainingDocument, readTrainingDocument } from './driving-policy';
 import { parseRecordedDrivingSession, readRecordedDrivingObservation } from './recorded-driving-session';
 import { circuitMapFixture, trainingFixture } from './training-fixtures';
 
-it.each(['acc', 'iracing'] as const)('encodes 50 steps on each side in relative map XYZ for %s', (game) => {
+it.each(['acc', 'iracing'] as const)('encodes 50 five-meter steps on each side in relative map XYZ for %s', (game) => {
     const map = circuitMapFixture();
     map.game = game;
-    // Interpolate map-resolution steps even when the samples are sparse and unordered.
+    // The sparse and unordered samples define a long diagonal section through all three axes.
     map.samples.middle_line = map.samples.middle_line!.filter((p) => p.bin % 250 === 0).reverse()
-        .map((p) => ({ ...p, x: 1000 + p.x, y: 500 + 2 * p.x + p.y, z: -100 + 3 * p.x }));
+        .map((p) => ({ ...p, x: 1000 + 2 * p.x, y: 500 + 4 * p.x + p.y, z: -100 + 4 * p.x }));
     const config = cloneConfig();
     config.observation.centerlineScale = 200;
     const features = drivingCenterlineInput(map, game, 'monza', 0.1255, config)!;
     expect(features).toHaveLength(300);
     const steps = [...Array.from({ length: 50 }, (_, i) => i - 50), ...Array.from({ length: 50 }, (_, i) => i + 1)];
     steps.forEach((step, i) => {
-        [0.4, 0.8, 1.2].forEach((distance, axis) => expect(features[i * 3 + axis]).toBeCloseTo(step * distance / 200, 10));
+        [1 / 3, 2 / 3, 2 / 3].forEach((axisRatio, axis) =>
+            expect(features[i * 3 + axis]).toBeCloseTo(step * 5 * axisRatio / 200, 10));
     });
     const translated: CircuitMapDto = { ...map, samples: { middle_line: map.samples.middle_line!.map((p) =>
         ({ ...p, x: p.x + 8000, y: p.y - 7000, z: p.z + 4000 })) } };
@@ -29,52 +30,56 @@ it.each(['acc', 'iracing'] as const)('encodes 50 steps on each side in relative 
 });
 
 it.each([0, 1])('wraps both sides at lap position %s without a duplicate origin', (position) => {
-    const features = drivingCenterlineInput(circuitMapFixture(), 'acc', 'monza', position)!;
+    const map = circuitMapFixture();
+    map.samples.middle_line = map.samples.middle_line!.filter(({ bin }) => bin % 250 === 0)
+        .map((point) => ({ ...point, x: 10 * point.x, y: 10 * point.y }));
+    const features = drivingCenterlineInput(map, 'acc', 'monza', position)!;
     for (let i = 0; i < 50; i++) {
-        expect(features.slice(i * 3, i * 3 + 3)[0]).toBeCloseTo(0);
-        expect(features[i * 3 + 1]).toBeCloseTo((50 - i) * 0.004);
-        expect(features[(50 + i) * 3]).toBeCloseTo((i + 1) * 0.004);
-        expect(features[(50 + i) * 3 + 1]).toBeCloseTo(0);
+        expect(features[i * 3]).toBeCloseTo(0, 10);
+        expect(features[i * 3 + 1]).toBeCloseTo((50 - i) * 0.05, 10);
+        expect(features[(50 + i) * 3]).toBeCloseTo((i + 1) * 0.05, 10);
+        expect(features[(50 + i) * 3 + 1]).toBeCloseTo(0, 10);
     }
     expect(features.every(Number.isFinite)).toBe(true);
 });
 
-it('samples fixed lap-progress steps across segments of different lengths', () => {
+it('accumulates 3D distance through corners even when lap progress is unevenly spaced', () => {
     const map = circuitMapFixture();
     const positions = [0, 0.1, 0.6, 0.9];
     map.samples.middle_line = map.samples.middle_line!.filter(({ bin }) => bin % 250 === 0)
-        .map((point, i) => ({ ...point, normalized_position: positions[i] }));
+        .map((point, i) => ({ ...point, normalized_position: positions[i], y: point.y * 1.8, z: point.y * 2.4 }));
     const [start] = map.samples.middle_line;
     map.samples.middle_line.push({ ...start, normalized_position: 1, bin: 1000 });
 
     const features = drivingCenterlineInput(map, 'acc', 'monza', 0.08)!;
     for (let i = 0; i < 50; i++) {
-        expect(features[i * 3]).toBeCloseTo((i - 50) / 100, 10);
-        expect(features[i * 3 + 1]).toBeCloseTo(0, 10);
-        const step = i + 1;
-        const offset = (50 + i) * 3;
-        expect(features[offset]).toBeCloseTo(Math.min(20, step) / 100, 10);
-        expect(features[offset + 1]).toBeCloseTo(Math.max(0, step - 20) / 500, 10);
+        const behind = (50 - i) * 5;
+        const ahead = (i + 1) * 5;
+        const beyondStart = Math.max(0, behind - 80);
+        const beyondCorner = Math.max(0, ahead - 20);
+        const forward = (50 + i) * 3;
+        expect(features[i * 3]).toBeCloseTo(-Math.min(80, behind) / 100, 10);
+        expect(features[i * 3 + 1]).toBeCloseTo(beyondStart * 0.6 / 100, 10);
+        expect(features[i * 3 + 2]).toBeCloseTo(beyondStart * 0.8 / 100, 10);
+        expect(features[forward]).toBeCloseTo(Math.min(20, ahead) / 100, 10);
+        expect(features[forward + 1]).toBeCloseTo(beyondCorner * 0.6 / 100, 10);
+        expect(features[forward + 2]).toBeCloseTo(beyondCorner * 0.8 / 100, 10);
     }
-    // From 99% lap progress the last forward sample is at 4% of the next lap.
-    const wrapped = drivingCenterlineInput(map, 'acc', 'monza', 0.99)!;
-    expect(wrapped[297]).toBeCloseTo(0.4, 10);
-    expect(wrapped[298]).toBeCloseTo(-0.1, 10);
 });
 
-it('uses the selected map resolution and preserves offsets larger than the input scale', () => {
+it('ignores map resolution and preserves offsets larger than the input scale', () => {
     const map = circuitMapFixture();
-    map.resolution = 2000;
     const config = cloneConfig();
     config.observation.centerlineScale = 1;
-    const features = drivingCenterlineInput(map, 'acc', 'monza', 0.1255, config)!;
-    expect(features[0]).toBeCloseTo(-10);
-    expect(features[147]).toBeCloseTo(-0.2);
-    expect(features[150]).toBeCloseTo(0.2);
-    expect(features[297]).toBeCloseTo(10);
+    const features = drivingCenterlineInput(map, 'acc', 'monza', 0.1255, config);
+    for (const resolution of [0, 2000]) {
+        expect(drivingCenterlineInput({ ...map, resolution }, 'acc', 'monza', 0.1255, config)).toEqual(features);
+    }
+    expect(features?.[147]).toBeCloseTo(-5, 10);
+    expect(features?.[150]).toBeCloseTo(5, 10);
 });
 
-it('uses capture-time lap progress and carries centerline inputs through chronological model history', () => {
+it('uses capture-time lap progress for the current model input with vision-only history', () => {
     const { live, vision, referenceLap, circuitMap } = trainingFixture();
     const config = cloneConfig();
     config.segmentationLabels = [...vision.vision!.classNames];
@@ -85,6 +90,9 @@ it('uses capture-time lap progress and carries centerline inputs through chronol
     const before = read();
     const expectedBefore = drivingCenterlineInput(circuitMap, 'acc', 'monza', 0.25)!;
     expect(before.features.slice(63, 363)).toEqual(expectedBefore);
+    vision.telemetry!.currentTelemetry = { ...vision.telemetry!.currentTelemetry,
+        Graphics_car_coordinates: [{ x: -5600, y: 8400, z: 1230 }] };
+    expect(read().features).toEqual(before.features);
     vision.telemetry!.currentTelemetry = { ...vision.telemetry!.currentTelemetry, Physics_speed_kmh: 0 };
     const stopped = read();
     expect(stopped.speed).toBe(0);
@@ -101,7 +109,7 @@ it('uses capture-time lap progress and carries centerline inputs through chronol
     const input = assembleDrivingInput(memory.encode(after), config);
     const offset = 2 + 63 + config.network.cameraProjectionUnits;
     expect(input.steps).toBe(2);
-    expect(input.features.slice(offset, offset + 300)).toEqual(expectedBefore);
+    expect(input.features.slice(offset, offset + 300)).toEqual(new Array(300).fill(0));
     expect(input.features.slice(drivingPolicyInputs(config) + offset, drivingPolicyInputs(config) + offset + 300)).toEqual(expectedAfter);
     expect(drivingFeatureSizes(config).centerline).toBe(300);
     expect(drivingObservationInputs(config)).toBe(366);
@@ -122,7 +130,7 @@ it('uses the same centerline window at different recorded speeds', () => {
     expect(moving.features.slice(63, 363)).toEqual(observation.features.slice(63, 363));
 });
 
-it.each(['missing', 'empty', 'single', 'collapsed', 'invalid coordinates', 'invalid resolution', 'wrong game', 'wrong circuit'])(
+it.each(['missing', 'empty', 'single', 'collapsed', 'invalid coordinates', 'wrong game', 'wrong circuit'])(
     'zero-fills centerline features for %s map data', (fault) => {
         const { live, vision, referenceLap, observation } = trainingFixture();
         let map: CircuitMapDto | null = circuitMapFixture(referenceLap);
@@ -131,7 +139,6 @@ it.each(['missing', 'empty', 'single', 'collapsed', 'invalid coordinates', 'inva
         if (fault === 'single') map!.samples.middle_line = map!.samples.middle_line!.slice(0, 1);
         if (fault === 'collapsed') map!.samples.middle_line = map!.samples.middle_line!.map((p) => ({ ...p, x: 10, y: 20, z: 30 }));
         if (fault === 'invalid coordinates') map!.samples.middle_line!.forEach((p) => { p.x = NaN; });
-        if (fault === 'invalid resolution') map!.resolution = 0;
         if (fault === 'wrong game') map!.game = 'iracing';
         if (fault === 'wrong circuit') map!.source_track_key = 'spa';
         // Use a new selected map object so it has no previously prepared centerline.
@@ -151,11 +158,13 @@ it('matches ACC display names and reads an updated selected centerline', () => {
     const changed: CircuitMapDto = { ...map, samples: { middle_line: map.samples.middle_line!.map((p) => ({ ...p, x: p.x + p.y })) } };
     const after = drivingCenterlineInput(changed, 'acc', 'monza', 0.25)!;
     expect(before).toHaveLength(300);
-    expect(before[297]).toBeCloseTo(0, 10);
-    expect(after[297]).toBeCloseTo(before[298], 10);
+    expect(before[150]).toBeCloseTo(0, 10);
+    expect(before[151]).toBeCloseTo(0.05, 10);
+    expect(after[150]).toBeCloseTo(0.05 / Math.SQRT2, 10);
+    expect(after[151]).toBeCloseTo(0.05 / Math.SQRT2, 10);
 });
 
-it.each(['old layout', 'missing feature', 'wrong encoding', 'wrong steps', 'zero scale'])(
+it.each(['old layout', 'missing feature', 'wrong encoding', 'wrong steps', 'wrong spacing', 'zero scale'])(
     'rejects %s model configuration without migration', (fault) => {
         const document = emptyTrainingDocument();
         const observation: any = document.configuration.observation;
@@ -165,20 +174,35 @@ it.each(['old layout', 'missing feature', 'wrong encoding', 'wrong steps', 'zero
         if (fault === 'old layout') {
             delete observation.centerlineEncoding;
             delete observation.centerlineStepsPerSide;
+            delete observation.centerlineStepMeters;
             delete observation.centerlineScale;
         }
         if (fault === 'wrong encoding') observation.centerlineEncoding = 'absolute-xyz';
         if (fault === 'wrong steps') observation.centerlineStepsPerSide = 49;
+        if (fault === 'wrong spacing') observation.centerlineStepMeters = 2.5;
         if (fault === 'zero scale') observation.centerlineScale = 0;
         const original = JSON.stringify(document);
         expect(() => readTrainingDocument(document)).toThrow(/configuration/);
         expect(JSON.stringify(document)).toBe(original);
     });
 
-it('requires a new model file for the previous centerline encoding', () => {
+it('upgrades the previous centerline encoding on blank documents and rejects trained checkpoints', () => {
+    const current = emptyTrainingDocument();
+    current.configuration.aggression = 75;
+    const { centerlineStepMeters, ...observation } = current.configuration.observation;
+    const document = { ...current, configuration: { ...current.configuration,
+        observation: { ...observation, centerlineEncoding: 'fixed-map-resolution-relative-xyz' } } };
+    const original = JSON.stringify(document);
+    const restored = readTrainingDocument(document);
+    expect(restored).toEqual(current);
+    expect(restored.configuration.observation.centerlineStepMeters).toBe(centerlineStepMeters);
+    expect(() => readTrainingDocument({ ...document, model: { steps: 1 } }))
+        .toThrow(/previous centerline encoding.*Create a new model file/);
+    expect(JSON.stringify(document)).toBe(original);
+});
+
+it('requires a new model file for the earlier map-resolution encoding', () => {
     const document = emptyTrainingDocument();
     document.configuration.observation.centerlineEncoding = 'map-resolution-relative-xyz';
-    const original = JSON.stringify(document);
     expect(() => readTrainingDocument(document)).toThrow(/previous centerline encoding.*Create a new model file/);
-    expect(JSON.stringify(document)).toBe(original);
 });

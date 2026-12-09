@@ -21,30 +21,37 @@ export const getLiveMapMiddleLine = (map: CircuitMapDto | null): CircuitMapBinSa
             || sample.normalized_position !== samples[index - 1].normalized_position)
 );
 
-// Interpolate by lap progress, including the interval across the start/finish line.
-export const getLiveMapPosition = (middleLine: (Vec3 & { normalized_position: number })[], position: number): Vec3 | null => {
-    if (middleLine.length < 2 || !isNormalizedPosition(position)) return null;
+// Resolve a point on the closed line using lap progress or cumulative track distance.
+export function getLiveMapSegment<T extends Vec3>(line: readonly T[], offset: number,
+    offsetOf: (point: T) => number, period: number) {
+    if (line.length < 2 || !Number.isFinite(offset) || offset < 0 || offset > period) return null;
 
     let low = 0;
-    let high = middleLine.length;
+    let high = line.length;
     while (low < high) {
         const mid = Math.floor((low + high) / 2);
-        if (middleLine[mid].normalized_position < position) low = mid + 1;
+        if (offsetOf(line[mid]) < offset) low = mid + 1;
         else high = mid;
     }
-    const next = middleLine[low % middleLine.length];
-    if (next.normalized_position === position) return { x: next.x, y: next.y, z: next.z };
+    const next = line[low % line.length];
+    if (offsetOf(next) === offset) {
+        return { previous: next, next, fraction: 0, point: { x: next.x, y: next.y, z: next.z } };
+    }
 
-    const previous = middleLine[(low + middleLine.length - 1) % middleLine.length];
-    const start = previous.normalized_position - (low === 0 ? 1 : 0);
-    const end = next.normalized_position + (low === middleLine.length ? 1 : 0);
-    const fraction = (position - start) / (end - start);
-    return {
+    const previous = line[(low + line.length - 1) % line.length];
+    const start = offsetOf(previous) - (low === 0 ? period : 0);
+    const end = offsetOf(next) + (low === line.length ? period : 0);
+    const fraction = (offset - start) / (end - start);
+    const point = {
         x: previous.x + (next.x - previous.x) * fraction,
         y: previous.y + (next.y - previous.y) * fraction,
         z: previous.z + (next.z - previous.z) * fraction,
     };
-};
+    return { previous, next, fraction, point };
+}
+
+export const getLiveMapPosition = (middleLine: (Vec3 & { normalized_position: number })[], position: number): Vec3 | null =>
+    getLiveMapSegment(middleLine, position, (point) => point.normalized_position, 1)?.point ?? null;
 
 export const getLiveMapCars = (sample: StandardTelemetrySample, middleLine: CircuitMapBinSample[]): LiveMapCar[] => {
     const playerId = sample.Graphics_player_car_id;

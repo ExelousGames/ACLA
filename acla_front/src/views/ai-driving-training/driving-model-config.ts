@@ -146,8 +146,9 @@ export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } =
     if (saved?.observation?.cameraEncoding === 'rgb-bytes-cnn' || saved?.network?.type === 'cnn-gru') {
         throw new Error('This checkpoint uses the retired camera CNN. Create a new model file to train with Track Vision segmentation and depth.');
     }
-    if (saved?.observation?.centerlineEncoding === 'map-resolution-relative-xyz') {
-        throw new Error('This checkpoint uses the previous centerline encoding. Create a new model file to train with the fixed centerline window.');
+    const usesMapBinCenterline = saved?.observation?.centerlineEncoding === 'fixed-map-resolution-relative-xyz';
+    if (saved?.observation?.centerlineEncoding === 'map-resolution-relative-xyz' || (usesMapBinCenterline && !allowLegacyBlank)) {
+        throw new Error('This checkpoint uses the previous centerline encoding. Create a new model file to train with distance-based centerline samples.');
     }
     if (saved?.observation?.visionEncoding === 'track-vision-segmentation-depth-64x36-v2') {
         if (!allowLegacyBlank) {
@@ -155,6 +156,11 @@ export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } =
         }
         value = { ...saved, segmentationLabels: [],
             observation: { ...saved.observation, visionEncoding: defaults.observation.visionEncoding } };
+    }
+    if (usesMapBinCenterline) {
+        // Blank files contain settings only. Learned weights depend on the original sample spacing.
+        value = { ...value as object, observation: { ...(value as DrivingModelConfig).observation,
+            centerlineEncoding: defaults.observation.centerlineEncoding, centerlineStepMeters: defaults.observation.centerlineStepMeters } };
     }
     const memory = saved?.memory;
     if (memory?.encoding === 'newest-per-bin-presence-age') {
@@ -303,6 +309,7 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
         || DRIVING_GRU_GATES * c.network.hiddenUnits * (drivingPolicyInputs(c) + c.network.hiddenUnits + 1) > 2000000
         || !o.features.includes('vision') || !o.features.includes('centerline')
         || o.centerlineStepsPerSide !== defaults.observation.centerlineStepsPerSide
+        || o.centerlineStepMeters !== defaults.observation.centerlineStepMeters
         || ![o.velocityScale, o.speedScale, o.gearScale, o.rpmScale, o.yawRateScale, o.gForceScale, o.centerlineScale,
             l.discountIntervalSeconds, l.weightLimit, l.criticGradientLimit, l.policyGradientLimit,
             l.demonstrationGradientLimit, l.gradientNormLimit, c.reward.totalLimit,

@@ -23,6 +23,7 @@ import { DrivingControlOutput } from './driving-control-output';
 import type { ControlSource } from './driving-control';
 import { DrivingImpactMonitor } from './driving-impact-monitor';
 import type { AccControlPreset, ControllerAction, VirtualController } from './virtual-controller';
+import CenterlineObservation from './CenterlineObservation';
 import ManualDrivingControls, { ManualDrivingControlsHandle } from './ManualDrivingControls';
 import ObservationInputDelays, { type ObservationDelaySnapshot, type ObservationInputTiming } from './ObservationInputDelays';
 import RecordedFrameViewer, { RecordedDrivingFrame, RecordedFrameViewerHandle, RecordedReplayFrame, RecordedReplayPosition } from './RecordedFrameViewer';
@@ -1481,6 +1482,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     <dt>Driving vision</dt><dd>{DRIVING_VISION_WIDTH} × {DRIVING_VISION_HEIGHT} segmentation and relative depth{observation ? '' : ' · Waiting'}</dd>
                     <dt>Model compute</dt><dd>{initializingGpu ? 'Preparing GPU…' : 'WebGPU · visual encoder, GRU and training'}</dd>
                 </dl>
+                <CenterlineObservation observation={observation} config={config} />
                 <p className="driving-note">{inputSource === 'live'
                     ? `Live AI waits for the current frame and its ${DRIVING_HISTORY_FRAMES} consecutive predecessors.`
                     : `Recorded training uses the current frame and up to ${DRIVING_HISTORY_FRAMES} consecutive predecessors.`}

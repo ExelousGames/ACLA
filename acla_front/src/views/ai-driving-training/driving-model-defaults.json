@@ -24,8 +24,9 @@
     "yawRateScale": 3.141592653589793,
     "gForceScale": 5,
     "visionEncoding": "track-vision-segmentation-depth-64x36-v3",
-    "centerlineEncoding": "fixed-map-resolution-relative-xyz",
+    "centerlineEncoding": "fixed-distance-relative-xyz",
     "centerlineStepsPerSide": 50,
+    "centerlineStepMeters": 5,
     "centerlineScale": 100
   },
   "memory": {
