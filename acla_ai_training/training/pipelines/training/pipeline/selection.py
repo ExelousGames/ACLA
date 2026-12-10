@@ -55,7 +55,7 @@ def _update_top_lap(
 
 
 def _iter_lap_candidates(
-    records: List[Dict[str, Any]], chunk_id: str,
+    records: List[Dict[str, Any]], session_id: str,
 ) -> Iterable[Dict[str, Any]]:
     if not records:
         return
@@ -86,9 +86,7 @@ def _iter_lap_candidates(
 
         lap_records = lap_df.to_dict("records") if not lap_df.empty else []
 
-        lap_identifier = (
-            f"{chunk_id}_{i}_{lap_time_ms or 'na'}"
-        )
+        lap_identifier = f"{session_id}_{i}_{lap_time_ms or 'na'}"
 
         if "Static_car_model" in lap_df.columns and not lap_df["Static_car_model"].empty:
             car_name = str(lap_df["Static_car_model"].iloc[0])
@@ -106,6 +104,7 @@ def _iter_lap_candidates(
 
         candidate_entry = {
             "id": lap_identifier,
+            "session_id": session_id,
             "lap_time_ms": lap_time_ms if lap_time_ms is not None else float("inf"),
             "lap_num": lap_struct["lap_num"],
             "records": lap_records,
@@ -117,10 +116,10 @@ def _iter_lap_candidates(
             yield candidate_entry
 
 
-def _select_chunk_top_laps(chunk) -> TopLapMap:
-    records, chunk_id = chunk
+def _select_session_top_laps(session) -> TopLapMap:
+    records, session_id = session
     top_laps: TopLapMap = {}
-    for candidate in _iter_lap_candidates(records, str(chunk_id)):
+    for candidate in _iter_lap_candidates(records, session_id):
         _update_top_lap(top_laps, candidate)
     return top_laps
 
@@ -135,25 +134,32 @@ async def select_top_laps(
     """Cache the fastest valid lap per (game, track, car, grip) bucket."""
     top_laps: TopLapMap = {}
     print(f"[INFO] Selecting top laps with {max_workers} worker(s)")
-    chunks = telemetry_store.get_cached_data_chunks(
+    sessions = telemetry_store.iter_documents(
         cache_key=processed_sessions_cache_key, include_ids=True,
     )
-    async for chunk_top_laps in map_chunks_in_processes(
-        _select_chunk_top_laps, chunks, max_workers=max_workers,
+    async for session_top_laps in map_chunks_in_processes(
+        _select_session_top_laps, sessions, max_workers=max_workers,
     ):
-        for candidate in chunk_top_laps.values():
+        for candidate in session_top_laps.values():
             _update_top_lap(top_laps, candidate)
 
     if not top_laps:
         raise ValueError("No top laps found in the cleaned sessions")
 
-    async def top_laps_generator():
-        for (game, track, car, grip), lap in top_laps.items():
-            yield ([lap["records"]], f"{game}|{track}|{car}|grip{grip}")
-
-    if not await telemetry_store.cache_chunks_streaming(
-        cache_key=cache_config.top_laps_cache_key,
-        chunks_iterator=top_laps_generator(),
-    ):
-        raise RuntimeError("Failed to cache selected top laps")
+    for (game, track, car, grip), lap in top_laps.items():
+        lap_id = f"{game}|{track}|{car}|grip{grip}"
+        metadata = {
+            "game": game,
+            "track": track,
+            "car": car,
+            "avg_grip_int": grip,
+            "session_id": lap["session_id"],
+            "lap_id": lap["id"],
+            "lap_num": lap["lap_num"],
+            "lap_time_ms": lap["lap_time_ms"],
+        }
+        if not telemetry_store.save_document(
+            cache_config.top_laps_cache_key, lap_id, lap["records"], metadata=metadata,
+        ):
+            raise RuntimeError(f"Failed to cache selected top lap {lap_id}")
     print(f"[SUCCESS] Selected top laps from {len(top_laps)} (game, track, car, grip) buckets")

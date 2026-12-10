@@ -413,19 +413,37 @@ annotation dataset. Direct classifier and cropper trainer calls must pass
 `annotation_cache_key="DATASET_KEY"`. The UI supplies the dataset selected on
 the pipeline's training node.
 
-## Existing data
+## Telemetry data
 
 Development Compose retains the existing `ai_models` training volume. Telemetry
 datasets, backups, and manifests live under this folder in
-`storage/telemetry_lance_store`, `storage/telemetry_lance_backups`, and
+`storage/telemetry_json_store`, `storage/telemetry_json_backups`, and
 `storage/pipelines`. The training source mount makes them available at
 `/app/storage/...` inside the container; local Python runs use the same host
 directories by default.
 
-`TELEMETRY_STORE_DIR`, `LANCE_BACKUP_DIR`, and `PIPELINE_STORAGE_DIR` can override
-these locations. Existing datasets and backups have been moved intact from the
-service workspace. Custom absolute dataset paths in pipeline manifests must
-point to locations available to the training process.
+`TELEMETRY_STORE_DIR`, `TELEMETRY_BACKUP_DIR`, and `PIPELINE_STORAGE_DIR` can
+override these locations. Each dataset directory contains one JSON file per
+session or selected top lap, with data and metadata in the same file. Custom
+absolute dataset paths in pipeline manifests must point to locations available
+to the training process.
+
+On the Telemetry Annotation Pipeline page, set each annotation component's
+input and output on its card before opening it. Either location can be a
+folder of JSON files or a single JSON file. In Docker, use paths visible
+inside the training container.
+
+Expand **Dataset structure** on an annotation card and click **Check input
+structure** to compare its input with the selected component's requirements.
+The read-only check inspects every JSON document and reports incompatible,
+empty, or unreadable files. In source-copy mode, you can check the original
+source or the private input copy once it exists.
+
+**Copy from source** creates a private copy of the entire input. Saved
+annotation edits mark the affected files in folder inputs, or the rows defined
+by the annotation component in single-file inputs. **Update from source**
+refreshes untouched rows and keeps marked rows, including after annotations
+are deleted. The pipeline card displays the number of marked rows.
 
 To remove track and named-section labels from an older annotation dataset:
 

@@ -1,6 +1,6 @@
 """Split Labelme annotations, train segmentation, and upload an ONNX export.
 
-Usage: python scripts/train_labelme.py path/to/annotations [--device 0]
+Usage: python scripts/train_labelme.py path/to/annotations [--labels path/to/label_layers] [--device 0]
 An explicit annotation root is required; run --help for split and training options.
 """
 

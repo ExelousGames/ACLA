@@ -15,21 +15,23 @@ from training.pipelines.training.pipeline.selection import _iter_lap_candidates,
 class TelemetryStore:
     def __init__(self, caches=None):
         self.caches = deepcopy(caches or {})
+        self.metadata = {}
 
     def has_cached_data(self, cache_key):
         return bool(self.caches.get(cache_key))
 
     def clear_cache(self, cache_key):
         self.caches.pop(cache_key, None)
+        self.metadata.pop(cache_key, None)
 
-    def get_cached_data_chunks(self, cache_key, include_ids=False):
-        chunks = self.caches.get(cache_key, {}).items()
-        return iter((rows, chunk_id) if include_ids else rows for chunk_id, rows in chunks)
+    def iter_documents(self, cache_key, include_ids=False):
+        documents = self.caches.get(cache_key, {}).items()
+        return iter((rows, document_id) if include_ids else rows for document_id, rows in documents)
 
-    async def cache_chunks_streaming(self, cache_key, chunks_iterator):
-        async for rows, chunk_id in chunks_iterator:
-            self.caches.setdefault(cache_key, {})[chunk_id] = deepcopy(rows)
-        return self.has_cached_data(cache_key)
+    def save_document(self, cache_key, document_id, rows, *, metadata=None):
+        self.caches.setdefault(cache_key, {})[document_id] = deepcopy(rows)
+        self.metadata.setdefault(cache_key, {})[document_id] = deepcopy(metadata)
+        return True
 
 
 def lap(lap_time=10_000.0, *, game="acc", car="car-a", grip=2, valid=1, positions=None):
@@ -69,9 +71,13 @@ async def test_preparation_selects_persisted_cleaned_laps_before_enrichment(monk
     async def enrich(cache_key, **kwargs):
         assert kwargs["max_workers"] == workers
         assert cache_key == cfg.processed_session_data_cache_key
+        lap_key = "acc|spa|car-a|grip2"
         assert store.caches[cfg.top_laps_cache_key] == {
-            "acc|spa|car-a|grip2": [store.caches[cache_key]["fast"]],
+            lap_key: store.caches[cache_key]["fast"],
         }
+        metadata = store.metadata[cfg.top_laps_cache_key][lap_key]
+        assert metadata["session_id"] == "fast"
+        assert metadata["lap_time_ms"] == 10_000
         cleaned = deepcopy(store.caches[cache_key])
         enriched_inputs.append(cleaned)
         store.caches[cfg.enriched_sessions_cache_key] = {
@@ -114,7 +120,7 @@ async def test_cleanup_does_not_require_full_laps_and_invalidates_later_stages(m
     store = TelemetryStore({
         cfg.session_data_cache_key: {"partial": partial_lap},
         cfg.processed_session_data_cache_key: {"old": lap()},
-        cfg.top_laps_cache_key: {"old": [lap()]},
+        cfg.top_laps_cache_key: {"old": lap()},
         cfg.enriched_sessions_cache_key: {"old": lap()},
         cfg.segments_cache_key: {"old": [lap()]},
     })
@@ -141,7 +147,7 @@ async def test_selection_reads_only_cleaned_sessions_and_invalidates_enrichment(
     store = TelemetryStore({
         cfg.session_data_cache_key: {"uncleaned-fastest": lap(100)},
         cfg.processed_session_data_cache_key: cleaned,
-        cfg.top_laps_cache_key: {"stale-bucket": [lap()]},
+        cfg.top_laps_cache_key: {"stale-bucket": lap()},
         cfg.enriched_sessions_cache_key: {"old": lap()},
         cfg.segments_cache_key: {"old": [lap()]},
     })
@@ -154,10 +160,10 @@ async def test_selection_reads_only_cleaned_sessions_and_invalidates_enrichment(
     assert result["success"]
     backend.get_all_racing_sessions_streaming.assert_not_awaited()
     assert store.caches[cfg.top_laps_cache_key] == {
-        "acc|spa|car-a|grip2": [cleaned["fast"]],
-        "iracing_recorded|spa|car-a|grip2": [cleaned["other-game"]],
-        "acc|spa|car-b|grip2": [cleaned["other-car"]],
-        "acc|spa|car-a|grip5": [cleaned["other-grip"]],
+        "acc|spa|car-a|grip2": cleaned["fast"],
+        "iracing_recorded|spa|car-a|grip2": cleaned["other-game"],
+        "acc|spa|car-b|grip2": cleaned["other-car"],
+        "acc|spa|car-a|grip5": cleaned["other-grip"],
     }
     assert store.caches[cfg.processed_session_data_cache_key] == cleaned
     assert not store.has_cached_data(cfg.enriched_sessions_cache_key)
@@ -211,7 +217,7 @@ async def test_selection_preserves_first_lap_on_ties_across_workers(workers):
         cache_config=cfg, max_workers=workers,
     )
     assert store.caches[cfg.top_laps_cache_key] == {
-        "acc|spa|car-a|grip2": [first], "acc|spa|car-b|grip2": [other_car],
+        "acc|spa|car-a|grip2": first, "acc|spa|car-b|grip2": other_car,
     }
 
 
@@ -240,17 +246,17 @@ async def test_enrichment_workers_preserve_features_ids_and_protected_sessions(m
         "session-c": [{**row, "Physics_speed_kmh": 90.0} for row in reference],
         "empty": [],
         "no-reference": [{**row, "Static_car_model": "missing-car"} for row in reference],
-        "protected:chunk_0": [{"invalid": "must not reach a worker"}],
+        "protected": [{"invalid": "must not reach a worker"}],
     }
     store = TelemetryStore({
-        cfg.top_laps_cache_key: {"reference": [reference]},
+        cfg.top_laps_cache_key: {"reference": reference},
         cfg.processed_session_data_cache_key: sessions,
     })
     publish = AsyncMock()
     monkeypatch.setattr(enrich, "save_ai_model", publish)
     key, model = await enrich.enriched_contextual_data(
         cfg.processed_session_data_cache_key, telemetry_store=store,
-        cache_config=cfg, max_workers=workers, protected_session_ids={"protected"},
+        cache_config=cfg, max_workers=workers, protected_session_ids=iter(["protected"]),
     )
     assert key == cfg.enriched_sessions_cache_key
     assert list(store.caches[key]) == ["session-a", "session-b", "session-c"]
@@ -269,7 +275,7 @@ async def test_enrichment_workers_preserve_features_ids_and_protected_sessions(m
 async def test_enrichment_propagates_worker_errors(monkeypatch):
     cfg = TrainingPipelineConfig()
     store = TelemetryStore({
-        cfg.top_laps_cache_key: {"reference": [_enrichment_lap()]},
+        cfg.top_laps_cache_key: {"reference": _enrichment_lap()},
         cfg.processed_session_data_cache_key: {"missing-slip-features": lap()},
     })
     monkeypatch.setattr(enrich, "save_ai_model", AsyncMock())
@@ -301,7 +307,7 @@ async def test_preparation_rejects_invalid_workers_before_clearing_caches(worker
 async def test_selection_reports_failed_cache_write():
     cfg = TrainingPipelineConfig()
     store = TelemetryStore({cfg.processed_session_data_cache_key: {"session": lap()}})
-    store.cache_chunks_streaming = AsyncMock(return_value=False)
+    store.save_document = Mock(return_value=False)
     with pytest.raises(RuntimeError, match="Failed to cache"):
         await select_top_laps(cfg.processed_session_data_cache_key, telemetry_store=store, cache_config=cfg)
 
@@ -362,7 +368,7 @@ async def test_selection_chooses_fastest_complete_lap_over_backwards_fragment(fr
 
     await select_top_laps(cfg.processed_session_data_cache_key, telemetry_store=store, cache_config=cfg)
 
-    assert store.caches[cfg.top_laps_cache_key] == {"acc|spa|car-a|grip2": [complete]}
+    assert store.caches[cfg.top_laps_cache_key] == {"acc|spa|car-a|grip2": complete}
 
 
 @pytest.mark.asyncio
@@ -376,3 +382,41 @@ async def test_selection_does_not_cache_a_backwards_fragment_without_complete_la
         await select_top_laps(cfg.processed_session_data_cache_key, telemetry_store=store, cache_config=cfg)
 
     assert not store.has_cached_data(cfg.top_laps_cache_key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_raw", [False, True])
+async def test_cleanup_reuses_or_downloads_workspace_telemetry(monkeypatch, tmp_path, has_raw):
+    from training.storage import JsonTelemetryStore
+
+    cfg = TrainingPipelineConfig(session_cleanup=False)
+    store = JsonTelemetryStore(tmp_path / "workspace")
+    raw = lap()
+    if has_raw:
+        assert store.save_document(cfg.session_data_cache_key, "session", raw)
+
+    async def download(*, cache_key, cleanup_cache, data_cache):
+        assert cache_key == cfg.session_data_cache_key
+        assert not cleanup_cache
+        assert data_cache is store
+        assert data_cache.save_document(cache_key, "session", raw)
+        return {"success": True}
+
+    backend = SimpleNamespace(get_all_racing_sessions_streaming=AsyncMock(side_effect=download))
+    monkeypatch.setattr(cleaning, "ProcessPoolExecutor", ThreadPoolExecutor)
+    raw_file = store.document_path(cfg.session_data_cache_key, "session")
+    original = raw_file.read_bytes() if has_raw else None
+
+    result = await pipeline.prepare_training_data(
+        telemetry_store=store, config=cfg, backend_service=backend, stage="cleanup",
+        top_lap_reference_feature_names=list(raw[0]),
+    )
+
+    assert result["success"]
+    if has_raw:
+        backend.get_all_racing_sessions_streaming.assert_not_awaited()
+        assert raw_file.read_bytes() == original
+    else:
+        backend.get_all_racing_sessions_streaming.assert_awaited_once()
+    assert store.get_document(cfg.session_data_cache_key, "session") == raw
+    assert len(store.get_document(cfg.processed_session_data_cache_key, "session")) == len(raw)

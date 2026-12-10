@@ -38,33 +38,34 @@ async def run_transformer_guidance_training(
 
     try:
         print(f"[INFO] Filtering annotations from {annotation_cache_key}...")
-        filtered_segments = []
-
-        chunk_iterator = telemetry_store.get_cached_data_chunks(annotation_cache_key)
-
+        segments_cache_key = pipeline_config.training_segments_cache_key
+        if segments_cache_key == annotation_cache_key:
+            raise RuntimeError("Filtered training segments require a separate output dataset")
+        telemetry_store.clear_cache(segments_cache_key)
+        total_filtered = 0
         total_segments_checked = 0
 
-        for chunk in chunk_iterator:
-            if isinstance(chunk, list):
-                for seg_dict in chunk:
-                    total_segments_checked += 1
-                    labels = seg_dict.get("labels", [])
-                    if any(l in ["EA", "RM"] for l in labels):
-                        filtered_segments.append(seg_dict)
-            elif isinstance(chunk, dict):
-                total_segments_checked += 1
-                labels = chunk.get("labels", [])
-                if any(l in ["EA", "RM"] for l in labels):
-                    filtered_segments.append(chunk)
+        for payload, session_id in telemetry_store.iter_documents(annotation_cache_key, include_ids=True):
+            if isinstance(payload, dict):
+                payload = [payload]
+            if not isinstance(payload, list):
+                continue
+            total_segments_checked += len(payload)
+            filtered_segments = [
+                segment for segment in payload
+                if any(label in ("EA", "RM") for label in segment.get("labels", []))
+            ]
+            if not filtered_segments:
+                continue
+            if not telemetry_store.save_document(segments_cache_key, session_id, filtered_segments):
+                raise RuntimeError(f"Failed to cache filtered segments for session {session_id}")
+            total_filtered += len(filtered_segments)
 
-        print(f"[INFO] Found {len(filtered_segments)} annotated segments with EA/RM labels (scanned {total_segments_checked}).")
+        print(f"[INFO] Found {total_filtered} annotated segments with EA/RM labels (scanned {total_segments_checked}).")
 
-        if not filtered_segments:
+        if not total_filtered:
             raise RuntimeError(f"No segments found with EA or RM labels in {annotation_cache_key}")
 
-        segments_cache_key = pipeline_config.training_segments_cache_key
-
-        await telemetry_store.cache_chunks_streaming(segments_cache_key, [filtered_segments])
         print(f"[INFO] Cached filtered segments to {segments_cache_key}")
 
         transformer_training = await prepare_and_train_coach_transformer_model(

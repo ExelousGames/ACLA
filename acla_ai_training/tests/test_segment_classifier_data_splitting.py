@@ -4,20 +4,20 @@ from training.ml.segment_classifier.trainer import SegmentClassifierTrainer
 
 
 class _Store:
-    def __init__(self, source_chunks):
-        self.source_chunks = source_chunks
+    def __init__(self, source_documents):
+        self.source_documents = source_documents
         self.saved = {}
 
-    def get_cached_data_chunks(self, cache_key, include_ids=False):
-        chunks = self.saved.get(cache_key, self.source_chunks.get(cache_key, {}))
-        for chunk_id, payload in chunks.items():
-            yield (payload, chunk_id) if include_ids else payload
+    def iter_documents(self, cache_key, include_ids=False):
+        documents = self.saved.get(cache_key, self.source_documents.get(cache_key, {}))
+        for document_id, payload in documents.items():
+            yield (payload, document_id) if include_ids else payload
 
     def clear_cache(self, cache_key):
         self.saved[cache_key] = {}
 
-    def save_chunk(self, cache_key, chunk_id, payload):
-        self.saved.setdefault(cache_key, {})[str(chunk_id)] = payload
+    def save_document(self, cache_key, document_id, payload):
+        self.saved.setdefault(cache_key, {})[str(document_id)] = payload
         return True
 
 

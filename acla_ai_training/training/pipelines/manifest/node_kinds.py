@@ -12,7 +12,7 @@ Conventions
 
 ``produces_output`` — annotation kinds set this True; the pipeline auto-
     grows its output-dataset list when the node's ``output_key`` first
-    appears in the Lance store. Training kinds set False (they emit a
+    appears in the telemetry store. Training kinds set False (they emit a
     model directory, not a dataset).
 """
 
@@ -21,9 +21,16 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Literal
 
+from training.pipelines.manifest.source_row_policy import (
+    ANNOTATED_SEGMENT_ROWS,
+    TELEMETRY_SAMPLE_ROWS,
+    SourceRowPolicy,
+)
+
 
 Category = Literal["annotation", "training"]
 InputDatasetShape = Literal["records", "segments"]
+DatasetWorkflow = Literal["copy", "in_place", "separate"]
 
 
 @dataclass(frozen=True)
@@ -42,6 +49,10 @@ class NodeKindSpec:
     produces_output: bool = False
     input_dataset_shape: InputDatasetShape = "records"
     output_fields: tuple[DatasetFieldSpec, ...] = field(default_factory=tuple)
+    source_row_policy: SourceRowPolicy | None = None
+    requires_telemetry: bool = True
+    required_telemetry_fields: tuple[str, ...] = ()
+    dataset_workflow: DatasetWorkflow = "separate"
 
 
 _REGISTRY: Dict[str, NodeKindSpec] = {}
@@ -96,7 +107,11 @@ def annotation_spec(
     display: str,
     description: str,
     ui_route: str,
+    dataset_workflow: DatasetWorkflow,
     input_dataset_shape: InputDatasetShape = "records",
+    requires_telemetry: bool = True,
+    required_telemetry_fields: tuple[str, ...] = (),
+    source_row_policy: SourceRowPolicy | None = None,
 ) -> NodeKindSpec:
     return NodeKindSpec(
         kind=kind,
@@ -107,6 +122,12 @@ def annotation_spec(
         produces_output=True,
         input_dataset_shape=input_dataset_shape,
         output_fields=ANNOTATED_SEGMENT_OUTPUT_FIELDS,
+        source_row_policy=source_row_policy or (
+            ANNOTATED_SEGMENT_ROWS if input_dataset_shape == "segments" else TELEMETRY_SAMPLE_ROWS
+        ),
+        requires_telemetry=requires_telemetry,
+        required_telemetry_fields=required_telemetry_fields,
+        dataset_workflow=dataset_workflow,
     )
 
 
@@ -114,39 +135,45 @@ def annotation_spec(
 register(annotation_spec(
     kind="lap",
     display="Lap Annotation",
-    description="Manual lap segmentation + main-label tagging.",
+    description="Annotate laps into segments with main labels.",
     ui_route="lap",
+    dataset_workflow="copy",
 ))
 register(annotation_spec(
     kind="detailed",
     display="Detailed Annotation",
-    description="Sub-segment / sub-label refinement on top of lap segments.",
+    description="Refine saved lap segments into detailed sub-segments with sub-labels in the input dataset.",
     ui_route="detailed",
     input_dataset_shape="segments",
+    dataset_workflow="in_place",
 ))
 register(annotation_spec(
     kind="batch_bulk_label",
     display="Batch — Bulk Label Mgmt",
     description="Remove a label from every segment in one click.",
     ui_route="batch_bulk_label",
+    dataset_workflow="in_place",
 ))
 register(annotation_spec(
     kind="batch_rule_based",
     display="Batch — Rule-Based",
     description="Apply a label to segments where a feature matches a value.",
     ui_route="batch_rule_based",
+    dataset_workflow="in_place",
 ))
 register(annotation_spec(
     kind="batch_classifier",
     display="Batch — Classifier Auto",
     description="Identify behavior and sub-label ranges using the temporal detector.",
     ui_route="batch_classifier",
+    dataset_workflow="in_place",
 ))
 register(annotation_spec(
     kind="batch_subseg",
     display="Batch — Sub-Segment Discovery",
     description="Bulk discover children via Claude or an OpenAI-compatible provider.",
     ui_route="batch_subseg",
+    dataset_workflow="in_place",
     input_dataset_shape="segments",
 ))
 register(annotation_spec(
@@ -154,13 +181,17 @@ register(annotation_spec(
     display="Batch — Lap-to-Segment Excerpter",
     description="Bulk Claude lap → per-circuit-section annotation.",
     ui_route="batch_lap",
+    dataset_workflow="separate",
+    required_telemetry_fields=("Static_track", "Graphics_normalized_car_position"),
 ))
 register(annotation_spec(
     kind="parent_labels",
     display="Parent Label Propagation",
     description="Append missing parent labels to child sub-segments.",
     ui_route="parent_labels",
+    dataset_workflow="in_place",
     input_dataset_shape="segments",
+    requires_telemetry=False,
 ))
 # ── Training kinds ────────────────────────────────────────────────────────
 register(NodeKindSpec(

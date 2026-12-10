@@ -173,7 +173,7 @@ def render_parent_label_propagation(
     ]
     if not segment_sessions:
         st.error(
-            "Parent Label Propagation only works on input chunks that contain "
+            "Parent Label Propagation only works on input sessions that contain "
             "segments. Select a segment-output dataset as the source."
         )
         return
@@ -208,7 +208,7 @@ def render_parent_label_propagation(
     if missing_parent_refs:
         st.warning(
             f"{missing_parent_refs} child segment(s) reference a parent id "
-            "that was not found in the selected input/output chunks."
+            "that was not found in the selected input or output sessions."
         )
 
     previous_selection = st.session_state.get("parent_labels_session_selector")
@@ -219,7 +219,7 @@ def render_parent_label_propagation(
     col_select, col_apply_all = st.columns([2, 1])
     with col_select:
         session_id = st.selectbox(
-            "Session / segment chunk",
+            "Session",
             options=segment_sessions,
             format_func=lambda value: _format_session(summaries[value]),
             index=index,
@@ -229,7 +229,7 @@ def render_parent_label_propagation(
         st.write("")
         st.write("")
         apply_all = st.button(
-            "Apply to all chunks",
+            "Apply to all sessions",
             key="parent_labels_apply_all",
             disabled=not needs_update,
         )
@@ -249,7 +249,7 @@ def render_parent_label_propagation(
     _render_missing_label_examples(annotations, source_segments)
 
     apply_selected = st.button(
-        "Add parent labels to selected chunk",
+        "Add parent labels to selected session",
         key="parent_labels_apply_selected",
         type="primary",
         disabled=selected_summary["children_updated"] == 0,
@@ -284,7 +284,7 @@ def render_parent_label_propagation(
                 labels_added += summary["labels_added"]
 
         st.success(
-            f"Updated {chunks_updated} chunk(s): added {labels_added} parent "
+            f"Updated {chunks_updated} session(s): added {labels_added} parent "
             f"label(s) to {children_updated} child segment(s)."
         )
         time.sleep(1)

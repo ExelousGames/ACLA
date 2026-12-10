@@ -24,7 +24,7 @@ def _sample(source: Path, relative: str) -> Path:
     path.write_text(json.dumps({
         "imagePath": path.with_suffix(".png").name, "imageWidth": 64, "imageHeight": 64,
         "shapes": [{
-            "label": "track", "shape_type": "polygon", "points": [[0, 0], [64, 0], [32, 64]],
+            "label": "asphalt road", "shape_type": "polygon", "points": [[0, 0], [64, 0], [32, 64]],
         }],
     }))
     return path
@@ -200,6 +200,11 @@ def test_training_uses_dataset_from_saved_assignments(samples, monkeypatch, caps
     manifest["train"] = manifest["train"][:2]
     split_file.write_text(json.dumps(manifest))
     model = MagicMock(task="segment")
+    weights = split_file.parent / "mock-run" / "weights"
+    weights.mkdir(parents=True)
+    checkpoint = weights / "best.pt"
+    checkpoint.touch()
+    model.trainer.best = checkpoint
     header = ("%22s" + "%11s" * 10) % (
         "Class", "Images", "Instances", "Box(P", "R", "mAP50", "mAP50-95)",
         "Mask(P", "R", "mAP50", "mAP50-95)",
@@ -225,6 +230,9 @@ def test_training_uses_dataset_from_saved_assignments(samples, monkeypatch, caps
     options = model.train.call_args.kwargs
     assert options["epochs"] == 1 and options["device"] == "0"
     _assert_export(Path(options["data"]), source, manifest)
+    assert json.loads((weights.parent / "segmentation.json").read_text()) == {
+        "segmentationLayer": "road-surface", "segmentationLayers": ["road-surface"],
+    }
     assert capsys.readouterr().out.splitlines().count(header) == 2
 
 

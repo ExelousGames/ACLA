@@ -15,6 +15,20 @@ from ..shared import (
     LABEL_CATEGORIES
 )
 
+def _root_indices(annotations):
+    return sorted(
+        (i for i, ann in enumerate(annotations) if not getattr(ann, "parent_id", None)),
+        key=lambda i: annotations[i].start_index,
+    )
+
+
+def _remove_roots(annotations, root_ids):
+    return [
+        ann for ann in annotations
+        if ann.id not in root_ids and getattr(ann, "parent_id", None) not in root_ids
+    ]
+
+
 def render_manual_annotation_manager(df, numeric_cols, session_id, selected_annotation_key):
     st.markdown("---")
     st.subheader("Manage Annotations")
@@ -23,14 +37,9 @@ def render_manual_annotation_manager(df, numeric_cols, session_id, selected_anno
     if "current_annotations" not in st.session_state:
         st.session_state.current_annotations = []
 
-    # Sort annotations by start_index
-    if st.session_state.current_annotations:
-        st.session_state.current_annotations.sort(key=lambda x: getattr(x, "start_index", 0))
-
     # 1. Select Mode/Annotation
     annotation_options = ["Create New"]
-    if st.session_state.current_annotations:
-        annotation_options.extend(range(len(st.session_state.current_annotations)))
+    annotation_options.extend(_root_indices(st.session_state.current_annotations))
 
     def format_func(option):
         if option == "Create New":
@@ -188,6 +197,14 @@ def render_manual_annotation_manager(df, numeric_cols, session_id, selected_anno
         if is_edit:
             # Update existing — keep the same id so downstream refs stay stable.
             ann = st.session_state.current_annotations[selected_option]
+            if any(
+                getattr(child, "parent_id", None) == ann.id
+                and (child.start_index < s_start or child.end_index > s_end)
+                for child in st.session_state.current_annotations
+                if child.start_index is not None and child.end_index is not None
+            ):
+                st.session_state.temp_error = "The new range must contain the existing sub-segments."
+                return
             if opponent_interaction is None and ann.start_index == int(s_start) and ann.end_index == int(s_end):
                 opponent_interaction = getattr(ann, "opponent_interaction", None)
             updated = build_segment(
@@ -225,8 +242,12 @@ def render_manual_annotation_manager(df, numeric_cols, session_id, selected_anno
 
     with col_actions[1]:
         if is_edit:
-            if st.button("Delete", type="secondary", key=f"manual_delete_{selected_option}"):
-                st.session_state.current_annotations.pop(selected_option)
+            if st.button("Delete", type="secondary", key=f"manual_delete_{selected_option}",
+                         help="Delete this segment and its sub-segments."):
+                ann = st.session_state.current_annotations[selected_option]
+                st.session_state.current_annotations = _remove_roots(
+                    st.session_state.current_annotations, {ann.id},
+                )
                 save_annotations(session_id, st.session_state.current_annotations, selected_annotation_key)
                 st.success("Annotation deleted!")
                 st.rerun()
@@ -235,7 +256,7 @@ def render_manual_annotation_manager(df, numeric_cols, session_id, selected_anno
                 st.session_state.show_auto_detect_confirm = True
 
             if st.session_state.get("show_auto_detect_confirm", False):
-                st.warning(f"⚠️ This will remove existing annotations in the range {form_start}-{form_end} before running detection. Are you sure?")
+                st.warning(f"⚠️ This will remove existing segments in the range {form_start}-{form_end} and their sub-segments before running detection. Are you sure?")
                 col_confirm, col_cancel = st.columns(2)
                 
                 if col_confirm.button("Yes, Clear Range & Detect"):
@@ -250,11 +271,15 @@ def render_manual_annotation_manager(df, numeric_cols, session_id, selected_anno
             if st.session_state.get("run_auto_detect", False):
                 st.session_state.run_auto_detect = False
                 
-                # Clear annotations in range first
-                st.session_state.current_annotations = [
-                    a for a in st.session_state.current_annotations
-                    if a.end_index <= form_start or a.start_index >= form_end
-                ]
+                # Clear overlapping root segments and their children only.
+                root_ids = {
+                    a.id for a in st.session_state.current_annotations
+                    if not getattr(a, "parent_id", None)
+                    and a.end_index > form_start and a.start_index < form_end
+                }
+                st.session_state.current_annotations = _remove_roots(
+                    st.session_state.current_annotations, root_ids,
+                )
                 
                 if form_start >= form_end:
                     st.error("Start index must be less than end index.")
@@ -274,11 +299,9 @@ def render_manual_annotation_manager(df, numeric_cols, session_id, selected_anno
                                         for name in form_labels
                                         if name in LABEL_NAME_TO_ID
                                     }
-                                    selected_children = [
-                                        child for child in d.subsegments
-                                        if not selected_ids or child.label in selected_ids
-                                    ]
-                                    if selected_ids and d.label not in selected_ids and not selected_children:
+                                    if selected_ids and d.label not in selected_ids and not any(
+                                        child.label in selected_ids for child in d.subsegments
+                                    ):
                                         continue
 
                                     abs_start = int(form_start) + int(d.start_index or 0)
@@ -293,19 +316,6 @@ def render_manual_annotation_manager(df, numeric_cols, session_id, selected_anno
                                         notes=f"Temporal detector score: {d.score:.3f}",
                                     )
                                     new_anns.append(parent)
-                                    for child in selected_children:
-                                        child_start = int(form_start) + int(child.start_index or 0)
-                                        child_end = int(form_start) + int(child.end_index or 0)
-                                        new_anns.append(AnnotatedSegment(
-                                            labels=[d.label, child.label],
-                                            segment_length=child_end - child_start,
-                                            telemetry_data=child.telemetry_data,
-                                            chunk_index=session_id,
-                                            start_index=child_start,
-                                            end_index=child_end,
-                                            parent_id=parent.id,
-                                            notes=f"Temporal detector score: {child.score:.3f}",
-                                        ))
                                 
                                 if new_anns:
                                     st.session_state.current_annotations.extend(new_anns)
@@ -325,9 +335,11 @@ def render_manual_annotation_manager(df, numeric_cols, session_id, selected_anno
     # List View (Inside Tab 1)
     if st.toggle("Show Current Session Annotations List"):
         st.subheader("Current Session Annotations List")
-        if st.session_state.current_annotations:
+        root_indices = _root_indices(st.session_state.current_annotations)
+        if root_indices:
             display_data = []
-            for ann in st.session_state.current_annotations:
+            for index in root_indices:
+                ann = st.session_state.current_annotations[index]
                 d = ann.to_dict()
                 d["labels"] = ", ".join(get_display_labels(ann.labels))
                 d["Targeted Car"] = format_targeted_car(getattr(ann, "opponent_interaction", None))

@@ -25,7 +25,7 @@ _ensure_paths()
 
 from training.pipelines.manifest.registry import load as load_pipeline
 from training.pipelines.manifest.segment_refresh import refresh_node_segments
-from training.storage.lance import get_shared_lance_store
+from training.storage import get_shared_telemetry_store
 
 
 def main(pipeline_id: str, node_id: str) -> None:
@@ -41,7 +41,7 @@ def main(pipeline_id: str, node_id: str) -> None:
             f"Available: {available}"
         )
 
-    store = get_shared_lance_store()
+    store = get_shared_telemetry_store()
     input_key = pipeline.effective_input_key(node)
     print(f"Refreshing `{node.id}` ({node.kind}) - "
           f"input={input_key} -> output={node.output_key}")

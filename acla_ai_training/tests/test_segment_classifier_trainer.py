@@ -86,7 +86,7 @@ async def test_preprocessors_exclude_track_and_section_labels(tmp_path):
     trainer = SegmentClassifierTrainer.__new__(SegmentClassifierTrainer)
     trainer.classifier_service = classifier
     trainer.store = SimpleNamespace(
-        get_cached_data_chunks=lambda cache_key: iter([chunk]),
+        iter_documents=lambda cache_key: iter([chunk]),
     )
     trainer.device = torch.device("cpu")
     trainer.scaler = None
@@ -104,7 +104,7 @@ async def test_preprocessors_exclude_track_and_section_labels(tmp_path):
 def test_classifier_rejects_training_data_with_only_track_labels():
     trainer = SegmentClassifierTrainer.__new__(SegmentClassifierTrainer)
     trainer.store = SimpleNamespace(
-        get_cached_data_chunks=lambda _key: iter([
+        iter_documents=lambda _key: iter([
             [{"labels": ["silverstone", "silverstone1", "sliverstone6"]}],
         ]),
     )

@@ -15,11 +15,11 @@ from typing import Any, Dict, Iterable, List, Optional
 import pandas as pd
 
 from training.pipelines.manifest.models import AnnotationNode
-from training.pipelines.manifest.protection import is_protected_chunk_id
+from training.pipelines.manifest.protection import is_protected_session_id
 
 
 def _load_input_session(store: Any, input_key: str, session_id: str) -> pd.DataFrame:
-    chunk = store.get_chunk(input_key, session_id)
+    chunk = store.get_document(input_key, session_id)
     if chunk is None:
         return pd.DataFrame()
     if isinstance(chunk, list):
@@ -73,14 +73,14 @@ def refresh_node_segments(
     if not store.has_cached_data(output_key):
         return RefreshSummary()
 
-    session_ids = store.list_chunk_ids(output_key)
+    session_ids = store.list_document_ids(output_key)
     summary = RefreshSummary(chunks_total=len(session_ids))
 
     for sid in session_ids:
-        if is_protected_chunk_id(sid, protected_session_ids):
+        if is_protected_session_id(sid, protected_session_ids):
             summary.chunks_skipped_protected += 1
             continue
-        segments = store.get_chunk(output_key, sid)
+        segments = store.get_document(output_key, sid)
         if not isinstance(segments, list) or not segments:
             continue
         df = _load_input_session(store, input_key, sid)
@@ -108,7 +108,7 @@ def refresh_node_segments(
         summary.segments_total += len(segments)
         summary.segments_refreshed += refreshed_here
         if refreshed_here > 0:
-            store.save_chunk(output_key, sid, updated)
+            store.save_document(output_key, sid, updated)
             summary.chunks_written += 1
 
     return summary

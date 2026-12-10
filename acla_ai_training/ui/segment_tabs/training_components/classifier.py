@@ -58,7 +58,7 @@ class ClassifierTrainingComponent(TrainingComponent):
         )
         if not available_sessions:
             st.warning(
-                "The annotation dataset has no session chunks available for training."
+                "The annotation dataset has no sessions available for training."
             )
         elif not selected_sessions:
             st.warning("Select at least one session before starting training.")

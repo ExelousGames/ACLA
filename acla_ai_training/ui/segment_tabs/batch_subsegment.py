@@ -319,7 +319,7 @@ def render_batch_auto_annotation(df, selected_annotation_key):
 
     progress_bar = st.progress(0.0)
     status_text = st.empty()
-    log_area = st.empty()
+    log_area = st.container(height=350, border=False).empty()
 
     def _flush_log():
         if st.session_state["batch_agent_logs"]:

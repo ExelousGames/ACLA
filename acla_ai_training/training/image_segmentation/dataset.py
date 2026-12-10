@@ -6,11 +6,12 @@ import json
 import math
 import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import yaml
 from PIL import Image
 
-from . import DEFAULT_LABELS, read_labels
+from . import DEFAULT_LABELS, DRIVING_USE_DIR, DRIVING_USE_LABELS, read_label_layers, read_labels
 
 
 def _polyline_polygon(points: list, width: int, height: int, stroke_width: int) -> list:
@@ -52,7 +53,7 @@ def _polyline_polygon(points: list, width: int, height: int, stroke_width: int) 
     return polygon
 
 
-def _segmentation_rows(annotation: dict, labels: list[str], polyline_width: int) -> str:
+def _segmentation_shapes(annotation: dict, labels: list[str], polyline_width: int) -> list[tuple[str, str]]:
     width, height = annotation["imageWidth"], annotation["imageHeight"]
     rows = []
     for shape in annotation["shapes"]:
@@ -89,8 +90,36 @@ def _segmentation_rows(annotation: dict, labels: list[str], polyline_width: int)
         if area == 0:
             raise ValueError("Polygon must have nonzero area.")
         coordinates = " ".join(f"{x / width:.8f} {y / height:.8f}" for x, y in points)
-        rows.append(f"{labels.index(label)} {coordinates}\n")
-    return "".join(rows)
+        rows.append((label, coordinates))
+    return rows
+
+
+def _project_annotations(records, labels, *, keep_empty=False):
+    selected = []
+    for split, relative, image_path, shapes in records:
+        shapes_for_model = [(label, coordinates) for label, coordinates in shapes if label in labels]
+        if shapes_for_model or (keep_empty and not shapes):
+            selected.append((split, relative, image_path, shapes_for_model))
+    return selected
+
+
+def _write_dataset(output_dir, labels, records, *, layer, layers):
+    class_ids = {name: index for index, name in enumerate(labels)}
+    for split, relative, image_path, shapes in records:
+        target_image = output_dir / "images" / split / relative.with_suffix(image_path.suffix.lower())
+        target_label = output_dir / "labels" / split / relative.with_suffix(".txt")
+        target_image.parent.mkdir(parents=True, exist_ok=True)
+        target_label.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(image_path, target_image)
+        rows = "".join(f"{class_ids[label]} {coordinates}\n" for label, coordinates in shapes)
+        target_label.write_text(rows, encoding="utf-8")
+    # Relative data paths work through the host and Docker mounts.
+    config = {
+        "train": "images/train", "val": "images/val", "names": labels,
+    }
+    if layer is not None:
+        config.update(segmentationLayer=layer, segmentationLayers=layers)
+    (output_dir / "data.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
 
 
 def prepare_dataset(
@@ -111,7 +140,9 @@ def prepare_dataset(
     """
     if not isinstance(polyline_width, int) or polyline_width < 2:
         raise ValueError("Polyline width must be an integer of at least 2 pixels.")
-    labels = read_labels(labels_file)
+    legacy = labels_file.suffix.lower() != ".json" and not labels_file.is_dir()
+    layers = {} if legacy else read_label_layers(labels_file)
+    labels = read_labels(labels_file) if legacy else [label for names in layers.values() for label in names]
     output_dir = output_dir.resolve()
     if output_dir.exists():
         raise FileExistsError(f"Output already exists; choose a new dataset directory: {output_dir}")
@@ -138,24 +169,42 @@ def prepare_dataset(
                     image.load()
                     if image.size != (annotation["imageWidth"], annotation["imageHeight"]):
                         raise ValueError("Annotation dimensions do not match the original image.")
-                rows = _segmentation_rows(annotation, labels, polyline_width)
+                shapes = _segmentation_shapes(annotation, labels, polyline_width)
             except (KeyError, TypeError, OSError, ValueError) as exc:
                 raise ValueError(f"{annotation_path}: {exc}") from exc
             seen_images.add(image_path)
             relative = annotation_path.relative_to(source)
-            records.append((split, relative, image_path, rows))
+            records.append((split, relative, image_path, shapes))
 
-    for split, relative, image_path, rows in records:
-        target_image = output_dir / "images" / split / relative.with_suffix(image_path.suffix.lower())
-        target_label = output_dir / "labels" / split / relative.with_suffix(".txt")
-        target_image.parent.mkdir(parents=True, exist_ok=True)
-        target_label.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(image_path, target_image)
-        target_label.write_text(rows, encoding="utf-8")
-    data_path = output_dir / "data.yaml"
-    # Omitting `path` makes Ultralytics resolve paths relative to this YAML,
-    # so a dataset prepared on the host also works through the Docker mount.
-    data_path.write_text(yaml.safe_dump({
-        "train": "images/train", "val": "images/val", "names": labels,
-    }, sort_keys=False), encoding="utf-8")
-    return data_path
+    if legacy:
+        # Preserve the old flat-file ID order unless there are annotated companion targets.
+        scene_labels = [label for label in labels if label not in DRIVING_USE_LABELS]
+        use_labels = [label for label in labels if label in DRIVING_USE_LABELS]
+        if scene_labels and use_labels and _project_annotations(records, use_labels):
+            layers = {None: scene_labels, DRIVING_USE_DIR: use_labels}
+        else:
+            layers = {None: labels}
+
+    primary = next(iter(layers))
+    datasets = {}
+    for layer, names in layers.items():
+        selected = _project_annotations(records, names, keep_empty=(layer == primary))
+        if not selected and layer != primary:
+            continue
+        if {record[0] for record in selected} != {"train", "val"}:
+            task = layer.replace("-", " ") if layer is not None else "scene"
+            raise ValueError(f"The {task} dataset needs annotated frames in both train and validation.")
+        datasets[layer] = selected
+
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output_dir.parent, prefix=".segmentation-") as temporary:
+        staged = Path(temporary) / "dataset"
+        exported = list(datasets)
+        for layer, selected in datasets.items():
+            target = staged if layer == primary else staged / layer
+            dataset_layers = exported if layer == primary else [layer]
+            _write_dataset(target, layers[layer], selected, layer=layer, layers=dataset_layers)
+        if output_dir.exists():
+            raise FileExistsError(f"Output already exists; choose a new dataset directory: {output_dir}")
+        staged.rename(output_dir)
+    return output_dir / "data.yaml"

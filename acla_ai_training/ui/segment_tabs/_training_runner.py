@@ -175,4 +175,4 @@ def render_card(
         st.rerun()
 
     st.markdown(f"**Logs** — `{log_path}`")
-    st.code(read_log(log_path), language="text")
+    st.container(height=350, border=False).code(read_log(log_path), language="text")

@@ -65,12 +65,17 @@ def polyline_polygon_points(points: list[tuple[float, float]], width: float) -> 
     return polygon
 
 
-def create_main_window(base_window, *, annotated_only=False):
+def create_main_window(base_window, *, annotated_only=False, labels=None):
     class PolylinePolygonMainWindow(base_window):
         _polygon_from_polyline = False
         _polygon_width = 12.0
         _backend_annotator = None
         _yolo26x_annotator = None
+
+        def __init__(self, *args, **kwargs):
+            if labels is not None:
+                kwargs["config_overrides"] = {**(kwargs.get("config_overrides") or {}), "labels": labels}
+            super().__init__(*args, **kwargs)
 
         def _setup_menus(self):
             from PyQt5 import QtCore, QtWidgets
@@ -154,7 +159,7 @@ def create_main_window(base_window, *, annotated_only=False):
                 actions.create_mode.icon(), "Custom Annotate", self,
             )
             self._custom_annotate_action.setToolTip(
-                "Add polygons to this image using the newest trained model from the backend"
+                "Add polygons from the active segmentation models"
             )
             self._custom_annotate_action.setEnabled(False)
             self._custom_annotate_action.triggered.connect(self._custom_annotate)
@@ -198,7 +203,7 @@ def create_main_window(base_window, *, annotated_only=False):
                 self._backend_annotator = BackendAutoAnnotator()
             self._auto_annotate(
                 self._backend_annotator, "Custom Annotate",
-                "Checking the latest backend version and local weights, then predicting polygons…",
+                "Checking the active models and local weights, then predicting polygons…",
             )
 
         def _yolo26x_annotate(self):
@@ -328,9 +333,16 @@ def create_main_window(base_window, *, annotated_only=False):
 
 
 def main() -> None:
+    from training.image_segmentation import DEFAULT_LABELS, read_labels
+
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--annotated-only", action="store_true")
+    parser.add_argument("--labels", type=Path, default=DEFAULT_LABELS)
     args, labelme_args = parser.parse_known_args()
+    try:
+        labels = read_labels(args.labels)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     sys.argv[1:] = labelme_args
     if importlib.util.find_spec("cv2") is not None:
         # imgviz imports OpenCV while Labelme starts. Import it first so its
@@ -344,7 +356,9 @@ def main() -> None:
                 del os.environ[name]
     from labelme import __main__ as labelme_cli
 
-    labelme_cli.MainWindow = create_main_window(labelme_cli.MainWindow, annotated_only=args.annotated_only)
+    labelme_cli.MainWindow = create_main_window(
+        labelme_cli.MainWindow, annotated_only=args.annotated_only, labels=labels,
+    )
     labelme_cli.main()
 
 

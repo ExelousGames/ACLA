@@ -19,7 +19,7 @@ from training.ml.segment_cropper.data import (
     CropperSession,
     build_sequence,
     pad_cropper_batch,
-    parse_session_chunk,
+    parse_session_document,
 )
 from training.ml.segment_cropper.calibration import (
     ValidationProbabilities,
@@ -73,8 +73,8 @@ class SegmentCropperTrainer:
     def load_sessions(self, source_cache_key: str) -> list[CropperSession]:
         """Read only the directly configured dataset; no source-copy lookup."""
         sessions = [
-            parse_session_chunk(chunk, session_id)
-            for chunk, session_id in self.store.get_cached_data_chunks(
+            parse_session_document(document, session_id)
+            for document, session_id in self.store.iter_documents(
                 source_cache_key,
                 include_ids=True,
             )
@@ -83,7 +83,7 @@ class SegmentCropperTrainer:
             raise ValueError("No complete segment_cropper sessions found in input dataset")
         ids = [session.session_id for session in sessions]
         if len(set(ids)) != len(ids):
-            raise ValueError("segment_cropper input must contain one complete chunk per session")
+            raise ValueError("segment_cropper input must contain one complete document per session")
         return sessions
 
     def split_sessions(

@@ -933,17 +933,16 @@ async def test_pipeline_builds_uploads_and_reuses_local_reference(
         def has_cached_data(self, cache_key):
             return cache_key == "top-laps"
 
-        def get_cached_data_chunks(self, cache_key, include_ids=False):
+        def iter_documents(self, cache_key, include_ids=False):
             if cache_key == "top-laps":
-                return iter([[[{"Static_track": "spa"}]]])
+                return iter([[{"Static_track": "spa"}]])
             rows = [{"Graphics_normalized_car_position": 0.5}]
             if include_ids:
                 return iter([(rows, "session-1")])
             return iter([rows])
 
-        async def cache_chunks_streaming(self, cache_key, chunks_iterator):
-            async for payload in chunks_iterator:
-                self.cached.append((cache_key, payload))
+        def save_document(self, cache_key, document_id, payload):
+            self.cached.append((cache_key, document_id, payload))
             return True
 
     class Backend:
@@ -986,5 +985,6 @@ async def test_pipeline_builds_uploads_and_reuses_local_reference(
         "isActive": True,
     }
     assert backend.saved[1]["modelType"] == "tire_grip_analysis"
-    enriched_payload = telemetry_store.cached[0][1][0]
+    _, session_id, enriched_payload = telemetry_store.cached[0]
+    assert session_id == "session-1"
     assert enriched_payload[0]["expert_optimal_speed"] == 150.0

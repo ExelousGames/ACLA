@@ -12,7 +12,7 @@ from training.ml.segment_cropper.data import (
     CropperSequence,
     build_boundary_targets,
     pad_cropper_batch,
-    parse_session_chunk,
+    parse_session_document,
 )
 from app.ml.segment_cropper.decoding import (
     CropCandidate,
@@ -38,7 +38,7 @@ def _candidate(start, end, confidence):
 
 
 def test_complete_session_contract_builds_exclusive_union_targets_and_background():
-    session = parse_session_chunk(
+    session = parse_session_document(
         {
             "telemetry_data": [{"speed": index} for index in range(7)],
             "annotations": [
@@ -69,9 +69,9 @@ def test_complete_session_contract_builds_exclusive_union_targets_and_background
         {"telemetry_data": "rows", "annotations": []},
     ],
 )
-def test_complete_session_contract_rejects_non_session_chunks(payload):
+def test_complete_session_contract_rejects_non_session_documents(payload):
     with pytest.raises(ValueError):
-        parse_session_chunk(payload, "session")
+        parse_session_document(payload, "session")
 
 
 def test_trainer_reads_only_configured_dataset_and_splits_whole_sessions():
@@ -79,7 +79,7 @@ def test_trainer_reads_only_configured_dataset_and_splits_whole_sessions():
         def __init__(self):
             self.keys = []
 
-        def get_cached_data_chunks(self, cache_key, include_ids=False):
+        def iter_documents(self, cache_key, include_ids=False):
             self.keys.append((cache_key, include_ids))
             for index in range(10):
                 yield {

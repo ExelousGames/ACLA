@@ -30,14 +30,14 @@ def render_subsegment_manager(df, session_id, selected_annotation_key):
     st.subheader("Manage Sub-Segment")
     
     if "current_annotations" not in st.session_state or not st.session_state.current_annotations:
-        st.info("No parent segments available. Create a segment first.")
+        st.info("No parent segments available. Create segments in Lap Annotation first.")
         return
         
     # Determine the parent segment based on the active selection in detailed_annotation_manager
     selected_index = st.session_state.get("detailed_annotation_selector", None)
     
-    if selected_index is None or selected_index >= len(st.session_state.current_annotations):
-        st.info("Please select a valid primary segment in 'Manage Annotations' to manage sub-segments.")
+    if not isinstance(selected_index, int) or not 0 <= selected_index < len(st.session_state.current_annotations):
+        st.info("Please select a parent segment to manage sub-segments.")
         return
         
     parent_seg = st.session_state.current_annotations[selected_index]

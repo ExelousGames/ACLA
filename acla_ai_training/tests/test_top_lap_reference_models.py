@@ -11,9 +11,11 @@ import pytest
 from app.shared.expert_features import ExpertFeatureCatalog
 from app.shared.telemetry import FeatureProcessor
 from app.top_laps.runtime import RuntimeTopLapReferenceModel
+from training.pipelines.training.config import TrainingPipelineConfig
+from training.pipelines.training.pipeline.cleaning import process_single_session
+from training.pipelines.training.pipeline.selection import _iter_lap_candidates, _update_top_lap, select_top_laps
+from training.storage import JsonTelemetryStore
 from training.top_laps.service import TopLapReferenceModelService
-from training.pipelines.training.pipeline.cleaning import process_single_chunk
-from training.pipelines.training.pipeline.selection import _iter_lap_candidates, _update_top_lap
 
 
 def _top_lap(track: str = "spa", car: str = "car-a", grip: int = 2):
@@ -79,19 +81,12 @@ def _runtime_record():
 
 
 @pytest.mark.asyncio
-async def test_service_builds_from_cached_top_laps():
-    class TelemetryStore:
-        def has_cached_data(self, cache_key):
-            return cache_key == "top-laps"
-
-        def get_cached_data_chunks(self, cache_key, include_ids=False):
-            assert cache_key == "top-laps"
-            assert include_ids is True
-            return iter([([_top_lap()], "chunk-1")])
-
+async def test_service_builds_from_cached_top_laps(tmp_path):
+    store = JsonTelemetryStore(tmp_path)
+    assert store.save_document("top-laps", "lap-1", _top_lap())
     service = TopLapReferenceModelService()
     result = await service.build_from_cached_top_laps(
-        "top-laps", telemetry_store=TelemetryStore(),
+        "top-laps", telemetry_store=store,
     )
 
     assert result["reference_summary"]["reference_built"] == [
@@ -131,24 +126,18 @@ def test_serializing_empty_reference_store_is_rejected():
 
 
 @pytest.mark.asyncio
-async def test_cached_reference_laps_stay_separate_by_session_game():
-    laps = []
+async def test_cached_reference_laps_stay_separate_by_session_game(tmp_path):
+    store = JsonTelemetryStore(tmp_path)
     for game, speed in [("acc", 150.0), ("iracing_recorded", 250.0)]:
-        laps.append([
+        lap = [
             {**row, "game_recorded_from": game, "Physics_speed_kmh": speed}
             for row in _top_lap()
-        ])
-
-    class TelemetryStore:
-        def has_cached_data(self, cache_key):
-            return True
-
-        def get_cached_data_chunks(self, **kwargs):
-            return iter([(laps, "chunk-1")])
+        ]
+        assert store.save_document("top-laps", game, lap)
 
     service = TopLapReferenceModelService()
     result = await service.build_from_cached_top_laps(
-        "top-laps", telemetry_store=TelemetryStore(),
+        "top-laps", telemetry_store=store,
     )
     assert len(result["metadata"]["buckets_recorded"]) == 2
     assert len(service.top_lap_store.entries) == 2
@@ -169,12 +158,15 @@ async def test_cached_reference_laps_stay_separate_by_session_game():
 
 
 @pytest.mark.asyncio
-async def test_session_metadata_game_survives_download_cleaning_and_top_lap_selection(monkeypatch):
+@pytest.mark.parametrize("download_failure", [None, "transport", "truncated"])
+async def test_session_metadata_game_survives_download_cleaning_and_top_lap_selection(
+    monkeypatch, tmp_path, download_failure,
+):
     from app.integrations.backend import client as backend_client
 
     metadata = [
-        {"sessionId": "session-acc", "game_recorded_from": "acc", "chunkCount": 1, "dataPoints": 21},
-        {"sessionId": "session-iracing", "game_recorded_from": "iracing_recorded", "chunkCount": 1, "dataPoints": 21},
+        {"sessionId": "session-acc", "game_recorded_from": "acc", "chunkCount": 2, "dataPoints": 21},
+        {"sessionId": "session-iracing", "game_recorded_from": "iracing_recorded", "chunkCount": 2, "dataPoints": 21},
     ]
     source = [
         {
@@ -196,30 +188,55 @@ async def test_session_metadata_game_survives_download_cleaning_and_top_lap_sele
     ]))
     monkeypatch.setattr(backend, "get_auth_headers", lambda: {})
     http_client = httpx.AsyncClient
+
+    def download_chunk(request):
+        request_data = json.loads(request.content)
+        if request_data["chunkIndex"] == 0:
+            return httpx.Response(200, json=source[:10])
+        if request_data["sessionId"] == "session-iracing":
+            if download_failure == "transport":
+                return httpx.Response(500)
+            if download_failure == "truncated":
+                return httpx.Response(200, json=source[10:-1])
+        return httpx.Response(200, json={"data": source[10:]})
+
     monkeypatch.setattr(backend_client.httpx, "AsyncClient", lambda **kwargs: http_client(
-        **kwargs, transport=httpx.MockTransport(lambda request: httpx.Response(200, json=source)),
+        **kwargs, transport=httpx.MockTransport(download_chunk),
     ))
-    cached_chunks = []
+    store = JsonTelemetryStore(tmp_path)
 
-    class TelemetryStore:
-        def has_cached_data(self, cache_key):
-            return False
+    if download_failure:
+        reason = (
+            "session-iracing at transport chunk 1" if download_failure == "transport"
+            else "session-iracing returned 20 records, expected 21"
+        )
+        with pytest.raises(RuntimeError, match=reason):
+            await backend.get_all_racing_sessions_streaming("sessions", data_cache=store)
+        assert not store.list_document_ids("sessions")
+        assert not list(tmp_path.rglob("*.json"))
+        assert backend.call_backend_function.await_args.args[0] == "racing-session/download/cleanup"
+        return
 
-        async def cache_chunks_streaming(self, *, cache_key, chunks_iterator):
-            async for chunk in chunks_iterator:
-                cached_chunks.append(chunk)
-            return True
-
-    result = await backend.get_all_racing_sessions_streaming("sessions", data_cache=TelemetryStore())
+    result = await backend.get_all_racing_sessions_streaming("sessions", data_cache=store)
     assert result["success"] is True
-    assert len(cached_chunks) == 2
+    assert result["total_data_points"] == 42
+    session_files = list((tmp_path / "sessions").glob("*.json"))
+    assert len(session_files) == 2
+    assert store.list_document_ids("sessions") == ["session-acc", "session-iracing"]
     top_laps = {}
     features = [name for name in source[0] if name != "game_recorded_from"]
-    for (records, chunk_id), session in zip(cached_chunks, metadata):
+    for session in metadata:
+        session_id = session["sessionId"]
+        records = store.get_document("sessions", session_id)
+        assert [row["Graphics_current_time"] for row in records] == [row["Graphics_current_time"] for row in source]
+        session_file = tmp_path / "sessions" / f"{session_id}.json"
+        stored_metadata = json.loads(session_file.read_text())["metadata"]
+        assert stored_metadata["game_recorded_from"] == session["game_recorded_from"]
         assert all(row["game_recorded_from"] == session["game_recorded_from"] for row in records)
-        cleaned, error, _ = process_single_chunk(records, chunk_id, features, 500)
+        cleaned, error, _ = process_single_session(records, session_id, features, 500)
         assert error is None
-        candidates = list(_iter_lap_candidates(cleaned, chunk_id))
+        assert store.save_document("cleaned", session_id, cleaned)
+        candidates = list(_iter_lap_candidates(cleaned, session_id))
         assert len(candidates) == 1
         assert all(row["game_recorded_from"] == session["game_recorded_from"] for row in cleaned)
         for axis in ("y", "z"):
@@ -236,6 +253,18 @@ async def test_session_metadata_game_survives_download_cleaning_and_top_lap_sele
     _update_top_lap(top_laps, faster_acc)
     assert top_laps[("acc", "spa", "car-a", 2)] is faster_acc
     assert len(top_laps) == 2
+
+    config = TrainingPipelineConfig()
+    await select_top_laps("cleaned", telemetry_store=store, cache_config=config, max_workers=1)
+    lap_files = list((tmp_path / config.top_laps_cache_key).glob("*.json"))
+    assert len(lap_files) == 2
+    for path in lap_files:
+        lap_metadata = json.loads(path.read_text())["metadata"]
+        assert lap_metadata["lap_time_ms"] == 10_000
+        assert lap_metadata["session_id"] in {"session-acc", "session-iracing"}
+        lap = store.get_document(config.top_laps_cache_key, lap_metadata["document_id"])
+        assert len(lap) == 21
+        assert all(row["game_recorded_from"] == lap_metadata["game"] for row in lap)
 
 
 def test_nearest_grip_does_not_use_another_games_reference():

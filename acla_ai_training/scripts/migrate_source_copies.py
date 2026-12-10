@@ -12,7 +12,6 @@ import argparse
 from dataclasses import dataclass, field
 from typing import Any
 
-from training.pipelines.manifest.models import MODE_SOURCE
 from training.pipelines.manifest.registry import list_pipelines, load
 from training.pipelines.manifest.source_copy import (
     SourceCopySummary,
@@ -56,7 +55,7 @@ def migrate_source_copies(store: Any, *, dry_run: bool = False) -> MigrationSumm
         if pipeline is None:
             continue
         for node in pipeline.annotations:
-            if node.mode != MODE_SOURCE or not node.output_key:
+            if not node.output_key or pipeline.source_copy_owner(node) is not node:
                 continue
             source_key = pipeline.resolve_source_key(node.source_ref)
             copy_key = source_copy_key(node.output_key)

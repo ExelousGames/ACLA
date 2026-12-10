@@ -59,11 +59,11 @@ def test_annotation_build_load_and_save_discard_track_labels(monkeypatch):
     # Existing in-memory or stored annotations must not reintroduce old labels.
     segment.labels = ["silverstone", "silverstone1", "MSP", "ST1"]
     store = MagicMock()
-    store.get_chunk.return_value = [segment.to_dict()]
+    store.get_document.return_value = [segment.to_dict()]
     monkeypatch.setattr(shared, "get_store", lambda: store)
     assert shared.load_annotations("session", "key")[0].labels == ["MSP", "ST1"]
     assert shared.load_session_segments("key", "session")[0].labels == ["MSP", "ST1"]
     shared.save_annotations("session", [segment], "key", silent=True)
     expected = segment.to_dict()
     expected["labels"] = ["MSP", "ST1"]
-    store.save_chunk.assert_called_once_with("key", "session", [expected])
+    store.save_document.assert_called_once_with("key", "session", [expected])

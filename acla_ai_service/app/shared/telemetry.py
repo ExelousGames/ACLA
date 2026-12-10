@@ -1069,8 +1069,8 @@ class FeatureProcessor:
         for field in boolean_fields:
             if field in df.columns:
                 try:
-                    # Convert boolean fields to numeric (0/1)
-                    df[field] = df[field].astype(bool).astype(int)
+                    # Only explicit true values are valid; missing values are false.
+                    df[field] = df[field].isin([True, 1, 'True', 'true', '1']).astype(int)
                 except Exception as e:
                     print(f"[DEBUG] Error converting boolean field {field}: {str(e)}")
 

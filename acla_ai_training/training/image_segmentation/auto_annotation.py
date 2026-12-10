@@ -12,7 +12,7 @@ import tempfile
 
 import httpx
 
-from . import WORKSPACE_DIR
+from . import DRIVING_USE_LABELS, MERGED_LABELS, WORKSPACE_DIR
 
 
 @asynccontextmanager
@@ -33,7 +33,12 @@ async def download_latest_model(
     *,
     cache_dir: Path = WORKSPACE_DIR / "storage/image_segmentation/backend_models",
     backend_service=None,
+    model_id: str | None = None,
 ) -> tuple[Path, dict]:
+    if model_id is not None and (
+        not isinstance(model_id, str) or not re.fullmatch(r"[a-f\d]{24}", model_id)
+    ):
+        raise ValueError("Backend returned an invalid linked segmentation model ID.")
     if backend_service is None:
         from app.integrations.backend.client import backend_service
 
@@ -42,27 +47,36 @@ async def download_latest_model(
 
     timeout = httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=30.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
+        selector = model_id or "track-vision"
         try:
-            async with _get(client, backend_service, "/ai-model/ultralytics/track-vision") as response:
+            async with _get(client, backend_service, f"/ai-model/ultralytics/{selector}") as response:
                 metadata = json.loads(await response.aread())
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 404:
+                if model_id is not None:
+                    raise ValueError("The linked segmentation model is missing from the backend.") from exc
                 raise ValueError("No trained segmentation model is available. Train and upload a model first.") from exc
             raise
 
-        model_id = metadata.get("id", "")
+        if not isinstance(metadata, dict):
+            raise ValueError("Backend returned invalid segmentation model metadata")
+        selected_id = metadata.get("_id" if model_id is not None else "id", "")
         digest = metadata.get("sha256", "")
         if (
             metadata.get("task") != "segment"
-            or not re.fullmatch(r"[a-f\d]{24}", model_id)
+            or not isinstance(selected_id, str)
+            or not re.fullmatch(r"[a-f\d]{24}", selected_id)
+            or (model_id is not None and selected_id != model_id)
+            or not isinstance(digest, str)
             or not re.fullmatch(r"[a-f\d]{64}", digest)
             or not isinstance(metadata.get("sizeBytes"), int)
             or metadata["sizeBytes"] <= 0
         ):
             raise ValueError("Backend returned invalid segmentation model metadata")
+        metadata["id"] = selected_id
 
         cache_dir.mkdir(parents=True, exist_ok=True)
-        checkpoint = cache_dir / f"{model_id}-{digest}.onnx"
+        checkpoint = cache_dir / f"{selected_id}-{digest}.onnx"
         if checkpoint.is_file() and checkpoint.stat().st_size == metadata["sizeBytes"]:
             with checkpoint.open("rb") as cached:
                 if hashlib.file_digest(cached, "sha256").hexdigest() == digest:
@@ -74,7 +88,7 @@ async def download_latest_model(
             with tempfile.NamedTemporaryFile(dir=cache_dir, suffix=".part", delete=False) as target:
                 temporary = Path(target.name)
                 downloaded_hash = hashlib.sha256()
-                async with _get(client, backend_service, f"/ai-model/ultralytics/{model_id}/file") as response:
+                async with _get(client, backend_service, f"/ai-model/ultralytics/{selected_id}/file") as response:
                     async for chunk in response.aiter_bytes():
                         target.write(chunk)
                         downloaded_hash.update(chunk)
@@ -87,33 +101,82 @@ async def download_latest_model(
         return checkpoint, metadata
 
 
+async def _track_vision_checkpoints() -> list[tuple[Path, dict]]:
+    surface = await download_latest_model()
+    linked_layers = surface[1].get("segmentationLayerModelIds")
+    if linked_layers is not None:
+        if not isinstance(linked_layers, dict):
+            raise ValueError("Backend returned invalid segmentation layer links.")
+        checkpoints = [surface]
+        for layer, model_id in linked_layers.items():
+            if not isinstance(model_id, str):
+                raise ValueError("Backend returned an invalid linked segmentation model ID.")
+            checkpoint, metadata = await download_latest_model(model_id=model_id)
+            details = metadata.get("metadata")
+            if not isinstance(details, dict) or details.get("segmentationLayer") != layer:
+                raise ValueError(f"The linked segmentation model does not belong to layer {layer!r}.")
+            checkpoints.append((checkpoint, {**metadata, "segmentationLayer": layer}))
+        return checkpoints
+    driving_use_id = surface[1].get("drivingUseModelId")
+    if driving_use_id is None:
+        return [surface]
+    return [surface, await download_latest_model(model_id=driving_use_id)]
+
+
 class BackendAutoAnnotator:
     def __init__(self):
-        self._checkpoint = None
-        self._network = None
+        self._networks = {}
         self.model_name = ""
 
     def predict(self, image, labels: list[str]) -> list[dict]:
-        checkpoint, metadata = asyncio.run(download_latest_model())
-        if checkpoint != self._checkpoint:
-            from ultralytics import YOLO
+        checkpoints = asyncio.run(_track_vision_checkpoints())
+        networks = {}
+        predictions = []
+        known_labels = set()
+        legacy_pair = len(checkpoints) == 2 and "segmentationLayerModelIds" not in checkpoints[0][1]
+        for index, (checkpoint, _) in enumerate(checkpoints):
+            network = self._networks.get(checkpoint)
+            if network is None:
+                from ultralytics import YOLO
 
-            network = YOLO(str(checkpoint), task="segment")
-            if network.task != "segment":
-                raise ValueError("The backend checkpoint is not a segmentation model")
-            self._network = network
-            self._checkpoint = checkpoint
-        self.model_name = f"{metadata['name']} ({metadata['id']})"
-        unknown = set(self._network.names.values()) - set(labels)
-        if unknown:
-            raise ValueError(
-                "Model labels are missing from the editor labels file: "
-                + ", ".join(sorted(unknown))
-                + ". Launch with --labels pointing to the model's labels file."
-            )
+                network = YOLO(str(checkpoint), task="segment")
+                if network.task != "segment":
+                    raise ValueError("The backend checkpoint is not a segmentation model")
+            networks[checkpoint] = network
 
-        result = self._network.predict(image, conf=0.25, retina_masks=True, verbose=False)[0]
-        return _prediction_polygons(result)
+            names = set(network.names.values())
+            if legacy_pair and index == 0 and names & DRIVING_USE_LABELS:
+                raise ValueError("The linked surface model contains driving-use classes.")
+            if legacy_pair and index == 1 and (not names or names - DRIVING_USE_LABELS):
+                raise ValueError("The linked driving-use model contains an invalid class list.")
+            model_labels = {
+                name: name if name in labels else MERGED_LABELS.get(name, name)
+                for name in names
+            }
+            unknown = set(model_labels.values()) - set(labels)
+            if unknown:
+                raise ValueError(
+                    "Model labels are missing from the editor label definitions: "
+                    + ", ".join(sorted(unknown))
+                    + ". Launch with --labels pointing to the model's label definitions."
+                )
+            if known_labels.intersection(model_labels.values()):
+                raise ValueError("Linked segmentation models must have separate label sets.")
+            known_labels.update(model_labels.values())
+            predictions.append((network, model_labels))
+
+        self._networks = networks
+        self.model_name = " + ".join(
+            f"{metadata.get('segmentationLayer') or metadata['name']} ({metadata['id']})"
+            for _, metadata in checkpoints
+        )
+        polygons = []
+        for network, model_labels in predictions:
+            result = network.predict(image, conf=0.25, retina_masks=True, verbose=False)[0]
+            for polygon in _prediction_polygons(result):
+                polygon["label"] = model_labels[polygon["label"]]
+                polygons.append(polygon)
+        return polygons
 
 
 def resolve_yolo26x_model(

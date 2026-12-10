@@ -69,23 +69,17 @@ class TopLapReferenceModelService:
         if not telemetry_store.has_cached_data(top_laps_cache_key):
             raise ValueError(f"No cached top laps found at key: {top_laps_cache_key}")
 
-        chunks_iterator = telemetry_store.get_cached_data_chunks(
-            cache_key=top_laps_cache_key, include_ids=True
-        )
-
         total_samples = 0
         recorded_keys: List[Tuple[str, str, str, int]] = []
 
-        for chunk_tuple in chunks_iterator:
-            chunk_data, _chunk_id = chunk_tuple
-            if not chunk_data:
+        for lap_records in telemetry_store.iter_documents(top_laps_cache_key):
+            if not lap_records:
                 continue
 
-            for lap_records in chunk_data:
-                key = self.top_lap_store.record_lap(lap_records, game=game)
-                if key is not None:
-                    recorded_keys.append(key)
-                total_samples += len(lap_records)
+            key = self.top_lap_store.record_lap(lap_records, game=game)
+            if key is not None:
+                recorded_keys.append(key)
+            total_samples += len(lap_records)
 
         all_targets = set()
         for entry in self.top_lap_store.entries.values():

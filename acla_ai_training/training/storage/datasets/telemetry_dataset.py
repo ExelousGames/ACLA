@@ -1,21 +1,4 @@
-"""Streaming chunked telemetry dataset for transformer training.
-
-Loads one chunk at a time from the shared telemetry store (Lance under
-the hood) and yields sequence batches sized for GPU training. The
-dataset owns its own feature scaler (``PerFeatureScaler``), built
-either at init from hints or fitted in a streaming first-pass via
-``_RunningFeatureStats``.
-
-Lives in training/storage/datasets/ alongside the segment-classifier
-dataset — both are I/O-bound chunk iterators owned by the storage
-band, not pure model code. The Lance-native fast path lives next door
-in :mod:`training.storage.datasets.lance_telemetry_dataset`; this class is
-kept as the dict-list reference implementation and the fallback when
-the Phase-2 typed migration hasn't been run for a given cache_key.
-
-Extracted from app/ml/transformer/model.py in refactor/hexagonal-v4
-(Page 5 of acla-ai-service-architecture.drawio).
-"""
+"""Session-based telemetry dataset for transformer training."""
 
 from __future__ import annotations
 
@@ -36,20 +19,7 @@ from app.ml.transformer.scaler import PerFeatureScaler, _RunningFeatureStats
 
 
 class TelemetryActionDataset(Dataset):
-    """
-    Simplified Large Chunk Dataset for GPU Batch Training
-    
-    ASSUMPTIONS:
-    - Each chunk contains 10k+ segments (large chunks)
-    - Load one chunk at a time during training  
-    - Batch segments within chunk for efficient GPU training
-    - No complex fallback mechanisms needed
-    
-    APPROACH:
-    - __len__ returns number of chunks available
-    - __getitem__ loads one chunk and returns GPU-sized batches from it
-    - Simple and efficient for large-scale training
-    """
+    """Read one session at a time and batch its segments for GPU training."""
     
     def __init__(self,
                  data_cache,
@@ -59,13 +29,11 @@ class TelemetryActionDataset(Dataset):
                  min_sequence_length: int = 3,
                  sequence_bucket_size: int = 16):
         """
-        Initialize simplified dataset for large chunks
-        
         Args:
-            data_cache: Training cache instance to load chunks from
-            segments_cache_key: Cache key where chunks are stored
+            data_cache: Telemetry document store
+            segments_cache_key: Dataset key containing annotated sessions
             segment_length_hint: Optional expected length for segments (used for logging only)
-            batch_size: GPU batch size for processing segments within chunks
+            batch_size: GPU batch size for processing segments within a session
             min_sequence_length: Minimum number of timesteps required to keep a segment
             sequence_bucket_size: Approximate timestep window used when grouping sequences by length
         """
@@ -76,73 +44,37 @@ class TelemetryActionDataset(Dataset):
         self.min_sequence_length = max(2, min_sequence_length)
         self.sequence_bucket_size = max(1, sequence_bucket_size)
         
-        # Get basic chunk information
-        self.chunk_count = self._count_chunks()
+        self.document_ids = self.data_cache.list_document_ids(segments_cache_key)
         self.unified_features = self._get_feature_names()
 
         # Initialize feature preprocessing
         self.feature_scaler = PerFeatureScaler(self.unified_features)
         self._features_fitted = False
         self._length_stats: Optional[Dict[str, Any]] = None
-        self._processed_chunks: Dict[int, List[Tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
+        self._processed_documents: Dict[int, List[Tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
 
-        print(f"[INFO] ✓ Simplified dataset initialized: {self.chunk_count} large chunks")
+        print(f"[INFO] ✓ Simplified dataset initialized: {len(self)} sessions")
         print(f"[INFO] ✓ GPU batch size: {batch_size}")
         print(f"[INFO] ✓ Features: {len(self.unified_features)}")
         if self.segment_length_hint:
             print(f"[INFO] ✓ Segment length hint: ~{self.segment_length_hint} timesteps")
-        print(f"[INFO] ✓ Assuming 10k+ segments per chunk")
-    
-    def _count_chunks(self) -> int:
-        """Count available chunks without loading them all into memory"""
-        try:
-            chunks_iterator = self.data_cache.get_cached_data_chunks(self.segments_cache_key)
-            chunk_count = 0
-            for _ in chunks_iterator:
-                chunk_count += 1
-            print(f"[INFO] Found {chunk_count} chunks available")
-            return chunk_count
-        except Exception as e:
-            raise ValueError(f"Failed to count chunks: {str(e)}")
     
     def _get_feature_names(self) -> List[str]:
-        """Extract feature names from first chunk without caching everything"""
-        try:
-            chunks_iterator = self.data_cache.get_cached_data_chunks(self.segments_cache_key)
-            first_chunk = next(chunks_iterator)
-            
+        """Read feature names from the first segment containing telemetry."""
+        for document_index in range(len(self)):
+            for segment in self._load_document(document_index):
+                if isinstance(segment, dict):
+                    segment = segment.get("telemetry_data")
+                if isinstance(segment, list) and segment and isinstance(segment[0], dict):
+                    return list(segment[0])
+        raise ValueError("No segment telemetry found to determine feature names")
 
-            # Get first segment from the chunk
-            first_segment = first_chunk[0]
-            
-            # Handle PredictedSegment structure
-            if isinstance(first_segment, dict) and "telemetry_data" in first_segment:
-                first_segment = first_segment["telemetry_data"]
-
-            first_timestep = first_segment[0]
-            feature_names = list(first_timestep.keys())
-            
-            print(f"[INFO] Extracted {len(feature_names)} feature names from chunk with {len(first_chunk)} segments")
-            return feature_names
-                
-        except Exception as e:
-            raise ValueError(f"Failed to extract feature names: {str(e)}")
-    
-    def _load_chunk(self, chunk_idx: int) -> List[List[Dict[str, Any]]]:
-        """Load a specific chunk by index.
-        
-        Returns a list of segments, where each segment is a list of timestep dicts.
-        """
-        chunks_iterator = self.data_cache.get_cached_data_chunks(self.segments_cache_key)
-        
-        # Skip to the desired chunk
-        for i, chunk_data in enumerate(chunks_iterator):
-            if i == chunk_idx:
-                print(f"[INFO] Loaded chunk {chunk_idx} with {len(chunk_data)} segments")
-                return chunk_data
-        
-        raise IndexError(f"Chunk {chunk_idx} not found")
-    
+    def _load_document(self, document_index: int) -> List[Any]:
+        document_id = self.document_ids[document_index]
+        segments = self.data_cache.get_document(self.segments_cache_key, document_id)
+        if not isinstance(segments, list):
+            raise ValueError(f"Expected a list of segments for session {document_id}")
+        return segments
 
     @staticmethod
     def _coerce_step_index(key: Any) -> Optional[int]:
@@ -155,72 +87,25 @@ class TelemetryActionDataset(Dataset):
                 return int(stripped)
         return None
 
-    def _ensure_length_stats(self, max_chunks: int = 3) -> None:
-        """Compute basic segment length statistics if not already available."""
-        if self._length_stats is not None:
-            return
-
-        sampled_lengths: List[int] = []
-
-        try:
-            chunks_iterator = self.data_cache.get_cached_data_chunks(self.segments_cache_key)
-            for chunk_idx, chunk_data in enumerate(chunks_iterator):
-                if max_chunks is not None and chunk_idx >= max_chunks:
-                    break
-
-
-                # Process each segment in the chunk
-                for segment in chunk_data:
-                    # Handle PredictedSegment structure
-                    if isinstance(segment, dict) and "telemetry_data" in segment:
-                        segment = segment["telemetry_data"]
-
-                    if len(segment) >= self.min_sequence_length:
-                        sampled_lengths.append(len(segment))
-
-                if sampled_lengths and max_chunks is None:
-                    break
-
-            if sampled_lengths:
-                lengths_array = np.asarray(sampled_lengths, dtype=np.int32)
-                self._length_stats = {
-                    'min': int(lengths_array.min()),
-                    'max': int(lengths_array.max()),
-                    'mean': float(lengths_array.mean()),
-                    'median': float(np.median(lengths_array)),
-                    'count': int(lengths_array.size),
-                    'source': 'sampled',
-                    'sampled_chunks': min(self.chunk_count, max_chunks if max_chunks is not None else self.chunk_count)
-                }
-        except Exception as exc:
-            print(f"[WARNING] Unable to compute segment length statistics: {exc}")
-
-    
     def _ensure_features_fitted(self):
-        """Ensure feature scaling is fitted using sample from first chunk"""
+        """Fit feature scaling and collect segment lengths across all sessions."""
         if self._features_fitted:
             return
         
-        print(f"[INFO] Fitting feature scaling using all available chunks...")
+        print(f"[INFO] Fitting feature scaling using all available sessions...")
 
         # Drop any previously cached scaled sequences; they'll be regenerated with the new scaler.
-        self._processed_chunks.clear()
+        self._processed_documents.clear()
 
         stats = _RunningFeatureStats(len(self.unified_features))
         total_rows = 0
         all_lengths: List[int] = []
 
-        chunk_iterator = self.data_cache.get_cached_data_chunks(self.segments_cache_key)
+        for document_index in range(len(self)):
+            segments = self._load_document(document_index)
+            session_rows: List[List[float]] = []
 
-        for chunk_idx, chunk_data in enumerate(chunk_iterator):
-            # Chunk should be a list of segments
-            if not isinstance(chunk_data, list):
-                print(f"[WARNING] Expected list chunk at index {chunk_idx}, got {type(chunk_data)}")
-                continue
-            
-            chunk_rows: List[List[float]] = []
-
-            for segment in chunk_data:
+            for segment in segments:
                 # Handle PredictedSegment structure
                 if isinstance(segment, dict) and "telemetry_data" in segment:
                     segment = segment["telemetry_data"]
@@ -242,21 +127,21 @@ class TelemetryActionDataset(Dataset):
                             row.append(float(value))
                         except (ValueError, TypeError):
                             row.append(0.0)
-                    chunk_rows.append(row)
+                    session_rows.append(row)
 
-            if chunk_rows:
-                chunk_matrix = np.array(chunk_rows, dtype=np.float32)
-                if np.isnan(chunk_matrix).any() or np.isinf(chunk_matrix).any():
-                    print(f"[WARNING] NaN/Inf detected in chunk {chunk_idx}; applying cleaning before stats update")
-                    chunk_matrix = np.nan_to_num(chunk_matrix, nan=0.0, posinf=1e6, neginf=-1e6)
+            if session_rows:
+                session_matrix = np.array(session_rows, dtype=np.float32)
+                if np.isnan(session_matrix).any() or np.isinf(session_matrix).any():
+                    print(f"[WARNING] NaN/Inf detected in session {document_index}; applying cleaning before stats update")
+                    session_matrix = np.nan_to_num(session_matrix, nan=0.0, posinf=1e6, neginf=-1e6)
 
-                stats.update(chunk_matrix)
-                total_rows += chunk_matrix.shape[0]
+                stats.update(session_matrix)
+                total_rows += session_matrix.shape[0]
 
-            print(f"[DEBUG] Processed chunk {chunk_idx}: rows accumulated={total_rows}")
+            print(f"[DEBUG] Processed session {document_index}: rows accumulated={total_rows}")
 
         if total_rows == 0:
-            raise ValueError("No data available across chunks to fit feature scaler")
+            raise ValueError("No data available across sessions to fit feature scaler")
 
         if all_lengths:
             lengths_array = np.asarray(all_lengths, dtype=np.int32)
@@ -281,7 +166,7 @@ class TelemetryActionDataset(Dataset):
         )
         self._features_fitted = True
 
-        print(f"[INFO] ✓ Feature scaling fitted across {total_rows} timesteps from all chunks")
+        print(f"[INFO] ✓ Feature scaling fitted across {total_rows} timesteps from all sessions")
     
     def _build_matrix(self, data_list: List[Dict[str, Any]], feature_names: List[str]) -> np.ndarray:
         """Extract features and build a matrix from list of dictionaries"""
@@ -305,8 +190,8 @@ class TelemetryActionDataset(Dataset):
         return np.array(matrix, dtype=np.float32)
     
     def __len__(self) -> int:
-        """Return number of chunks available"""
-        return self.chunk_count
+        """Return the number of session documents."""
+        return len(self.document_ids)
     
     def _process_segment_record(self, segment_record: Dict[str, Any]) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
         """Convert one cached segment record into input/target sequences (numpy arrays).
@@ -385,44 +270,44 @@ class TelemetryActionDataset(Dataset):
             return None
 
 
-    def _get_processed_chunk(self, chunk_idx: int) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
-        """Return cached, fully scaled sequences for a chunk (build once, reuse each epoch)."""
-        cached = self._processed_chunks.get(chunk_idx)
+    def _get_processed_document(self, document_index: int) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Return cached, fully scaled sequences for a session (build once, reuse each epoch)."""
+        cached = self._processed_documents.get(document_index)
         if cached is not None:
             return cached
 
-        chunk_records = self._load_chunk(chunk_idx)
+        segment_records = self._load_document(document_index)
 
         processed_segments: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-        for segment_record in chunk_records:
+        for segment_record in segment_records:
             processed = self._process_segment_record(segment_record)
             if processed is not None:
                 processed_segments.append(processed)
 
-        self._processed_chunks[chunk_idx] = processed_segments
+        self._processed_documents[document_index] = processed_segments
         print(
-            f"[DEBUG] Cached scaled sequences for chunk {chunk_idx}: {len(processed_segments)} segments"
+            f"[DEBUG] Cached scaled sequences for session {document_index}: {len(processed_segments)} segments"
         )
         return processed_segments
 
 
-    def get_chunk_batches(self, chunk_idx: int):
+    def get_session_batches(self, document_index: int):
         """
-        Generator that yields GPU-sized batches from a large chunk
+        Generator that yields GPU-sized batches from a session document
         
         Args:
-            chunk_idx: Index of the chunk to process
+            document_index: Index of the session to process
             
         Yields:
             Tuples of (batch_inputs, batch_targets, batch_timestep_weights, batch_padding_mask)
         """
-        if chunk_idx >= self.chunk_count:
-            raise IndexError(f"Chunk index {chunk_idx} out of range")
+        if not 0 <= document_index < len(self):
+            raise IndexError(f"Session index {document_index} out of range")
             
         # Ensure features are fitted
         self._ensure_features_fitted()
 
-        processed_segments = self._get_processed_chunk(chunk_idx)
+        processed_segments = self._get_processed_document(document_index)
 
         if not processed_segments:
             return
@@ -490,9 +375,9 @@ class TelemetryActionDataset(Dataset):
         if batch_inputs:
             yield from _collate_and_yield()
 
-    def __getitem__(self, chunk_idx: int):
-        """Return chunk index for simple iteration - actual batching done by get_chunk_batches"""
-        return chunk_idx
+    def __getitem__(self, document_index: int):
+        """Return a session index for use with get_session_batches."""
+        return document_index
     
     def get_feature_names(self) -> Tuple[List[str], List[str]]:
         """
@@ -510,10 +395,10 @@ class TelemetryActionDataset(Dataset):
         return self.feature_scaler
     
     def get_segment_info(self) -> Dict[str, Any]:
-        self._ensure_length_stats()
+        self._ensure_features_fitted()
 
         return {
-            "num_chunks": self.chunk_count,
+            "num_sessions": len(self),
             "segment_length_hint": self.segment_length_hint,
             "length_statistics": self._length_stats,
             "minimum_sequence_length": self.min_sequence_length,

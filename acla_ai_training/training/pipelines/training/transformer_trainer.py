@@ -64,7 +64,7 @@ class ExpertActionTrainer:
                  learning_rate: float = 1e-4,
                  weight_decay: float = 1e-5):
         """
-        Initialize the simplified trainer for large chunks
+        Initialize the session-based transformer trainer
         
         Args:
             model: The transformer model
@@ -157,10 +157,10 @@ class ExpertActionTrainer:
     
     def train_epoch(self, dataset: TelemetryActionDataset) -> float:
         """
-        Simplified training: one chunk at a time with GPU batching
+        Train one session at a time with GPU batching
         
         Args:
-            dataset: Dataset with large chunks (10k+ segments each)
+            dataset: Dataset containing annotated sessions
             
         Returns:
             Average loss across all batches
@@ -169,17 +169,17 @@ class ExpertActionTrainer:
         total_loss = 0.0
         num_batches = 0
         
-        print(f"[INFO] Starting training epoch with {len(dataset)} large chunks")
+        print(f"[INFO] Starting training epoch with {len(dataset)} sessions")
         
-        # Process chunks in random order
-        chunk_indices = np.random.permutation(len(dataset))
+        # Process sessions in random order
+        session_indices = np.random.permutation(len(dataset))
         
-        for chunk_idx in chunk_indices:
-            print(f"[INFO] Processing chunk {chunk_idx+1}/{len(dataset)}")
+        for session_index in session_indices:
+            print(f"[INFO] Processing session {session_index+1}/{len(dataset)}")
             
             try:
-                # Get GPU batches from this chunk
-                for batch_inputs, batch_targets, batch_masks, batch_padding_mask in dataset.get_chunk_batches(chunk_idx):
+                # Get GPU batches from this session
+                for batch_inputs, batch_targets, batch_masks, batch_padding_mask in dataset.get_session_batches(session_index):
                     # Move to device
                     batch_inputs = batch_inputs.to(self.device, non_blocking=self._cuda)
                     batch_targets = batch_targets.to(self.device, non_blocking=self._cuda)
@@ -241,7 +241,7 @@ class ExpertActionTrainer:
                         print(f"[INFO] Processed {num_batches} batches, current avg loss: {total_loss/num_batches:.6f}")
                         
             except Exception as e:
-                print(f"[WARNING] Failed to process chunk {chunk_idx}: {str(e)}")
+                print(f"[WARNING] Failed to process session {session_index}: {str(e)}")
                 continue
         
         avg_loss = total_loss / num_batches if num_batches > 0 else 0.0
@@ -251,10 +251,10 @@ class ExpertActionTrainer:
     
     def validate_epoch(self, dataset: TelemetryActionDataset) -> float:
         """
-        Simplified validation: one chunk at a time with GPU batching
+        Validate one session at a time with GPU batching
         
         Args:
-            dataset: Dataset with large chunks
+            dataset: Dataset containing annotated sessions
             
         Returns:
             Average validation loss
@@ -263,13 +263,13 @@ class ExpertActionTrainer:
         total_loss = 0.0
         num_batches = 0
         
-        print(f"[INFO] Starting validation with {len(dataset)} large chunks")
+        print(f"[INFO] Starting validation with {len(dataset)} sessions")
         
         with torch.no_grad():
-            for chunk_idx in range(len(dataset)):
+            for session_index in range(len(dataset)):
                 try:
-                    # Get GPU batches from this chunk
-                    for batch_inputs, batch_targets, batch_masks, batch_padding_mask in dataset.get_chunk_batches(chunk_idx):
+                    # Get GPU batches from this session
+                    for batch_inputs, batch_targets, batch_masks, batch_padding_mask in dataset.get_session_batches(session_index):
                         batch_inputs = batch_inputs.to(self.device, non_blocking=self._cuda)
                         batch_targets = batch_targets.to(self.device, non_blocking=self._cuda)
                         batch_masks = batch_masks.to(self.device, non_blocking=self._cuda)
@@ -294,7 +294,7 @@ class ExpertActionTrainer:
                         del batch_inputs, batch_targets, batch_masks, batch_padding_mask, predictions, loss
                         
                 except Exception as e:
-                    print(f"[WARNING] Failed to process validation chunk {chunk_idx}: {str(e)}")
+                    print(f"[WARNING] Failed to process validation session {session_index}: {str(e)}")
                     continue
         
         avg_loss = total_loss / num_batches if num_batches > 0 else 0.0
@@ -385,7 +385,7 @@ class ExpertActionTrainer:
         else:
             length_summary = "unknown"
 
-        print(f"[INFO] Training dataset: {segment_info['num_chunks']} chunks with variable segment lengths ({length_summary} timesteps)")
+        print(f"[INFO] Training dataset: {segment_info['num_sessions']} sessions with variable segment lengths ({length_summary} timesteps)")
         
         context_feature_names = train_dataset.get_context_feature_names()
         if context_feature_names:
@@ -477,15 +477,15 @@ class ExpertActionTrainer:
         evaluation_segments: List[Tuple[Dict[str, Any], Tuple[np.ndarray, np.ndarray, np.ndarray], Dict[str, int]]] = []
         max_segments_to_collect = 50
 
-        for chunk_idx in range(len(dataset)):
-            chunk_records = dataset._load_chunk(chunk_idx)
-            for segment_idx, segment_record in enumerate(chunk_records):
+        for session_index in range(len(dataset)):
+            segment_records = dataset._load_document(session_index)
+            for segment_idx, segment_record in enumerate(segment_records):
                 processed = dataset._process_segment_record(segment_record)
                 if processed is None:
                     continue
 
                 metadata = {
-                    'chunk_index': chunk_idx,
+                    'session_index': session_index,
                     'segment_index': segment_idx
                 }
                 evaluation_segments.append((segment_record, processed, metadata))
@@ -503,7 +503,7 @@ class ExpertActionTrainer:
         selected_input, selected_target, selected_weights = processed_data
 
         print(
-            f"[INFO] Using chunk {segment_metadata['chunk_index']} "
+            f"[INFO] Using session {segment_metadata['session_index']} "
             f"segment {segment_metadata['segment_index']} for evaluation"
         )
 
@@ -798,7 +798,7 @@ class ExpertActionTrainer:
             output_dir.mkdir(parents=True, exist_ok=True)
             timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
             filename = (
-                f"eval_segment_{segment_metadata['chunk_index']}_"
+                f"eval_segment_{segment_metadata['session_index']}_"
                 f"{segment_metadata['segment_index']}_{timestamp}.json"
             )
             output_path = output_dir / filename
@@ -836,18 +836,12 @@ class ExpertActionTrainer:
 async def prepare_and_train_coach_transformer_model(
     data_cache: Any,
     segments_cache_key: str,
-    *,
-    use_lance_dataloader: bool = False,
 ) -> Dict[str, Any]:
     """Train the ExpertActionTransformer using cached telemetry segments.
 
     Args:
-        data_cache: Cache service that provides telemetry segments via ``get_cached_data_chunks``.
+        data_cache: Store that provides annotated session documents.
         segments_cache_key: Cache key that identifies the prepared telemetry segments.
-        use_lance_dataloader: When True, drive training from the Lance-native dataset
-            (:class:`LanceTelemetryActionDataset`) which reads columnar telemetry
-            straight from the Phase-2 typed Lance store. Default ``False`` keeps the
-            legacy dict-list path.
 
     Returns:
         Dictionary containing training history, evaluation metrics, and serialized model payload.
@@ -856,33 +850,12 @@ async def prepare_and_train_coach_transformer_model(
     try:
         print(f"[INFO] Creating streaming dataset from segments cache key: {segments_cache_key}")
 
-        if use_lance_dataloader:
-            # Lance-native path: requires data_cache to be a LanceTelemetryStore
-            # whose cache_key is registered with SegmentsStrategy (i.e. the
-            # Phase-2 migration has been run for this key).
-            from training.storage.datasets.lance_telemetry_dataset import (
-                LanceTelemetryActionDataset,
-            )
-            from training.storage.lance import LanceTelemetryStore
-
-            if not isinstance(data_cache, LanceTelemetryStore):
-                raise TypeError(
-                    "use_lance_dataloader=True requires data_cache to be a "
-                    f"LanceTelemetryStore; got {type(data_cache).__name__}."
-                )
-            dataset = LanceTelemetryActionDataset(
-                store=data_cache,
-                segments_cache_key=segments_cache_key,
-                batch_size=32,
-                min_sequence_length=3,
-            )
-        else:
-            dataset = TelemetryActionDataset(
-                data_cache=data_cache,
-                segments_cache_key=segments_cache_key,
-                batch_size=32,
-                min_sequence_length=3,
-            )
+        dataset = TelemetryActionDataset(
+            data_cache=data_cache,
+            segments_cache_key=segments_cache_key,
+            batch_size=32,
+            min_sequence_length=3,
+        )
 
         use_cuda = torch.cuda.is_available()
         if use_cuda:

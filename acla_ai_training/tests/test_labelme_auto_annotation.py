@@ -156,6 +156,34 @@ def test_failed_login_does_not_try_to_fetch_a_model(backend, tmp_path):
     assert backend.requests == []
 
 
+def test_downloads_linked_driving_use_checkpoint_by_exact_id(backend, tmp_path):
+    role_id = "b" * 24
+    path = f"/ai-model/ultralytics/{role_id}"
+    role_metadata = {**backend.metadata, "_id": role_id}
+    role_metadata.pop("id")
+
+    def handle(request):
+        backend.requests.append(request)
+        if request.url.path == path:
+            return httpx.Response(200, json=role_metadata)
+        assert request.url.path == f"{path}/file"
+        return httpx.Response(200, content=backend.weights)
+
+    backend.transport(handle)
+    checkpoint, metadata = asyncio.run(auto_annotation.download_latest_model(
+        backend_service=backend.service, cache_dir=tmp_path, model_id=role_id,
+    ))
+    assert metadata["id"] == role_id
+    assert checkpoint.read_bytes() == backend.weights
+    assert [request.url.path for request in backend.requests] == [path, f"{path}/file"]
+
+    role_metadata["_id"] = "c" * 24
+    with pytest.raises(ValueError, match="invalid segmentation model metadata"):
+        asyncio.run(auto_annotation.download_latest_model(
+            backend_service=backend.service, cache_dir=tmp_path, model_id=role_id,
+        ))
+
+
 @pytest.fixture
 def predictor(tmp_path, monkeypatch):
     # Class IDs deliberately differ from the editor's label order.
@@ -195,11 +223,86 @@ def test_predictions_use_checkpoint_labels_and_original_image_polygons(predictor
     assert factory.call_count == 2
 
 
+@pytest.mark.parametrize("named_layers", [False, True])
+def test_paired_prediction_keeps_both_labels_on_identical_polygons(predictor, named_layers):
+    annotator, surface, factory, fetch = predictor
+    surface_path, metadata = fetch.return_value
+    layer = "routes" if named_layers else "driving-use"
+    role_path = surface_path.with_name(f"{layer}.onnx")
+    role_id = "b" * 24
+    role_label = "unmarked route" if named_layers else "alternative road"
+    if named_layers:
+        metadata.update(segmentationLayer="surface", segmentationLayerModelIds={layer: role_id})
+    else:
+        metadata["drivingUseModelId"] = role_id
+    points = np.array([[0, 0], [40, 0], [40, 20]])
+
+    def one_prediction(label):
+        return SimpleNamespace(
+            names={0: label}, boxes=SimpleNamespace(cls=np.array([0])),
+            masks=SimpleNamespace(xy=[points]),
+        )
+
+    surface.names = {0: "asphalt road"}
+    surface.predict.return_value = [one_prediction("asphalt road")]
+    role = MagicMock(task="segment", names={0: role_label})
+    role.predict.return_value = [one_prediction(role_label)]
+    factory.side_effect = [surface, role]
+
+    async def download(*, model_id=None):
+        if model_id is None:
+            return surface_path, metadata
+        assert model_id == role_id
+        return role_path, {"id": role_id, "name": f"track-{layer}", "metadata": {"segmentationLayer": layer}}
+
+    fetch.side_effect = download
+    image = Image.new("RGB", (40, 20))
+    expected = [
+        {"label": "asphalt road", "points": points.tolist()},
+        {"label": role_label, "points": points.tolist()},
+    ]
+    for _ in range(2):
+        assert annotator.predict(image, ["asphalt road", role_label]) == expected
+    if named_layers:
+        assert annotator.model_name == f"surface ({metadata['id']}) + routes ({role_id})"
+    assert factory.call_count == 2
+    assert surface.predict.call_count == role.predict.call_count == 2
+
+
 def test_model_label_mismatch_fails_before_inference(predictor):
     annotator, network, _, _ = predictor
     with pytest.raises(ValueError, match="grass.*--labels"):
         annotator.predict(Image.new("RGB", (40, 20)), ["track"])
     network.predict.assert_not_called()
+
+
+@pytest.mark.parametrize(("model_labels", "merged_label"), [
+    (("track", "pit lane"), "asphalt road"),
+    (("Outfield asphalt road", "outfield asphalt road"), "asphalt road"),
+    (("curb left", "curb right"), "curb"),
+    (("grass left", "grass right"), "grass"),
+    (("fence left", "fence right"), "fence"),
+    (("sand left", "sand right"), "sand"),
+    (("forest left", "forest right"), "forest"),
+    (("buildings left", "buildings right"), "buildings"),
+    (("outfield asphalt road left", "outfield asphalt road right"), "white line"),
+    (("racing track white line left", "racing track white line right"), "white line"),
+    (("racing track white line", "racing track white line left"), "white line"),
+    (("pit lane left", "pit lane right"), "white line"),
+])
+def test_predictions_merge_legacy_labels(predictor, model_labels, merged_label):
+    annotator, network, _, _ = predictor
+    result = network.predict.return_value[0]
+    result.names = network.names = dict(enumerate(model_labels))
+    image = Image.new("RGB", (40, 20))
+
+    assert annotator.predict(image, [merged_label]) == [
+        {"label": merged_label, "points": [[0, 0], [40, 0], [40, 20]]},
+        {"label": merged_label, "points": [[0, 10], [10, 20], [0, 20]]},
+    ]
+    # An explicit custom labels file can still use the original label names.
+    polygons = annotator.predict(image, [merged_label, *model_labels])
+    assert [polygon["label"] for polygon in polygons] == list(reversed(model_labels))
 
 
 def test_no_detections_produce_no_polygons(predictor):

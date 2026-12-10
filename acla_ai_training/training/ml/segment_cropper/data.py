@@ -26,12 +26,12 @@ class CropperSequence:
     targets: np.ndarray
 
 
-def parse_session_chunk(chunk: Any, session_id: Any) -> CropperSession:
+def parse_session_document(document: Any, session_id: Any) -> CropperSession:
     """Validate the cropper's single-dataset, complete-session contract."""
-    if not isinstance(chunk, dict):
-        raise ValueError("segment_cropper session chunk must be an object")
-    telemetry = chunk.get("telemetry_data")
-    annotations = chunk.get("annotations")
+    if not isinstance(document, dict):
+        raise ValueError("segment_cropper session document must be an object")
+    telemetry = document.get("telemetry_data")
+    annotations = document.get("annotations")
     if not isinstance(telemetry, list) or not all(
         isinstance(row, dict) for row in telemetry
     ):
@@ -106,5 +106,5 @@ __all__ = [
     "build_boundary_targets",
     "build_sequence",
     "pad_cropper_batch",
-    "parse_session_chunk",
+    "parse_session_document",
 ]

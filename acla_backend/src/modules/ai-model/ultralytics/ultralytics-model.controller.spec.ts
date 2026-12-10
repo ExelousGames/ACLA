@@ -449,10 +449,67 @@ describe('Ultralytics model API (backend only)', () => {
       sizeBytes: weights.length, sha256: savedModel.sha256,
       downloadPath: `/ai-model/ultralytics/${id}/file`,
     });
-    expect(model.findOne).toHaveBeenCalledWith({ task: 'segment' });
+    expect(model.findOne).toHaveBeenCalledWith({
+      task: 'segment',
+      $or: [
+        { 'metadata.segmentationPrimary': true },
+        {
+          'metadata.segmentationPrimary': { $exists: false },
+          'metadata.segmentationLayer': { $ne: 'driving-use' },
+        },
+      ],
+    });
     expect(sort).toHaveBeenCalledWith({ createdAt: -1, _id: -1 });
     expect(model.findById).not.toHaveBeenCalled();
     expect(gridfs.downloadStream).not.toHaveBeenCalled();
+  });
+
+  it.each([new ObjectId().toHexString(), 'invalid'])(
+    'returns a driving-use link only for a valid model ID (%s)',
+    async (drivingUseModelId) => {
+      await upload().expect(201);
+      savedModel.metadata = { ...savedModel.metadata, drivingUseModelId };
+      model.findOne.mockReturnValue({
+        sort: () => ({ exec: () => Promise.resolve(savedModel) }),
+      });
+
+      const response = await request(app.getHttpServer())
+        .get('/ai-model/ultralytics/track-vision')
+        .set('Authorization', 'Bearer backend-test')
+        .expect(200);
+
+      if (drivingUseModelId === 'invalid') {
+        expect(response.body).not.toHaveProperty('drivingUseModelId');
+      } else {
+        expect(response.body.drivingUseModelId).toBe(drivingUseModelId);
+      }
+    },
+  );
+
+  it('exposes configured segmentation layer names and linked models', async () => {
+    await upload().expect(201);
+    const companionId = new ObjectId().toHexString();
+    savedModel.metadata = {
+      ...savedModel.metadata,
+      segmentationPrimary: true,
+      segmentationLayer: 'surface',
+      segmentationLayers: ['surface', 'routes'],
+      segmentationLayerModelIds: { routes: companionId },
+    };
+    model.findOne.mockReturnValue({
+      sort: () => ({ exec: () => Promise.resolve(savedModel) }),
+    });
+
+    const response = await request(app.getHttpServer())
+      .get('/ai-model/ultralytics/track-vision')
+      .set('Authorization', 'Bearer backend-test')
+      .expect(200);
+
+    expect(response.body).toMatchObject({
+      segmentationLayer: 'surface',
+      segmentationLayers: ['surface', 'routes'],
+      segmentationLayerModelIds: { routes: companionId },
+    });
   });
 
   it('requires authentication for Track Vision metadata', async () => {

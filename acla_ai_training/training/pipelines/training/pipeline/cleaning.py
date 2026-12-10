@@ -2,23 +2,20 @@
 Cleaning stage of the training pipeline.
 
 Streams raw session telemetry, cleans each session via FeatureProcessor, and
-caches the processed chunks for top-lap selection and downstream enrichment.
+saves each cleaned session for top-lap selection and downstream enrichment.
 """
 
 import asyncio
 import re
 from concurrent.futures import ProcessPoolExecutor
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
 from app.shared.telemetry import FeatureProcessor
 from app.top_laps.model import _resolve_game
-from training.pipelines.manifest.protection import (
-    is_protected_chunk_id,
-    session_id_from_chunk_id,
-)
+from training.pipelines.manifest.protection import normalise_session_ids
 
 PLAYER_POSITION_COLUMNS = (
     "Graphics_player_pos_x",
@@ -31,50 +28,6 @@ MAX_PLAYER_POSITION_JUMP_M = 500.0
 MAX_PLAYER_POSITION_SPEED_MPS = 250.0
 MAX_OPPONENT_POSITION_JUMP_M = 1_000.0
 MAX_OPPONENT_DISTANCE_FROM_PLAYER_M = 20_000.0
-
-
-def _records_from_chunk_payload(chunk_data: Any) -> List[Dict[str, Any]]:
-    if isinstance(chunk_data, list):
-        return chunk_data
-    if isinstance(chunk_data, dict) and isinstance(chunk_data.get("data"), list):
-        return chunk_data["data"]
-    return []
-
-
-def _iter_session_payloads(
-    chunk_tuples: Iterable[Tuple[Any, Any]],
-    protected_session_ids: Optional[Iterable[Any]] = None,
-    stats: Optional[Dict[str, int]] = None,
-) -> Iterable[Tuple[List[Dict[str, Any]], str, int]]:
-    """Assemble raw GridFS chunks back into session-sized payloads."""
-    current_session_id: Optional[str] = None
-    current_records: List[Dict[str, Any]] = []
-    current_chunk_count = 0
-
-    def bump(name: str) -> None:
-        if stats is not None:
-            stats[name] = stats.get(name, 0) + 1
-
-    for chunk_data, chunk_id in chunk_tuples:
-        bump("raw_chunks_seen")
-        session_id = session_id_from_chunk_id(chunk_id)
-
-        if current_session_id is not None and session_id != current_session_id:
-            yield current_records, current_session_id, current_chunk_count
-            current_records = []
-            current_chunk_count = 0
-
-        if is_protected_chunk_id(chunk_id, protected_session_ids):
-            bump("protected_chunks_skipped")
-            current_session_id = None
-            continue
-
-        current_session_id = session_id
-        current_records.extend(_records_from_chunk_payload(chunk_data))
-        current_chunk_count += 1
-
-    if current_session_id is not None:
-        yield current_records, current_session_id, current_chunk_count
 
 
 def print_section_divider(title: str, width: int = 80) -> None:
@@ -260,176 +213,112 @@ async def process_lap_sessions_efficiently(
     *,
     telemetry_store,
     top_lap_reference_feature_names: List[str],
+    processed_sessions_cache_key: str,
     telemetry_time_gap_ms: int = 100,
-    processed_sessions_cache_key: Optional[str] = None,
     protected_session_ids: Optional[Iterable[Any]] = None,
     max_workers: int = 4,
 ) -> None:
-    """
-    Streamlined processing of large cached datasets with a bounded memory footprint while caching
-    full session telemetry for downstream training.
-    """
+    """Clean and save complete sessions while keeping the worker queue bounded."""
     if max_workers < 1:
         raise ValueError("Workers must be at least 1")
     print(f"[INFO] Cleaning telemetry with {max_workers} worker(s)")
-    print(
-        f"[INFO] Processing cached dataset '{session_data_cache_key}' with immediate caching"
-    )
 
-    total_sessions_cached = 0
-    total_processed = 0
-    chunk_idx = 0
+    protected = normalise_session_ids(protected_session_ids)
+    sessions_seen = 0
+    sessions_skipped = 0
+    sessions_saved = 0
 
-    features = top_lap_reference_feature_names
-
-    session_chunks_iterator = telemetry_store.get_cached_data_chunks(cache_key=session_data_cache_key, include_ids=True)
-    print(f"[DEBUG] Created chunk iterator for cache key: {session_data_cache_key}")
-
-    session_chunks_processed = 0
-    chunk_stats: Dict[str, int] = {}
-
-    async def process_chunk_result(result_tuple):
-        nonlocal chunk_idx, total_processed, total_sessions_cached
-        records, error, chunk_id = result_tuple
-        c_idx = chunk_id
-
-        if error:
-            print(f"[WARNING] Chunk {c_idx} processing failed: {error}")
+    def save_result(result):
+        nonlocal sessions_saved
+        records, error, session_id = result
+        if error is not None:
+            print(f"[WARNING] Session {session_id} processing failed: {error}")
             return
-
-        chunk_idx += 1
-        total_processed += len(records)
-
-        if records:
-            async def single_chunk_generator():
-                yield (records, chunk_id)
-
-            try:
-                cache_success = await telemetry_store.cache_chunks_streaming(
-                    cache_key=processed_sessions_cache_key,
-                    chunks_iterator=single_chunk_generator(),
-                )
-                if cache_success:
-                    total_sessions_cached += 1
-                    print(f"[INFO] Immediately cached chunk {c_idx} (ID: {chunk_id}) ({len(records)} records)")
-                else:
-                    print(f"[WARNING] Failed to cache chunk {c_idx}")
-            except Exception as cache_error:
-                print(f"[ERROR] Exception caching chunk {c_idx}: {cache_error}")
+        if not records:
+            return
+        if not telemetry_store.save_document(processed_sessions_cache_key, session_id, records):
+            raise RuntimeError(f"Failed to save cleaned session {session_id}")
+        sessions_saved += 1
+        print(f"[INFO] Saved cleaned session {session_id} ({len(records)} records)")
 
     with ProcessPoolExecutor(max_workers=max_workers) as executor:
-        pending_aws = set()
-
-        for session_records, session_id, session_chunk_count in _iter_session_payloads(
-            session_chunks_iterator,
-            protected_session_ids,
-            chunk_stats,
-        ):
-            session_chunks_processed += session_chunk_count
-
-            future = executor.submit(
-                process_single_chunk,
-                session_records,
+        pending = set()
+        for records, session_id in telemetry_store.iter_documents(session_data_cache_key, include_ids=True):
+            sessions_seen += 1
+            if session_id in protected:
+                sessions_skipped += 1
+                continue
+            pending.add(asyncio.wrap_future(executor.submit(
+                process_single_session,
+                records,
                 session_id,
-                features,
+                top_lap_reference_feature_names,
                 telemetry_time_gap_ms,
-            )
-            aw = asyncio.wrap_future(future)
-            pending_aws.add(aw)
+            )))
+            if len(pending) >= max_workers:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for future in done:
+                    save_result(future.result())
 
-            if len(pending_aws) >= max_workers:
-                done, pending_aws = await asyncio.wait(pending_aws, return_when=asyncio.FIRST_COMPLETED)
-                for aw_done in done:
-                    try:
-                        result = await aw_done
-                        await process_chunk_result(result)
-                    except Exception as e:
-                        print(f"[ERROR] Error retrieving chunk result: {e}")
+        for future in asyncio.as_completed(pending):
+            save_result(await future)
 
-        while pending_aws:
-            done, pending_aws = await asyncio.wait(pending_aws, return_when=asyncio.FIRST_COMPLETED)
-            for aw_done in done:
-                try:
-                    result = await aw_done
-                    await process_chunk_result(result)
-                except Exception as e:
-                    print(f"[ERROR] Error retrieving chunk result: {e}")
-
-    print(f"[DEBUG] Finished processing all chunks:")
-    print(f"[DEBUG] - Total chunks processed: {session_chunks_processed}")
-    print(f"[DEBUG] - Protected chunks skipped: {chunk_stats.get('protected_chunks_skipped', 0)}")
-    print(f"[DEBUG] - Valid sessions processed: {chunk_idx}")
-    print(f"[DEBUG] - Total records processed: {total_processed}")
-    print(f"[DEBUG] - Session chunks cached: {total_sessions_cached}")
-
-    if not session_chunks_processed:
-        if chunk_stats.get("protected_chunks_skipped", 0):
-            print("[INFO] No unprotected chunks were available for processing.")
-            return
-        raise ValueError(
-            f"No chunks were returned by iterator for cache key {session_data_cache_key}. Check if data exists in cache."
-        )
-
-    if not chunk_idx:
-        raise ValueError(
-            f"All {session_chunks_processed} chunks failed processing for cache key {session_data_cache_key}. Check data quality."
-        )
-
-    if total_sessions_cached == 0:
-        raise ValueError("No session data cached for transformer training")
-
-    print(f"[SUCCESS] Processed {chunk_idx} sessions from {session_chunks_processed} raw chunks")
-    print(f"[SUCCESS] Cached {total_sessions_cached} session batches across {chunk_idx} sessions")
+    if not sessions_seen:
+        raise ValueError(f"No sessions found in {session_data_cache_key}")
+    if sessions_skipped == sessions_seen:
+        print("[INFO] No unprotected sessions were available for processing.")
+        return
+    if not sessions_saved:
+        raise ValueError("No cleaned session data saved for transformer training")
+    print(f"[SUCCESS] Saved {sessions_saved} cleaned sessions and skipped {sessions_skipped} protected sessions")
 
 
-def process_single_chunk(
-    chunk_data: Any,
-    chunk_idx: Union[int, str],
+def process_single_session(
+    records: List[Dict[str, Any]],
+    session_id: str,
     features: List[str],
     telemetry_time_gap_ms: int,
 ) -> Tuple[List[Dict[str, Any]], Optional[Exception], str]:
     """Clean a session in a worker without selecting or enriching laps."""
-    chunk_id = str(chunk_idx)
-    actual_data = chunk_data
-
-    print(f"[DEBUG] Thread started processing chunk {chunk_idx} (ID: {chunk_id}) ({len(actual_data)} records)")
+    print(f"[DEBUG] Cleaning session {session_id} ({len(records)} records)")
 
     try:
-        session_chunk_df = pd.DataFrame(actual_data)
-        telemetry_df = session_chunk_df
+        telemetry_df = pd.DataFrame([
+            record for record in records if record.get("available") is not False
+        ])
 
         if telemetry_df.empty:
-            return [], None, chunk_id
+            return [], None, session_id
 
         game = _resolve_game(None, telemetry_df.iloc[0].to_dict())
         processor = FeatureProcessor(telemetry_df)
         processed_df = processor.general_cleaning_for_analysis()
         processed_df = _clean_position_anomalies(
             processed_df,
-            context=f"chunk {chunk_id}",
+            context=f"session {session_id}",
         )
         processor.df = processed_df
 
         if processed_df.empty:
-            return [], None, chunk_id
+            return [], None, session_id
 
         stripped_session_df = processor.strip_dataframe_by_time_gap(processed_df, telemetry_time_gap_ms)
         stripped_session_df = _clean_position_anomalies(
             stripped_session_df,
-            context=f"chunk {chunk_id} downsampled",
+            context=f"session {session_id} downsampled",
         )
 
         if stripped_session_df.empty:
-            return [], None, chunk_id
+            return [], None, session_id
 
         filtered_session_df = processor.filter_features_by_list(stripped_session_df, features)
         filtered_session_df = filtered_session_df.reset_index(drop=True)
 
         if filtered_session_df.empty:
-            return [], None, chunk_id
+            return [], None, session_id
 
         filtered_session_df["game_recorded_from"] = game
-        return filtered_session_df.to_dict("records"), None, chunk_id
+        return filtered_session_df.to_dict("records"), None, session_id
 
     except Exception as e:
-        return [], e, chunk_id
+        return [], e, session_id

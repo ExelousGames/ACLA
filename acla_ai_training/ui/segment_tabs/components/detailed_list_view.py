@@ -14,7 +14,7 @@ def render_list_view(session_id, selected_annotation_key):
             # Determine filter range if a segment is selected
             filter_range = None
             selected_option = st.session_state.get("detailed_annotation_selector", "Create New")
-            if selected_option != "Create New":
+            if isinstance(selected_option, int) and 0 <= selected_option < len(st.session_state.current_annotations):
                 sel_ann = st.session_state.current_annotations[selected_option]
                 filter_range = (sel_ann.start_index, sel_ann.end_index)
 

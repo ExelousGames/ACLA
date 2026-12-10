@@ -18,8 +18,7 @@ from training.pipelines.manifest.models import (
 )
 from training.pipelines.manifest.protection import (
     collect_protected_session_ids,
-    is_protected_chunk_id,
-    session_id_from_chunk_id,
+    is_protected_session_id,
 )
 from training.pipelines.manifest.source_copy import (
     ProtectionReference,
@@ -34,8 +33,7 @@ __all__ = [
     "Pipeline",
     "TrainingNode",
     "collect_protected_session_ids",
-    "is_protected_chunk_id",
-    "session_id_from_chunk_id",
+    "is_protected_session_id",
     "ProtectionReference",
     "source_copy_key",
     "sync_source_copy",

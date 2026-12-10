@@ -113,6 +113,8 @@ def render_feature_visualization(df: pd.DataFrame, numeric_cols: list, viz_start
             # Visualize existing annotations
             if "current_annotations" in st.session_state and st.session_state.current_annotations:
                 for ann in st.session_state.current_annotations:
+                    if getattr(ann, "parent_id", None):
+                        continue
                     # Ensure we only visualize annotations for the current session
                     ann_chunk = getattr(ann, "chunk_index", None)
                     if ann_chunk is not None and ann_chunk != session_id:

@@ -101,7 +101,6 @@ class Full_dataset_TelemetryMLService:
         # Model cache service integration
         self.model_cache_service = model_cache_service
         
-        # Telemetry store backed by Lance; see training/storage/__init__.py.
         self.telemetry_store = get_shared_telemetry_store()
         self.logger.info(
             "Using %s telemetry store for large dataset processing (store: %s)",

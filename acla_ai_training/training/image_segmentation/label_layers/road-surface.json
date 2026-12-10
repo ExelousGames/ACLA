@@ -1,0 +1,24 @@
+{
+  "layer": "road-surface",
+  "primary": true,
+  "labels": [
+    "asphalt road",
+    "curb",
+    "grass",
+    "car",
+    "other",
+    "fence",
+    "car pack",
+    "sand",
+    "sky",
+    "car interior",
+    "white line",
+    "dash line",
+    "forest",
+    "buildings",
+    "overhead truss structure",
+    "back mirror",
+    "destoryable",
+    "wrong way sign"
+  ]
+}

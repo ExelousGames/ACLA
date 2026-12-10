@@ -255,214 +255,110 @@ class BackendService:
         cache_key: str,
         trackName: Optional[str] = None,
         carName: Optional[str] = None,
-        chunk_size: int = 1000,
         cleanup_cache: bool = True,
         *,
         data_cache,
     ) -> Dict[str, Any]:
-        """
-        Stream all racing sessions directly to cache without loading into memory
-        Uses GridFS chunk streaming for memory-efficient large data processing
-        
-        Args:
-            cache_key: User-specified cache key name for storing the data
-            trackName: Optional track name filter
-            carName: Optional car name filter  
-            chunk_size: Unused parameter (kept for API compatibility)
-            cleanup_cache: When True, remove existing cache for cache_key before streaming
-            data_cache: Training-owned cache instance to stream data to
-            
-        Returns:
-            Dictionary with metadata only (no session data in memory)
-        """
-        # Ensure we always start with a clean cache entry for this key
-        if hasattr(data_cache, "has_cached_data") and data_cache.has_cached_data(cache_key):
-            if cleanup_cache:
-                try:
-                    logger.info(f"Removing existing cache entry for key '{cache_key}' before streaming")
-                    data_cache.clear_cache(cache_key)
-                except Exception as cache_error:
-                    logger.warning(f"Failed to clear existing cache entry '{cache_key}': {cache_error}")
-            else:
-                logger.info(f"Cache entry '{cache_key}' already populated; skipping backend fetch")
-                print("fetch skipped")
+        """Download and save one complete telemetry document at a time."""
+        if data_cache.has_cached_data(cache_key):
+            if not cleanup_cache:
                 return {
                     "success": True,
                     "cached": True,
                     "cache_key": cache_key,
-                    "streaming_mode": "gridfs_chunk_stream",
-                    "memory_efficient": True,
                     "fetch_skipped": True,
-                    "message": "Existing cache reused without fetching"
+                    "message": "Existing cache reused without fetching",
                 }
-            
-        try:
-            # Initialize the download to get metadata about all sessions
-            init_data = {
-                "trackName": trackName,
-                "carName": carName
-            }
+            data_cache.clear_cache(cache_key)
 
-            try:
-                # Initialize the download sessions - use longer timeout for file preparation
-                init_response = await self.call_backend_function("racing-session/download/init", "POST", init_data, timeout_seconds=300.0)
-
-            except Exception as e:
-                raise RuntimeError(f"Failed to initialize racing session download: {str(e)}")
-
-            download_id = init_response.get("downloadId")
-            if not download_id:
-                raise RuntimeError("No download ID received from initialization")
-            
-            # Get all session metadata
-            session_metadata = init_response.get("sessionMetadata", [])
-            total_sessions = init_response.get("totalSessions", 0)
-            sessions_to_stream = len(session_metadata)
-            
-            logger.info(f"Initialized chunk streaming download for {total_sessions} sessions")
-            logger.info(f"Backend will stream GridFS chunks directly")
-            logger.info(f"Using shared cache for data reuse across all services")
-            if not session_metadata:
-                try:
-                    await self.call_backend_function(
-                        "racing-session/download/cleanup",
-                        "POST",
-                        {"downloadId": download_id},
-                        timeout_seconds=30.0,
-                    )
-                except Exception as cleanup_error:
-                    logger.warning(f"Failed to cleanup download session {download_id}: {cleanup_error}")
-                return {
-                    "success": True,
-                    "download_id": download_id,
-                    "total_sessions": sessions_to_stream,
-                    "total_data_points": 0,
-                    "cached": True,
-                    "cache_key": cache_key,
-                    "streaming_mode": "gridfs_chunk_stream",
-                    "memory_efficient": True,
-                    "message": "No sessions to download",
-                    "summary": {
-                        "sessions_streamed": 0,
-                        "data_points_processed": 0,
-                        "cache_populated": data_cache.has_cached_data(cache_key),
-                    },
-                }
-            
-            class ChunkStreamSessionIterator:
-                def __init__(self, session_metadata, download_id, backend_service):
-                    self.session_metadata = session_metadata
-                    self.download_id = download_id
-                    self.backend_service = backend_service
-                
-                async def __aiter__(self):
-                    """Stream each stored telemetry chunk directly from backend."""
-                    for session_meta in self.session_metadata:
-                        session_id = session_meta["sessionId"]
-                        chunk_count = int(session_meta.get("chunkCount") or 0)
-                        
-                        for chunk_index in range(chunk_count):
-                            try:
-                                chunk_rows = await self._stream_session_chunk(
-                                    session_id,
-                                    session_meta,
-                                    chunk_index,
-                                )
-                                chunk_rows = [
-                                    {**row, "game_recorded_from": session_meta["game_recorded_from"]}
-                                    for row in chunk_rows
-                                ]
-                                yield (chunk_rows, f"{session_id}:chunk_{chunk_index:06d}")
-                            except Exception as e:
-                                logger.error(
-                                    f"Failed to stream session chunk {session_id}:{chunk_index}: {str(e)}"
-                                )
-                                continue
-                
-                async def _stream_session_chunk(self, session_id: str, session_meta: dict, chunk_index: int) -> Any:
-                    """Stream a single GridFS-backed telemetry chunk from backend and parse JSON."""
-                    try:
-                        stream_request = {
-                            "downloadId": self.download_id,
-                            "sessionId": session_id,
-                            "trackName": session_meta.get("map", ""),
-                            "carName": session_meta.get("car_name", ""),
-                            "chunkIndex": chunk_index
-                        }
-                        
-                        auth_headers = self.backend_service.get_auth_headers()
-                        timeout = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=60.0)  # 10 minute read timeout for large files
-                        
-                        async with httpx.AsyncClient(timeout=timeout) as client:
-                            url = f"{self.backend_service.base_url}:{self.backend_service.base_port}/racing-session/download/chunk"
-                            
-                            async with client.stream("POST", url, json=stream_request, headers=auth_headers) as response:
-                                response.raise_for_status()
-                                
-                                content = ""
-                                async for chunk in response.aiter_text():
-                                    content += chunk
-                                
-                                chunk_data = json.loads(content)
-                                if isinstance(chunk_data, dict) and isinstance(chunk_data.get("data"), list):
-                                    return chunk_data["data"]
-                                return chunk_data
-                                
-                    except httpx.HTTPStatusError as e:
-                        raise Exception(f"HTTP {e.response.status_code}: Failed to download session chunk")
-                    except json.JSONDecodeError as e:
-                        raise Exception(f"Failed to parse session chunk JSON: {str(e)}")
-                    except Exception as e:
-                        raise Exception(f"Failed to stream session chunk: {str(e)}")
-            
-            # Calculate estimated size based on session metadata
-            total_data_points = sum(session.get("dataPoints", 0) for session in session_metadata)
-            estimated_size_mb = (total_data_points * 100) / (1024 * 1024)  # Rough estimate: 100 bytes per data point
-            
-            streamer = ChunkStreamSessionIterator(session_metadata, download_id, self)
-            
-            # Stream sessions to cache
-            cache_success = await data_cache.cache_chunks_streaming(
-                cache_key=cache_key,
-                chunks_iterator=streamer,
+        init_response = await self.call_backend_function(
+            "racing-session/download/init",
+            "POST",
+            {"trackName": trackName, "carName": carName},
+            timeout_seconds=300.0,
+        )
+        download_id = init_response.get("downloadId")
+        if not download_id:
+            raise RuntimeError(
+                init_response.get("error") or "No download ID received from initialization"
             )
-            
-            if not cache_success:
-                raise RuntimeError("Failed to stream sessions to cache")
-            
-            logger.info(f"Successfully streamed {sessions_to_stream} sessions to cache using GridFS chunk streaming")
-            
-            # Clean up download session on backend (optional - backend will auto-cleanup)
+
+        sessions = init_response.get("sessionMetadata", [])
+        total_records = 0
+        timeout = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=60.0)
+        url = f"{self.base_url}:{self.base_port}/racing-session/download/chunk"
+
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                for metadata in sessions:
+                    session_id = metadata["sessionId"]
+                    records: list[dict] = []
+                    for chunk_index in range(int(metadata.get("chunkCount") or 0)):
+                        try:
+                            response = await client.post(
+                                url,
+                                json={
+                                    "downloadId": download_id,
+                                    "sessionId": session_id,
+                                    "trackName": metadata.get("map", ""),
+                                    "carName": metadata.get("car_name", ""),
+                                    "chunkIndex": chunk_index,
+                                },
+                                headers=self.get_auth_headers(),
+                            )
+                            response.raise_for_status()
+                            rows = response.json()
+                            if isinstance(rows, dict):
+                                rows = rows.get("data")
+                            if not isinstance(rows, list) or any(
+                                not isinstance(row, dict) for row in rows
+                            ):
+                                raise ValueError("Expected a list of telemetry records")
+                        except (httpx.HTTPError, ValueError) as exc:
+                            raise RuntimeError(
+                                f"Failed to download racing session {session_id} "
+                                f"at transport chunk {chunk_index}: {exc}"
+                            ) from exc
+                        for row in rows:
+                            row["game_recorded_from"] = metadata["game_recorded_from"]
+                        records.extend(rows)
+
+                    expected_records = metadata.get("dataPoints")
+                    if expected_records and len(records) != expected_records:
+                        raise RuntimeError(
+                            f"Racing session {session_id} returned {len(records)} records, "
+                            f"expected {expected_records}"
+                        )
+                    if not data_cache.save_document(cache_key, session_id, records, metadata=metadata):
+                        raise RuntimeError(f"Failed to save racing session {session_id}")
+                    total_records += len(records)
+        except (Exception, asyncio.CancelledError):
+            data_cache.clear_cache(cache_key)
+            raise
+        finally:
             try:
                 await self.call_backend_function(
-                    "racing-session/download/cleanup", 
-                    "POST", 
+                    "racing-session/download/cleanup",
+                    "POST",
                     {"downloadId": download_id},
-                    timeout_seconds=30.0
+                    timeout_seconds=30.0,
                 )
-            except Exception as cleanup_error:
-                logger.warning(f"Failed to cleanup download session {download_id}: {cleanup_error}")
-            
-            # Return only metadata (no session data in memory)
-            return {
-                "success": True,
-                "download_id": download_id,
-                "total_sessions": sessions_to_stream,
-                "total_data_points": total_data_points,
-                "cached": True,
-                "cache_key": cache_key,
-                "streaming_mode": "gridfs_chunk_stream",
-                "memory_efficient": True,
-                "summary": {
-                    "sessions_streamed": sessions_to_stream,
-                    "data_points_processed": total_data_points,
-                    "cache_populated": True
-                }
-            }
-            
-        except Exception as e:
-            logger.error(f"Error streaming racing sessions: {str(e)}")
-            raise Exception(f"Failed to stream racing sessions: {str(e)}")
+            except Exception as exc:
+                logger.warning("Failed to clean up download %s: %s", download_id, exc)
+
+        return {
+            "success": True,
+            "download_id": download_id,
+            "total_sessions": len(sessions),
+            "total_data_points": total_records,
+            "cached": True,
+            "cache_key": cache_key,
+            "summary": {
+                "sessions_streamed": len(sessions),
+                "data_points_processed": total_records,
+                "cache_populated": data_cache.has_cached_data(cache_key),
+            },
+        }
 
     async def get_all_racing_sessions(self, trackName: Optional[str] = None, carName: Optional[str] = None, chunk_size: int = 1000) -> Dict[str, Any]:
         """

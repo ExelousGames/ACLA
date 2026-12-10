@@ -35,15 +35,15 @@ def _iter_annotation_segments(annotation_key: str) -> Iterable[Dict[str, Any]]:
     if not store.has_cached_data(annotation_key):
         raise ValueError(f"Annotation dataset not found: {annotation_key}")
 
-    for chunk in store.get_cached_data_chunks(annotation_key):
-        if isinstance(chunk, list):
-            items = chunk
-        elif isinstance(chunk, dict) and isinstance(chunk.get("data"), list):
-            items = chunk["data"]
-        elif isinstance(chunk, dict) and isinstance(chunk.get("payload"), dict):
-            items = [chunk["payload"]]
+    for payload in store.iter_documents(annotation_key):
+        if isinstance(payload, list):
+            items = payload
+        elif isinstance(payload, dict) and isinstance(payload.get("data"), list):
+            items = payload["data"]
+        elif isinstance(payload, dict) and isinstance(payload.get("payload"), dict):
+            items = [payload["payload"]]
         else:
-            items = [chunk]
+            items = [payload]
 
         for item in items:
             if isinstance(item, dict):

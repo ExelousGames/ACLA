@@ -124,9 +124,9 @@ services:
       - AI_SERVICE_USERNAME=${AI_SERVICE_USERNAME}
       - AI_SERVICE_PASSWORD=${AI_SERVICE_PASSWORD}
       - HF_TOKEN=${HF_TOKEN}
-      - TELEMETRY_STORE_DIR=/app/storage/telemetry_lance_store
+      - TELEMETRY_STORE_DIR=/app/storage/telemetry_json_store
       - PIPELINE_STORAGE_DIR=/app/storage/pipelines
-      - LANCE_BACKUP_DIR=/app/storage/telemetry_lance_backups
+      - TELEMETRY_BACKUP_DIR=/app/storage/telemetry_json_backups
     volumes:
       - ./acla_ai_training:/app
       # Shared model formats/features; serving never mounts the training source.

@@ -333,3 +333,23 @@ def test_preprocessing_keeps_available_metadata_and_opponents_for_segment_splitt
     assert result.records[0]["Physics_slip_angle_front_left"] == 0.1
     assert result.records[0]["Graphics_gap_ahead"] == 100.0
     assert result.records[0]["Graphics_is_valid_lap"] == 1
+
+
+@pytest.mark.parametrize("missing_value", [None, float("nan"), pd.NA])
+def test_cleaning_does_not_mark_missing_lap_validity_as_valid(missing_value):
+    source = pd.DataFrame([
+        {"Graphics_is_valid_lap": True},
+        {"Graphics_is_valid_lap": False},
+        {"Graphics_is_valid_lap": missing_value},
+        {},
+        {"Graphics_is_valid_lap": 1},
+        {"Graphics_is_valid_lap": 0},
+        {"Graphics_is_valid_lap": "True"},
+        {"Graphics_is_valid_lap": "False"},
+        {"Graphics_is_valid_lap": "1"},
+        {"Graphics_is_valid_lap": "0"},
+    ])
+
+    result = FeatureProcessor(source).general_cleaning_for_analysis()
+
+    assert result["Graphics_is_valid_lap"].tolist() == [1, 0, 0, 0, 1, 0, 1, 0, 1, 0]

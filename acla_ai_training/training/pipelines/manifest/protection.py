@@ -3,7 +3,7 @@
 The data-prep pipeline runs inside Docker, so this module reads pipeline
 manifests through the normal registry and uses only paths stored in those
 manifests. A session is protected once any annotation output has a saved
-chunk for it.
+document for it.
 """
 
 from __future__ import annotations
@@ -12,36 +12,24 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Set
 
 from training.pipelines.manifest import registry
-
-
-RAW_CHUNK_MARKER = ":chunk_"
-
-
-def session_id_from_chunk_id(chunk_id: Any) -> str:
-    """Return the session id for plain or raw-stream chunk ids."""
-    text = str(chunk_id)
-    if RAW_CHUNK_MARKER in text:
-        return text.split(RAW_CHUNK_MARKER, 1)[0]
-    return text
+from training.pipelines.manifest.models import register_annotation_outputs
 
 
 def normalise_session_ids(session_ids: Iterable[Any] | None) -> Set[str]:
-    if not session_ids:
-        return set()
-    return {session_id_from_chunk_id(session_id) for session_id in session_ids}
+    return {str(session_id) for session_id in session_ids or ()}
 
 
-def is_protected_chunk_id(
-    chunk_id: Any,
+def is_protected_session_id(
+    session_id: Any,
     protected_session_ids: Iterable[Any] | None,
 ) -> bool:
-    return session_id_from_chunk_id(chunk_id) in normalise_session_ids(
+    return str(session_id) in normalise_session_ids(
         protected_session_ids
     )
 
 
 def collect_protected_session_ids(store: Any) -> Set[str]:
-    """Collect session ids with saved annotation chunks across all manifests."""
+    """Collect session IDs with saved annotations across all manifests."""
     pipelines = []
     for pipeline_id in registry.list_pipelines():
         pipeline = registry.load(pipeline_id)
@@ -49,15 +37,10 @@ def collect_protected_session_ids(store: Any) -> Set[str]:
             pipelines.append(pipeline)
 
     for pipeline in pipelines:
-        for node in pipeline.annotations:
-            if node.output_key and node.output_dir and hasattr(store, "register_directory"):
-                try:
-                    store.register_directory(node.output_key, node.output_dir)
-                except Exception as exc:
-                    print(
-                        f"[WARNING] Failed to register annotation output directory "
-                        f"{node.output_dir!r} for {node.output_key!r}: {exc}"
-                    )
+        try:
+            register_annotation_outputs(pipeline, store)
+        except OSError as exc:
+            print(f"[WARNING] Failed to register annotation outputs for {pipeline.id!r}: {exc}")
 
     protected: Set[str] = set()
     seen_output_keys: Set[str] = set()
@@ -70,8 +53,7 @@ def collect_protected_session_ids(store: Any) -> Set[str]:
             try:
                 if not store.has_cached_data(output_key):
                     continue
-                for chunk_id in store.list_chunk_ids(output_key):
-                    protected.add(session_id_from_chunk_id(chunk_id))
+                protected.update(store.list_document_ids(output_key))
             except Exception as exc:
                 print(
                     f"[WARNING] Failed to inspect annotation output "
@@ -103,13 +85,13 @@ def clear_unprotected_chunks(
     if not store.has_cached_data(cache_key):
         return summary
 
-    chunk_ids = list(store.list_chunk_ids(cache_key))
-    summary.chunks_total = len(chunk_ids)
-    for chunk_id in chunk_ids:
-        if session_id_from_chunk_id(chunk_id) in protected:
+    session_ids = store.list_document_ids(cache_key)
+    summary.chunks_total = len(session_ids)
+    for session_id in session_ids:
+        if session_id in protected:
             summary.chunks_kept += 1
             continue
-        if store.delete_chunk(cache_key, chunk_id):
+        if store.delete_document(cache_key, session_id):
             summary.chunks_deleted += 1
     return summary
 
@@ -123,8 +105,8 @@ def has_unprotected_chunks(
     protected = normalise_session_ids(protected_session_ids)
     if not store.has_cached_data(cache_key):
         return False
-    for chunk_id in store.list_chunk_ids(cache_key):
-        if session_id_from_chunk_id(chunk_id) not in protected:
+    for session_id in store.list_document_ids(cache_key):
+        if session_id not in protected:
             return True
     return False
 
@@ -134,7 +116,6 @@ __all__ = [
     "clear_unprotected_chunks",
     "collect_protected_session_ids",
     "has_unprotected_chunks",
-    "is_protected_chunk_id",
+    "is_protected_session_id",
     "normalise_session_ids",
-    "session_id_from_chunk_id",
 ]

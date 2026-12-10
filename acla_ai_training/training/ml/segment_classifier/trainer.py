@@ -33,14 +33,14 @@ from training.storage.datasets.segment_dataset import (
 LOGGER = logging.getLogger(__name__)
 
 
-def _chunk_records(chunk: Any) -> list[dict]:
-    if isinstance(chunk, list):
-        return [record for record in chunk if isinstance(record, dict)]
-    if isinstance(chunk, dict) and isinstance(chunk.get("data"), list):
-        return [record for record in chunk["data"] if isinstance(record, dict)]
-    if isinstance(chunk, dict) and isinstance(chunk.get("payload"), dict):
-        return [chunk["payload"]]
-    return [chunk] if isinstance(chunk, dict) else []
+def _annotation_records(payload: Any) -> list[dict]:
+    if isinstance(payload, list):
+        return [record for record in payload if isinstance(record, dict)]
+    if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+        return [record for record in payload["data"] if isinstance(record, dict)]
+    if isinstance(payload, dict) and isinstance(payload.get("payload"), dict):
+        return [payload["payload"]]
+    return [payload] if isinstance(payload, dict) else []
 
 
 def _annotation_samples(records: Sequence[dict]) -> list[tuple[str, list[dict]]]:
@@ -108,7 +108,7 @@ class SegmentClassifierTrainer:
 
         sessions_found: set[str] = set()
         samples: list[tuple[str, str, list[dict]]] = []
-        for chunk, raw_session_id in self.store.get_cached_data_chunks(
+        for payload, raw_session_id in self.store.iter_documents(
             source_cache_key,
             include_ids=True,
         ):
@@ -117,7 +117,7 @@ class SegmentClassifierTrainer:
                 continue
             records = [
                 {**record, "labels": classifier_label_ids(record.get("labels"))}
-                for record in _chunk_records(chunk)
+                for record in _annotation_records(payload)
             ]
             if records:
                 sessions_found.add(session_id)
@@ -152,12 +152,14 @@ class SegmentClassifierTrainer:
         for session_id, _, records in validation_samples:
             validation_records[session_id].extend(records)
 
-        self.store.clear_cache(train_cache_key)
-        self.store.clear_cache(val_cache_key)
-        for session_id, records in training_records.items():
-            self.store.save_chunk(train_cache_key, session_id, records)
-        for session_id, records in validation_records.items():
-            self.store.save_chunk(val_cache_key, session_id, records)
+        for cache_key, partition in (
+            (train_cache_key, training_records),
+            (val_cache_key, validation_records),
+        ):
+            self.store.clear_cache(cache_key)
+            for session_id, records in partition.items():
+                if not self.store.save_document(cache_key, session_id, records):
+                    raise RuntimeError(f"Failed to save session {session_id} to {cache_key}")
         print(
             f"[INFO] Classifier sample split: train={len(training_samples)} "
             f"validation={len(validation_samples)} requested_val_split={val_split:.1%}"
@@ -165,9 +167,9 @@ class SegmentClassifierTrainer:
 
     def _iter_sequences(self, cache_key: str):
         classifier = self.classifier_service
-        for chunk in self.store.get_cached_data_chunks(cache_key):
+        for payload in self.store.iter_documents(cache_key):
             yield from build_temporal_sequences(
-                chunk,
+                payload,
                 expected_features=classifier.feature_names,
                 label_ids=classifier.label_ids,
             )
@@ -175,8 +177,8 @@ class SegmentClassifierTrainer:
     def _configure_training_labels(self, cache_key: str) -> None:
         label_ids = {
             label_id
-            for chunk in self.store.get_cached_data_chunks(cache_key)
-            for record in _chunk_records(chunk)
+            for payload in self.store.iter_documents(cache_key)
+            for record in _annotation_records(payload)
             for label_id in classifier_label_ids(record.get("labels"))
         }
         if not label_ids:

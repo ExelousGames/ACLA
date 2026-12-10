@@ -10,13 +10,13 @@ import pytest
 import yaml
 from PIL import Image
 
-from training.image_segmentation import DEFAULT_LABELS, PACKAGE_DIR, WORKSPACE_DIR, read_labels
+from training.image_segmentation import DEFAULT_LABELS, PACKAGE_DIR, WORKSPACE_DIR, read_label_layers, read_labels
 from training.image_segmentation.__main__ import main
 from training.image_segmentation.dataset import prepare_dataset
 from training.image_segmentation.trainer import train_model
 
 
-def _annotation(folder: Path, *, labels=("track",), name="frame") -> Path:
+def _annotation(folder: Path, *, labels=("asphalt road",), name="frame") -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", (100, 50)).save(folder / f"{name}.png")
     path = folder / f"{name}.json"
@@ -31,7 +31,7 @@ def _annotation(folder: Path, *, labels=("track",), name="frame") -> Path:
 
 
 def test_preparation_preserves_classes_polygons_and_nested_names(tmp_path):
-    labels = read_labels()
+    labels = read_label_layers()["road-surface"]
     _annotation(tmp_path / "train/session_a", labels=labels)
     _annotation(tmp_path / "train/session_b", labels=("car", "car"))
     _annotation(tmp_path / "val/session_c", labels=())
@@ -47,11 +47,12 @@ def test_preparation_preserves_classes_polygons_and_nested_names(tmp_path):
 
     assert yaml.safe_load(data.read_text()) == {
         "train": "images/train", "val": "images/val", "names": labels,
+        "segmentationLayer": "road-surface", "segmentationLayers": ["road-surface"],
     }
     rows = (data.parent / "labels/train/session_a/frame.txt").read_text().splitlines()
     assert len(rows) == len(labels)
-    for index, row in enumerate(rows):
-        assert [float(value) for value in row.split()] == [index, 0, 0, 1, 0, 0.5, 1]
+    for label, row in zip(labels, rows):
+        assert [float(value) for value in row.split()] == [labels.index(label), 0, 0, 1, 0, 0.5, 1]
     assert len((data.parent / "labels/train/session_b/frame.txt").read_text().splitlines()) == 2
     assert (data.parent / "labels/val/session_c/frame.txt").read_text() == ""
     assert not (data.parent / "images/train/unreviewed.png").exists()
@@ -59,6 +60,76 @@ def test_preparation_preserves_classes_polygons_and_nested_names(tmp_path):
         tmp_path / "train/session_a/frame.png"
     ).read_bytes()
     assert (tmp_path / "train/session_a/frame.json").read_bytes() == original
+
+
+def test_surface_and_driving_use_export_independent_targets(tmp_path):
+    train, val = tmp_path / "train", tmp_path / "val"
+    paired = _annotation(train, labels=("asphalt road", "alternative road"))
+    _annotation(val, labels=("asphalt road", "directly drivable"))
+    _annotation(train, name="surface_only")
+    _annotation(train, labels=("directly drivable",), name="use_only")
+    _annotation(train, labels=(), name="background")
+    before = paired.read_bytes()
+
+    surface_yaml = prepare_dataset(train, val, tmp_path / "output")
+    surface = surface_yaml.parent
+    driving_use = surface / "driving-use"
+    surface_data = yaml.safe_load(surface_yaml.read_text())
+    use_data = yaml.safe_load((driving_use / "data.yaml").read_text())
+    surface_names = surface_data["names"]
+    use_names = use_data["names"]
+
+    assert surface_names == read_label_layers()["road-surface"]
+    assert use_names == read_label_layers()["driving-use"]
+    assert surface_data["segmentationLayer"] == "road-surface"
+    assert surface_data["segmentationLayers"] == ["road-surface", "driving-use"]
+    assert use_data["segmentationLayer"] == "driving-use"
+    assert sorted(p.name for p in (surface / "labels/train").glob("*.txt")) == [
+        "background.txt", "frame.txt", "surface_only.txt",
+    ]
+    assert sorted(p.name for p in (driving_use / "labels/train").glob("*.txt")) == [
+        "frame.txt", "use_only.txt",
+    ]
+    surface_class, *surface_points = (surface / "labels/train/frame.txt").read_text().split()
+    use_class, *use_points = (driving_use / "labels/train/frame.txt").read_text().split()
+    assert surface_names[int(surface_class)] == "asphalt road"
+    assert use_names[int(use_class)] == "alternative road"
+    assert surface_points == use_points
+    assert paired.read_bytes() == before
+
+
+def test_missing_driving_use_split_does_not_export_partial_pair(tmp_path):
+    train, val = tmp_path / "train", tmp_path / "val"
+    _annotation(train, labels=("asphalt road", "directly drivable"))
+    _annotation(val)
+
+    output = tmp_path / "output"
+    with pytest.raises(ValueError, match="driving use dataset needs annotated frames"):
+        prepare_dataset(train, val, output)
+    assert not output.exists()
+
+
+def test_custom_json_names_determine_dataset_layers(tmp_path):
+    layer_dir = tmp_path / "custom"
+    layer_dir.mkdir()
+    (layer_dir / "a.json").write_text(json.dumps({"layer": "routes", "labels": ["exit lane"]}))
+    (layer_dir / "b.json").write_text(json.dumps({
+        "layer": "scenery", "primary": True, "labels": ["guardrail", "trees"],
+    }))
+    train, val = tmp_path / "train", tmp_path / "val"
+    for split in (train, val):
+        _annotation(split, labels=("exit lane", "trees"))
+
+    data = prepare_dataset(train, val, tmp_path / "output", labels_file=layer_dir)
+
+    config = yaml.safe_load(data.read_text())
+    assert config["segmentationLayer"] == "scenery"
+    assert config["segmentationLayers"] == ["scenery", "routes"]
+    assert read_labels(layer_dir) == ["guardrail", "trees", "exit lane"]
+    assert (data.parent / "labels/train/frame.txt").read_text().startswith("1 ")
+    routes = data.parent / "routes"
+    assert yaml.safe_load((routes / "data.yaml").read_text())["segmentationLayer"] == "routes"
+    assert (routes / "labels/train/frame.txt").read_text().startswith("0 ")
 
 
 @pytest.mark.parametrize(("change", "message"), [
@@ -240,10 +311,17 @@ def test_labelme_child_removes_only_opencv_qt_paths(monkeypatch, plugin_dir, ann
         assert labelme_editor.os.environ.get("QT_QPA_PLATFORM_PLUGIN_PATH") == expected
 
     launch = MagicMock(side_effect=start_labelme)
-    labelme_cli = SimpleNamespace(MainWindow=object, main=launch)
+
+    class Window:
+        def __init__(self, *, config_overrides):
+            self.config = config_overrides
+
+    labelme_cli = SimpleNamespace(MainWindow=Window, main=launch)
     monkeypatch.setitem(sys.modules, "labelme", SimpleNamespace(__main__=labelme_cli))
     labelme_editor.main()
-    create_window.assert_called_once_with(object, annotated_only=annotated_only)
+    create_window.assert_called_once_with(Window, annotated_only=annotated_only, labels=read_labels())
+    window = labelme_cli.MainWindow(config_overrides={"auto_save": True})
+    assert window.config == {"auto_save": True, "labels": read_labels()}
     launch.assert_called_once_with()
 
 

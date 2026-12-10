@@ -4,7 +4,7 @@ import pytest
 
 from training.pipelines.manifest.remove_track_labels import remove_dataset_track_labels
 from training.shared.labels import LABEL_CATEGORIES, LABEL_MAPPING, classifier_label_ids
-from training.storage.lance import LanceTelemetryStore
+from training.storage import JsonTelemetryStore
 
 
 def test_annotation_catalog_keeps_behavior_and_segment_types_only():
@@ -21,7 +21,7 @@ def test_annotation_catalog_keeps_behavior_and_segment_types_only():
 
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_migration_preserves_data_and_is_idempotent(tmp_path, wrapped):
-    store = LanceTelemetryStore(str(tmp_path))
+    store = JsonTelemetryStore(str(tmp_path))
     key = "manual_segment_annotations_test"
     segments = [
         {
@@ -37,29 +37,29 @@ def test_migration_preserves_data_and_is_idempotent(tmp_path, wrapped):
     ]
     payload = {"data": segments, "description": "unchanged"} if wrapped else segments
     original = copy.deepcopy(payload)
-    assert store.save_chunk(key, "session", payload)
+    assert store.save_document(key, "session", payload)
     expected_summary = dict(
         sessions_processed=1, sessions_updated=1, segments_updated=3, labels_removed=5,
     )
     assert remove_dataset_track_labels(store, key, dry_run=True) == expected_summary
-    assert store.get_chunk(key, "session") == original
+    assert store.get_document(key, "session") == original
     assert remove_dataset_track_labels(store, key) == expected_summary
     expected = copy.deepcopy(original)
     records = expected["data"] if wrapped else expected
     records[0]["labels"] = ["MSP", "ST1"]
     records[1]["labels"] = ["MSP1", "ST9"]
     records[2]["labels"] = []
-    assert store.get_chunk(key, "session") == expected
+    assert store.get_document(key, "session") == expected
     assert remove_dataset_track_labels(store, key) == dict(
         sessions_processed=1, sessions_updated=0, segments_updated=0, labels_removed=0,
     )
 
 
 def test_migration_reports_failed_write(tmp_path, monkeypatch):
-    store = LanceTelemetryStore(str(tmp_path))
+    store = JsonTelemetryStore(str(tmp_path))
     key = "manual_segment_annotations_test"
-    assert store.save_chunk(key, "session", [{"labels": ["silverstone"]}])
-    monkeypatch.setattr(store, "save_chunk", lambda *_args: False)
+    assert store.save_document(key, "session", [{"labels": ["silverstone"]}])
+    monkeypatch.setattr(store, "save_document", lambda *_args: False)
     with pytest.raises(RuntimeError, match="Failed to save"):
         remove_dataset_track_labels(store, key)
 

@@ -78,21 +78,21 @@ class SegmentUpdater:
     def _load_session_data(self, cache_key: str, session_id: str) -> pd.DataFrame:
         """Helper to load session data through the public store API."""
         try:
-            chunk = self.store.get_chunk(cache_key, session_id)
+            document = self.store.get_document(cache_key, session_id)
         except Exception as e:
             logger.error(f"Error loading session {session_id}: {e}")
             return pd.DataFrame()
 
-        if chunk is None:
+        if document is None:
             return pd.DataFrame()
 
-        if isinstance(chunk, list):
-            return pd.DataFrame(chunk)
-        if isinstance(chunk, dict):
-            if "data" in chunk and isinstance(chunk["data"], list):
-                return pd.DataFrame(chunk["data"])
+        if isinstance(document, list):
+            return pd.DataFrame(document)
+        if isinstance(document, dict):
+            if "data" in document and isinstance(document["data"], list):
+                return pd.DataFrame(document["data"])
             try:
-                return pd.DataFrame(chunk)
+                return pd.DataFrame(document)
             except ValueError:
-                return pd.DataFrame([chunk])
+                return pd.DataFrame([document])
         return pd.DataFrame()

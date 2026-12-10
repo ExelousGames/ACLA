@@ -1,173 +1,94 @@
-"""First-time output-location popup for annotation nodes with own outputs.
-
-When a user opens an annotation page from a freshly-created node, the
-node has no ``output_key`` yet — the popup here collects the destination
-*directory* and *filename* and writes them back onto the node before the
-page itself renders. Nodes that already carry an ``output_key`` skip
-the popup.
-
-The popup is shown for source and secondary-worker nodes. Coworker nodes
-write to the target's output, so they don't need their own file.
-"""
-
-from __future__ import annotations
+"""Annotation output configuration for the pipeline page."""
 
 from pathlib import Path
-from typing import Optional
+from urllib.parse import quote
 
 import streamlit as st
 
-from training.pipelines.manifest.models import (
-    MODE_SOURCE,
-    MODE_SECONDARY_WORKER,
-    AnnotationNode,
-    Pipeline,
-)
-from training.pipelines.manifest.registry import save as save_pipeline, slugify
-from training.pipelines.manifest.source_copy import source_copy_key
-
-from .shared import get_store, register_output_dir
+from training.pipelines.manifest.models import annotation_paths_overlap
+from training.pipelines.manifest.registry import save as save_pipeline
 
 
-def _default_dir() -> str:
-    """Return the default Lance store dir as a filesystem path."""
-    return str(Path(get_store().store_dir).resolve())
+def render_output_picker(pipeline, node, store, existing_keys):
+    key = f"output_{pipeline.id}_{node.id}"
+    suggested_key = f"manual_segment_annotations_{pipeline.id}__{node.id}"
 
-
-def _suggested_name(pipeline: Pipeline, node: AnnotationNode) -> str:
-    """Reasonable default cache_key when the popup first appears.
-
-    Matches the previous auto-derived shape so a user who just clicks
-    "Save & Continue" gets the same key the old form would have made.
-    """
-    return f"manual_segment_annotations_{pipeline.id}__{node.id}"
-
-
-def needs_output_setup(node: AnnotationNode) -> bool:
-    """Whether the popup should fire for this node on this open."""
-    return node.mode in {MODE_SOURCE, MODE_SECONDARY_WORKER} and not node.output_key
-
-
-def render_output_picker(
-    pipeline: Pipeline, node: AnnotationNode,
-) -> Optional[str]:
-    """Show the modal and, on save, persist the chosen output location.
-
-    Returns the resulting ``output_key`` (also written onto ``node`` and
-    saved to disk) when the user confirms, or ``None`` while the dialog
-    is still open. The caller should ``st.rerun()`` after a non-``None``
-    return so the annotation page picks up the new key.
-    """
-    result_box: dict = st.session_state.setdefault(
-        f"_output_picker_result_{node.id}", {}
-    )
-
-    @st.dialog("Configure annotation output", width="large")
-    def _dialog() -> None:
-        default_dir = _default_dir()
-        default_name = _suggested_name(pipeline, node)
-
-        mode_label = (
-            "Copy from source"
-            if node.mode == MODE_SOURCE
-            else "Secondary worker"
+    with st.popover("Configure output", width="stretch"):
+        choices = ["Default folder", "Custom folder", "JSON file"]
+        if existing_keys:
+            choices.append("Existing dataset")
+        output_key = node.output_key or suggested_key
+        default_location = store.store_dir / quote(output_key, safe="")
+        current_location = store.dataset_path(output_key)
+        initial_choice = "Default folder"
+        if store.is_file_dataset(output_key):
+            initial_choice = "JSON file"
+        elif node.output_path or node.output_dir:
+            initial_choice = "Custom folder"
+        selected = st.radio(
+            "Output location", choices, index=choices.index(initial_choice), key=f"{key}_type",
         )
-        detail = (
-            "Choose where the annotation output and private source copy "
-            "will be saved."
-            if node.mode == MODE_SOURCE
-            else "Choose where this secondary worker's annotation output "
-                 "will be saved."
-        )
-        st.markdown(f"**Node:** `{node.id}` · **Mode:** {mode_label}\n\n{detail}")
-
-        location_choice = st.radio(
-            "Location",
-            options=["Lance storage (default)", "Custom directory"],
-            index=0,
-            key=f"_output_picker_choice_{node.id}",
-            horizontal=True,
-            help=f"Lance storage lives at `{default_dir}`.",
-        )
-        use_custom = location_choice == "Custom directory"
-
-        if use_custom:
-            directory = st.text_input(
-                "Directory",
-                value=st.session_state.get(
-                    f"_output_picker_dir_{node.id}", default_dir,
-                ),
-                key=f"_output_picker_dir_{node.id}",
-            )
-            cleaned_dir = directory.strip()
+        output_path = None
+        output_dir = None
+        if selected == "Existing dataset":
+            output_key = st.selectbox("Dataset", existing_keys, key=f"{key}_existing")
+            location = store.dataset_path(output_key)
+            output_path = str(location) if location != store.store_dir / quote(output_key, safe="") else None
+        elif selected in {"Custom folder", "JSON file"}:
+            value = st.text_input(
+                "Folder path" if selected == "Custom folder" else "JSON file path",
+                value=str(current_location) if (node.output_path or node.output_dir) else "",
+                key=f"{key}_path",
+                help="Use a path available to the training process.",
+            ).strip()
+            if not value:
+                return
+            location = Path(value).expanduser().resolve()
+            if selected == "JSON file" and (location.suffix.lower() != ".json" or location.is_dir()):
+                st.warning("Enter a path to a JSON file.")
+                return
+            if selected == "Custom folder" and (location.is_file() or (
+                not location.is_dir() and location.suffix.lower() == ".json"
+            )):
+                st.warning("Enter a folder path.")
+                return
+            output_path = str(location)
         else:
-            st.caption(f"Saving in the Lance store: `{default_dir}`")
-            cleaned_dir = default_dir
+            location = default_location
 
-        filename = st.text_input(
-            "Filename / dataset name",
-            value=st.session_state.get(
-                f"_output_picker_name_{node.id}", default_name,
-            ),
-            key=f"_output_picker_name_{node.id}",
-            help="The cache key. The Lance dataset will live at "
-                 "`<directory>/<filename>.lance`.",
+        if output_key == node.output_key and location == current_location:
+            output_path, output_dir = node.output_path, node.output_dir
+        source_key = (
+            pipeline.resolve_source_key(node.source_ref)
+            if pipeline.source_copy_owner(node) is node else pipeline.effective_input_key(node)
         )
+        if source_key and annotation_paths_overlap(location, store.dataset_path(source_key)):
+            st.warning("Choose an output location separate from the input dataset.")
+            return
 
-        cleaned_name = slugify(filename) if filename else ""
+        if any(
+            other.id != node.id and other.output_key
+            and annotation_paths_overlap(location, store.dataset_path(other.output_key))
+            for other in pipeline.annotations
+        ):
+            st.warning("Choose a distinct output location for this component.")
+            return
 
-        if cleaned_name and cleaned_name != filename:
-            st.caption(f"Stored as: `{cleaned_name}` (slugified)")
-
-        if cleaned_dir and cleaned_name:
-            st.caption(
-                f"Will write to: `{Path(cleaned_dir) / (cleaned_name + '.lance')}`"
-            )
-
-        col_save, col_cancel = st.columns([1, 1])
-        with col_save:
-            if st.button(
-                "Save & Continue", type="primary",
-                width="stretch",
-                disabled=not (cleaned_dir and cleaned_name),
-                key=f"_output_picker_save_{node.id}",
-            ):
-                node.output_key = cleaned_name
-                if not use_custom or Path(cleaned_dir).resolve() == Path(default_dir).resolve():
-                    # Falls in the Lance store — leave output_dir unset so
-                    # the manifest stays tidy and the store uses its default.
-                    node.output_dir = None
-                else:
-                    node.output_dir = cleaned_dir
-                    try:
-                        Path(cleaned_dir).mkdir(parents=True, exist_ok=True)
-                    except OSError as exc:
-                        st.error(f"Could not create directory: {exc}")
-                        return
-                save_pipeline(pipeline)
-                register_output_dir(node.output_key, node.output_dir)
-                if node.mode == MODE_SOURCE:
-                    register_output_dir(source_copy_key(node.output_key), node.output_dir)
-                result_box["output_key"] = node.output_key
-                st.rerun()
-        with col_cancel:
-            if st.button(
-                "Cancel", width="stretch",
-                key=f"_output_picker_cancel_{node.id}",
-            ):
-                # Drop the node-active flag so the caller falls back to
-                # the pipeline view instead of staring at a blank page.
-                for k in ("active_view", "pipeline_routed_view",
-                          "pipeline_active_node_id"):
-                    st.session_state.pop(k, None)
-                for k in ("view", "node"):
-                    if k in st.query_params:
-                        del st.query_params[k]
-                st.rerun()
-
-    if "output_key" in result_box:
-        ok = result_box.pop("output_key")
-        return ok
-
-    _dialog()
-    return None
+        st.caption(f"Output location: `{location}`")
+        if st.button("Save output", type="primary", key=f"{key}_save"):
+            try:
+                is_file = selected == "JSON file" or (
+                    selected == "Existing dataset" and store.is_file_dataset(output_key)
+                )
+                directory = location.parent if is_file else location
+                directory.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                st.error(f"Could not create the output location: {exc}")
+                return
+            if node.output_key != output_key:
+                node.protection_reference = None
+            node.output_key = output_key
+            node.output_dir = output_dir
+            node.output_path = output_path
+            save_pipeline(pipeline)
+            st.rerun()

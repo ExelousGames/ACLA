@@ -4,10 +4,12 @@ import argparse
 import asyncio
 import logging
 import sys
+from pathlib import Path
 
 from training.pipelines.training.config import TrainingPipelineConfig
 from training.pipelines.training.full_dataset import Full_dataset_TelemetryMLService
 from training.pipelines.training.pipeline import prepare_training_data
+from training.storage import JsonTelemetryStore
 
 
 async def main() -> int:
@@ -22,6 +24,10 @@ async def main() -> int:
         "--workers", type=int, default=4,
         help="Number of worker processes for telemetry preparation (default: 4).",
     )
+    parser.add_argument(
+        "--workspace-directory", type=Path,
+        help="Read and write preparation datasets in this folder.",
+    )
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be at least 1")
@@ -31,7 +37,7 @@ async def main() -> int:
     )
     logger = logging.getLogger("prepare_training_data")
 
-    cfg = TrainingPipelineConfig()
+    cfg = TrainingPipelineConfig(session_cleanup=args.workspace_directory is None)
     service = Full_dataset_TelemetryMLService(logger=logger, pipeline_config=cfg)
 
     print(f"[INFO] Starting telemetry data preparation: {args.stage}")
@@ -42,8 +48,14 @@ async def main() -> int:
     print(f"[INFO] Enriched sessions cache: {cfg.enriched_sessions_cache_key}")
 
     try:
+        telemetry_store = service.telemetry_store
+        if args.workspace_directory is not None:
+            workspace = args.workspace_directory.expanduser().resolve()
+            telemetry_store = JsonTelemetryStore(workspace)
+            print(f"[INFO] Workspace: {workspace}")
+
         result = await prepare_training_data(
-            telemetry_store=service.telemetry_store,
+            telemetry_store=telemetry_store,
             config=service.pipeline_config,
             backend_service=service.backend_service,
             top_lap_reference_feature_names=(

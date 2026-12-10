@@ -1,6 +1,10 @@
 """
 Shared utilities for Segment Annotation App.
 """
+from training.pipelines.manifest.source_copy import mark_source_edit
+from training.pipelines.manifest.source_row_policy import SourceRowPolicy
+from training.storage import _json_value
+
 import torch
 torch.classes.__path__ = []
 import streamlit as st
@@ -109,37 +113,30 @@ def get_store():
     return get_shared_telemetry_store()
 
 
-def register_output_dir(cache_key: str, directory: Optional[str]) -> None:
-    """Tell the shared store that ``cache_key`` lives in ``directory``.
-
-    Custom output directories — picked via the first-time annotation
-    popup — get registered here so every consumer that goes through
-    ``get_shared_telemetry_store()`` (annotation pages, training-unit
-    store, etc.) reads/writes the cache_key from the right path on
-    disk. Pass ``directory=None`` to clear the override.
-    """
-    if not cache_key:
-        return
-    get_store().register_directory(cache_key, directory)
+@dataclass(frozen=True)
+class SourceEditContext:
+    output_key: str
+    copy_key: str
+    row_policy: Optional[SourceRowPolicy]
 
 
 def get_available_sessions(cache_key: str) -> List[str]:
     """Get list of available session IDs from the store."""
     store = get_store()
     try:
-        return store.list_chunk_ids(cache_key)
+        return store.list_document_ids(cache_key)
     except Exception:
         return []
 
-def _is_segment_list(chunk) -> bool:
-    """A chunk read from an annotation dataset is a list of segment dicts;
-    a chunk read from a raw telemetry dataset is a list of row dicts.
+def _is_segment_list(payload) -> bool:
+    """Recognize segment dictionaries in a session payload.
+
     Segment dicts always carry ``start_index``/``end_index`` plus either
     ``labels`` or a nested ``telemetry_data`` list — telemetry rows don't.
     """
-    if not isinstance(chunk, list) or not chunk:
+    if not isinstance(payload, list) or not payload:
         return False
-    head = chunk[0]
+    head = payload[0]
     if not isinstance(head, dict):
         return False
     return (
@@ -148,21 +145,21 @@ def _is_segment_list(chunk) -> bool:
     )
 
 
-def _chunk_payload(chunk):
-    if isinstance(chunk, dict) and isinstance(chunk.get("data"), list):
-        return chunk["data"]
-    return chunk
+def _session_payload(document):
+    if isinstance(document, dict) and isinstance(document.get("data"), list):
+        return document["data"]
+    return document
 
 
 def load_session_segments(cache_key: str, session_id: str) -> List[AnnotatedSegment]:
-    """Load one chunk when it is already an annotation/segment dataset."""
+    """Load one session's segments from an annotation dataset."""
     store = get_store()
     try:
-        chunk = store.get_chunk(cache_key, session_id)
+        document = store.get_document(cache_key, session_id)
     except Exception:
         return []
 
-    payload = _chunk_payload(chunk)
+    payload = _session_payload(document)
     if not _is_segment_list(payload):
         return []
 
@@ -214,7 +211,7 @@ def _segments_to_telemetry_df(segments: list) -> pd.DataFrame:
 def load_session_data(cache_key: str, session_id: str) -> pd.DataFrame:
     """Load a specific session of data from the telemetry store.
 
-    Handles both shapes a chunk can take:
+    Handles both shapes a session payload can take:
       * raw telemetry — ``list[row_dict]``;
       * annotation output — ``list[segment_dict]`` with per-segment
         ``telemetry_data``. The latter is unrolled into a flat telemetry
@@ -224,15 +221,15 @@ def load_session_data(cache_key: str, session_id: str) -> pd.DataFrame:
     """
     store = get_store()
     try:
-        chunk = store.get_chunk(cache_key, session_id)
+        document = store.get_document(cache_key, session_id)
     except Exception as e:
         print(f"Error loading session {session_id}: {e}")
         return pd.DataFrame()
 
-    if chunk is None:
+    if document is None:
         return pd.DataFrame()
 
-    payload = _chunk_payload(chunk)
+    payload = _session_payload(document)
     if isinstance(payload, list):
         if _is_segment_list(payload):
             return _segments_to_telemetry_df(payload)
@@ -247,15 +244,9 @@ def load_session_data(cache_key: str, session_id: str) -> pd.DataFrame:
 def load_annotations(session_id: str, annotation_key: str) -> List[AnnotatedSegment]:
     """Load annotations for a specific session."""
     store = get_store()
-    chunk_data = store.get_chunk(annotation_key, session_id)
-    
-    raw_data = []
-    if chunk_data:
-        if isinstance(chunk_data, list):
-            raw_data = chunk_data
-        elif isinstance(chunk_data, dict) and "data" in chunk_data:
-             raw_data = chunk_data["data"]
-             
+    payload = _session_payload(store.get_document(annotation_key, session_id))
+    raw_data = payload if isinstance(payload, list) else []
+
     segments = [AnnotatedSegment.from_dict(d) for d in raw_data]
     # Ensure chunk_index is set for loaded segments
     for s in segments:
@@ -307,26 +298,40 @@ def build_segment(
 
 
 def save_annotations(session_id: str, annotations: List[AnnotatedSegment], annotation_key: str, silent: bool = False):
-    """Save annotations to the telemetry store."""
+    """Save annotations to the telemetry store and mark edited source rows."""
     store = get_store()
-    
-    # Save to specific chunk index
     data_to_save = [a.to_dict() for a in annotations]
     for segment in data_to_save:
         segment["labels"] = classifier_label_ids(segment["labels"])
-    
-    if not data_to_save:
-        # If empty, delete the chunk so it doesn't show up as an annotated session
-        if hasattr(store, "delete_chunk"):
-            store.delete_chunk(annotation_key, session_id)
-            if not silent:
-                st.success(f"All annotations deleted for session {session_id}.")
-        else:
-            # Fallback
-            store.save_chunk(annotation_key, session_id, data_to_save)
-            if not silent:
-                st.success(f"Saved 0 annotations to {annotation_key} (session {session_id})")
+
+    context = st.session_state.get("annotation_source_edit")
+    if isinstance(context, SourceEditContext) and context.output_key == annotation_key:
+        with store.annotation_lock:
+            previous = store.get_document(annotation_key, session_id)
+            if previous is None and context.row_policy and context.row_policy.uses_source_baseline:
+                before = [segment.to_dict() for segment in load_session_segments(context.copy_key, session_id)]
+            else:
+                before = _session_payload(previous) if previous is not None else []
+            mark_source_edit(
+                store, context.copy_key, session_id, before=before, after=_json_value(data_to_save),
+                row_policy=context.row_policy,
+            )
+            _write_annotations(store, annotation_key, session_id, data_to_save)
     else:
-        store.save_chunk(annotation_key, session_id, data_to_save)
-        if not silent:
+        _write_annotations(store, annotation_key, session_id, data_to_save)
+
+    if not silent:
+        if data_to_save:
             st.success(f"Saved {len(annotations)} annotations to {annotation_key} (session {session_id})")
+        else:
+            st.success(f"All annotations deleted for session {session_id}.")
+
+
+def _write_annotations(store, annotation_key, session_id, data) -> None:
+    if data:
+        if not store.save_document(annotation_key, session_id, data):
+            raise OSError(f"Could not save annotations for {session_id!r}")
+    elif not store.delete_document(annotation_key, session_id):
+        if store.get_document(annotation_key, session_id) is not None:
+            raise OSError(f"Could not delete annotations for {session_id!r}")
+    load_session_data.clear(annotation_key, session_id)

@@ -245,27 +245,26 @@ Open http://localhost:8501 after launching it. Press Ctrl+C in the terminal to c
 
 Training publishes model artifacts to the backend's active model store; serving loads those artifacts at startup. Restart `ai_service` after publishing a replacement model. The existing `ai_models` volume belongs to training, while serving uses `ai_runtime_models`. Telemetry datasets, backups, and pipeline manifests live in `acla_ai_training/storage`, mounted at `/app/storage` in the training container.
 
-Local AI training Lance telemetry storage backups:
+Run the backup commands from the training workspace or container.
 
 ```bash
 # Local, from acla_ai_training/
-python scripts/lance_storage_backup.py create
-python scripts/lance_storage_backup.py list
-python scripts/lance_storage_backup.py restore --latest
-python scripts/lance_storage_backup.py restore telemetry_lance_YYYYMMDD_HHMMSS.tar.gz
+python scripts/telemetry_storage_backup.py create
+python scripts/telemetry_storage_backup.py list
+python scripts/telemetry_storage_backup.py restore --latest
+python scripts/telemetry_storage_backup.py restore telemetry_json_YYYYMMDD_HHMMSS_mmmmmm.tar.gz
 
 # Docker
-docker exec -it acla_ai_training_c python scripts/lance_storage_backup.py create
-docker exec -it acla_ai_training_c python scripts/lance_storage_backup.py list
-docker exec -it acla_ai_training_c python scripts/lance_storage_backup.py restore --latest
+docker exec -it acla_ai_training_c python scripts/telemetry_storage_backup.py create
+docker exec -it acla_ai_training_c python scripts/telemetry_storage_backup.py list
+docker exec -it acla_ai_training_c python scripts/telemetry_storage_backup.py restore --latest
 ```
 
-Set `LANCE_BACKUP_DIR` to override the backup directory. By default backups
+Set `TELEMETRY_BACKUP_DIR` to override the backup directory. By default backups
 are written beside the telemetry store. Local training defaults to
-`acla_ai_training/storage/telemetry_lance_backups`, also used by development
-Compose. Restore replaces the
-whole Lance telemetry store and creates a pre-restore safety backup unless
-`--no-safety-backup` is passed.
+`acla_ai_training/storage/telemetry_json_backups`, also used by development
+Compose. Restore replaces the telemetry datasets and creates a safety backup
+first unless `--no-safety-backup` is passed.
 
 install docker: 
 

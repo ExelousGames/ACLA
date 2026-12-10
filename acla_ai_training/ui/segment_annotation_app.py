@@ -46,7 +46,7 @@ _ensure_app_module_on_path()
 
 # ── Imports (after path bootstrap) ────────────────────────────────────────
 from segment_tabs.shared import (
-    get_store, get_available_sessions, register_output_dir,
+    SourceEditContext, get_store, get_available_sessions,
 )
 from segment_tabs.manual import render_manual_annotation
 from segment_tabs.detailed import render_detailed_labeling
@@ -63,14 +63,17 @@ from segment_tabs.training_components import (
 )
 from segment_tabs.pipeline_view import render_pipeline_view
 from segment_tabs.pipeline_sidebar import render_pipeline_sidebar
-from segment_tabs.output_picker import needs_output_setup, render_output_picker
-from training.pipelines.manifest.models import MODE_SOURCE
+from training.pipelines.manifest import node_kinds
+from training.pipelines.manifest.models import (
+    annotation_paths_overlap,
+    register_annotation_copies,
+    register_annotation_outputs,
+)
 from training.pipelines.manifest.registry import list_pipelines, load as load_pipeline
-from training.pipelines.manifest.source_copy import source_copy_key
-from training.storage.lance.backup import (
-    create_lance_backup,
-    list_lance_backups,
-    restore_lance_backup,
+from training.storage.backup import (
+    create_telemetry_backup,
+    list_telemetry_backups,
+    restore_telemetry_backup,
 )
 
 
@@ -150,6 +153,11 @@ def _restore_route_from_query(pipeline) -> None:
         st.warning("The linked annotation component no longer exists.")
         return
 
+    node_view = node_kinds.get(node.kind).ui_route
+    if node_view != view:
+        view = node_view
+        st.session_state["active_view"] = view
+        st.query_params["view"] = view
     st.session_state["pipeline_active_node_id"] = node.id
     st.session_state["pipeline_annotation_key"] = (
         pipeline.effective_output_key(node) or ""
@@ -175,22 +183,15 @@ def _open_training_component(pipeline, route: str) -> None:
     component.open(TrainingComponentContext(node=node, input_key=input_key))
 
 
-def _sync_pipeline_dir_map(pipeline) -> None:
-    """Publish each annotation node's (output_key → output_dir) into
-    session_state so the per-key store lookup picks up custom dirs
-    even when reading from a sibling node's output."""
-    for node in pipeline.annotations:
-        if node.output_key:
-            register_output_dir(node.output_key, node.output_dir)
-            if node.mode == MODE_SOURCE:
-                register_output_dir(source_copy_key(node.output_key), node.output_dir)
-
-
-def _sync_all_pipeline_dir_maps() -> None:
-    for pipeline_id in list_pipelines():
-        pipeline = load_pipeline(pipeline_id)
-        if pipeline is not None:
-            _sync_pipeline_dir_map(pipeline)
+def _sync_pipeline_locations(store) -> None:
+    pipelines = [load_pipeline(pipeline_id) for pipeline_id in list_pipelines()]
+    with store.annotation_lock:
+        for pipeline in pipelines:
+            if pipeline is not None:
+                register_annotation_outputs(pipeline, store)
+        for pipeline in pipelines:
+            if pipeline is not None:
+                register_annotation_copies(pipeline, store)
 
 
 def _format_backup_label(item: dict) -> str:
@@ -203,10 +204,8 @@ def _backup_preview_rows(store_info: dict) -> list[dict]:
     return [
         {
             "dataset": entry.get("cache_key"),
-            "chunks": entry.get("chunk_count", 0),
-            "records": entry.get("total_records", 0),
+            "files": entry.get("document_count", 0),
             "size_mb": entry.get("size_mb", 0),
-            "strategy": entry.get("strategy"),
             "directory": entry.get("directory"),
             "updated_at": entry.get("updated_at"),
         }
@@ -222,7 +221,7 @@ def _render_dataset_backup_section(store) -> None:
 
         try:
             store_info = store.get_cache_info()
-            backup_info = list_lance_backups(store)
+            backup_info = list_telemetry_backups(store)
         except Exception as exc:
             st.error(f"Could not load backup status: {exc}")
             return
@@ -243,11 +242,11 @@ def _render_dataset_backup_section(store) -> None:
                 width="stretch",
             )
         else:
-            st.info("No datasets found in the Lance store.")
+            st.info("No datasets found in the telemetry store.")
 
         if st.button("Create full dataset backup", width="stretch"):
             try:
-                result = create_lance_backup(store)
+                result = create_telemetry_backup(store)
                 backup = result["backup"]
                 manifest = result["manifest"]
                 st.session_state["dataset_backup_notice"] = (
@@ -294,7 +293,7 @@ def _render_dataset_backup_section(store) -> None:
             disabled=not confirmed,
         ):
             try:
-                result = restore_lance_backup(selected["filename"], store)
+                result = restore_telemetry_backup(selected["filename"], store)
                 notice = f"Restored `{result['restored_backup']['filename']}`."
                 if result.get("safety_backup"):
                     notice += (
@@ -320,7 +319,7 @@ def main() -> None:
             os._exit(0)
         st.markdown("---")
         pipeline = render_pipeline_sidebar(store)
-        _sync_all_pipeline_dir_maps()
+        _sync_pipeline_locations(store)
         st.markdown("---")
         _render_dataset_backup_section(store)
 
@@ -331,11 +330,8 @@ def main() -> None:
                 "Then add annotation/training components in the graph view.")
         return
 
-    # Publish per-node output dir mappings so the shared store helpers
-    # route reads/writes to the right Lance store, even when one node
-    # references another's output as a sibling source.
-    _sync_pipeline_dir_map(pipeline)
     _restore_route_from_query(pipeline)
+    st.session_state.pop("annotation_source_edit", None)
 
     # ── Resolve routing: a node may have asked us to switch tab ─────────
     routed = st.session_state.pop("pipeline_routed_view", None)
@@ -361,25 +357,19 @@ def main() -> None:
     session_key = st.session_state.get("pipeline_session_key")
     active_node_id = st.session_state.get("pipeline_active_node_id")
 
-    # ── First-time output-location popup for own-output nodes ───────────
-    # If we routed here from a node card and the node still has no
-    # output_key, the popup blocks until the user picks a directory + name.
     active_node = None
     if active_node_id:
         try:
             active_node = pipeline.annotation(active_node_id)
         except KeyError:
             active_node = None
-    if active_node is not None and needs_output_setup(active_node):
-        render_output_picker(pipeline, active_node)
-        return
-
     # ── Training components ─────────────────────────────────────────────
     if active_view in _TRAINING_ROUTES:
         _open_training_component(pipeline, active_view)
         return
 
-    # Reconcile keys from the active node after route changes or output setup.
+    edits_input = active_node is not None and active_node.dataset_workflow == "in_place"
+    # Resolve annotation keys from the current pipeline settings.
     if active_node is not None:
         annotation_key = pipeline.effective_output_key(active_node)
         session_key = pipeline.effective_input_key(active_node)
@@ -387,18 +377,26 @@ def main() -> None:
         st.session_state["pipeline_session_key"] = session_key
 
     if not annotation_key:
-        st.warning("This view needs an annotation dataset — return to the Pipeline view "
-                   "and open it from a node.")
+        if edits_input:
+            st.warning("Choose an available input dataset on the pipeline card before opening this component.")
+        else:
+            st.warning("Configure the output dataset on the pipeline card before opening this component.")
         return
 
-    st.info(f"Writing annotations to: **{annotation_key}**")
+    if edits_input:
+        if Path(annotation_key).is_absolute():
+            st.warning("Choose a writable input dataset on the pipeline card. Direct source paths are read-only.")
+            return
+        st.info(f"Editing input dataset: **{annotation_key}**")
+    else:
+        st.info(f"Writing annotations to: **{annotation_key}**")
 
     # ── Session-data-gated tabs ─────────────────────────────────────────
     if not session_key:
         st.error("Pipeline node has no input dataset — pick a source from the Pipeline view.")
         return
-    if session_key not in store.list_cache_keys():
-        if active_node is not None and active_node.mode == MODE_SOURCE and active_node.output_key:
+    if not store.has_cached_data(session_key):
+        if active_node is not None and active_node.dataset_workflow == "copy":
             st.warning(
                 "This annotation reads from a private source copy, but that "
                 "copy has not been created yet."
@@ -409,7 +407,25 @@ def main() -> None:
                  "It may have been deleted — re-pick the source.")
         return
 
-    st.info(f"Reading input data from: `{session_key}`")
+    copy_owner = pipeline.source_copy_owner(active_node) if active_node else None
+    original_key = pipeline.resolve_source_key(copy_owner.source_ref) if copy_owner else None
+    if not edits_input:
+        output_path = store.dataset_path(annotation_key)
+        if any(
+            annotation_paths_overlap(output_path, store.dataset_path(key))
+            for key in (session_key, original_key) if key
+        ):
+            st.error("Choose a different output location on the pipeline card. It overlaps the input dataset.")
+            return
+    if copy_owner is not None:
+        st.session_state["annotation_source_edit"] = SourceEditContext(
+            output_key=annotation_key,
+            copy_key=session_key,
+            row_policy=node_kinds.get(copy_owner.kind).source_row_policy,
+        )
+
+    if not edits_input:
+        st.info(f"Reading input data from: `{session_key}`")
 
     available_sessions = get_available_sessions(session_key)
     if not available_sessions:

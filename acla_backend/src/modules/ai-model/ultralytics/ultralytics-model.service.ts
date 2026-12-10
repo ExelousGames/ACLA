@@ -85,12 +85,23 @@ export class UltralyticsModelService {
 
   async findTrackVisionModel() {
     const model = await this.ultralyticsModels
-      .findOne({ task: 'segment' })
+      .findOne({
+        task: 'segment',
+        $or: [
+          { 'metadata.segmentationPrimary': true },
+          {
+            'metadata.segmentationPrimary': { $exists: false },
+            'metadata.segmentationLayer': { $ne: 'driving-use' },
+          },
+        ],
+      })
       .sort({ createdAt: -1, _id: -1 })
       .exec();
     if (!model) {
       throw new NotFoundException('No Track Vision segmentation model has been uploaded');
     }
+    const { drivingUseModelId, segmentationLayer, segmentationLayers,
+      segmentationLayerModelIds } = model.metadata ?? {};
     return {
       id: String(model._id),
       name: model.name,
@@ -99,6 +110,13 @@ export class UltralyticsModelService {
       sizeBytes: model.sizeBytes,
       sha256: model.sha256,
       downloadPath: `/ai-model/ultralytics/${String(model._id)}/file`,
+      ...(typeof segmentationLayer === 'string' ? { segmentationLayer } : {}),
+      ...(Array.isArray(segmentationLayers) ? { segmentationLayers } : {}),
+      ...(segmentationLayerModelIds && typeof segmentationLayerModelIds === 'object'
+        && !Array.isArray(segmentationLayerModelIds) ? { segmentationLayerModelIds } : {}),
+      ...(typeof drivingUseModelId === 'string' && /^[a-f\d]{24}$/.test(drivingUseModelId)
+        ? { drivingUseModelId }
+        : {}),
     };
   }
 

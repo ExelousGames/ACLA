@@ -79,6 +79,8 @@ def _collect_existing_lap_annotations():
     annotations = st.session_state.get("current_annotations", [])
     out = []
     for ann in annotations:
+        if getattr(ann, "parent_id", None):
+            continue
         s = int(getattr(ann, "start_index", 0))
         e = int(getattr(ann, "end_index", 0))
         if e <= lap_start or s >= lap_end:

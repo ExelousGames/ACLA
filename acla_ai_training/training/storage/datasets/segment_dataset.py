@@ -24,14 +24,14 @@ class TemporalSequence:
     start_index: int
 
 
-def _chunk_records(chunk: Any) -> list[dict]:
-    if isinstance(chunk, list):
-        return [record for record in chunk if isinstance(record, dict)]
-    if isinstance(chunk, dict) and isinstance(chunk.get("data"), list):
-        return [record for record in chunk["data"] if isinstance(record, dict)]
-    if isinstance(chunk, dict) and isinstance(chunk.get("payload"), dict):
-        return [chunk["payload"]]
-    return [chunk] if isinstance(chunk, dict) else []
+def _annotation_records(payload: Any) -> list[dict]:
+    if isinstance(payload, list):
+        return [record for record in payload if isinstance(record, dict)]
+    if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+        return [record for record in payload["data"] if isinstance(record, dict)]
+    if isinstance(payload, dict) and isinstance(payload.get("payload"), dict):
+        return [payload["payload"]]
+    return [payload] if isinstance(payload, dict) else []
 
 
 def _contiguous_index_runs(indices: Sequence[int]) -> Iterator[list[int]]:
@@ -46,14 +46,14 @@ def _contiguous_index_runs(indices: Sequence[int]) -> Iterator[list[int]]:
 
 
 def build_temporal_sequences(
-    chunk: Any,
+    payload: Any,
     *,
     expected_features: Sequence[str],
     label_ids: Sequence[str],
 ) -> list[TemporalSequence]:
     """Rebuild contiguous session runs and their per-timestep targets."""
     annotations = []
-    for record in _chunk_records(chunk):
+    for record in _annotation_records(payload):
         try:
             annotation = AnnotatedSegment.from_dict(record)
         except Exception:
@@ -134,9 +134,9 @@ class TemporalStreamingDataset(IterableDataset):
         self.label_ids = tuple(label_ids)
 
     def __iter__(self):
-        for chunk in self.store.get_cached_data_chunks(self.cache_key):
+        for payload in self.store.iter_documents(self.cache_key):
             for sequence in build_temporal_sequences(
-                chunk,
+                payload,
                 expected_features=self.expected_features,
                 label_ids=self.label_ids,
             ):

@@ -19,13 +19,11 @@ from training.pipelines.training.config import TrainingPipelineConfig
 from training.pipelines.training.pipeline.cleaning import (
     print_section_divider,
     process_lap_sessions_efficiently,
-    process_single_chunk,
+    process_single_session,
 )
 from training.pipelines.training.pipeline.enrich import (
-    cache_segment_batch,
     enrich_sessions_with_context,
     enriched_contextual_data,
-    get_cached_all_top_laps_in_one_list,
     process_and_cache_segments,
 )
 from training.pipelines.training.pipeline.selection import select_top_laps
@@ -36,12 +34,10 @@ __all__ = [
     "run_transformer_guidance_training",
     "print_section_divider",
     "process_lap_sessions_efficiently",
-    "process_single_chunk",
+    "process_single_session",
     "select_top_laps",
     "enrich_sessions_with_context",
     "enriched_contextual_data",
-    "get_cached_all_top_laps_in_one_list",
-    "cache_segment_batch",
     "process_and_cache_segments",
 ]
 
@@ -86,14 +82,17 @@ async def prepare_training_data(
 
     try:
         if stage in ("all", "cleanup"):
-            print_section_divider("DOWNLOADING AND CLEANING TELEMETRY")
-            sessions_metadata = await backend.get_all_racing_sessions_streaming(
-                cache_key=dataset_cache_key,
-                cleanup_cache=pipeline_config.session_cleanup,
-                data_cache=telemetry_store,
-            )
-            if not sessions_metadata.get("success"):
-                raise RuntimeError(sessions_metadata.get("message") or "Backend streaming request failed")
+            if pipeline_config.session_cleanup or not telemetry_store.has_cached_data(dataset_cache_key):
+                print_section_divider("DOWNLOADING AND CLEANING TELEMETRY")
+                sessions_metadata = await backend.get_all_racing_sessions_streaming(
+                    cache_key=dataset_cache_key,
+                    cleanup_cache=pipeline_config.session_cleanup,
+                    data_cache=telemetry_store,
+                )
+                if not sessions_metadata.get("success"):
+                    raise RuntimeError(sessions_metadata.get("message") or "Backend streaming request failed")
+            else:
+                print_section_divider("CLEANING EXISTING TELEMETRY")
 
             if pipeline_config.processed_session_cleanup or not telemetry_store.has_cached_data(processed_sessions_cache_key):
                 clear_caches(processed_sessions_cache_key, top_laps_cache_key,

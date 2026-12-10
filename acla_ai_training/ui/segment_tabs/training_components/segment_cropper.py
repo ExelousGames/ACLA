@@ -27,7 +27,7 @@ class SegmentCropperTrainingComponent(TrainingComponent):
             "segment_cropper",
             title="Segment cropper (Boundary TCN)",
             description=(
-                "Trains class-agnostic boundaries on complete session chunks. "
+                "Trains class-agnostic boundaries on complete sessions. "
                 "The session split is fixed at 90% training and 10% validation."
             ),
             render_start_form=lambda: self._render_form(default_ann_key),

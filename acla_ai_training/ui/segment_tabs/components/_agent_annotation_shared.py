@@ -291,7 +291,7 @@ def collect_parent_info(form_labels):
     annotations = st.session_state.get("current_annotations", [])
     selected_option = st.session_state.get("detailed_annotation_selector")
     parent_ann = annotations[selected_option] if (
-        selected_option is not None and selected_option < len(annotations)
+        isinstance(selected_option, int) and 0 <= selected_option < len(annotations)
     ) else None
     parent_id = parent_ann.id if parent_ann else None
 
@@ -462,7 +462,7 @@ def render_pipeline_result(result, form_start, form_end) -> None:
                     except Exception as e:
                         st.error(f"Graph {idx + 1}: failed to load image — {e}")
 
-    with st.expander("Full agent conversation log"):
+    with st.expander("Full agent conversation log"), st.container(height=350, border=False):
         for msg in result.messages:
             role = msg.get("role", "unknown").replace("_", " ").title()
             stage = msg.get("stage", "")

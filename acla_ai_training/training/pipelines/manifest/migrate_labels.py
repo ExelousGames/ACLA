@@ -134,9 +134,9 @@ def migrate_dataset_labels(
 
     summary = LabelMigrationSummary()
 
-    for session_id in store.list_chunk_ids(dataset_key):
+    for session_id in store.list_document_ids(dataset_key):
         summary.sessions_processed += 1
-        chunk = store.get_chunk(dataset_key, session_id)
+        chunk = store.get_document(dataset_key, session_id)
         segments, wrapped_key = _extract_segments(chunk)
         if not segments:
             continue
@@ -170,9 +170,9 @@ def migrate_dataset_labels(
                 if wrapped_key:
                     updated_chunk = dict(chunk)
                     updated_chunk[wrapped_key] = updated_segments
-                    store.save_chunk(dataset_key, session_id, updated_chunk)
+                    store.save_document(dataset_key, session_id, updated_chunk)
                 else:
-                    store.save_chunk(dataset_key, session_id, updated_segments)
+                    store.save_document(dataset_key, session_id, updated_segments)
 
     return summary
 

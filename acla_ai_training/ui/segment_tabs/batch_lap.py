@@ -175,7 +175,7 @@ def render_batch_lap_agent_claude(df, session_id, selected_annotation_key):
 
     progress_bar = st.progress(0.0)
     status_text = st.empty()
-    log_area = st.empty()
+    log_area = st.container(height=350, border=False).empty()
     logs = st.session_state["batch_lap_claude_logs"]
 
     def _flush_log():

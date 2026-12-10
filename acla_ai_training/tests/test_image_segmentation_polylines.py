@@ -46,14 +46,10 @@ def boundary_labels(tmp_path):
 
 def test_default_labels_contain_only_regions():
     assert read_labels() == [
-        "track", "curb", "grass", "car", "other", "fence", "car pack", "sand",
-        "Outfield asphalt road", "sky", "car interior",
-        "racing track white line", "forest", "buildings", "overhead truss structure",
-        "curb left", "curb right", "grass left", "grass right",
-        "fence left", "fence right", "sand left", "sand right",
-        "outfield asphalt road left", "outfield asphalt road right",
-        "racing track white line left", "racing track white line right",
-        "forest left", "forest right", "buildings left", "buildings right",
+        "asphalt road", "curb", "grass", "car", "other", "fence", "car pack", "sand",
+        "sky", "car interior", "white line", "dash line", "forest", "buildings",
+        "overhead truss structure", "back mirror", "destoryable", "wrong way sign",
+        "alternative road", "directly drivable",
     ]
 
 
@@ -105,7 +101,7 @@ def test_valid_polylines_export_nonempty_masks(tmp_path, points, boundary_labels
     ([[10, 10], [101, 20]], "inside the image"),
 ])
 def test_invalid_polylines_fail_before_writing_output(tmp_path, points, message):
-    _annotations(tmp_path, [{"label": "track", "shape_type": "linestrip", "points": points}])
+    _annotations(tmp_path, [{"label": "asphalt road", "shape_type": "linestrip", "points": points}])
     with pytest.raises(ValueError, match=message):
         prepare_dataset(tmp_path / "train", tmp_path / "val", tmp_path / "out")
     assert not (tmp_path / "out").exists()
@@ -113,7 +109,7 @@ def test_invalid_polylines_fail_before_writing_output(tmp_path, points, message)
 
 @pytest.mark.parametrize("width", [0, 1, -1, 2.5, float("nan")])
 def test_invalid_polyline_width_fails_before_writing_output(tmp_path, width):
-    _annotations(tmp_path, [{"label": "track", "shape_type": "linestrip", "points": [[10, 10], [90, 90]]}])
+    _annotations(tmp_path, [{"label": "asphalt road", "shape_type": "linestrip", "points": [[10, 10], [90, 90]]}])
     with pytest.raises(ValueError, match="Polyline width"):
         prepare_dataset(tmp_path / "train", tmp_path / "val", tmp_path / "out", polyline_width=width)
     assert not (tmp_path / "out").exists()
@@ -162,14 +158,14 @@ def test_line_with_more_than_two_points_is_rejected(tmp_path, boundary_labels):
     assert not (tmp_path / "out").exists()
 
 
-@pytest.mark.parametrize(("names", "mask_ratio"), [
-    (["track", "left_boundary"], 1),
-    ({0: "right_boundary", 1: "track"}, 1),
-    (["track", "curb left"], None),
-    ({0: "grass right", 1: "track"}, None),
-    (read_labels(), None),
+@pytest.mark.parametrize(("names", "augmentation_override", "mask_ratio"), [
+    (["track", "left_boundary"], 0.0, 1),
+    ({0: "right_boundary", 1: "track"}, 0.0, 1),
+    (["track", "curb left"], 0.0, None),
+    ({0: "grass right", 1: "track"}, 0.0, None),
+    (read_labels(), None, None),
 ])
-def test_training_preserves_side_labels(tmp_path, monkeypatch, names, mask_ratio):
+def test_training_preserves_side_labels(tmp_path, monkeypatch, names, augmentation_override, mask_ratio):
     import sys
 
     data = tmp_path / "data.yaml"
@@ -180,8 +176,8 @@ def test_training_preserves_side_labels(tmp_path, monkeypatch, names, mask_ratio
     train_model(data, upload=False)
 
     options = model.train.call_args.kwargs
-    assert options["fliplr"] == 0.0
-    assert options["flipud"] == 0.0
-    assert options["copy_paste"] == 0.0
+    assert options.get("fliplr") == augmentation_override
+    assert options.get("flipud") == augmentation_override
+    assert options.get("copy_paste") == augmentation_override
     assert options.get("mask_ratio") == mask_ratio
     assert options["overlap_mask"] is False

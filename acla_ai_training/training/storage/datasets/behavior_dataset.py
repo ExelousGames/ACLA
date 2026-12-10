@@ -33,17 +33,17 @@ class BehaviorStreamingDataset(IterableDataset):
         self.expected_features = expected_features
 
     def __iter__(self):
-        for chunk in self.store.get_cached_data_chunks(self.cache_key):
-            if isinstance(chunk, list):
-                chunk_data = chunk
-            elif isinstance(chunk, dict) and "data" in chunk:
-                chunk_data = chunk["data"]
-            elif isinstance(chunk, dict) and "payload" in chunk:
-                chunk_data = [chunk["payload"]]
+        for payload in self.store.iter_documents(self.cache_key):
+            if isinstance(payload, list):
+                records = payload
+            elif isinstance(payload, dict) and "data" in payload:
+                records = payload["data"]
+            elif isinstance(payload, dict) and "payload" in payload:
+                records = [payload["payload"]]
             else:
-                chunk_data = [chunk]
+                records = [payload]
 
-            for raw_segment in chunk_data:
+            for raw_segment in records:
                 if not isinstance(raw_segment, dict):
                     continue
                 try:

@@ -15,16 +15,23 @@ import httpx
 from . import DEFAULT_LABELS, PACKAGE_DIR, WORKSPACE_DIR, read_labels
 
 
+def _print_prepared_datasets(data: Path) -> None:
+    print(f"Dataset ready: {data}", flush=True)
+    for companion in sorted(data.parent.glob("*/data.yaml")):
+        print(f"Dataset ready ({companion.parent.name}): {companion}", flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Annotate and train racing-image segmentation.")
     commands = parser.add_subparsers(dest="command", required=True)
+    labels_help = "Label layer JSON file or directory of layer JSON files (legacy .txt also accepted)."
 
     annotate = commands.add_parser("annotate", help="Open Labelme on the desktop or in a browser.")
     annotate.add_argument(
         "images", type=Path, nargs="?",
         help="Directory of images (including nested folders); omit to choose with Open Dir in Labelme.",
     )
-    annotate.add_argument("--labels", type=Path, default=DEFAULT_LABELS)
+    annotate.add_argument("--labels", type=Path, default=DEFAULT_LABELS, help=labels_help)
     annotate.add_argument(
         "--annotated-only", action="store_true",
         help="Show only images with saved Labelme JSON annotations.",
@@ -37,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     prepare = commands.add_parser("prepare", help="Convert Labelme train/val folders to a YOLO dataset.")
     prepare.add_argument("--train", type=Path, required=True)
     prepare.add_argument("--val", type=Path, required=True)
-    prepare.add_argument("--labels", type=Path, default=DEFAULT_LABELS)
+    prepare.add_argument("--labels", type=Path, default=DEFAULT_LABELS, help=labels_help)
     prepare.add_argument(
         "--polyline-width", type=int, default=8,
         help="Polyline stroke thickness in original-image pixels (minimum 2, default 8).",
@@ -55,7 +62,7 @@ def main(argv: list[str] | None = None) -> int:
     train.add_argument("--name", default="train")
     train.add_argument("--no-upload", action="store_true", help="Keep the checkpoint local without uploading.")
     train.add_argument("--upload-name", default="track-segments", help="Model name in the backend store.")
-    prepared = commands.add_parser("train", parents=[train], help="Train a prepared YOLO dataset.")
+    prepared = commands.add_parser("train", parents=[train], help="Train prepared segmentation layers.")
     prepared.add_argument("--data", type=Path, required=True, help="Prepared data.yaml file.")
 
     position = argparse.ArgumentParser(add_help=False)
@@ -95,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     automatic.add_argument("--seed", type=int, default=42, help="New split shuffle seed (default: 42).")
     automatic.add_argument("--rebuild-split", action="store_true", help="Replace saved lists using all current annotations.")
     automatic.add_argument("--prepare-only", action="store_true", help="Save the split and export data without training.")
-    automatic.add_argument("--labels", type=Path, default=DEFAULT_LABELS)
+    automatic.add_argument("--labels", type=Path, default=DEFAULT_LABELS, help=labels_help)
     automatic.add_argument("--polyline-width", type=int, default=8)
 
     upload = commands.add_parser("upload", help="Export and upload a segmentation model as ONNX without retraining.")
@@ -158,7 +165,10 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.images is not None and not args.images.is_dir():
             parser.error(f"Image directory does not exist: {args.images}")
-        read_labels(args.labels)
+        try:
+            read_labels(args.labels)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
         if importlib.util.find_spec("labelme") is None:
             parser.error(
                 "Rebuild the ai_training Docker image, or install Labelme locally with: "
@@ -198,7 +208,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
-        print(f"Dataset ready: {data}")
+        _print_prepared_datasets(data)
         return 0
 
     if args.command == "train-labelme":
@@ -212,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
-        print(f"Dataset ready: {args.data}", flush=True)
+        _print_prepared_datasets(args.data)
         if args.prepare_only:
             return 0
 
@@ -225,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
             project=args.project, name=args.name,
             upload=not args.no_upload, upload_name=args.upload_name,
         )
-    except RuntimeError as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         parser.error(str(exc))
     return 0
 

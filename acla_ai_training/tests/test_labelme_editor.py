@@ -11,6 +11,16 @@ from training.image_segmentation import PACKAGE_DIR
 from training.image_segmentation.labelme_editor import create_main_window, polyline_polygon_points
 
 
+def test_ai_annotation_can_resolve_a_cached_model(monkeypatch):
+    download = pytest.importorskip("labelme.widgets.download")
+    import osam
+
+    model_type = osam.apis.get_model_type_by_name("efficientsam:10m")
+    # Exercise Labelme's AI drawing path without downloading model weights.
+    monkeypatch.setattr(model_type, "get_size", lambda: 1)
+    assert download.download_ai_model("efficientsam:10m", parent=None)
+
+
 @pytest.mark.parametrize("points", [
     [(10, 20), (30, 20)],
     [(20, 10), (20, 30)],

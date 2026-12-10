@@ -167,6 +167,124 @@ def test_failed_training_never_uploads(trained, monkeypatch):
     upload.assert_not_awaited()
 
 
+def test_paired_training_runs_both_datasets_before_publishing(trained, monkeypatch):
+    driving_use = trained.data.parent / "driving-use" / "data.yaml"
+    driving_use.parent.mkdir()
+    driving_use.write_text("names: [directly drivable, alternative road]\n")
+    road_network = MagicMock(task="segment")
+    trained.factory.side_effect = [trained.network, road_network]
+    upload = AsyncMock(return_value={"_id": "saved-model"})
+    monkeypatch.setattr(publication, "upload_checkpoint", upload)
+    road_network.train.side_effect = lambda **kwargs: upload.assert_not_awaited()
+
+    assert train_model(trained.data) is trained.network.train.return_value
+
+    assert trained.network.train.call_args.kwargs["data"] == str(trained.data)
+    options = road_network.train.call_args.kwargs
+    assert options["data"] == str(driving_use)
+    assert Path(options["project"]) == trained.checkpoint.parent.parent
+    assert options["name"] == "driving-use"
+    upload.assert_awaited_once_with(trained.checkpoint, name="track-segments")
+
+
+def test_pair_upload_links_specific_companion_before_publishing_surface(trained, monkeypatch):
+    checkpoint = trained.checkpoint.parent.parent / "driving-use" / "weights" / "last.pt"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"driving-use checkpoint")
+    artifact = checkpoint.with_suffix(".onnx")
+    artifact.write_bytes(b"driving-use graph")
+    road_model = SimpleNamespace(
+        task="segment", names={0: "alternative road", 1: "directly drivable"},
+        ckpt=trained.saved_model.ckpt, export=MagicMock(return_value=str(artifact)),
+    )
+    trained.factory.side_effect = [trained.saved_model, road_model]
+    sent = []
+    companion_id = "a" * 24
+
+    async def send(_, model_file, filename, metadata):
+        sent.append((model_file.read(), filename, metadata))
+        return {"_id": companion_id if len(sent) == 1 else "b" * 24}
+
+    monkeypatch.setattr(publication, "upload_ultralytics_model", send)
+    record = asyncio.run(publication.upload_checkpoint(trained.checkpoint, backend_service=object()))
+
+    assert record == {"_id": "b" * 24}
+    assert len(sent) == 2
+    road, surface = sent
+    assert road[:2] == (artifact.read_bytes(), "last.onnx")
+    assert road[2]["classNames"] == ["alternative road", "directly drivable"]
+    assert road[2]["metadata"]["segmentationLayer"] == "driving-use"
+    assert surface[:2] == (trained.artifact.read_bytes(), "best.onnx")
+    assert surface[2]["metadata"]["drivingUseModelId"] == companion_id
+
+
+def test_incomplete_pair_does_not_publish_surface(trained, monkeypatch):
+    (trained.checkpoint.parent.parent / "driving-use").mkdir()
+    send = AsyncMock()
+    monkeypatch.setattr(publication, "upload_ultralytics_model", send)
+
+    with pytest.raises(ValueError, match="Checkpoint is missing"):
+        asyncio.run(publication.upload_checkpoint(trained.checkpoint, backend_service=object()))
+
+    send.assert_not_awaited()
+
+
+def test_named_training_and_upload_preserve_layers_in_onnx_and_backend_metadata(trained, monkeypatch):
+    import onnx
+
+    layers = ["scenery", "routes"]
+    trained.data.write_text("names: [track, car]\nsegmentationLayer: scenery\nsegmentationLayers: [scenery, routes]\n")
+    route_data = trained.data.parent / "routes" / "data.yaml"
+    route_data.parent.mkdir()
+    route_data.write_text("names: [exit lane]\nsegmentationLayer: routes\nsegmentationLayers: [routes]\n")
+    run = trained.checkpoint.parent.parent
+    route_checkpoint = run / "routes" / "weights" / "best.pt"
+    route_artifact = route_checkpoint.with_suffix(".onnx")
+    route_network = MagicMock(task="segment")
+
+    def save_route_weights(**kwargs):
+        route_checkpoint.parent.mkdir()
+        route_checkpoint.write_bytes(b"routes checkpoint")
+
+    route_network.train.side_effect = save_route_weights
+    route_model = SimpleNamespace(
+        task="segment", names={0: "exit lane"}, ckpt=trained.saved_model.ckpt,
+        export=MagicMock(return_value=str(route_artifact)),
+    )
+    trained.factory.side_effect = [trained.network, route_network, trained.saved_model, route_model]
+
+    train_model(trained.data, upload=False)
+
+    assert Path(route_network.train.call_args.kwargs["data"]) == route_data
+    assert route_network.train.call_args.kwargs["name"] == "routes"
+    for layer, folder, artifact in (("scenery", run, trained.artifact), ("routes", run / "routes", route_artifact)):
+        assert json.loads((folder / "segmentation.json").read_text()) == {
+            "segmentationLayer": layer, "segmentationLayers": layers,
+        }
+        graph = onnx.helper.make_model(onnx.helper.make_graph([], layer, [], []))
+        onnx.helper.set_model_props(graph, {"task": "segment"})
+        onnx.save(graph, artifact)
+
+    sent = []
+    role_id = "a" * 24
+
+    async def send(_, model_file, filename, info):
+        graph = onnx.load_model_from_string(model_file.read())
+        sent.append((info["metadata"], {entry.key: entry.value for entry in graph.metadata_props}))
+        return {"_id": role_id if len(sent) == 1 else "b" * 24}
+
+    monkeypatch.setattr(publication, "upload_ultralytics_model", send)
+    asyncio.run(publication.upload_checkpoint(trained.checkpoint, backend_service=object()))
+
+    assert [info["segmentationLayer"] for info, _ in sent] == ["routes", "scenery"]
+    assert [info["segmentationPrimary"] for info, _ in sent] == [False, True]
+    assert sent[1][0]["segmentationLayerModelIds"] == {"routes": role_id}
+    for info, props in sent:
+        assert info["segmentationLayers"] == json.loads(props["segmentationLayers"]) == layers
+        assert props["segmentationLayer"] == info["segmentationLayer"]
+        assert props["task"] == "segment"
+
+
 @pytest.mark.parametrize("failure", [httpx.ReadTimeout("upload timed out"), RuntimeError("export failed")])
 def test_publication_failure_reports_preserved_checkpoint_without_retry(trained, monkeypatch, failure):
     before = trained.checkpoint.read_bytes()

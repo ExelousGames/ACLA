@@ -585,7 +585,7 @@ def render_lap_staged_review(
 
     conversation_messages = list(staged.get("messages") or [])
     if conversation_messages:
-        with st.expander("Full agent conversation log"):
+        with st.expander("Full agent conversation log"), st.container(height=350, border=False):
             for msg in conversation_messages:
                 if not isinstance(msg, dict):
                     continue
@@ -602,7 +602,7 @@ def render_lap_staged_review(
                 st.text(str(content))
                 st.markdown("---")
     elif staged.get("transcript"):
-        with st.expander("Full agent conversation log"):
+        with st.expander("Full agent conversation log"), st.container(height=350, border=False):
             st.text(str(staged["transcript"]))
 
     if staged.get("rendered_images"):

@@ -15,8 +15,8 @@ def remove_dataset_track_labels(store: Any, dataset_key: str, *, dry_run: bool =
         raise ValueError(f"Dataset {dataset_key!r} not in store.")
 
     summary = dict(sessions_processed=0, sessions_updated=0, segments_updated=0, labels_removed=0)
-    for session_id in store.list_chunk_ids(dataset_key):
-        chunk = store.get_chunk(dataset_key, session_id)
+    for session_id in store.list_document_ids(dataset_key):
+        chunk = store.get_document(dataset_key, session_id)
         segments, wrapped_key = _extract_segments(chunk)
         summary["sessions_processed"] += 1
         updated = []
@@ -40,7 +40,7 @@ def remove_dataset_track_labels(store: Any, dataset_key: str, *, dry_run: bool =
         summary["labels_removed"] += removed_here
         if not dry_run:
             payload = {**chunk, wrapped_key: updated} if wrapped_key else updated
-            if not store.save_chunk(dataset_key, session_id, payload):
+            if not store.save_document(dataset_key, session_id, payload):
                 raise RuntimeError(f"Failed to save {dataset_key!r} session {session_id!r}.")
     return summary
 

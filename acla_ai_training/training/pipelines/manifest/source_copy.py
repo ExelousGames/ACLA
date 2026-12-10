@@ -1,15 +1,14 @@
-"""Source-copy helpers for source-mode annotation nodes.
-
-Source-mode annotations read from a private copy of their configured input.
-Refreshing that copy preserves copied rows whose selected input identity field
-is referenced by the selected output field.
-"""
+"""Refresh private annotation inputs while keeping rows marked by edits."""
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
+from itertools import zip_longest
 import json
 from typing import Any, Mapping, Sequence
+
+from training.pipelines.manifest.source_row_policy import SourceRowPolicy
 
 
 SOURCE_COPY_SUFFIX = "__source_copy"
@@ -143,13 +142,13 @@ def _collect_protected_identities(
     try:
         if not store.has_cached_data(output_key):
             return protected
-        output_chunk_ids = list(store.list_chunk_ids(output_key))
+        output_chunk_ids = list(store.list_document_ids(output_key))
     except Exception:
         return protected
 
     for chunk_id in output_chunk_ids:
         try:
-            payload = store.get_chunk(output_key, chunk_id)
+            payload = store.get_document(output_key, chunk_id)
         except Exception:
             continue
         if reference.output_path == CHUNK_ID_PATH:
@@ -283,7 +282,7 @@ def _merge_preserving_dictionary_entries(
     return merged, preserved
 
 
-def sync_source_copy(
+def _sync_legacy_source_copy(
     store: Any,
     *,
     source_key: str,
@@ -302,7 +301,7 @@ def sync_source_copy(
 
     try:
         copied_chunk_ids = (
-            set(store.list_chunk_ids(copy_key))
+            set(store.list_document_ids(copy_key))
             if store.has_cached_data(copy_key)
             else set()
         )
@@ -310,7 +309,7 @@ def sync_source_copy(
         copied_chunk_ids = set()
 
     try:
-        source_chunk_ids = list(store.list_chunk_ids(source_key))
+        source_chunk_ids = list(store.list_document_ids(source_key))
     except Exception as exc:
         summary.read_failures.append(f"{source_key}: {exc}")
         return summary
@@ -318,7 +317,7 @@ def sync_source_copy(
     summary.source_chunks_total = len(source_chunk_ids)
     for chunk_id in source_chunk_ids:
         try:
-            payload = store.get_chunk(source_key, chunk_id)
+            payload = store.get_document(source_key, chunk_id)
         except Exception as exc:
             summary.read_failures.append(f"{chunk_id}: {exc}")
             continue
@@ -330,7 +329,7 @@ def sync_source_copy(
         payload_to_save = payload
         if is_existing_chunk:
             try:
-                existing_payload = store.get_chunk(copy_key, chunk_id)
+                existing_payload = store.get_document(copy_key, chunk_id)
             except Exception as exc:
                 summary.read_failures.append(f"{copy_key}/{chunk_id}: {exc}")
                 existing_payload = None
@@ -348,7 +347,7 @@ def sync_source_copy(
                     continue
 
         try:
-            saved = store.save_chunk(copy_key, chunk_id, payload_to_save)
+            saved = store.save_document(copy_key, chunk_id, payload_to_save)
         except Exception as exc:
             summary.write_failures.append(f"{chunk_id}: {exc}")
             continue
@@ -364,12 +363,179 @@ def sync_source_copy(
     return summary
 
 
+_INITIALIZED = "__source_edit_tracking_initialized__"
+
+
+def source_edit_key(copy_key: str, *, single_file: bool = False) -> str:
+    return f"{copy_key}__file_edits" if single_file else f"{copy_key}__edits"
+
+
+def count_source_edits(store: Any, copy_key: str) -> int:
+    key = source_edit_key(copy_key, single_file=store.is_file_dataset(copy_key))
+    return sum(
+        len(marker) if isinstance(marker, list) else int(marker is True)
+        for doc_id in store.list_document_ids(key)
+        if doc_id != _INITIALIZED
+        for marker in [store.get_document(key, doc_id)]
+    )
+
+
+def mark_source_edit(store, copy_key, document_id, *, before, after, row_policy=None) -> None:
+    if before == after:
+        return
+    single_file = store.is_file_dataset(copy_key)
+    key = source_edit_key(copy_key, single_file=single_file)
+    marker = store.get_document(key, document_id)
+    edited = True
+    if single_file:
+        if row_policy is None:
+            raise ValueError("Single-file annotations need a component row policy.")
+        source = store.get_document(copy_key, document_id)
+        edited = sorted(
+            set(marker or []) | row_policy.affected(
+                row_policy.rows(source), before, after,
+            )
+        )
+    if edited and edited != marker and not store.save_document(key, document_id, edited):
+        raise OSError(f"Could not mark source edits for {document_id!r}")
+
+
+def _merged_file_rows(source, existing, marked, policy):
+    old = {policy.identity(row, i): row for i, row in enumerate(policy.rows(existing))}
+    incoming = {policy.identity(row, i): row for i, row in enumerate(policy.rows(source))}
+    preserved = marked & old.keys()
+    updated = [
+        old[identity] if identity in preserved else row
+        for identity, row in incoming.items()
+    ]
+    updated.extend(row for identity, row in old.items() if identity in preserved and identity not in incoming)
+    return policy.replace_rows(source, updated) if preserved else source, len(preserved)
+
+
+def sync_source_copy(
+    store: Any, *, source_key: str, copy_key: str, output_key: str | None = None,
+    protection_reference: ProtectionReference | Mapping[str, Any] | None = None,
+    row_policy: SourceRowPolicy | None = None,
+) -> SourceCopySummary:
+    """Copy a complete input and preserve marked files or component rows on refresh."""
+    if protection_reference is not None and row_policy is None:
+        return _sync_legacy_source_copy(
+            store, source_key=source_key, copy_key=copy_key, output_key=output_key,
+            protection_reference=protection_reference,
+        )
+    with getattr(store, "annotation_lock", nullcontext()):
+        return _sync_tracked_source_copy(store, source_key, copy_key, output_key, protection_reference, row_policy)
+
+
+def _same_contents(source, copy) -> bool:
+    block_size = 128 * 1024
+    with source.open("rb") as first, copy.open("rb") as second:
+        return all(left == right for left, right in zip_longest(
+            iter(lambda: first.read(block_size), b""),
+            iter(lambda: second.read(block_size), b""),
+        ))
+
+
+def _legacy_marked_documents(store, copy_key, existing, output_key, legacy):
+    reference = _coerce_reference(legacy)
+    identities = _collect_protected_identities(store, output_key, reference)
+    marked = existing & set(store.list_document_ids(output_key))
+    for document_id in existing - marked:
+        if reference.input_path == CHUNK_ID_PATH:
+            if _identity(document_id) in identities:
+                marked.add(document_id)
+            continue
+        payload = store.get_document(copy_key, document_id)
+        if reference.input_path == DICTIONARY_KEY_PATH and isinstance(payload, dict):
+            matched = any(_identity(key) in identities for key in payload)
+        else:
+            matched = any(_row_identity(row, reference.input_path) in identities for row in _rows_from_payload(payload))
+        if matched:
+            marked.add(document_id)
+    return marked
+
+
+def _sync_tracked_source_copy(store, source_key, copy_key, output_key, legacy, policy):
+    summary = SourceCopySummary(source_key, copy_key)
+    physical = hasattr(store, "dataset_path")
+    is_file = physical and store.is_file_dataset(source_key)
+    if source_key == copy_key or (
+        physical and store.dataset_path(source_key).resolve() == store.dataset_path(copy_key).resolve()
+    ):
+        raise ValueError("The source copy must have a distinct location.")
+    marks = source_edit_key(copy_key, single_file=is_file)
+    ids = store.list_document_ids(source_key)
+    existing = set(store.list_document_ids(copy_key))
+    summary.source_chunks_total = len(ids)
+    if legacy and not is_file and output_key and not store.get_document(marks, _INITIALIZED):
+        for ident in _legacy_marked_documents(store, copy_key, existing, output_key, legacy):
+            if not store.save_document(marks, ident, True):
+                raise OSError(f"Could not migrate edit mark for {ident!r}")
+        if not store.save_document(marks, _INITIALIZED, True):
+            raise OSError("Could not record source edit migration")
+
+    if is_file and (not existing or not store.has_cached_data(marks)):
+        if existing and _same_contents(store.dataset_path(source_key), store.dataset_path(copy_key)):
+            summary.chunks_skipped_unchanged = len(ids)
+        elif store.copy_dataset_file(source_key, copy_key):
+            summary.chunks_copied = sum(ident not in existing for ident in ids)
+            summary.chunks_updated = sum(ident in existing for ident in ids)
+        else:
+            summary.write_failures.append(copy_key)
+        return summary
+
+    for ident in ids:
+        present = ident in existing
+        marker = store.get_document(marks, ident) if present else None
+        try:
+            if marker is True and not is_file:
+                summary.rows_preserved += 1
+                summary.chunks_skipped_unchanged += 1
+                continue
+            if physical and not is_file:
+                src, dest = (store.document_path(key, ident) for key in (source_key, copy_key))
+                if present and _same_contents(src, dest):
+                    summary.chunks_skipped_unchanged += 1
+                    continue
+                saved = store.copy_document(source_key, copy_key, ident)
+            else:
+                source = store.get_document(source_key, ident)
+                previous = store.get_document(copy_key, ident) if present else None
+                payload = source
+                if marker and is_file:
+                    if policy is None:
+                        raise ValueError("Single-file annotations need a component row policy.")
+                    payload, preserved = _merged_file_rows(source, previous, set(marker), policy)
+                    summary.rows_preserved += preserved
+                if present and payload == previous:
+                    summary.chunks_skipped_unchanged += 1
+                    continue
+                saved = (
+                    store.copy_document(source_key, copy_key, ident, payload=payload)
+                    if physical else store.save_document(copy_key, ident, payload)
+                )
+        except (OSError, TypeError, ValueError) as exc:
+            summary.read_failures.append(f"{ident}: {exc}")
+            continue
+        if not saved:
+            summary.write_failures.append(ident)
+        elif present:
+            summary.chunks_updated += 1
+        else:
+            summary.chunks_copied += 1
+    return summary
+
+
+
 __all__ = [
     "CHUNK_ID_PATH",
     "DICTIONARY_KEY_PATH",
     "SOURCE_COPY_SUFFIX",
     "ProtectionReference",
     "SourceCopySummary",
+    "count_source_edits",
+    "mark_source_edit",
     "source_copy_key",
+    "source_edit_key",
     "sync_source_copy",
 ]

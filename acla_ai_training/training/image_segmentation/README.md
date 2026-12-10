@@ -128,8 +128,13 @@ small or thin region, only collinear points are removed.
 Existing shapes are preserved, and predictions are added as one undoable edit.
 Review the generated polygons with **Edit Shapes**; the normal auto-save setting
 also applies to generated annotations. A custom model's labels must be present
-in the editor's labels file (use `--labels` when needed). Backend or prediction errors
-leave the current annotations unchanged.
+in the editor's labels file (use `--labels` when needed). Legacy left/right curb,
+grass, fence, sand, forest, and buildings predictions use their merged label when
+the directional label is absent. Legacy `racing track white line` predictions and
+left/right variants of outfield asphalt road, racing track white line, and pit lane
+use `white line` in the default editor. Legacy `track`, `pit lane`, and
+`Outfield asphalt road` predictions use `asphalt road`.
+Backend or prediction errors leave the current annotations unchanged.
 
 For an open polyline, press **Ctrl+L**, click along the line, then double-click to
 finish and choose its label. Polylines use Labelme's default display style.
@@ -146,11 +151,16 @@ adjacent segment lengths, and the polygon is clipped to the image edges.
 Consecutive duplicate points are ignored. Choose the label as usual; the saved
 annotation is a polygon.
 
-The class IDs follow the order in `labels.txt`:
+LabelMe loads the [road-surface](label_layers/road-surface.json) and
+[driving-use](label_layers/driving-use.json) label definitions. Each JSON declares
+its `layer` name and ordered `labels` list. Each model assigns class IDs from zero
+using its own layer's order.
+
+### Road surface
 
 | ID | Label | Region |
 | --- | --- | --- |
-| 0 | track | Full track surface within the image, including reasonably inferred parts hidden by cars |
+| 0 | asphalt road | Track surface, pit lanes, and outfield asphalt roads |
 | 1 | curb | Full curb regions, including reasonably inferred parts hidden by cars or car packs |
 | 2 | grass | Full grass regions, including reasonably inferred parts hidden by cars or car packs |
 | 3 | car | One polygon per visible car |
@@ -158,48 +168,47 @@ The class IDs follow the order in `labels.txt`:
 | 5 | fence | Full fence regions, including reasonably inferred parts hidden by cars or car packs |
 | 6 | car pack | Regions annotated as a pack of cars |
 | 7 | sand | Full sand regions, including reasonably inferred parts hidden by cars or car packs |
-| 8 | Outfield asphalt road | Visible asphalt road regions outside the track |
-| 9 | sky | Full sky regions, including reasonably inferred parts hidden by cars or car packs |
-| 10 | car interior | Visible car interior regions |
-| 11 | racing track white line | Full white line markings, including reasonably inferred parts hidden by cars or car packs |
+| 8 | sky | Full sky regions, including reasonably inferred parts hidden by cars or car packs |
+| 9 | car interior | Visible car interior regions |
+| 10 | white line | Full white line markings, including reasonably inferred parts hidden by cars or car packs |
+| 11 | dash line | Dashed line markings |
 | 12 | forest | Visible forest regions |
 | 13 | buildings | Visible building regions |
 | 14 | overhead truss structure | Visible overhead truss structures |
-| 15 | curb left | Left-side curb regions |
-| 16 | curb right | Right-side curb regions |
-| 17 | grass left | Left-side grass regions |
-| 18 | grass right | Right-side grass regions |
-| 19 | fence left | Left-side fence regions |
-| 20 | fence right | Right-side fence regions |
-| 21 | sand left | Left-side sand regions |
-| 22 | sand right | Right-side sand regions |
-| 23 | outfield asphalt road left | Left-side asphalt road regions outside the track |
-| 24 | outfield asphalt road right | Right-side asphalt road regions outside the track |
-| 25 | racing track white line left | Left-side white line markings |
-| 26 | racing track white line right | Right-side white line markings |
-| 27 | forest left | Left-side forest regions |
-| 28 | forest right | Right-side forest regions |
-| 29 | buildings left | Left-side building regions |
-| 30 | buildings right | Right-side building regions |
+| 15 | back mirror | Back mirror regions |
+| 16 | destoryable | Destroyable objects |
+| 17 | wrong way sign | Wrong-way signs |
 
-The left/right variants are appended so existing labels keep their class IDs.
-Choose a side-specific label when annotating a particular side of the track from
-the driver's perspective. The original labels remain available for unsided regions
-and existing annotations. Side-specific variants follow the same visibility and
-occlusion policy as their original region class below.
+### Driving use
 
-For `track`, `grass`, `fence`, `curb`, `sand`, `sky`, and `racing track white line`,
-trace the continuous outer boundaries, including portions behind a `car` or
-`car pack` where the region's continuation is reasonably clear. Do not cut holes
-or split these polygons around cars or car packs. This is amodal segmentation:
-each mask describes the region's extent, including occupied areas. For `track`,
-this also applies to other foreground objects. Annotate cars and car packs
+| ID | Label | Region |
+| --- | --- | --- |
+| 0 | alternative road | Driving use of a secondary route |
+| 1 | directly drivable | Driving use of the current route |
+
+Use `asphalt road` for the surface and add a driving-use polygon where the route
+is known. The surface and driving-use polygons can cover the same pixels,
+including an identical outline. Treat the two driving-use labels as distinct
+routes, with the boundary at the visible split or merge.
+
+Curb, grass, fence, sand, forest, and buildings use the same class on either side.
+Use `white line` for racing track white lines and the former left/right variants
+of outfield asphalt road and pit lane. Merging these labels changes later class
+IDs. Prepare a new dataset before training with the merged labels. Existing
+trained models retain their original class IDs.
+
+For the track surface within `asphalt road` and for `grass`, `fence`, `curb`, `sand`,
+`sky`, and `white line`, trace the continuous outer boundaries, including portions
+behind a `car` or `car pack` where the region's continuation is reasonably clear.
+Do not cut holes or split these polygons around cars or car packs. In amodal
+segmentation, each mask describes the region's extent, including occupied areas.
+For the track surface, this also applies to other foreground objects. Annotate cars and car packs
 separately; their polygons may overlap these region polygons. Use nearby video
 frames to resolve uncertain boundaries when possible, and avoid inventing hidden
 turns or edges without supporting evidence.
 
-For the other region classes, trace visible boundaries and draw disconnected visible
-pieces as separate polygons. Annotate all instances of the chosen classes in each
+For pit lanes, outfield asphalt roads, and the other region classes, trace visible
+boundaries and draw disconnected visible pieces as separate polygons. Annotate all instances of the chosen classes in each
 image. Unannotated pixels are background; `other` is an explicit class, not an
 automatic background label. Each shape becomes a separate instance. Holes and
 Labelme group IDs are not merged. Use polygons for regions; rectangles and AI mask
@@ -209,9 +218,11 @@ Apply this policy consistently to training and validation images. Review existin
 visible-only annotations of these regions and prepare a new dataset after revising them;
 training does not automatically fill missing sections in the source polygons.
 
-To add specific regions such as gravel or barriers, append labels to a copy of
-`labels.txt` and pass that file with `--labels path/to/labels.txt` to both
-`annotate` and `prepare`. Preserve the class order for existing datasets/models.
+To add regions such as gravel or barriers, copy `label_layers/`, append the
+labels to the appropriate JSON, and pass `--labels path/to/label_layers` to
+`annotate`, `prepare`, or `train-labelme`. A single layer JSON also works with
+`--labels`. Set `"primary": true` on the main layer when using a directory with
+multiple layers. Preserve the class order for existing datasets and models.
 Keep the original images alongside their JSON files (image bytes are not embedded).
 
 ## Split and start training
@@ -307,6 +318,12 @@ modified. An existing output directory is refused; choose a new output path when
 preparing a revised dataset. Relative paths in `data.yaml` work on both the host
 and its `/app` Docker mount.
 
+The main `data.yaml` uses the primary layer's classes and lists the exported
+layers in `segmentationLayers`. Each companion with annotated frames has its own
+`<layer>/data.yaml`, with `segmentationLayer` identifying the output. Companion
+datasets use the same split assignments and include frames explicitly annotated
+with a class from that layer. Each exported layer needs frames in both splits.
+
 ## Train
 
 Both `train` and `train-labelme` default to pretrained YOLO26 nano segmentation
@@ -359,14 +376,22 @@ Checkpoints and metrics go under `storage/image_segmentation/runs/train*/`, incl
 location. In Docker these defaults live under `/app/storage/image_segmentation/`
 and persist in the host's `acla_ai_training/storage/image_segmentation/` directory.
 After successful training, both `train` and `train-labelme` (including
-`scripts/train_labelme.py`) export the actual run's `best.pt` to `best.onnx` and
-upload only that ONNX graph to `POST /ai-model/ultralytics`. If there is no best
+`scripts/train_labelme.py`) export each trained model's `best.pt` to `best.onnx`
+and upload the ONNX graphs to `POST /ai-model/ultralytics`. If there is no best
 checkpoint, `last.pt` is exported to `last.onnx` instead. Exports use ONNX opset 17,
 fixed batch size 1, and the training image size, with raw segmentation outputs.
 Local checkpoints and ONNX exports are preserved; `.pt` files are never uploaded.
 Use `--upload-name track-segments` to set the backend model name
 (default: `track-segments`), or `--no-upload` to
 train offline without exporting or publishing.
+
+For each companion dataset, both commands train a model under a directory named
+by its layer, such as `driving-use/` under the primary run. Each run records its
+own `segmentationLayer` and all trained `segmentationLayers` in `segmentation.json`.
+Those fields also appear in the exported ONNX graph and backend model metadata.
+Publication uploads companion models first and links them from the primary
+record. **Custom Annotate** loads the linked models and adds their polygons to the
+same image. To republish the run, pass the primary checkpoint to `upload`.
 
 ## Predict signed position differences from images
 
@@ -885,7 +910,11 @@ Save `model-metadata.json` with the class names from the trained dataset's
 {
   "name": "track-segments",
   "task": "segment",
-  "classNames": ["track", "curb", "grass", "car", "other", "fence", "car pack", "sand", "Outfield asphalt road"],
+  "classNames": [
+    "asphalt road", "curb", "grass", "car", "other", "fence", "car pack", "sand",
+    "sky", "car interior", "white line", "dash line", "forest", "buildings",
+    "overhead truss structure", "back mirror", "destoryable", "wrong way sign"
+  ],
   "metadata": {
     "artifactFormat": "onnx",
     "baseModel": "yolo26n-seg.pt",

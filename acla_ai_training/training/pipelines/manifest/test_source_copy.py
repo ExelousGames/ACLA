@@ -30,33 +30,33 @@ class MemoryStore:
     def has_cached_data(self, cache_key: str) -> bool:
         return bool(self.data.get(cache_key))
 
-    def list_chunk_ids(self, cache_key: str) -> list[str]:
+    def list_document_ids(self, cache_key: str) -> list[str]:
         return sorted(self.data.get(cache_key, {}).keys())
 
-    def get_chunk(self, cache_key: str, chunk_id: str):
+    def get_document(self, cache_key: str, chunk_id: str):
         return self.data.get(cache_key, {}).get(chunk_id)
 
-    def save_chunk(self, cache_key: str, chunk_id: str, payload) -> bool:
+    def save_document(self, cache_key: str, chunk_id: str, payload) -> bool:
         self.data.setdefault(cache_key, {})[chunk_id] = payload
         return True
 
 
-def test_source_copy_requires_configured_protection_reference() -> None:
+def test_folder_copy_does_not_require_a_protection_reference() -> None:
     store = MemoryStore()
-    store.save_chunk("source", "chunk-1", [{"row_id": 1, "v": "new"}])
+    payload = [{"row_id": 1, "v": "new"}]
+    store.save_document("source", "chunk-1", payload)
 
-    with pytest.raises(ValueError, match="protection is not configured"):
-        sync_source_copy(
-            store,
-            source_key="source",
-            copy_key="copy",
-            output_key="output",
-        )
+    summary = sync_source_copy(
+        store, source_key="source", copy_key="copy", output_key="output",
+    )
+
+    assert summary.chunks_copied == 1
+    assert store.get_document("copy", "chunk-1") == payload
 
 
 def test_source_copy_copies_missing_chunks_with_configured_protection() -> None:
     store = MemoryStore()
-    store.save_chunk("source", "chunk-1", [{"row_id": 1, "v": "new"}])
+    store.save_document("source", "chunk-1", [{"row_id": 1, "v": "new"}])
 
     summary = sync_source_copy(
         store,
@@ -67,13 +67,13 @@ def test_source_copy_copies_missing_chunks_with_configured_protection() -> None:
     )
 
     assert summary.chunks_copied == 1
-    assert store.get_chunk("copy", "chunk-1") == [{"row_id": 1, "v": "new"}]
+    assert store.get_document("copy", "chunk-1") == [{"row_id": 1, "v": "new"}]
 
 
 def test_source_copy_updates_unreferenced_rows_from_source() -> None:
     store = MemoryStore()
-    store.save_chunk("source", "chunk-1", [{"row_id": 1, "v": "new"}])
-    store.save_chunk("copy", "chunk-1", [{"row_id": 1, "v": "old"}])
+    store.save_document("source", "chunk-1", [{"row_id": 1, "v": "new"}])
+    store.save_document("copy", "chunk-1", [{"row_id": 1, "v": "old"}])
 
     summary = sync_source_copy(
         store,
@@ -85,22 +85,22 @@ def test_source_copy_updates_unreferenced_rows_from_source() -> None:
 
     assert summary.chunks_updated == 1
     assert summary.rows_preserved == 0
-    assert store.get_chunk("copy", "chunk-1") == [{"row_id": 1, "v": "new"}]
+    assert store.get_document("copy", "chunk-1") == [{"row_id": 1, "v": "new"}]
 
 
 def test_source_copy_preserves_referenced_input_rows() -> None:
     store = MemoryStore()
-    store.save_chunk(
+    store.save_document(
         "source",
         "chunk-1",
         [{"row_id": 1, "v": "new"}, {"row_id": 2, "v": "new"}],
     )
-    store.save_chunk(
+    store.save_document(
         "copy",
         "chunk-1",
         [{"row_id": 1, "v": "old"}, {"row_id": 2, "v": "old"}],
     )
-    store.save_chunk(
+    store.save_document(
         "output",
         "output-chunk",
         [
@@ -120,7 +120,7 @@ def test_source_copy_preserves_referenced_input_rows() -> None:
 
     assert summary.chunks_updated == 1
     assert summary.rows_preserved == 1
-    assert store.get_chunk("copy", "chunk-1") == [
+    assert store.get_document("copy", "chunk-1") == [
         {"row_id": 1, "v": "old"},
         {"row_id": 2, "v": "new"},
     ]
@@ -128,17 +128,17 @@ def test_source_copy_preserves_referenced_input_rows() -> None:
 
 def test_many_output_rows_can_reference_one_protected_input_row() -> None:
     store = MemoryStore()
-    store.save_chunk(
+    store.save_document(
         "source",
         "chunk-1",
         [{"row_id": 1, "v": "new"}, {"row_id": 2, "v": "new"}],
     )
-    store.save_chunk(
+    store.save_document(
         "copy",
         "chunk-1",
         [{"row_id": 1, "v": "old"}, {"row_id": 2, "v": "old"}],
     )
-    store.save_chunk(
+    store.save_document(
         "output",
         "output-chunk",
         [
@@ -160,7 +160,7 @@ def test_many_output_rows_can_reference_one_protected_input_row() -> None:
     )
 
     assert summary.rows_preserved == 1
-    assert store.get_chunk("copy", "chunk-1") == [
+    assert store.get_document("copy", "chunk-1") == [
         {"row_id": 1, "v": "old"},
         {"row_id": 2, "v": "new"},
     ]
@@ -168,9 +168,9 @@ def test_many_output_rows_can_reference_one_protected_input_row() -> None:
 
 def test_source_copy_preserves_referenced_input_chunk() -> None:
     store = MemoryStore()
-    store.save_chunk("source", "session-1", [{"row_id": 1, "v": "new"}])
-    store.save_chunk("copy", "session-1", [{"row_id": 1, "v": "old"}])
-    store.save_chunk("output", "session-1", [{"chunk_index": "session-1"}])
+    store.save_document("source", "session-1", [{"row_id": 1, "v": "new"}])
+    store.save_document("copy", "session-1", [{"row_id": 1, "v": "old"}])
+    store.save_document("output", "session-1", [{"chunk_index": "session-1"}])
 
     summary = sync_source_copy(
         store,
@@ -185,14 +185,14 @@ def test_source_copy_preserves_referenced_input_chunk() -> None:
 
     assert summary.chunks_skipped_unchanged == 1
     assert summary.rows_preserved == 1
-    assert store.get_chunk("copy", "session-1") == [{"row_id": 1, "v": "old"}]
+    assert store.get_document("copy", "session-1") == [{"row_id": 1, "v": "old"}]
 
 
 def test_source_copy_can_match_output_chunk_to_input_chunk() -> None:
     store = MemoryStore()
-    store.save_chunk("source", "session-1", [{"row_id": 1, "v": "new"}])
-    store.save_chunk("copy", "session-1", [{"row_id": 1, "v": "old"}])
-    store.save_chunk("output", "session-1", [{"id": "annotation"}])
+    store.save_document("source", "session-1", [{"row_id": 1, "v": "new"}])
+    store.save_document("copy", "session-1", [{"row_id": 1, "v": "old"}])
+    store.save_document("output", "session-1", [{"id": "annotation"}])
 
     summary = sync_source_copy(
         store,
@@ -206,12 +206,12 @@ def test_source_copy_can_match_output_chunk_to_input_chunk() -> None:
     )
 
     assert summary.rows_preserved == 1
-    assert store.get_chunk("copy", "session-1") == [{"row_id": 1, "v": "old"}]
+    assert store.get_document("copy", "session-1") == [{"row_id": 1, "v": "old"}]
 
 
 def test_source_copy_preserves_dictionary_entry_by_key() -> None:
     store = MemoryStore()
-    store.save_chunk(
+    store.save_document(
         "source",
         "chunk-1",
         {
@@ -219,7 +219,7 @@ def test_source_copy_preserves_dictionary_entry_by_key() -> None:
             "row-2": {"v": "new"},
         },
     )
-    store.save_chunk(
+    store.save_document(
         "copy",
         "chunk-1",
         {
@@ -227,7 +227,7 @@ def test_source_copy_preserves_dictionary_entry_by_key() -> None:
             "row-2": {"v": "old"},
         },
     )
-    store.save_chunk(
+    store.save_document(
         "output",
         "output-chunk",
         {"row-1": {"label": "protected"}},
@@ -243,7 +243,7 @@ def test_source_copy_preserves_dictionary_entry_by_key() -> None:
 
     assert summary.chunks_updated == 1
     assert summary.rows_preserved == 1
-    assert store.get_chunk("copy", "chunk-1") == {
+    assert store.get_document("copy", "chunk-1") == {
         "row-1": {"v": "old"},
         "row-2": {"v": "new"},
     }
@@ -251,9 +251,9 @@ def test_source_copy_preserves_dictionary_entry_by_key() -> None:
 
 def test_dictionary_input_rejects_value_field_identity() -> None:
     store = MemoryStore()
-    store.save_chunk("source", "chunk-1", {"row-1": {"row_id": 1, "v": "new"}})
-    store.save_chunk("copy", "chunk-1", {"row-1": {"row_id": 1, "v": "old"}})
-    store.save_chunk("output", "output-chunk", [{"source_row_id": 1}])
+    store.save_document("source", "chunk-1", {"row-1": {"row_id": 1, "v": "new"}})
+    store.save_document("copy", "chunk-1", {"row-1": {"row_id": 1, "v": "old"}})
+    store.save_document("output", "output-chunk", [{"source_row_id": 1}])
 
     with pytest.raises(ValueError, match="dictionary key"):
         sync_source_copy(
@@ -267,7 +267,7 @@ def test_dictionary_input_rejects_value_field_identity() -> None:
 
 def test_dictionary_output_value_field_can_reference_input_key() -> None:
     store = MemoryStore()
-    store.save_chunk(
+    store.save_document(
         "source",
         "chunk-1",
         {
@@ -275,7 +275,7 @@ def test_dictionary_output_value_field_can_reference_input_key() -> None:
             "row-2": {"v": "new"},
         },
     )
-    store.save_chunk(
+    store.save_document(
         "copy",
         "chunk-1",
         {
@@ -283,7 +283,7 @@ def test_dictionary_output_value_field_can_reference_input_key() -> None:
             "row-2": {"v": "old"},
         },
     )
-    store.save_chunk("output", "output-chunk", {"row-1": {"source_row_id": "row-1"}})
+    store.save_document("output", "output-chunk", {"row-1": {"source_row_id": "row-1"}})
 
     summary = sync_source_copy(
         store,
@@ -297,7 +297,7 @@ def test_dictionary_output_value_field_can_reference_input_key() -> None:
     )
 
     assert summary.rows_preserved == 1
-    assert store.get_chunk("copy", "chunk-1") == {
+    assert store.get_document("copy", "chunk-1") == {
         "row-1": {"v": "old"},
         "row-2": {"v": "new"},
     }
