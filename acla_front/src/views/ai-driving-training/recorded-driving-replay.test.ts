@@ -10,6 +10,8 @@ import { referenceLapFixture, trainingFixture } from './training-fixtures';
 beforeEach(() => { jest.spyOn(Math, 'random').mockReturnValue(0.999); });
 afterEach(() => { jest.restoreAllMocks(); });
 
+const fixtureMotion: Pick<PlannedAction, 'speedKmh' | 'localVelocity'> = { speedKmh: 108, localVelocity: [1, 30, 0] };
+
 function setup(batchSize = 2, epochCount = 1) {
     const configuration = cloneConfig();
     configuration.recordedBatchSize = batchSize;
@@ -32,7 +34,7 @@ function setup(batchSize = 2, epochCount = 1) {
             return true;
         }),
         predictRecordedPlanAsync: jest.fn(async (_input: DrivingPolicyInput): Promise<PlannedAction[]> => fake.recordedForecastTimes.map(timeSeconds =>
-            ({ timeSeconds, action: { pedal: 0.5, steering: 0.2, gear: 1 } }))),
+            ({ timeSeconds, action: { pedal: 0.5, steering: 0.2, gear: 1 }, ...fixtureMotion }))),
         decideAsync: jest.fn(),
     };
     const replay = new RecordedDrivingReplay(fake as unknown as DrivingPolicy);
@@ -115,7 +117,9 @@ it('saves only improving checkpoints and reports the best even when the final ep
     await replay.consume({ observation: frame(1000) });
     await replay.consume({ observation: frame(1100) });
     await validation();
-    const prediction = (pedal: number, gear: number) => [{ timeSeconds: 0.1, action: { pedal, steering: 0, gear } }];
+    const prediction = (pedal: number, gear: number) => {
+        return [{ timeSeconds: 0.1, action: { pedal, steering: 0, gear }, ...fixtureMotion }];
+    };
     fake.predictRecordedPlanAsync.mockResolvedValueOnce(prediction(-1, -1))
         .mockResolvedValueOnce(prediction(0.5, 1)).mockResolvedValueOnce(prediction(1, 1));
 
@@ -127,6 +131,27 @@ it('saves only improving checkpoints and reports the best even when the final ep
     expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ epoch: 3, phase: 'complete', best: expect.objectContaining({ epoch: 2 }) }));
 });
 
+it('selects the checkpoint that best predicts motion at later forecast steps when controls match', async () => {
+    const { fake, replay, frame } = setup(1, 2);
+    await replay.consume({ observation: frame(1000) });
+    await replay.consume({ observation: frame(1100) });
+    const controls = { throttle: 0.5, brake: 0, steering: 0.2 };
+    await replay.consume({ observation: frame(50000) }, undefined, undefined, undefined, 'validation');
+    await replay.consume({ observation: frame(50100, { controls }) }, undefined, undefined, undefined, 'validation', 'target');
+    await replay.consume({ observation: frame(50200, { controls }) }, undefined, undefined, undefined, 'validation', 'target');
+    const predictions = fake.recordedForecastTimes.map(timeSeconds =>
+        ({ timeSeconds, action: { pedal: 0.5, steering: 0.2, gear: 1 }, ...fixtureMotion }));
+    fake.predictRecordedPlanAsync.mockResolvedValueOnce(predictions.map((step, index) =>
+        index === 1 ? { ...step, speedKmh: 128, localVelocity: [2, 35, -1] } : step
+    )).mockResolvedValueOnce(predictions);
+
+    const saveBest = jest.fn((_progress: RecordedEpochProgress) => undefined);
+    await replay.finish(undefined, { onBestCheckpoint: saveBest });
+    expect(saveBest.mock.calls.map(([{ epoch }]) => epoch)).toEqual([1, 2]);
+    expect(saveBest.mock.calls[0][0].evaluation).toMatchObject({ speedErrorKmh: 10, localVelocityErrorMps: [0.5, 2.5, 0.5] });
+    expect(saveBest.mock.calls[1][0].evaluation?.score).toBe(0);
+});
+
 it('compares a resumed run against its starting checkpoint on the same holdout', async () => {
     const { fake, replay, frame, validation } = setup(1, 2);
     fake.steps = 12;
@@ -136,7 +161,7 @@ it('compares a resumed run against its starting checkpoint on the same holdout',
     const evaluatedAt: number[] = [];
     fake.predictRecordedPlanAsync.mockImplementation(async () => {
         evaluatedAt.push(fake.steps);
-        return [{ timeSeconds: 0.1, action: { pedal: 0.5, steering: 0.2, gear: fake.steps === 12 ? 1 : -1 } }];
+        return [{ timeSeconds: 0.1, action: { pedal: 0.5, steering: 0.2, gear: fake.steps === 12 ? 1 : -1 }, ...fixtureMotion }];
     });
     const report = jest.fn();
     const saveBest = jest.fn();
@@ -154,10 +179,10 @@ it('discards a validation in progress when stopped and keeps the previous best',
     await replay.consume({ observation: frame(1100) });
     await validation();
     let active = true;
-    fake.predictRecordedPlanAsync.mockResolvedValueOnce([{ timeSeconds: 0.1, action: { pedal: -1, steering: -1, gear: -1 } }]);
+    fake.predictRecordedPlanAsync.mockResolvedValueOnce([{ timeSeconds: 0.1, action: { pedal: -1, steering: -1, gear: -1 }, ...fixtureMotion }]);
     fake.predictRecordedPlanAsync.mockImplementationOnce(async () => {
         active = false;
-        return [{ timeSeconds: 0.1, action: { pedal: 0.5, steering: 0, gear: 1 } }];
+        return [{ timeSeconds: 0.1, action: { pedal: 0.5, steering: 0, gear: 1 }, ...fixtureMotion }];
     });
     const report = jest.fn();
     const saveBest = jest.fn();
@@ -217,11 +242,13 @@ it('keeps zero-weight origins in recurrent history and uses their controls for o
     expect(replay.progress.samples).toBe(4);
 });
 
-it('learns next-sample controls and drive direction from the earlier observation', async () => {
+it('learns future controls, drive direction and motion from the earlier observation', async () => {
     const { fake, replay, frame, finish, learned } = setup();
     const first = frame(1000, { gear: 3 });
-    const second = frame(1100, { gear: 4, controls: { throttle: 0, brake: 0.6, steering: -0.4 } });
-    const third = frame(1200, { gear: 3, controls: { throttle: 0.15, brake: 0, steering: 0.25 } });
+    const second = frame(1100, { gear: 4, controls: { throttle: 0, brake: 0.6, steering: -0.4 },
+        speed: 114, localVelocity: [-2, 31, 1] });
+    const third = frame(1200, { gear: 3, controls: { throttle: 0.15, brake: 0, steering: 0.25 },
+        speed: 120, localVelocity: [3, 33, -1] });
     await replay.consume({ observation: first });
     expect(fake.learnRecordedPlanAsync).not.toHaveBeenCalled();
     await replay.consume({ observation: second });
@@ -239,8 +266,8 @@ it('learns next-sample controls and drive direction from the earlier observation
     expect(firstInput.history).toEqual([]);
     expect(secondInput.history).toEqual([{ capturedAt: first.capturedAt, vision: first.vision }]);
     expect(secondInput.vision).toEqual(second.vision);
-    const brake = { action: { pedal: -0.6, steering: -0.4, gear: 1 }, gearWeight: 1 };
-    const accelerate = { action: { pedal: 0.15, steering: 0.25, gear: 1 }, gearWeight: 1 };
+    const brake = { action: { pedal: -0.6, steering: -0.4, gear: 1 }, gearWeight: 1, speedKmh: 114, localVelocity: [-2, 31, 1] };
+    const accelerate = { action: { pedal: 0.15, steering: 0.25, gear: 1 }, gearWeight: 1, speedKmh: 120, localVelocity: [3, 33, -1] };
     expect(firstTargets).toEqual([{ step: 0, ...brake }, { step: 1, ...accelerate }]);
     expect(secondTargets).toEqual([{ step: 0, ...accelerate }]);
     expect(replay.progress.samples).toBe(3);
@@ -260,8 +287,8 @@ it('aligns future steps to the origin timestamp despite irregular frame spacing'
     const [[origin, targets], [next]] = learned();
     expect(origin.recurrent?.capturedAt).toBe(1000);
     expect(targets).toEqual([
-        { step: 0, action: { pedal: -0.6, steering: -0.4, gear: 1 }, gearWeight: 1 },
-        { step: 1, action: { pedal: 0.15, steering: 0.25, gear: 1 }, gearWeight: 1 },
+        { step: 0, action: { pedal: -0.6, steering: -0.4, gear: 1 }, gearWeight: 1, ...fixtureMotion },
+        { step: 1, action: { pedal: 0.15, steering: 0.25, gear: 1 }, gearWeight: 1, ...fixtureMotion },
     ]);
     expect(next.recurrent?.capturedAt).toBe(1070);
 });
@@ -380,7 +407,7 @@ it('labels a recorded plan slot with an action exactly 100 ms late', async () =>
     await finish();
 
     const [, targets] = learned()[0];
-    const brake = { action: { pedal: -0.6, steering: -0.4, gear: 1 }, gearWeight: 1 };
+    const brake = { action: { pedal: -0.6, steering: -0.4, gear: 1 }, gearWeight: 1, ...fixtureMotion };
     expect(targets.slice(1)).toEqual([{ step: 1, ...brake }, { step: 2, ...brake }]);
 });
 
@@ -420,6 +447,7 @@ it('scores held-out observations against strictly future actions, including part
     const recorded = { gear: 3, controls: { throttle: 0.5, brake: 0, steering: 0.2 } };
     fake.predictRecordedPlanAsync.mockResolvedValueOnce(fake.recordedForecastTimes.map((timeSeconds, step) => ({
         timeSeconds, action: step === 1 ? { pedal: -0.7, steering: -0.4, gear: -1 } : { pedal: 0.5, steering: 0.2, gear: 1 },
+        ...fixtureMotion,
     })));
 
     const origin = frame(1000, { gear: 3, controls: { throttle: 0.3, brake: 0, steering: 0 } });
@@ -438,7 +466,7 @@ it('scores held-out observations against strictly future actions, including part
     expect(evaluation?.pedalError).toBeCloseTo(1.2 / 3);
     expect(evaluation?.steeringError).toBeCloseTo(0.6 / 3);
     expect(evaluation?.gearAccuracy).toBeCloseTo(2 / 3);
-    expect(evaluation?.score).toBeCloseTo(1.9 / 9);
+    expect(evaluation?.score).toBeCloseTo(1.9 / 21);
     expect(diagnostics?.byClipLabel).toMatchObject([{ clipLabel: null, totalPlans: 2, completePlans: 0, matchingPlans: 0,
         byStep: [{ timeSeconds: 0.1, actionTargets: 2, matchedActions: 2 }, { timeSeconds: 0.2, actionTargets: 1, matchedActions: 0 },
             { timeSeconds: 0.3, actionTargets: 0 }, { timeSeconds: 0.4, actionTargets: 0 }] }]);
@@ -510,7 +538,7 @@ it('groups held-out plans by clip label while scoring shared plans only once', a
 it('measures the full distance between opposite signed commands', async () => {
     const { fake, replay, frame, evaluate } = setup();
     fake.planTimes.splice(1);
-    fake.predictRecordedPlanAsync.mockResolvedValueOnce([{ timeSeconds: 0.1, action: { pedal: -0.8, steering: 0, gear: 1 } }]);
+    fake.predictRecordedPlanAsync.mockResolvedValueOnce([{ timeSeconds: 0.1, action: { pedal: -0.8, steering: 0, gear: 1 }, ...fixtureMotion }]);
     const controls = { throttle: 0.5, brake: 0, steering: 0 };
     await replay.consume({ observation: frame(1000, { controls }) }, undefined, undefined, undefined, 'validation');
     await replay.consume({ observation: frame(1100, { controls }) }, undefined, undefined, undefined, 'validation');

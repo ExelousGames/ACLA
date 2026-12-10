@@ -1,6 +1,5 @@
 import type { DrivingPolicyInput } from './driving-memory';
-import { DRIVING_HISTORY_FRAMES, DrivingModelConfig, drivingCameraInputs, drivingFeatureSizes, drivingObservationInputs,
-    isReservedPositionFeature } from './driving-model-config';
+import { DRIVING_HISTORY_FRAMES, DrivingModelConfig, drivingCameraInputs, drivingFeatureSizes, drivingObservationInputs } from './driving-model-config';
 import { isDrivingVisionFrame, sameDrivingVisionLabels, type DrivingVisionFrame } from './driving-vision-frame';
 
 /** Assemble earlier vision frames oldest first, followed by the full current observation. */
@@ -29,8 +28,7 @@ export function assembleDrivingInput(input: DrivingPolicyInput, config: DrivingM
             } else {
                 const size = sizes[name];
                 // Every recurrent step has the same width. Earlier steps only supply the vision projection.
-                features.push(...(currentValues && !isReservedPositionFeature(name)
-                    ? currentValues.slice(cursor, cursor + size) : new Array(size).fill(0)));
+                features.push(...(currentValues ? currentValues.slice(cursor, cursor + size) : new Array(size).fill(0)));
                 cursor += size;
             }
         }

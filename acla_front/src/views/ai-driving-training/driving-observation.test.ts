@@ -459,31 +459,45 @@ it.each(['telemetry', 'capture', 'session', 'velocity', 'nonfinite'])(
 );
 
 it.each([['acc', undefined], ['acc', NaN], ['acc', 0.8], ['iracing', undefined], ['iracing', 0.8]] as const)(
-    '%s changes only the centerline features with optional lap progress %s', (game, position) => {
+    '%s encodes lap progress and its reference inputs when available (%s)', (game, position) => {
         const { live, vision, referenceLap } = trainingFixture();
         live.game = vision.telemetry!.game = referenceLap.game = game;
         const map = circuitMapFixture(referenceLap);
         const config = cloneConfig();
-        config.observation.features = ['centerline', ...config.observation.features.filter((name) => name !== 'centerline')];
+        const lapFeatures = ['position', 'referenceSpeed', 'targetSpeed', 'centerline'];
+        config.observation.features = [...lapFeatures, ...config.observation.features.filter((name) => !lapFeatures.includes(name))];
         const width = drivingFeatureSizes(config).centerline;
         const before = readDrivingObservation(live, vision, referenceLap, 50, 1000, config, map).observation!;
         live.currentTelemetry.Graphics_normalized_car_position = position;
         const read = readDrivingObservation(live, vision, referenceLap, 50, 1000, config, map);
         const after = read.observation!;
-        expect(after.features.slice(width)).toEqual(before.features.slice(width));
+        expect(after.features.slice(width + 4)).toEqual(before.features.slice(width + 4));
         expect(after.normalizedPosition).toBe(position === 0.8 ? position : null);
         expect(read.telemetry?.normalizedPosition).toBe(after.normalizedPosition);
         expect(after.centerlineAvailable).toBe(after.normalizedPosition !== null);
         if (after.normalizedPosition === null) {
-            expect(after.features.slice(0, width)).toEqual(new Array(width).fill(0));
+            expect(after.features.slice(0, width + 4)).toEqual(new Array(width + 4).fill(0));
             expect(after.speedTargets).toBeNull();
             const reward = drivingReward(before, { ...after, capturedAt: 1200, measuredAt: 1200 });
             expect(reward).toMatchObject({ timing: 0, progress: 0, speedComparison: null });
             expect(Number.isFinite(reward.total)).toBe(true);
         } else {
-            expect(after.features.slice(0, width)).not.toEqual(before.features.slice(0, width));
+            expect(after.features[0]).toBeCloseTo(Math.sin(1.6 * Math.PI));
+            expect(after.features[1]).toBeCloseTo(Math.cos(1.6 * Math.PI));
+            expect(after.features.slice(4, width + 4)).not.toEqual(before.features.slice(4, width + 4));
         }
     });
+
+it('encodes the start and finish as the same lap phase', () => {
+    const { live, vision, referenceLap, circuitMap } = trainingFixture();
+    const config = cloneConfig();
+    config.observation.features = ['position', ...config.observation.features.filter((name) => name !== 'position')];
+    for (const position of [0, 1]) {
+        live.currentTelemetry.Graphics_normalized_car_position = position;
+        const { observation } = readDrivingObservation(live, vision, referenceLap, 50, 1000, config, circuitMap);
+        expect(observation?.features.slice(0, 2)).toEqual([0, 1]);
+    }
+});
 
 it.each([0, 1, 2, 4])('normalizes standard gear %s and keeps RPM paired with the image', (gear) => {
     const { live, vision, referenceLap } = trainingFixture();
@@ -862,13 +876,18 @@ it('does not reward parking or reverse progress and handles the lap boundary', (
     expect(() => drivingReward(before, { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.7 })).toThrow(/jumped/);
 });
 
-it.each([0, 50, 100])('keeps speed targets in diagnostics and aggression in the policy at %s', (aggression) => {
-    const { live, vision, referenceLap, observation } = trainingFixture();
-    const next = readDrivingObservation(live, vision, referenceLap, aggression, 1000, undefined, circuitMapFixture(referenceLap)).observation!;
-    expect(next.features.slice(0, -3)).toEqual(observation.features.slice(0, -3));
+it.each([0, 50, 100])('encodes aggression and both speed targets at aggression %s', (aggression) => {
+    const { live, vision, referenceLap } = trainingFixture();
+    const config = cloneConfig();
+    config.observation.speedScale = 125;
+    const map = circuitMapFixture(referenceLap);
+    const baseline = readDrivingObservation(live, vision, referenceLap, 50, 1000, config, map).observation!;
+    const next = readDrivingObservation(live, vision, referenceLap, aggression, 1000, config, map).observation!;
+    const target = aggression === 100 ? 150 : 100;
+    expect(next.features.slice(0, -3)).toEqual(baseline.features.slice(0, -3));
     expect(next.features.slice(-3)[0]).toBe((aggression - 50) / 50);
-    expect(next.features.slice(-2)).toEqual([0, 0]);
-    expect(next.speedTargets).toEqual({ reference: 100, target: { 0: 100, 50: 100, 100: 150 }[aggression] });
+    expect(next.features.slice(-2)).toEqual([100 / 125, target / 125]);
+    expect(next.speedTargets).toEqual({ reference: 100, target });
     expect(next).not.toHaveProperty('pedals');
 });
 
@@ -988,18 +1007,20 @@ it.each([0, 50, 75, 100])('penalizes holding a speed above or below the aggressi
 });
 
 
-it.each([0, 25, 50])('uses Live Phrases targets for observation diagnostics and reward at aggression %s', (aggression) => {
+it.each([0, 25, 50])('uses Live Phrases targets for model inputs and reward at aggression %s', (aggression) => {
     const { lap, map } = brakingReferenceFixture();
+    const config = cloneConfig();
     const speedIndex = lap.target_features.indexOf('expert_optimal_speed');
     const i = 20;
     const observe = (index: number, now: number) => {
         const { live, vision } = trainingFixture(now, aggression, lap);
         live.currentTelemetry.Graphics_normalized_car_position = lap.x[index];
         live.currentTelemetry.Physics_speed_kmh = brakingFixtureSpeed(lap.x[index], aggression);
-        return readDrivingObservation(live, vision, lap, aggression, now, cloneConfig(), map).observation!;
+        return readDrivingObservation(live, vision, lap, aggression, now, config, map).observation!;
     };
     const before = observe(i - 1, 1000), after = observe(i, 1200);
-    expect(after.features.slice(-2)).toEqual([0, 0]);
+    expect(after.features.at(-2)).toBeCloseTo(lap.y[i][speedIndex] / config.observation.speedScale);
+    expect(after.features.at(-1)).toBeCloseTo(brakingFixtureSpeed(lap.x[i], aggression) / config.observation.speedScale);
     expect(after.speedTargets?.reference).toBeCloseTo(lap.y[i][speedIndex]);
     expect(after.speedTargets?.target).toBeCloseTo(brakingFixtureSpeed(lap.x[i], aggression));
     expect(after.reference).toBe(before.reference);

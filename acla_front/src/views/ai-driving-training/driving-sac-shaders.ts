@@ -1,5 +1,6 @@
 import { DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, DrivingModelConfig, drivingExplorationSigmas } from './driving-model-config';
 import { drivingLearningRate } from './driving-update-shaders';
+import { drivingPlanStepOutputCount } from './driving-plan-state';
 
 export const sacPolicySampleFloats = 5 * DRIVING_ANALOG_AXES + 1 + DRIVING_GEAR_COUNT;
 export const sacCurrentGearLimitOffset = 7;
@@ -12,6 +13,7 @@ export function drivingSacShaders(config: DrivingModelConfig): Record<string, st
 const H = ${config.network.hiddenUnits}u;
 const AXES = ${DRIVING_ANALOG_AXES}u;
 const ACTIONS = ${config.actions.outputs.length}u;
+const PLAN_STRIDE = ${drivingPlanStepOutputCount(config)}u;
 const GEARS = ACTIONS - AXES;
 const NEXT_EVALUATION = 1u + GEARS;
 const BEHAVIOR_ACTION = 9u;
@@ -118,7 +120,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let slot = select(u32(transition[3]), 0u, next);
     var logProbability = 0.0;
     for (var axis = 0u; axis < AXES; axis++) {
-        let mean = outputValue(next, slot * ACTIONS + axis);
+        let mean = outputValue(next, slot * PLAN_STRIDE + axis);
         let logStd = clamp(logStds[slot * AXES + axis], -7.0, 1.0) + STD_OFFSETS[axis];
         let sigma = exp(logStd); let noise = transition[NOISE + id.x * AXES + axis];
         let perturbation = sigma * noise;
@@ -146,14 +148,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     let allowed = u32(transition[select(${sacCurrentGearLimitOffset}u, ${sacNextGearLimitOffset}u, next)]);
-    var maximum = outputValue(next, slot * ACTIONS + AXES);
+    var maximum = outputValue(next, slot * PLAN_STRIDE + AXES);
     for (var gear = 1u; gear < allowed; gear++) {
-        maximum = max(maximum, outputValue(next, slot * ACTIONS + AXES + gear));
+        maximum = max(maximum, outputValue(next, slot * PLAN_STRIDE + AXES + gear));
     }
     var total = 0.0;
     for (var gear = 0u; gear < GEARS; gear++) {
         var probability = 0.0;
-        if (gear < allowed) { probability = exp((outputValue(next, slot * ACTIONS + AXES + gear) - maximum) / TEMPERATURE); }
+        if (gear < allowed) { probability = exp((outputValue(next, slot * PLAN_STRIDE + AXES + gear) - maximum) / TEMPERATURE); }
         samples[id.x].gearProbabilities[gear] = probability; total += probability;
     }
     for (var gear = 0u; gear < GEARS; gear++) { samples[id.x].gearProbabilities[gear] /= total; }
@@ -221,11 +223,11 @@ fn main() {
     for (var axis = 0u; axis < AXES; axis++) {
         let meanGradient = actionGradient[axis] * samples[0].actionMeanDerivative[axis] - ALPHA * samples[0].logProbabilityMeanGradient[axis];
         let logStdGradient = actionGradient[axis] * samples[0].actionLogStdDerivative[axis] - ALPHA * samples[0].logProbabilityLogStdGradient[axis];
-        outputGradient[slot * ACTIONS + axis] += transition[4] * ACTOR_RATE * clamp(meanGradient, -POLICY_LIMIT, POLICY_LIMIT);
+        outputGradient[slot * PLAN_STRIDE + axis] += transition[4] * ACTOR_RATE * clamp(meanGradient, -POLICY_LIMIT, POLICY_LIMIT);
         stdGradient[slot * AXES + axis] += transition[4] * ACTOR_RATE * clamp(logStdGradient, -POLICY_LIMIT, POLICY_LIMIT);
     }
     for (var gear = 0u; gear < GEARS; gear++) {
-        outputGradient[slot * ACTIONS + AXES + gear] += transition[5] * ACTOR_RATE * clamp(samples[0].gearProbabilities[gear] * (gearObjectives[gear] - currentValue) / TEMPERATURE, -POLICY_LIMIT, POLICY_LIMIT);
+        outputGradient[slot * PLAN_STRIDE + AXES + gear] += transition[5] * ACTOR_RATE * clamp(samples[0].gearProbabilities[gear] * (gearObjectives[gear] - currentValue) / TEMPERATURE, -POLICY_LIMIT, POLICY_LIMIT);
     }
 }`,
         sacRecordedCriticLoss: constants + `

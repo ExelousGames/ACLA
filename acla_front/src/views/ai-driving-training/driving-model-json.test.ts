@@ -1,8 +1,9 @@
 import trainingLabels from 'data/recorded-training-labels.json';
 import { mockDrivingGpu } from './driving-gpu-test-model';
-import { cloneConfig, DEFAULT_DRIVING_CONFIG, DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, DRIVING_MAX_GEAR, drivingCameraInputs,
+import { cloneConfig, DEFAULT_DRIVING_CONFIG, DRIVING_ANALOG_AXES, DRIVING_MAX_GEAR, drivingCameraInputs,
     drivingGearIndex, drivingObservationInputs, drivingPolicyInputs, emptyRecordedSamplingWeights,
     RECORDED_SAMPLING_CATEGORIES, validateDrivingConfig } from './driving-model-config';
+import { drivingPlanStepOutputCount } from './driving-plan-state';
 import { DrivingMemory } from './driving-memory';
 import { DRIVING_CAMERA_CONV_OUTPUTS, drivingCameraConvInputs, DRIVING_CAMERA_FILTERS, DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH } from './driving-vision-frame';
 import { DrivingPolicy, emptyTrainingDocument, readTrainingDocument } from './driving-policy';
@@ -372,7 +373,7 @@ it('rebuilds the observation, network and plan from a non-default JSON document'
     const restored = DrivingPolicy.restore(JSON.parse(json));
     expect(restored.matches(observation)).toBe(true);
     expect(restored.checkpoint().model.gruWeights).toHaveLength(3 * 7);
-    expect(restored.checkpoint().model.outputWeights).toHaveLength(3 * (DRIVING_ANALOG_AXES + DRIVING_GEAR_COUNT) + 1);
+    expect(restored.checkpoint().model.outputWeights).toHaveLength(3 * drivingPlanStepOutputCount(config) + 1);
     expect(restored.planTimes).toEqual([0, 0.3, 1.2]);
     expect(restored.checkpoint()).toEqual(JSON.parse(json));
     expect(restored.checkpoint()).not.toHaveProperty('version');
@@ -441,8 +442,9 @@ it('uses saved plan spacing and the fixed 100 ms late tolerance for future targe
     });
     const training = new DrivingPlanTraining();
     const features = new DrivingMemory(config).encode(observation);
-    const target = { action: { pedal: 0, steering: 0, gear: 1 } };
-    training.record(policy, features, { action: { pedal: 1, steering: -1, gear: -1 } }, 1000);
+    const motion = { speedKmh: observation.speed, localVelocity: observation.localVelocity };
+    const target = { action: { pedal: 0, steering: 0, gear: 1 }, ...motion };
+    training.record(policy, features, { action: { pedal: 1, steering: -1, gear: -1 }, ...motion }, 1000);
     training.record(policy, undefined, target, 1200);
     training.record(policy, undefined, target, 1400);
     expect(learn).not.toHaveBeenCalled();
@@ -918,7 +920,7 @@ it('runs the control loop with the saved pulse duration', async () => {
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     const targetGear = 1;
     config.actions.planTimesSeconds.forEach((_, step) => {
-        const row = checkpoint.model.outputWeights[step * config.actions.outputs.length + DRIVING_ANALOG_AXES + drivingGearIndex(targetGear)];
+        const row = checkpoint.model.outputWeights[step * drivingPlanStepOutputCount(config) + DRIVING_ANALOG_AXES + drivingGearIndex(targetGear)];
         row.fill(0);
         row[config.network.hiddenUnits] = 4;
     });

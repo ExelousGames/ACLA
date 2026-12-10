@@ -1,6 +1,5 @@
 import type { DrivingPolicyInput } from './driving-memory';
-import { DRIVING_ANALOG_AXES, DrivingModelConfig, drivingExplorationFrequencies, drivingExplorationSigmas, drivingFeatureSizes,
-    isReservedPositionFeature } from './driving-model-config';
+import { DRIVING_ANALOG_AXES, DrivingModelConfig, drivingExplorationFrequencies, drivingExplorationSigmas, drivingFeatureSizes } from './driving-model-config';
 
 export interface DrivingExplorationSample {
     axes: number[];
@@ -13,8 +12,10 @@ export function gearExplorationBucket(planSeconds: number, frequency: number) {
     return Math.floor(planSeconds * frequency + 1e-9);
 }
 
+const zeroedExplorationFeatures = new Set(['position', 'referenceSpeed', 'targetSpeed']);
+
 /** Fixed observation features keep exploration independent of actor weight updates.
- * Retain the saved group widths and scaling when reserved position slots are zeroed.
+ * Keep lap progress and speed targets out of the exploration noise calculation.
  * The bias keeps exploration alive at rest; bounded features limit its variance. */
 function explorationFeatures(input: DrivingPolicyInput, config: DrivingModelConfig): number[] {
     const sizes = drivingFeatureSizes(config), groups: number[][] = [];
@@ -22,7 +23,7 @@ function explorationFeatures(input: DrivingPolicyInput, config: DrivingModelConf
     for (const name of config.observation.features) {
         const size = sizes[name];
         if (size && !['game', 'car', 'map'].includes(name)) {
-            const group = isReservedPositionFeature(name) ? new Array<number>(size).fill(0)
+            const group = zeroedExplorationFeatures.has(name) ? new Array<number>(size).fill(0)
                 : input.features.slice(offset, offset + size).map((value) => Math.max(-1, Math.min(1, value)));
             groups.push(group);
         }

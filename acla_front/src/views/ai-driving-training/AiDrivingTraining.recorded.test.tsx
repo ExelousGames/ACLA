@@ -10,6 +10,9 @@ import { parseRecordedDrivingSession } from './recorded-driving-session';
 import type { RecordedDrivingFrame, RecordedFrameViewerHandle } from './RecordedFrameViewer';
 import { loadRecordedDrivingReferences } from './recorded-driving-reference';
 import { RecordedDrivingReplay } from './recorded-driving-replay';
+import type { DrivingPlanState } from './driving-plan-state';
+
+const predictedMotion: DrivingPlanState = { speedKmh: 100, localVelocity: [0, 0, 0] };
 
 let mockFrames: RecordedDrivingFrame[] = [];
 let mockWaitForCancel = false;
@@ -52,6 +55,7 @@ const flush = async (turns = 80) => {
     });
 };
 let savedJson: string;
+const trainingSeedKey = 'acla-ai-driving-recorded-training-seed';
 
 beforeEach(() => {
     jest.useFakeTimers(); mockDrivingGpu(); mockWaitForCancel = false; mockReplayFrame = (frame) => frame;
@@ -70,7 +74,8 @@ beforeEach(() => {
         read: jest.fn(async () => savedJson), write: jest.fn(async (_path, json) => { savedJson = json; }) };
     window.virtualController = { connect: jest.fn(), apply: jest.fn(), disconnect: jest.fn(async () => undefined), installAccPreset: jest.fn() };
 });
-afterEach(async () => { await flush(); delete window.drivingModelFiles; delete window.virtualController; jest.restoreAllMocks(); jest.useRealTimers(); });
+afterEach(async () => { await flush(); delete window.drivingModelFiles; delete window.virtualController;
+    localStorage.removeItem(trainingSeedKey); jest.restoreAllMocks(); jest.useRealTimers(); });
 
 async function loadRecording() {
     const view = render(<AiDrivingTraining onOpenLiveSession={() => undefined} />); await flush();
@@ -124,7 +129,7 @@ it('trains and validates local recording without connecting or writing virtual c
     const validation = within(aiDriver.getByLabelText('Recorded training validation'));
     expect(validation.getByText('Best checkpoint saved (epoch 1)')).toBeInTheDocument();
     expect(validation.getAllByText(
-        /throttle MAE [\d.]+ · brake MAE [\d.]+ · left MAE [\d.]+ · right MAE [\d.]+ · direction accuracy [\d.]+% · checkpoint score [\d.]+/,
+        /throttle MAE [\d.]+ · brake MAE [\d.]+ · left MAE [\d.]+ · right MAE [\d.]+ · speed MAE [\d.]+ km\/h · local velocity XYZ MAE [\d.]+ \/ [\d.]+ \/ [\d.]+ m\/s · direction accuracy [\d.]+% · checkpoint score [\d.]+/,
     )).toHaveLength(2);
     expect(aiDriver.queryByRole('progressbar', { name: 'Annotation training progress' })).not.toBeInTheDocument();
     expect(aiDriver.queryByRole('button', { name: 'Evaluate annotations' })).not.toBeInTheDocument();
@@ -207,7 +212,7 @@ it('reports future-step errors and full-plan agreement by held-out clip label fo
     }))];
     jest.spyOn(DrivingPolicy.prototype, 'predictRecordedPlanAsync').mockImplementation(async function (this: DrivingPolicy) {
         return this.recordedForecastTimes.map((timeSeconds) => ({
-            timeSeconds, action: { pedal: 0.5, steering: 0, gear: 1 },
+            timeSeconds, action: { pedal: 0.5, steering: 0, gear: 1 }, ...predictedMotion,
         }));
     });
     await loadRecording();
@@ -220,11 +225,12 @@ it('reports future-step errors and full-plan agreement by held-out clip label fo
 
     const diagnostics = within(screen.getByRole('region', { name: 'Recorded action-plan diagnostics' }));
     const comparison = within(diagnostics.getByRole('table', { name: 'Recorded action-plan results by clip label' }));
+    const motionErrors = ['8.00', '1.00 / 30.00 / 0.00'];
     expect(comparison.getAllByRole('rowheader').map((label) => label.textContent)).toEqual(['Chicane', 'Hairpin']);
     expect(within(comparison.getByRole('row', { name: /^Chicane/ })).getAllByRole('cell').map((cell) => cell.textContent))
-        .toEqual(['3 / 4 (75.0%)', '4 / 5', '8 / 9']);
+        .toEqual(['3 / 4 (75.0%)', '4 / 5', '8 / 9', ...motionErrors]);
     expect(within(comparison.getByRole('row', { name: /^Hairpin/ })).getAllByRole('cell').map((cell) => cell.textContent))
-        .toEqual(['0 / 1 (0.0%)', '1 / 2', '0 / 3']);
+        .toEqual(['0 / 1 (0.0%)', '1 / 2', '0 / 3', ...motionErrors]);
     expect(diagnostics.queryByText(/throttle on brak/i)).not.toBeInTheDocument();
     expect(diagnostics.queryByText('Throttle on coasting steps')).not.toBeInTheDocument();
     expect(diagnostics.queryByText('Mean pedal near recorded full throttle')).not.toBeInTheDocument();
@@ -235,15 +241,15 @@ it('reports future-step errors and full-plan agreement by held-out clip label fo
     expect(rows).toHaveLength(3);
     expect(table.getAllByRole('rowheader').map((label) => label.textContent)).toEqual(['0.1 s', '0.2 s']);
     expect(within(rows[1]).getAllByRole('cell').map((cell) => cell.textContent))
-        .toEqual(['5', '+0.200', '0.200', '-0.040', '0.040', '5 / 5', '4 / 5']);
+        .toEqual(['5', '+0.200', '0.200', '-0.040', '0.040', '5 / 5', '4 / 5', ...motionErrors]);
     expect(within(rows[2]).getAllByRole('cell').map((cell) => cell.textContent))
-        .toEqual(['4', '0.000', '0.000', '0.000', '0.000', '4 / 4', '4 / 4']);
+        .toEqual(['4', '0.000', '0.000', '0.000', '0.000', '4 / 4', '4 / 4', ...motionErrors]);
     fireEvent.change(diagnostics.getByRole('combobox', { name: 'Clip label for forecast steps' }), { target: { value: 'Hairpin' } });
     const hairpinRows = within(diagnostics.getByRole('table', { name: 'Recorded action-plan steps' })).getAllByRole('row');
     expect(within(hairpinRows[1]).getAllByRole('cell').map((cell) => cell.textContent))
-        .toEqual(['2', '+1.000', '1.000', '-0.400', '0.400', '2 / 2', '0 / 2']);
+        .toEqual(['2', '+1.000', '1.000', '-0.400', '0.400', '2 / 2', '0 / 2', ...motionErrors]);
     expect(within(hairpinRows[2]).getAllByRole('cell').map((cell) => cell.textContent))
-        .toEqual(['1', '+1.000', '1.000', '-0.400', '0.400', '1 / 1', '0 / 1']);
+        .toEqual(['1', '+1.000', '1.000', '-0.400', '0.400', '1 / 1', '0 / 1', ...motionErrors]);
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: 'Load test recording' }));
@@ -551,7 +557,7 @@ it('keeps the previously saved checkpoint and can retry when writing a better ch
     savedJson = JSON.stringify(document);
     jest.spyOn(DrivingPolicy.prototype, 'predictRecordedPlanAsync').mockImplementation(async function (this: DrivingPolicy) {
         const steering = this.steps === 6 ? 0 : 0.5;
-        return this.recordedForecastTimes.map((timeSeconds) => ({ timeSeconds, action: { pedal: 0.3, steering, gear: 1 } }));
+        return this.recordedForecastTimes.map((timeSeconds) => ({ timeSeconds, action: { pedal: 0.3, steering, gear: 1 }, ...predictedMotion }));
     });
     const write = jest.mocked(window.drivingModelFiles!.write);
     write.mockImplementationOnce(async (_path, checkpoint) => { savedJson = checkpoint; })
@@ -599,7 +605,7 @@ it('keeps skipped sample errors visible during annotation training between repla
     expect(inputs.getByText('Speed', { selector: 'dt' }).nextElementSibling).toHaveTextContent('—');
     act(() => { jest.advanceTimersByTime(750); }); await flush();
     expect(inputs.getByText(error)).toBeInTheDocument();
-    expect(inputs.queryByText('All model inputs ready')).not.toBeInTheDocument();
+    expect(inputs.queryByText('Current frame ready')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Stop replay' })); await flush();
 });
 
@@ -609,7 +615,9 @@ it('reports unavailable recording references and supports retry', async () => {
     expect(screen.getByText(/Could not load recorded training references/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Reload recorded references' })); await flush();
     act(() => { jest.advanceTimersByTime(250); }); await flush();
-    expect(screen.getByText('All model inputs ready')).toBeInTheDocument();
+    const inputs = within(screen.getByLabelText('AI observation inputs'));
+    expect(inputs.getByText('Current frame ready')).toBeInTheDocument();
+    expect(inputs.getByText('Up to 3 consecutive previous frames')).toBeInTheDocument();
 });
 
 it('trains one model across recordings and clears imitation history between close ranges', async () => {
@@ -739,6 +747,63 @@ it('defaults to ten recorded epochs and only saves a valid whole count', async (
     expect(train).toBeEnabled();
 });
 
+it('saves the training seed in the app and repeats training and validation sampling after reopening', async () => {
+    const { session: source, vision } = mockFrames[0];
+    const session = parseRecordedDrivingSession(Array.from({ length: 12 }, (_, index) => JSON.stringify({
+        ...source.rows[0].sample, Graphics_analyst_session_time: index / 10,
+    })).join('\n'), 'acc');
+    mockFrames = session.rows.map((row) => ({ session, videoSeconds: row.timeSeconds, telemetry: row, vision }));
+
+    const learnBatch = jest.spyOn(DrivingPolicy.prototype, 'learnRecordedBatchAsync');
+    const predict = jest.spyOn(DrivingPolicy.prototype, 'predictRecordedPlanAsync');
+    const runTraining = async () => {
+        learnBatch.mockClear();
+        predict.mockClear();
+        fireEvent.click(screen.getByRole('button', { name: 'Train from annotations' })); await flush();
+        expect(screen.getByText(/Completed\. Learning from recording/)).toBeInTheDocument();
+        return {
+            trainingBatches: learnBatch.mock.calls.map(([batch]) => batch.map(({ input }) => input.recurrent!.capturedAt)),
+            validationOrigins: predict.mock.calls.map(([input]) => input.recurrent!.capturedAt),
+        };
+    };
+
+    const startingCheckpoint = savedJson;
+    const view = await loadRecording();
+    const seed = screen.getByRole('spinbutton', { name: 'Training seed' });
+    const saveSeed = screen.getByRole('button', { name: 'Save seed' });
+    const train = screen.getByRole('button', { name: 'Train from annotations' });
+    expect(seed).toHaveValue(42);
+    expect(saveSeed).toBeDisabled();
+    for (const value of ['', '-1', '0.5', '4294967296']) {
+        fireEvent.change(seed, { target: { value } });
+        expect(saveSeed).toBeDisabled();
+        expect(train).toBeDisabled();
+    }
+
+    fireEvent.change(seed, { target: { value: '104729' } });
+    fireEvent.click(saveSeed);
+    expect(localStorage.getItem(trainingSeedKey)).toBe('104729');
+    expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
+    expect(train).toBeEnabled();
+
+    const first = await runTraining();
+    expect(first.trainingBatches.length).toBeGreaterThan(0);
+    expect(first.validationOrigins.length).toBeGreaterThan(0);
+    expect(JSON.parse(savedJson)).not.toHaveProperty('configuration.recordedTrainingSeed');
+
+    view.unmount(); await flush();
+    savedJson = startingCheckpoint;
+    await loadRecording();
+    const reopenedSeed = screen.getByRole('spinbutton', { name: 'Training seed' });
+    expect(reopenedSeed).toHaveValue(104729);
+    expect(await runTraining()).toEqual(first);
+
+    savedJson = startingCheckpoint;
+    fireEvent.change(reopenedSeed, { target: { value: '42' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save seed' }));
+    expect((await runTraining()).validationOrigins).not.toEqual(first.validationOrigins);
+});
+
 it('fits every training clip once per epoch, saves the best checkpoint, and reopens with its settings', async () => {
     const { session: source, vision } = mockFrames[0];
     const session = parseRecordedDrivingSession(Array.from({ length: 12 }, (_, index) => JSON.stringify({
@@ -749,7 +814,7 @@ it('fits every training clip once per epoch, saves the best checkpoint, and reop
     }));
     jest.spyOn(DrivingPolicy.prototype, 'predictRecordedPlanAsync').mockImplementation(async function (this: DrivingPolicy) {
         return this.recordedForecastTimes.map((timeSeconds) => ({ timeSeconds,
-            action: { pedal: 0.3, steering: this.steps === 8 ? 0 : 1, gear: 1 } }));
+            action: { pedal: 0.3, steering: this.steps === 8 ? 0 : 1, gear: 1 }, ...predictedMotion }));
     });
     const learnBatch = jest.spyOn(DrivingPolicy.prototype, 'learnRecordedBatchAsync');
     const view = await loadRecording();

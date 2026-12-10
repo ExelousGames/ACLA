@@ -1,6 +1,6 @@
 import type { DrivingModelConfig } from './driving-model-config';
 import type { DrivingPolicyInput } from './driving-memory';
-import type { PlanStepCredit, PolicyDecision, GearAvailability } from './driving-policy';
+import type { DrivingPlanStateTarget, PlanStepCredit, PolicyDecision, GearAvailability } from './driving-policy';
 
 export interface DrivingRolloutInterval {
     startedAt: number;
@@ -11,7 +11,8 @@ export interface DrivingRolloutInterval {
     next?: DrivingPolicyInput;
     nextGears?: GearAvailability;
     terminal?: boolean;
-    samples: { decision: PolicyDecision; credits: PlanStepCredit[]; rewardShare: number; startedAt?: number }[];
+    samples: { decision: PolicyDecision; credits: PlanStepCredit[]; planStates?: DrivingPlanStateTarget[];
+        rewardShare: number; startedAt?: number }[];
 }
 
 /** Sum the contiguous observed rewards for each action. The SAC critic adds
@@ -34,7 +35,7 @@ export function drivingSequenceTargets(sequence: DrivingRolloutInterval[], learn
         const next = end.next ?? (end === last ? finalInput : undefined);
         // Commands in the same observed interval share its full return. Splitting
         // it would make the learned value depend on controller polling frequency.
-        return interval.samples.map(({ decision, credits, startedAt }) => {
+        return interval.samples.map(({ decision, credits, planStates, startedAt }) => {
             const observedAt = startedAt !== undefined && Number.isFinite(startedAt) ? startedAt : interval.startedAt;
             let appliedAt = -Infinity;
             for (const credit of credits) {
@@ -42,7 +43,7 @@ export function drivingSequenceTargets(sequence: DrivingRolloutInterval[], learn
                     appliedAt = Math.max(appliedAt, credit.appliedAt);
                 }
             }
-            return { decision, credits, input: interval.input ?? decision.input, next,
+            return { decision, credits, planStates, input: interval.input ?? decision.input, next,
                 nextGears: end.nextGears, terminal: end.terminal ?? false,
                 reward, elapsedSeconds: (end.endedAt - interval.startedAt) / 1000,
                 appliedAt: Number.isFinite(appliedAt) ? appliedAt : observedAt };

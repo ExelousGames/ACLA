@@ -48,22 +48,22 @@ it('assembles three earlier captures and the current observation into four chron
     expect(input.visionFrames.map(({ offset }) => offset)).toEqual([65, width + 65, 2 * width + 65, 3 * width + 65]);
 });
 
-it('passes the current centerline through custom feature layouts and keeps reserved slots at zero', () => {
+it('passes current lap progress, speed targets, and centerline through custom feature layouts', () => {
     const config = withFixtureVision(), { observation } = trainingFixture();
     config.observation.features = ['position', 'speed', 'vision', 'centerline', 'targetSpeed', 'gear', 'referenceSpeed'];
     const memory = new DrivingMemory(config);
     const cameraInputs = drivingCameraInputs(config), centerlineWidth = drivingFeatureSizes(config).centerline;
-    const makeFrame = (capturedAt: number, speed: number, gear: number, route: number) => ({
-        ...observation, capturedAt, features: [route, -route, speed, ...new Array(centerlineWidth).fill(route), route, gear, -route],
+    const makeFrame = (capturedAt: number, speed: number, route: number) => ({
+        ...observation, capturedAt, features: [route, -route, speed, ...new Array(centerlineWidth).fill(route), 0.6, 0.2, 0.4],
     });
-    const expected = (speed: number, gear: number, route: number) => [1, 0, 0, 0, speed,
-        ...new Array(cameraInputs).fill(0), ...new Array(centerlineWidth).fill(route), 0, gear, 0];
-    memory.encode(makeFrame(1000, 0.3, 0.1, 0.8));
-    const input = memory.encode(makeFrame(1200, 0.5, 0.2, -0.9));
+    memory.encode(makeFrame(1000, 0.3, 0.8));
+    const input = memory.encode(makeFrame(1200, 0.5, -0.9));
     const assembled = assembleDrivingInput(input, config);
+    const width = drivingPolicyInputs(config);
     expect(assembled.steps).toBe(2);
-    expect(assembled.features).toEqual([...expected(0, 0, 0), ...expected(0.5, 0.2, -0.9)]);
-    expect(assembled.visionFrames.map(({ offset }) => offset)).toEqual([5, drivingPolicyInputs(config) + 5]);
+    expect(assembled.features).toEqual([1, 0, ...new Array(width - 2).fill(0),
+        1, 0, -0.9, 0.9, 0.5, ...new Array(cameraInputs).fill(0), ...new Array(centerlineWidth).fill(-0.9), 0.6, 0.2, 0.4]);
+    expect(assembled.visionFrames.map(({ offset }) => offset)).toEqual([5, width + 5]);
 });
 
 it('rejects old configurations and missing or malformed projection or GRU weights without migration', () => {

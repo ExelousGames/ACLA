@@ -1,7 +1,8 @@
 import { DrivingAction, drivingControllerAction, DrivingObservation, DrivingReward, DrivingTelemetrySample, drivingReward,
     NEUTRAL, ObservationResult } from './driving-observation';
 import { ControlChanges, DrivingControlChanges } from './driving-control-changes';
-import { DrivingPolicy, PlannedAction, PlanStepCredit, PolicyDecision, type DrivingTrainingTarget } from './driving-policy';
+import { DrivingPolicy, PlannedAction, PlanStepCredit, PolicyDecision, type DrivingPlanStateTarget,
+    type DrivingTrainingTarget } from './driving-policy';
 import { ControlSource, DrivingControlSelector, ManualControls } from './driving-control';
 import { ControlLease, DrivingControlOutput } from './driving-control-output';
 import { DrivingMemory, DrivingPolicyInput } from './driving-memory';
@@ -45,6 +46,7 @@ interface ExecutedPlan {
     reverseIntervalSeconds?: number;
     startedAt: number;
     endedAt?: number;
+    nextStateStep: number;
     executions: (Omit<PlanStepCredit, 'weight'> & { appliedAt: number; action: DrivingAction; nextWeight: number;
         gearWeight: number; controlChanges: ControlChanges })[];
 }
@@ -105,6 +107,15 @@ export class DrivingTrainingLoop {
     }
 
     getModelTimingSnapshot() { return this.modelTiming?.snapshot(); }
+
+    getObservationHistoryLength(observation: DrivingObservation) {
+        if (!this.previous) return;
+        const { observation: accepted, input } = this.previous;
+        if (accepted.capturedAt === observation.capturedAt && accepted.measuredAt === observation.measuredAt
+            && accepted.session === observation.session && accepted.reference === observation.reference && accepted.vision === observation.vision) {
+            return input.history.length;
+        }
+    }
 
     private positionJumped(previous: number | null, current: number | null) {
         if (previous === null || current === null) return false;
@@ -672,7 +683,7 @@ export class DrivingTrainingLoop {
                 }
             }
             const now = this.now();
-            const plan: ExecutedPlan = { decision, startedAt: now, executions: [] };
+            const plan: ExecutedPlan = { decision, startedAt: now, nextStateStep: 0, executions: [] };
             if (outgoing?.reverseIntervalSeconds === undefined && this.shouldExploreReverse(now)) {
                 const { reverseExplorationDurationSeconds, reverseSteeringExploration } = this.config.learning;
                 const steering = (2 * Math.random() - 1) * reverseSteeringExploration;
@@ -688,7 +699,9 @@ export class DrivingTrainingLoop {
             if (outgoing) outgoing.endedAt = plan.startedAt;
             this.plans.push(plan);
             this.state = { ...this.state,
-                plan: decision.plan.map(({ timeSeconds, action }) => ({ timeSeconds, action: { ...action } })) };
+                plan: decision.plan.map(({ timeSeconds, action, speedKmh, localVelocity }) => ({
+                    timeSeconds, action: { ...action }, speedKmh, localVelocity: [...localVelocity],
+                })) };
             return true;
         } catch (error) { policy.releaseDecision(decision); throw error; }
         finally { this.installingPlan = false; }
@@ -747,6 +760,27 @@ export class DrivingTrainingLoop {
         }
     }
 
+    /** Sample actual motion at knots reached while this plan was in control. */
+    private collectPlanStates(plan: ExecutedPlan, previous: DrivingObservation, current: DrivingObservation): DrivingPlanStateTarget[] {
+        const targets: DrivingPlanStateTarget[] = [];
+        const until = Math.min(current.measuredAt, plan.endedAt ?? Infinity);
+        const interval = current.measuredAt - previous.measuredAt;
+        while (plan.nextStateStep < plan.decision.plan.length) {
+            const step = plan.nextStateStep;
+            const due = plan.startedAt + plan.decision.plan[step].timeSeconds * 1000;
+            if (due > until) break;
+            plan.nextStateStep++;
+            if (due < previous.measuredAt) continue;
+            const fraction = (due - previous.measuredAt) / interval;
+            const interpolate = (from: number, to: number) => from + (to - from) * fraction;
+            const [x, y, z] = previous.localVelocity;
+            const [nextX, nextY, nextZ] = current.localVelocity;
+            targets.push({ step, speedKmh: interpolate(previous.speed, current.speed),
+                localVelocity: [interpolate(x, nextX), interpolate(y, nextY), interpolate(z, nextZ)] });
+        }
+        return targets;
+    }
+
     private collectConsequences(policy: DrivingPolicy, observation: DrivingObservation,
         history?: ObservationResult['historicalObservations']) {
         const previous = this.previous;
@@ -790,8 +824,11 @@ export class DrivingTrainingLoop {
         if (samples.length && this.state.mode === 'training' && this.trainingTarget === 'standard') this.consequences.add({
             startedAt: previous.observation.measuredAt, endedAt: observation.measuredAt, reward: reward.total,
             input: previous.input, next: input, nextGears: AUTOMATIC_DIRECTIONS, terminal: false,
-            samples: samples.map(({ plan, startedAt, credits, duration: held }) =>
-                ({ decision: plan.decision, startedAt, credits, rewardShare: held / duration })),
+            samples: samples.map(({ plan, startedAt, credits, duration: held }) => {
+                const planStates = this.collectPlanStates(plan, previous.observation, observation);
+                return { decision: plan.decision, startedAt, credits, rewardShare: held / duration,
+                    ...(planStates.length ? { planStates } : {}) };
+            }),
         }, input);
         this.state = { ...this.state, reward, episodeReward: this.state.episodeReward + reward.total };
         this.publish(this.state);

@@ -4,6 +4,8 @@ import { DRIVING_MAX_GEAR, drivingFeatureEncoding, drivingFeatureSizes, drivingO
 import type { DrivingAction } from './driving-observation';
 import type { PlannedAction } from './driving-policy';
 
+type TimedDrivingAction = Pick<PlannedAction, 'timeSeconds' | 'action'>;
+
 export const DRIVING_MPC_HORIZON_SECONDS = 0.4;
 export const DRIVING_MPC_STEP_SECONDS = 0.1;
 export const DRIVING_MPC_WARMUP_SAMPLES = 64;
@@ -428,14 +430,14 @@ export class DrivingDynamicsModel {
         return motion;
     }
 
-    plan(input: DynamicsInput, actorPlan: readonly PlannedAction[], limits: DrivingMpcLimits): DrivingAction[] | undefined {
+    plan(input: DynamicsInput, actorPlan: readonly TimedDrivingAction[], limits: DrivingMpcLimits): DrivingAction[] | undefined {
         const candidates = this.planCandidates(input, actorPlan, limits);
         let next = candidates.next();
         while (!next.done) next = candidates.next();
         return next.value;
     }
 
-    async planTrainingAsync(input: DynamicsInput, actorPlan: readonly PlannedAction[], limits: Omit<DrivingMpcLimits, 'interpolate'>,
+    async planTrainingAsync(input: DynamicsInput, actorPlan: readonly TimedDrivingAction[], limits: Omit<DrivingMpcLimits, 'interpolate'>,
         active: () => boolean): Promise<DrivingAction[] | undefined> {
         if (!this.ready || !active()) return;
         // Live telemetry may continue updating this model while planning yields.
@@ -451,7 +453,7 @@ export class DrivingDynamicsModel {
         }
     }
 
-    private *planCandidates(input: DynamicsInput, actorPlan: readonly PlannedAction[], limits: DrivingMpcLimits):
+    private *planCandidates(input: DynamicsInput, actorPlan: readonly TimedDrivingAction[], limits: DrivingMpcLimits):
         Generator<void, DrivingAction[] | undefined> {
         const planTimes = this.config.actions.planTimesSeconds;
         if (!this.ready || actorPlan.length > MAX_DRIVING_PLAN_STEPS || actorPlan[0]?.timeSeconds !== 0

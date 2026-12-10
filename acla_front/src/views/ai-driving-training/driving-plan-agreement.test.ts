@@ -6,7 +6,7 @@ const tolerance = 0.4;
 type PlanPoint = [timeSeconds: number, pedal?: number, steering?: number, gear?: number];
 const plan = (points: PlanPoint[]): PolicyDecision['plan'] => points.map(([timeSeconds, pedal = 0, steering = 0, gear = 1]) => ({
     timeSeconds, means: [Math.atanh(pedal), Math.atanh(steering)], latent: [Math.atanh(pedal), Math.atanh(steering)],
-    action: { pedal, steering, gear },
+    action: { pedal, steering, gear }, speedKmh: 0, localVelocity: [0, 0, 0],
     gears: { max: DRIVING_FORWARD_TARGET }, gearProbabilities: Array.from({ length: DRIVING_GEAR_COUNT }, () => 1 / DRIVING_GEAR_COUNT),
 }));
 

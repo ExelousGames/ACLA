@@ -1,3 +1,5 @@
+import { shuffleRecordedSamples } from './recorded-driving-balance';
+
 export type RecordedEpochPartition = 'train' | 'validation';
 
 export interface MeasuredRecordedEpochFrame {
@@ -51,7 +53,7 @@ function linkFrames<Key>(groups: FrameGroups, seen: Map<Key, number>, key: Key, 
 }
 
 function wholeSources(frames: readonly MeasuredRecordedEpochFrame[], examples: readonly RecordedEpochExample[],
-    target: number, totalTrainable: number) {
+    target: number, totalTrainable: number, random?: () => number) {
     const groups = new FrameGroups(frames.length);
     const videos = new Map<string, number>();
     const telemetry = new Map<string, number>();
@@ -76,8 +78,9 @@ function wholeSources(frames: readonly MeasuredRecordedEpochFrame[], examples: r
     const chosen = new Set<number>();
     let heldOut = 0;
     let trainable = totalTrainable;
-    // Follow selected-file order when counts tie, independent of temporary media URLs.
-    const candidates = Array.from(counts).filter(([, count]) => count.examples > 0);
+    // Start from selected-file order so temporary media URLs do not affect seeded ties.
+    const eligible = Array.from(counts).filter(([, count]) => count.examples > 0);
+    const candidates = random ? shuffleRecordedSamples(eligible, random) : eligible;
     while (heldOut < target) {
         let best: typeof candidates[number] | undefined;
         let distance = chosen.size ? Math.abs(target - heldOut) : Infinity;
@@ -101,7 +104,8 @@ function wholeSources(frames: readonly MeasuredRecordedEpochFrame[], examples: r
     return undefined;
 }
 
-function timeSplit(frames: readonly MeasuredRecordedEpochFrame[], examples: readonly RecordedEpochExample[], target: number) {
+function timeSplit(frames: readonly MeasuredRecordedEpochFrame[], examples: readonly RecordedEpochExample[], target: number,
+    random?: () => number) {
     const groups = new FrameGroups(frames.length);
     const videoFrames = new Map<string, Map<number, number>>();
     const telemetrySamples = new Map<string, Map<number, number>>();
@@ -128,8 +132,9 @@ function timeSplit(frames: readonly MeasuredRecordedEpochFrame[], examples: read
 
     const frameBounds = (index: number) => bounds.get(groups.find(index))!;
     const hasLaterTargets = examples.some(({ last, preferredLast }) => preferredLast !== undefined && preferredLast > last);
-    const best = (hasLaterTargets ? chronologicalCut(examples, target, frameBounds, true) : undefined)
-        ?? chronologicalCut(examples, target, frameBounds, false);
+    const preferValidationSuffix = random ? random() >= 0.5 : true;
+    const best = (hasLaterTargets ? chronologicalCut(examples, target, frameBounds, true, preferValidationSuffix) : undefined)
+        ?? chronologicalCut(examples, target, frameBounds, false, preferValidationSuffix);
     if (!best) return undefined;
     const { time, validationSuffix } = best;
     return frames.map((_, index): RecordedEpochPartition | undefined => {
@@ -142,7 +147,7 @@ function timeSplit(frames: readonly MeasuredRecordedEpochFrame[], examples: read
 }
 
 function chronologicalCut(examples: readonly RecordedEpochExample[], target: number,
-    frameBounds: (index: number) => FrameBounds, preferFullExamples: boolean) {
+    frameBounds: (index: number) => FrameBounds, preferFullExamples: boolean, preferValidationSuffix: boolean) {
     // Each example can enter the prefix once its latest linked frame passes the cut.
     // It leaves the suffix as soon as its earliest linked frame reaches the cut.
     type Counts = { prefix: number; trainablePrefix: number; suffix: number; trainableSuffix: number };
@@ -179,8 +184,9 @@ function chronologicalCut(examples: readonly RecordedEpochExample[], target: num
         if (!trainable || !validation) return;
         const distance = Math.abs(target - validation);
         const addsTraining = best && trainable > best.trainable;
-        const prefersLaterValidation = best && trainable === best.trainable && validationSuffix && !best.validationSuffix;
-        if (!best || distance < best.distance || (distance === best.distance && (addsTraining || prefersLaterValidation))) {
+        const prefersValidationSide = best && trainable === best.trainable
+            && validationSuffix === preferValidationSuffix && best.validationSuffix !== preferValidationSuffix;
+        if (!best || distance < best.distance || (distance === best.distance && (addsTraining || prefersValidationSide))) {
             best = { time, validationSuffix, distance, trainable };
         }
     };
@@ -199,13 +205,14 @@ function chronologicalCut(examples: readonly RecordedEpochExample[], target: num
 /** Assign collected frames to fixed training and validation partitions. */
 export function splitRecordedEpochs(frames: readonly MeasuredRecordedEpochFrame[],
     examples: readonly RecordedEpochExample[] = frames.flatMap(({ consecutive, trainable }, index) =>
-        index > 0 && consecutive ? [{ first: index - 1, last: index, trainable }] : [])): (RecordedEpochPartition | undefined)[] {
+        index > 0 && consecutive ? [{ first: index - 1, last: index, trainable }] : []),
+    random?: () => number): (RecordedEpochPartition | undefined)[] {
     const trainable = examples.reduce((count, example) => count + Number(example.trainable), 0);
     if (examples.length && !trainable) {
         throw new Error('The recording has no examples with a positive sampling weight. Adjust the sampling weights or select different annotations.');
     }
     const target = Math.max(1, Math.round(examples.length * VALIDATION_FRACTION));
-    const partitions = wholeSources(frames, examples, target, trainable) ?? timeSplit(frames, examples, target);
+    const partitions = wholeSources(frames, examples, target, trainable, random) ?? timeSplit(frames, examples, target, random);
     if (!partitions) {
         throw new Error('Select more aligned footage to provide separate consecutive samples for training and validation.');
     }

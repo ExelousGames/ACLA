@@ -237,13 +237,6 @@ export function drivingFeatureEncoding(config = DEFAULT_DRIVING_CONFIG): string 
         [key, observation[key as keyof typeof observation]]), config.reward.referenceTiming]);
 }
 
-const reservedPositionFeatures = new Set(['position', 'referenceSpeed', 'targetSpeed']);
-
-/** These reserved observation slots always contain zeros. */
-export function isReservedPositionFeature(name: string): boolean {
-    return reservedPositionFeatures.has(name);
-}
-
 /** Scalar feature sizes; Track Vision features travel separately until projection.
  * Feature names, order and preprocessing are part of the saved model, not a version number. */
 export function drivingFeatureSizes(config = DEFAULT_DRIVING_CONFIG): Record<string, number> {

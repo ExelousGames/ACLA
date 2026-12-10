@@ -4,7 +4,8 @@ import type { DrivingPolicyInput } from './driving-memory';
 import { emptyRecordedSamplingWeights } from './driving-model-config';
 
 const policy = { recordedForecastTimes: Array.from({ length: 31 }, (_, index) => (index + 1) / 10) };
-const steadyTarget = { action: { pedal: 0, steering: 0, gear: 1 } };
+const steadyMotion = { speedKmh: 30, localVelocity: [1, 8, 0] as PlannedActionTarget['localVelocity'] };
+const steadyTarget = { action: { pedal: 0, steering: 0, gear: 1 }, ...steadyMotion };
 
 function frame(marker = 0): DrivingPolicyInput {
     return { features: [marker], vision: { classNames: ['track'], features: Float32Array.of(0.1, 0.2, 0.3) }, history: [] };
@@ -18,18 +19,20 @@ async function collect<T>(source: AsyncIterable<T>) {
 
 const readValidation = (training: DrivingPlanTraining, batchSize = 8) => collect(training.batches(batchSize));
 
-it('archives the original observation with action targets only from future frames', async () => {
+it('archives the original observation with controls and motion from every future plan step', async () => {
     const training = new DrivingPlanTraining();
     const input = frame(1);
     training.record(policy, input, steadyTarget, 1000);
     input.features[0] = 99;
-    training.record(policy, undefined, { action: { pedal: -1, steering: 1, gear: -1 } }, 1000);
+    training.record(policy, undefined, { ...steadyMotion, action: { pedal: -1, steering: 1, gear: -1 } }, 1000);
     const targets: PlannedActionTarget[] = [];
     for (let step = 0; step < policy.recordedForecastTimes.length; step++) {
         const elapsed = step + 1;
         const action = { pedal: elapsed / 31, steering: -elapsed / 31, gear: elapsed >= 3 ? 1 : -1 };
-        training.record(policy, undefined, { action }, 1000 + elapsed * 100);
-        targets.push({ step, action });
+        const target = { action, speedKmh: 12 + elapsed,
+            localVelocity: [-elapsed / 8, 2 + elapsed / 5, elapsed / 10] as PlannedActionTarget['localVelocity'] };
+        training.record(policy, undefined, target, 1000 + elapsed * 100);
+        targets.push({ step, ...target });
     }
     expect(await readValidation(training)).toEqual([{ categories: ['Unlabeled'], plans: [{ input: frame(1), targets }] }]);
 });
@@ -40,10 +43,10 @@ it('waits for a time slot, tolerates small sampling offsets and skips missing ta
     training.record(policy, input, steadyTarget, 1000);
     training.record(policy, undefined, steadyTarget, 1099);
     const action = { pedal: -0.1, steering: -0.5, gear: -1 };
-    training.record(policy, undefined, { action }, 1110);
+    training.record(policy, undefined, { action, ...steadyMotion }, 1110);
     training.record(policy, undefined, steadyTarget, 1401);
     const [batch] = await readValidation(training);
-    expect(batch.plans).toEqual([{ input, targets: [{ step: 0, action }, { step: 3, ...steadyTarget }] }]);
+    expect(batch.plans).toEqual([{ input, targets: [{ step: 0, action, ...steadyMotion }, { step: 3, ...steadyTarget }] }]);
 });
 
 it.each([
@@ -59,16 +62,16 @@ it.each([
 
     training.record(sparsePolicy, input, steadyTarget, originMs);
     const action = { pedal: -0.55, steering: 0.4, gear: -1 };
-    training.record(sparsePolicy, undefined, { action }, frameMs);
+    training.record(sparsePolicy, undefined, { action, ...steadyMotion }, frameMs);
     training.record(sparsePolicy, undefined, steadyTarget, frameMs + 1);
     const [batch] = await readValidation(training);
-    expect(batch.plans).toEqual([{ input, targets: [{ step: 0, action }] }]);
+    expect(batch.plans).toEqual([{ input, targets: [{ step: 0, action, ...steadyMotion }] }]);
 });
 
 it('keeps partial plans within their original ranges and drops origins without future targets', async () => {
     const training = new DrivingPlanTraining();
     const first = frame(1), last = frame(2);
-    const brake = { action: { pedal: -0.5, steering: 0.4, gear: -1 } };
+    const brake = { ...steadyMotion, action: { pedal: -0.5, steering: 0.4, gear: -1 } };
     training.record(policy, first, steadyTarget, 1000);
     training.completeRange();
     training.record(policy, last, steadyTarget, 1100);
@@ -142,7 +145,7 @@ it('visits rare categories once and sends a short training batch when examples r
 it('renormalizes over populated positive-weight categories and keeps delayed labels from excluded frames', async () => {
     const weights = { ...emptyRecordedSamplingWeights(), Traffic: 40, Hairpin: 20, Defend: 40 };
     const training = new DrivingPlanTraining(weights, () => 0.5);
-    const brake = { action: { pedal: -0.5, steering: 0.4, gear: -1 } };
+    const brake = { ...steadyMotion, action: { pedal: -0.5, steering: 0.4, gear: -1 } };
     training.record(policy, frame(1), steadyTarget, 1000, 'Traffic');
     training.record(policy, frame(2), brake, 1100, 'Overtake');
     training.record(policy, frame(3), steadyTarget, 1200, 'Traffic');

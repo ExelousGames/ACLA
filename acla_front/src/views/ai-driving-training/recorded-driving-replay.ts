@@ -99,9 +99,9 @@ export class RecordedDrivingReplay {
     private partition: RecordedEpochPartition = 'train';
     private previous?: { observation: DrivingObservation; clipId?: string };
 
-    constructor(private policy: DrivingPolicy, private samplingWeights?: RecordedSamplingWeights) {
+    constructor(private policy: DrivingPolicy, private samplingWeights?: RecordedSamplingWeights, random?: () => number) {
         this.memory = new DrivingMemory(policy.configuration);
-        this.plans = new DrivingPlanTraining(samplingWeights);
+        this.plans = new DrivingPlanTraining(samplingWeights, random);
     }
 
     get trainingPairs() { return this.plans.size; }
@@ -120,7 +120,7 @@ export class RecordedDrivingReplay {
         if (!this.plans.size || !this.validation.size) {
             throw new Error('Recorded training needs separate consecutive samples for training and validation. Select more recorded driving footage.');
         }
-        const { recordedEpochCount: totalEpochs, recordedBatchSize, actions } = this.policy.configuration;
+        const { recordedEpochCount: totalEpochs, recordedBatchSize, actions, observation } = this.policy.configuration;
         const totalBatches = Math.ceil(this.plans.size / recordedBatchSize);
         const trainingSteps = totalEpochs * this.plans.size;
         if (trainingSteps > Number.MAX_SAFE_INTEGER - this.policy.steps) {
@@ -130,7 +130,7 @@ export class RecordedDrivingReplay {
         const evaluate = async (epoch: number, completedBatches: number) => {
             const status = { epoch, totalEpochs, completedBatches, totalBatches, best, phase: 'validation' } as const;
             await onProgress?.(status);
-            const validation = new RecordedDrivingEvaluation(this.policy, actions.planAgreementTolerance);
+            const validation = new RecordedDrivingEvaluation(this.policy, observation, actions.planAgreementTolerance);
             for await (const { plans } of this.validation.batches(8, active)) {
                 for (const { input, targets, clipLabels } of plans) {
                     if (!active()) return;
@@ -206,7 +206,10 @@ export class RecordedDrivingReplay {
         // Neutral can occur between engaged gears. Its controls still provide analog targets.
         const direction = observation.gearAvailable === false ? undefined : drivingTargetGear(observation.gear);
         const action = encodeDrivingAction(observation.controls, direction ?? 1);
-        const target = { action, gearWeight: direction === undefined ? 0 : 1 };
+        const target = {
+            action, gearWeight: direction === undefined ? 0 : 1,
+            speedKmh: observation.speed, localVelocity: observation.localVelocity,
+        };
         const plans = partition === 'train' ? this.plans : this.validation;
         const category = partition === 'train' && this.samplingWeights ? recordedSamplingCategory(clipLabel) : undefined;
         plans.record(this.policy, imitationRole === 'origin' ? input : undefined, target, observation.capturedAt, category,

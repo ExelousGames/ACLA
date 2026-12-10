@@ -9,6 +9,7 @@ import { DrivingPolicy, emptyTrainingDocument, type PolicyCheckpoint } from './d
 import { DrivingGpuModel } from './driving-gpu-model';
 import { DrivingTrainingLoop } from './driving-training-loop';
 import { cloneConfig, DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, drivingGearIndex } from './driving-model-config';
+import { drivingPlanOutputCount, drivingPlanStepOutputCount, encodeDrivingPlanState } from './driving-plan-state';
 import { liveTelemetryStore } from 'views/live-session/live-telemetry-store';
 import { LiveDrivingVisionReader } from './live-driving-vision';
 import type { TrackVisionDetection } from 'views/live-session/track-vision/track-vision-types';
@@ -42,9 +43,9 @@ const renderTraining = async (onOpenLiveSession = () => undefined) => {
     return view;
 };
 const setCheckpointTargetGear = (checkpoint: PolicyCheckpoint, gear: number) => {
-    const { outputs, planTimesSeconds } = checkpoint.configuration.actions;
+    const { planTimesSeconds } = checkpoint.configuration.actions;
     planTimesSeconds.forEach((_, step) => {
-        const firstGear = step * outputs.length + DRIVING_ANALOG_AXES;
+        const firstGear = step * drivingPlanStepOutputCount(checkpoint.configuration) + DRIVING_ANALOG_AXES;
         checkpoint.model.outputWeights.slice(firstGear, firstGear + DRIVING_GEAR_COUNT).forEach((row, i) => {
             row.fill(0);
             row[row.length - 1] = i === drivingGearIndex(gear) ? 4 : 0;
@@ -119,11 +120,17 @@ it('forwards every fresh telemetry event between controller ticks without a came
     expect(mockInput.observation).toBeUndefined();
 });
 
-it('shows unavailable centerline and position diagnostics while the model inputs are ready without lap position', async () => {
+it('shows measured controls and vision history for a current frame without lap position', async () => {
     const { observation } = trainingFixture(Date.now());
-    mockInput = { observation: { ...observation, normalizedPosition: null, speedTargets: null, centerlineAvailable: false } };
+    mockInput = { observation: { ...observation, normalizedPosition: null, speedTargets: null, centerlineAvailable: false,
+        controls: { throttle: 0.3, brake: 0.125, steering: -0.4 } } };
     await renderTraining();
-    expect(screen.getByText('All model inputs ready')).toBeInTheDocument();
+    expect(screen.getByText('Current frame ready')).toBeInTheDocument();
+    expect(getDefinition('Measured throttle')).toHaveTextContent('30.0%');
+    expect(getDefinition('Measured brake')).toHaveTextContent('12.5%');
+    expect(getDefinition('Measured steering')).toHaveTextContent('-40.0%');
+    expect(getDefinition('Vision history')).toHaveTextContent('3 consecutive previous frames required');
+    expect(screen.getByText(/Previous frames supply segmentation and relative depth only/)).toBeInTheDocument();
     expect(getDefinition('Centerline')).toHaveTextContent('Unavailable');
     expect(screen.getByText('The model receives zero centerline offsets while the map centerline is unavailable.')).toBeInTheDocument();
     expect(screen.queryByRole('img', { name: 'Centerline input map (X/Y)' })).not.toBeInTheDocument();
@@ -663,6 +670,11 @@ it('displays the complete action plan in one table and clears it on Stop', async
     config.network.cameraProjectionUnits = 8;
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     checkpoint.model.steps = 10;
+    config.actions.planTimesSeconds.forEach((_, step) => {
+        const state = encodeDrivingPlanState(config, { speedKmh: 40 + step, localVelocity: [-step, 2, 3] });
+        const offset = step * drivingPlanStepOutputCount(config) + config.actions.outputs.length;
+        state.forEach((value, index) => { checkpoint.model.outputWeights[offset + index][config.network.hiddenUnits] = value; });
+    });
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation };
     await renderTraining();
@@ -674,6 +686,13 @@ it('displays the complete action plan in one table and clears it on Stop', async
     fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(within(table).getAllByRole('row')).toHaveLength(52);
     expect(within(table).getByRole('columnheader', { name: 'Drive direction' })).toBeInTheDocument();
+    expect(within(table).getByRole('columnheader', { name: 'Speed (km/h)' })).toBeInTheDocument();
+    expect(within(table).getByRole('columnheader', { name: 'Local velocity XYZ (m/s)' })).toBeInTheDocument();
+    within(table).getAllByRole('row').slice(1).forEach((row, step) => {
+        const cells = within(row).getAllByRole('cell');
+        expect(cells[3]).toHaveTextContent(`${40 + step}.0`);
+        expect(cells[4]).toHaveTextContent(`${(-step).toFixed(2)} / 2.00 / 3.00`);
+    });
     expect(within(table).getAllByRole('rowheader').map((cell) => cell.textContent))
         .toEqual(Array.from({ length: 51 }, (_, step) => `${(step / 10).toFixed(1)} s`));
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
@@ -805,6 +824,7 @@ it.each([true, false])('displays the live consumer sample without independently 
     act(() => { jest.advanceTimersByTime(750); }); await flush();
     expect(mockRead).not.toHaveBeenCalled();
     expect(getDefinition('Speed')).toHaveTextContent('128.0 km/h');
+    expect(getDefinition('Vision history')).toHaveTextContent('3 of 3 consecutive previous frames');
 
     const profiling = screen.getByRole('checkbox', { name: 'Enable profiling' });
     fireEvent.click(profiling);
@@ -1937,8 +1957,7 @@ it('reloads JSON weights, aggression and plan timing every time evaluation start
         // Simulate an updated JSON between runs without remounting the page.
         checkpoint.configuration.aggression = 50 + pedalBias * 30;
         checkpoint.configuration.actions.planTimesSeconds = [0, 0.4];
-        checkpoint.model.outputWeights = checkpoint.model.outputWeights.slice(0,
-            checkpoint.configuration.actions.planTimesSeconds.length * checkpoint.configuration.actions.outputs.length + 1);
+        checkpoint.model.outputWeights = checkpoint.model.outputWeights.slice(0, drivingPlanOutputCount(checkpoint.configuration));
         checkpoint.model.sac.logStds = checkpoint.model.sac.logStds.slice(0, checkpoint.configuration.actions.planTimesSeconds.length * 2);
         checkpoint.model.outputWeights.forEach((row) => row.fill(0));
         setCheckpointTargetGear(checkpoint, 1);
@@ -1953,7 +1972,7 @@ it('reloads JSON weights, aggression and plan timing every time evaluation start
         expect(plan.getAllByRole('row')).toHaveLength(3);
         expect(plan.getByRole('columnheader', { name: 'Throttle/brake' })).toBeVisible();
         expect(within(plan.getAllByRole('row')[1]).getAllByRole('cell').map((cell) => cell.textContent))
-            .toEqual([Math.tanh(pedalBias).toFixed(3), '0.000', 'Forward (1)']);
+            .toEqual([Math.tanh(pedalBias).toFixed(3), '0.000', 'Forward (1)', '0.0', '0.00 / 0.00 / 0.00']);
         fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
         expect(JSON.parse(files.get(MODEL_PATH)!)).toEqual(checkpoint);
     }

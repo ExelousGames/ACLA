@@ -6,6 +6,7 @@ import { DrivingDynamicsModel } from './driving-mpc';
 import { circuitMapFixture, trainingFixture } from './training-fixtures';
 import { cloneConfig, DRIVING_GEAR_COUNT, DRIVING_FORWARD_TARGET, DRIVING_MIN_GEAR, drivingGearIndex } from './driving-model-config';
 import { readDrivingObservation } from './driving-observation';
+import { encodeDrivingPlanState, type DrivingPlanState } from './driving-plan-state';
 
 beforeEach(() => { mockDrivingGpu(); });
 afterEach(() => { jest.restoreAllMocks(); });
@@ -20,6 +21,8 @@ function setup(draw: number | (() => number) = 0.7, learning: Partial<ReturnType
 const gears = { max: DRIVING_FORWARD_TARGET };
 const reverseOnly = [1, ...Array(DRIVING_GEAR_COUNT - 1).fill(0)];
 const action = { pedal: -0.1, steering: -0.3, gear: 1 };
+const planState = (step: number): DrivingPlanState => ({ speedKmh: 75 + step, localVelocity: [-2 - step / 10, 20 + step / 5, 0.2 - step / 10] });
+const demonstration = { action, ...planState(0) };
 const explorationFrequencies = (frequency: number) => ({ pedalExplorationUpdateHz: frequency,
     steeringExplorationUpdateHz: frequency, gearExplorationUpdateHz: frequency });
 
@@ -28,7 +31,7 @@ it('requires GPU initialization for every prediction and learning entry point', 
     await expect(policy.decideAsync(input, false)).rejects.toThrow(/Initialize.*GPU/);
     await expect(policy.predictRecordedPlanAsync(input)).rejects.toThrow(/Initialize.*GPU/);
     await expect(policy.learnAsync({} as any, 1, input, 0.2, [])).rejects.toThrow(/Initialize.*GPU/);
-    await expect(policy.learnDemonstrationAsync(input, action)).rejects.toThrow(/Initialize.*GPU/);
+    await expect(policy.learnDemonstrationAsync(input, demonstration)).rejects.toThrow(/Initialize.*GPU/);
     await expect(policy.learnPlannedActionsAsync(input, [])).rejects.toThrow(/Initialize.*GPU/);
     await expect(policy.pretrainRecordedCriticsAsync([{ input, action, reward: 1, elapsedSeconds: 0.2 }], () => true))
         .rejects.toThrow(/Initialize.*GPU/);
@@ -153,16 +156,20 @@ it('decodes held-out future predictions without changing training weights, steps
     const reset = jest.spyOn(policy, 'resetExploration');
     const gearLogits = Array.from({ length: DRIVING_GEAR_COUNT }, (_, index) => index === drivingGearIndex(-1) ? 2 : 0);
     jest.mocked(gpu.predictRecorded).mockResolvedValueOnce(Float32Array.from([
-        ...policy.planTimes.flatMap(() => [Math.atanh(-0.5), Math.atanh(0.3), ...gearLogits]), 0,
+        ...policy.planTimes.flatMap((_, step) => [Math.atanh(-0.5), Math.atanh(0.3), ...gearLogits,
+            ...encodeDrivingPlanState(policy.configuration, planState(step))]), 0,
     ]));
 
     const plan = await policy.predictRecordedPlanAsync(input);
     expect(plan.map(({ timeSeconds }) => timeSeconds)).toEqual(Array.from({ length: 51 }, (_, step) => (step + 1) / 10));
-    for (const { action } of plan) {
+    plan.forEach(({ action, speedKmh, localVelocity }, step) => {
         expect(action.pedal).toBeCloseTo(-0.5);
         expect(action.steering).toBeCloseTo(0.3);
         expect(action.gear).toBe(-1);
-    }
+        expect(speedKmh).toBeCloseTo(planState(step).speedKmh, 4);
+        expect(localVelocity).toHaveLength(3);
+        localVelocity.forEach((value, axis) => expect(value).toBeCloseTo(planState(step).localVelocity[axis], 4));
+    });
     expect(gpu.predictRecorded).toHaveBeenCalledWith(input);
     expect(gpu.forward).not.toHaveBeenCalled();
     expect(reset).not.toHaveBeenCalled();
@@ -186,7 +193,7 @@ it('creates and restores 51 action slots spanning five seconds at 100 ms interva
     const { policy, input } = setup();
     const checkpoint = policy.checkpoint();
     expect(checkpoint.configuration.actions.planTimesSeconds).toEqual(Array.from({ length: 51 }, (_, step) => step / 10));
-    expect(checkpoint.model.outputWeights).toHaveLength(51 * (2 + DRIVING_GEAR_COUNT) + 1);
+    expect(checkpoint.model.outputWeights).toHaveLength(51 * (2 + DRIVING_GEAR_COUNT + 4) + 1);
     const restored = DrivingPolicy.restore(JSON.parse(JSON.stringify(checkpoint)));
     await restored.initializeGpu();
     const decision = await restored.decideAsync(input, false);
@@ -245,17 +252,21 @@ it.each([-100, -0.7, 0, 0.4, 100])(
     const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
     const prediction = await gpu.forward(input);
     const gearLogits = Array.from({ length: DRIVING_GEAR_COUNT }, (_, index) => index === drivingGearIndex(1) ? 4 : 0);
-    prediction.outputs = [...policy.planTimes.flatMap(() => [pedalLatent, Math.atanh(-0.3), ...gearLogits]), 0.75];
+    prediction.outputs = [...policy.planTimes.flatMap((_, step) => [pedalLatent, Math.atanh(-0.3), ...gearLogits,
+        ...encodeDrivingPlanState(policy.configuration, planState(step))]), 0.75];
     jest.mocked(gpu.forward).mockResolvedValueOnce(prediction);
     const decision = await policy.decideAsync(input, false);
     expect(decision.value).toBe(0.75);
-    for (const { action: result, means, latent } of decision.plan) {
+    decision.plan.forEach(({ action: result, means, latent, speedKmh, localVelocity }, step) => {
         expect(result.pedal).toBe(Math.tanh(pedalLatent));
         expect(result.steering).toBeCloseTo(-0.3);
         expect(result.gear).toBe(1);
         expect(means).toEqual([pedalLatent, Math.atanh(-0.3)]);
         expect(latent).toEqual(means);
-    }
+        expect(speedKmh).toBeCloseTo(planState(step).speedKmh);
+        expect(localVelocity).toHaveLength(3);
+        localVelocity.forEach((value, axis) => expect(value).toBeCloseTo(planState(step).localVelocity[axis]));
+    });
     policy.releaseDecision(decision);
 });
 
@@ -266,13 +277,13 @@ it.each([-1, 1])('predicts and learns direction %s', async (gear) => {
     const prediction = await gpu.forward(input);
     const logits = Array(DRIVING_GEAR_COUNT).fill(0);
     logits[drivingGearIndex(gear)] = 4;
-    prediction.outputs = [...policy.planTimes.flatMap(() => [0, 0, ...logits]), 0];
+    prediction.outputs = [...policy.planTimes.flatMap(() => [0, 0, ...logits, 0, 0, 0, 0]), 0];
     jest.mocked(gpu.forward).mockResolvedValueOnce(prediction);
     const decision = await policy.decideAsync(input, false);
     expect(decision.plan.every((step) => step.action.gear === gear)).toBe(true);
     expect(decision.plan[0].gearProbabilities).toHaveLength(2);
-    await policy.learnDemonstrationAsync(input, decision.plan[0].action);
-    expect(gpu.learnTargets).toHaveBeenCalledWith(input, [{ step: 0, action: { pedal: 0, steering: 0, gear } }], 'standard');
+    await policy.learnDemonstrationAsync(input, { ...demonstration, action: decision.plan[0].action });
+    expect(gpu.learnTargets).toHaveBeenCalledWith(input, [{ ...demonstration, step: 0, action: { pedal: 0, steering: 0, gear } }], 'standard');
     policy.releaseDecision(decision);
 });
 
@@ -342,7 +353,7 @@ it('holds a sampled gear target through each plan interval and starts with a fre
     const outputs = [...policy.planTimes.flatMap((_, step) => {
         const logits = new Array(DRIVING_GEAR_COUNT).fill(0);
         if (step > 0) logits[drivingGearIndex(step === 4 ? -1 : 1)] = 8;
-        return [0, 0, ...logits];
+        return [0, 0, ...logits, 0, 0, 0, 0];
     }), 0];
     const firstPrediction = await gpu.forward(input);
     const replacementPrediction = await gpu.forward(input);
@@ -592,10 +603,10 @@ it('sends raw demonstration and delayed targets straight to GPU learning without
     const { policy, input } = setup();
     await policy.initializeGpu();
     const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
-    await policy.learnDemonstrationAsync(input, action);
-    const targets = [{ step: 6, action }];
+    await policy.learnDemonstrationAsync(input, demonstration);
+    const targets = [{ step: 6, action, ...planState(6) }];
     await policy.learnPlannedActionsAsync(input, targets);
-    expect(gpu.learnTargets).toHaveBeenNthCalledWith(1, input, [{ step: 0, action }], 'standard');
+    expect(gpu.learnTargets).toHaveBeenNthCalledWith(1, input, [{ ...demonstration, step: 0 }], 'standard');
     expect(gpu.learnTargets).toHaveBeenNthCalledWith(2, input, targets, 'standard');
     expect(gpu.forward).not.toHaveBeenCalled();
     expect(gpu.weights).not.toHaveBeenCalled();
@@ -605,7 +616,8 @@ it('sends raw demonstration and delayed targets straight to GPU learning without
 it('rejects neutral as a demonstrated target gear', async () => {
     const { policy, input } = setup();
     await policy.initializeGpu();
-    await expect(policy.learnDemonstrationAsync(input, { ...action, gear: 0 })).rejects.toThrow('Invalid demonstration action.');
+    await expect(policy.learnDemonstrationAsync(input, { ...demonstration, action: { ...action, gear: 0 } }))
+        .rejects.toThrow('Invalid demonstration action.');
     const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
     expect(gpu.learnTargets).not.toHaveBeenCalled();
 });
@@ -614,12 +626,12 @@ it('sends both recorded target types to the recorded loss, including neutral ste
     const { policy, input } = setup();
     await policy.initializeGpu();
     const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
-    const neutralSteering = { ...action, steering: 0 };
-    const future = [{ step: 2, action }];
+    const neutralSteering = { ...demonstration, action: { ...action, steering: 0 } };
+    const future = [{ step: 2, action, ...planState(2) }];
     await policy.learnDemonstrationAsync(input, neutralSteering, 'recorded');
     await policy.learnPlannedActionsAsync(input, future, 'recorded');
     expect(gpu.learnTargets).toHaveBeenNthCalledWith(1, input,
-        [{ step: 0, action: neutralSteering }], 'recorded');
+        [{ step: 0, ...neutralSteering }], 'recorded');
     expect(gpu.learnTargets).toHaveBeenNthCalledWith(2, input, future, 'recorded');
     expect(policy.steps).toBe(1);
 });
@@ -628,7 +640,7 @@ it('counts a grouped recorded plan once', async () => {
     const { policy, input } = setup();
     await policy.initializeGpu();
     const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
-    const targets = [0, 1, 8].map((step) => ({ step, action }));
+    const targets = [0, 1, 8].map((step) => ({ step, action, ...planState(step) }));
     await policy.learnRecordedPlanAsync(input, targets);
     expect(gpu.learnTargets).toHaveBeenCalledTimes(1);
     expect(gpu.learnTargets).toHaveBeenCalledWith(input, targets, 'recorded');
@@ -639,7 +651,7 @@ it('commits recorded optimizer batches together and rolls back interrupted sampl
     const { policy, input } = setup();
     await policy.initializeGpu();
     const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
-    const sample = { input, targets: [{ step: 0, action }] };
+    const sample = { input, targets: [{ step: 0, ...demonstration }] };
     const batch = [sample, sample];
 
     expect(await policy.learnRecordedBatchAsync(batch, () => policy.steps < 1)).toBe(false);
@@ -692,11 +704,15 @@ it('rejects invalid targets and transitions before submitting GPU learning', asy
     await policy.initializeGpu();
     const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
     for (const step of [-1, 0.5, policy.planTimes.length]) {
-        await expect(policy.learnPlannedActionsAsync(input, [{ step, action }])).rejects.toThrow(/plan step/);
+        await expect(policy.learnPlannedActionsAsync(input, [{ step, ...demonstration }])).rejects.toThrow(/plan step/);
     }
     for (const invalid of [{ ...action, pedal: NaN }, { ...action, pedal: -2 }, { ...action, steering: -2 },
         ...[-2, 2, 2.5, 10].map((gear) => ({ ...action, gear }))]) {
-        await expect(policy.learnDemonstrationAsync(input, invalid)).rejects.toThrow(/demonstration/);
+        await expect(policy.learnDemonstrationAsync(input, { ...demonstration, action: invalid })).rejects.toThrow(/demonstration/);
+    }
+    for (const state of [{ ...planState(2), speedKmh: -1 }, { ...planState(2), speedKmh: NaN },
+        { ...planState(2), localVelocity: [0, Infinity, 0] as [number, number, number] }]) {
+        await expect(policy.learnRecordedPlanAsync(input, [{ step: 2, action, ...state }])).rejects.toThrow(/motion target/);
     }
     const decision = await policy.decideAsync(input, false);
     for (const [reward, elapsed] of [[NaN, 0.2], [1, 0], [1, -1], [1, Infinity]]) {
@@ -718,7 +734,7 @@ it('waits once for GPU batch completion before allowing a checkpoint readback', 
         expect(gpu.finishTraining).not.toHaveBeenCalled();
     });
     jest.mocked(gpu.finishTraining).mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
-    const batch = policy.trainBatchAsync(async () => { await policy.learnDemonstrationAsync(input, action); }, submitted);
+    const batch = policy.trainBatchAsync(async () => { await policy.learnDemonstrationAsync(input, demonstration); }, submitted);
     const saved = policy.checkpointAsync();
     for (let i = 0; i < 10; i++) await Promise.resolve();
     expect(gpu.finishTraining).toHaveBeenCalledTimes(1);
@@ -748,7 +764,7 @@ it('propagates GPU failures and never switches to CPU computation', async () => 
     jest.mocked(gpu.forward).mockRejectedValue(new Error('GPU lost'));
     await expect(policy.decideAsync(input, false)).rejects.toThrow('GPU lost');
     jest.mocked(gpu.learnTargets).mockImplementation(() => { throw new Error('GPU lost'); });
-    await expect(policy.learnDemonstrationAsync(input, action)).rejects.toThrow('GPU lost');
+    await expect(policy.learnDemonstrationAsync(input, demonstration)).rejects.toThrow('GPU lost');
     expect(policy.steps).toBe(0);
     policy.dispose();
     await expect(policy.decideAsync(input, false)).rejects.toThrow(/released/);
@@ -869,6 +885,23 @@ it('bounds replay, retains adjacent states and executed actions, and discards ca
     expect(await policy.checkpointAsync()).toEqual(before);
     await policy.learnSequenceAsync([interval(4)], endpoint);
     expect(calls.slice(-2).map((call: Parameters<DrivingGpuModel['learnTransition']>) => call[2].reward)).toEqual([3, 4]);
+    policy.dispose();
+});
+
+it('trains measured motion at later plan steps from the originating observation', async () => {
+    const { policy, input } = setup();
+    await policy.initializeGpu();
+    const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
+    const decision = await policy.decideAsync(input, false);
+    policy.releaseDecision(decision);
+    const later = { ...input, features: input.features.map(() => 0.2) };
+    const planStates = [9, 25, 50].map((step) => ({ step, ...planState(step) }));
+    await policy.learnSequenceAsync([{ startedAt: 1000, endedAt: 1600, reward: 1, input: later, next: later,
+        samples: [{ decision, rewardShare: 1, credits: [], planStates }] }], later);
+
+    expect(gpu.learnTransition).toHaveBeenCalledWith(expect.anything(), later, expect.objectContaining({
+        actions: [], originInput: input, planStates,
+    }));
     policy.dispose();
 });
 

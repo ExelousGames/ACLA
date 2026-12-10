@@ -1,6 +1,6 @@
 import { ACC_STATUS } from 'data/live-analysis/live-map-data';
 import type { LiveTelemetrySnapshot } from 'views/live-session/live-telemetry-store';
-import { DEFAULT_DRIVING_CONFIG, drivingFeatureEncoding, drivingFeatureSizes, isReservedPositionFeature } from './driving-model-config';
+import { DEFAULT_DRIVING_CONFIG, drivingFeatureEncoding, drivingFeatureSizes } from './driving-model-config';
 import type { TopLapReferenceEntry } from 'services/topLapReferenceService';
 import { selectLiveMapReference } from 'views/live-session/live-map-reference';
 import { DrivingReference, inspectDrivingReference, normalizedAggression, ReferenceSpeedTargets, referenceSpeedTargets } from './driving-reference';
@@ -196,6 +196,10 @@ function readPairedMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisi
     const reference = prepared.reference;
     if (!finite(aggression) || aggression < 0 || aggression > 100) return { error: 'Driving aggression must be between 0 and 100.' };
     const speedTargets = position === null ? null : referenceSpeedTargets(reference, position, aggression);
+    // A cyclic encoding keeps the lap boundary continuous. A zero pair means progress is unavailable.
+    const lapAngle = position === null ? null : (position % 1) * 2 * Math.PI;
+    // Reserve headroom for aggression to raise the target by up to 50%.
+    const encodeReferenceSpeed = (value: number | undefined) => finite(value) ? clamp(value / o.speedScale, 0, 1.5) : 0;
     const action = { throttle: controls[0]!, brake: controls[1]!, steering: controls[2]! };
     const sizes = drivingFeatureSizes(config);
     const centerline = position === null || !o.features.includes('centerline') ? null
@@ -203,12 +207,15 @@ function readPairedMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisi
     const groups: Record<string, number[]> = {
         localVelocity: (velocity as number[]).map((v) => clamp(v / o.velocityScale)), speed: [clamp(speed! / o.speedScale, 0, 1)],
         game: category(game, o.categoryBits), car: category(car, o.categoryBits), map: category(map, o.categoryBits),
+        position: lapAngle === null ? [0, 0] : [Math.sin(lapAngle), Math.cos(lapAngle)],
         controls: controls as number[],
         gear: [clamp((gear - 1) / o.gearScale)], rpm: [clamp(rpm / o.rpmScale, 0, 1)], yawRate: [clamp(yawRate! / o.yawRateScale)],
         gForce: (gForce as number[]).map((v) => clamp(v / o.gForceScale)),
         vision: [],
         centerline: centerline ?? new Array<number>(sizes.centerline).fill(0),
         aggression: [normalizedAggression(aggression)],
+        referenceSpeed: [encodeReferenceSpeed(speedTargets?.reference)],
+        targetSpeed: [encodeReferenceSpeed(speedTargets?.target)],
     };
     return { observation: {
         capturedAt: frame.capturedAt,
@@ -216,7 +223,7 @@ function readPairedMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisi
         session: JSON.stringify([paired.sessionGeneration, paired.streamGeneration, game, car, map]),
         context: { game, car, map },
         featureEncoding: drivingFeatureEncoding(config),
-        features: o.features.flatMap((name) => isReservedPositionFeature(name) ? new Array<number>(sizes[name]).fill(0) : groups[name]),
+        features: o.features.flatMap((name) => groups[name]),
         centerlineAvailable: centerline !== null,
         normalizedPosition: position,
         speed: speed!, gear: gear - 1, gearAvailable: gearAvailable(sample.Physics_gear), rpm, controls: action,

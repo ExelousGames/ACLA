@@ -3,11 +3,12 @@ import { DRIVING_SEQUENCE_STEPS, type DrivingPolicyInput } from './driving-memor
 import { DRIVING_ANALOG_AXES, DRIVING_FORWARD_TARGET, DRIVING_GEAR_COUNT, DRIVING_GRU_GATES, DrivingModelConfig, drivingCameraInputs, drivingGearIndex, drivingPolicyInputs } from './driving-model-config';
 import { drivingGruDeltaWidth, drivingGruShaders, drivingGruStateWidth } from './driving-gru-shaders';
 import { drivingCameraShaders } from './driving-camera-shaders';
-import { drivingDemonstrationTargetStride, drivingLearningShaders, drivingRecordedTargetStride } from './driving-learning-shaders';
+import { drivingDemonstrationTargetStride, drivingLearningShaders, drivingPlanStateTargetStride, drivingRecordedTargetStride } from './driving-learning-shaders';
 import { drivingSacShaders, sacCurrentGearLimitOffset, sacPolicySampleFloats } from './driving-sac-shaders';
 import { drivingNormalizationShaders } from './driving-normalization-shaders';
 import { drivingUpdateShaders } from './driving-update-shaders';
-import type { DrivingImitationObjective, GearAvailability, PlannedActionTarget, PlanStepCredit, PolicyModelState, PolicyWeights, RecordedCriticTransition } from './driving-policy';
+import type { DrivingImitationObjective, DrivingPlanStateTarget, GearAvailability, PlannedActionTarget, PlanStepCredit, PolicyModelState, PolicyWeights, RecordedCriticTransition } from './driving-policy';
+import { drivingPlanOutputCount, encodeDrivingPlanState } from './driving-plan-state';
 import { assembleDrivingInput } from './driving-policy-input';
 import { splitDrivingAction, type DrivingAction } from './driving-observation';
 
@@ -33,6 +34,7 @@ type SacTransitionTarget = {
     actions: (PlanStepCredit & { action: DrivingAction })[];
     nextGears: GearAvailability;
     originInput?: DrivingPolicyInput;
+    planStates?: readonly DrivingPlanStateTarget[];
     sampleWeight?: number;
 };
 
@@ -49,7 +51,6 @@ export class DrivingGpuModel {
     private sequence?: { samples: number; mode: GradientBatchMode };
     private readonly recordedAdamMoments = new WeakMap<GPUBuffer, [GPUBuffer, GPUBuffer]>();
     private recordedAdamCorrection?: GPUBuffer;
-    private random: () => number = Math.random;
     private readbacks = new Map<number, GPUBuffer>();
     private failure?: string;
     private disposed = false;
@@ -70,10 +71,11 @@ export class DrivingGpuModel {
     private readonly outputs: number;
     private readonly cameraInputs: number;
 
-    private constructor(private device: GPUDevice, private config: DrivingModelConfig, state: PolicyModelState) {
+    private constructor(private device: GPUDevice, private config: DrivingModelConfig, state: PolicyModelState,
+        private readonly random: () => number) {
         this.inputs = drivingPolicyInputs(config);
         this.hidden = config.network.hiddenUnits;
-        this.outputs = config.actions.planTimesSeconds.length * config.actions.outputs.length + 1;
+        this.outputs = drivingPlanOutputCount(config);
         this.cameraInputs = drivingCameraInputs(config);
         this.cameraConvolutionWeights = this.upload(state.cameraConvolutionWeights.flat());
         this.cameraProjectionWeights = this.upload(state.cameraProjectionWeights.flat());
@@ -96,7 +98,7 @@ export class DrivingGpuModel {
         device.addEventListener('uncapturederror', (event) => { this.failure = `Training GPU error: ${event.error.message}`; });
     }
 
-    static async create(config: DrivingModelConfig, state: PolicyModelState): Promise<DrivingGpuModel> {
+    static async create(config: DrivingModelConfig, state: PolicyModelState, random = Math.random): Promise<DrivingGpuModel> {
         if (!config.segmentationLabels.length) throw new Error('Waiting for the segmentation model’s labels before starting the driving policy.');
         const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
         if (!adapter || adapter.info?.isFallbackAdapter) {
@@ -105,7 +107,7 @@ export class DrivingGpuModel {
         const device = await adapter.requestDevice();
         let model: DrivingGpuModel | undefined;
         try {
-            model = new DrivingGpuModel(device, config, state);
+            model = new DrivingGpuModel(device, config, state, random);
             await model.compile();
             model.assertReady();
             return model;
@@ -389,14 +391,15 @@ export class DrivingGpuModel {
             || (this.sequence?.mode === 'recorded-imitation' && !recorded)) throw new Error('The training batch cannot accept these action targets.');
         const stride = recorded ? drivingRecordedTargetStride : drivingDemonstrationTargetStride;
         const values = new Float32Array(this.config.actions.planTimesSeconds.length * stride);
-        for (const { step, action, gearWeight = 1 } of targets) {
-            const offset = step * stride;
+        for (const target of targets) {
+            const { step, action, gearWeight = 1 } = target;
+            const offset = step * stride, state = encodeDrivingPlanState(this.config, target);
             const gearIndex = drivingGearIndex(action.gear);
             if (recorded) {
                 const { throttle, brake, right, left } = splitDrivingAction(action);
-                values.set([1, throttle, brake, right, left, gearIndex, gearWeight], offset);
+                values.set([1, throttle, brake, right, left, gearIndex, gearWeight, ...state], offset);
             } else {
-                values.set([1, action.pedal, action.steering, gearIndex, gearWeight], offset);
+                values.set([1, action.pedal, action.steering, gearIndex, gearWeight, ...state], offset);
             }
         }
         const pass = this.forwardPass(input);
@@ -461,13 +464,14 @@ export class DrivingGpuModel {
     private learnSacTransition(pass: GpuPolicyPass, next: DrivingPolicyInput, target: SacTransitionTarget) {
         if (pass.released) throw new Error('The GPU training sample was already released.');
         const actions = target.actions.filter(({ weight, gearWeight = weight }) => weight > 0 || gearWeight > 0);
-        if (!actions.length) return;
+        const planStates = this.config.learning.demonstrationRate ? target.planStates : undefined;
+        if (!actions.length && !planStates?.length) return;
         const localSequence = !this.sequence;
         if (localSequence) this.beginSequence();
         let commit = false;
         let nextPolicy: GpuPolicyPass | undefined, nextTarget: GpuPolicyPass | undefined;
         try {
-            if (!target.terminal) {
+            if (actions.length && !target.terminal) {
                 nextPolicy = this.forwardPass(next);
                 nextTarget = this.forwardPass(next, { target: true });
             }
@@ -490,7 +494,7 @@ export class DrivingGpuModel {
                 return { values, step, gears };
             });
             const features = this.scratch(this.training, 'sacFeatures', this.hidden * 2 * 4);
-            this.update(pass, undefined, [], (commands, outputGradient, criticHidden) => {
+            if (transitions.length) this.update(pass, undefined, [], (commands, outputGradient, criticHidden) => {
                 const stateStride = drivingGruStateWidth * this.hidden * 4;
                 commands.copyBufferToBuffer(pass.states, pass.steps * stateStride, features, 0, this.hidden * 4);
                 const endpoint = nextTarget ?? pass;
@@ -502,7 +506,7 @@ export class DrivingGpuModel {
             if (nextPolicy) { this.release(nextPolicy); nextPolicy = undefined; }
             if (nextTarget) { this.release(nextTarget); nextTarget = undefined; }
             const future = transitions.filter(({ step }) => step > 0);
-            if (future.length) {
+            if (future.length || planStates?.length) {
                 // Sample each credited head from its original plan input. Score its actions
                 // with the critics at the state reached when that step controlled the car.
                 const origin = target.originInput ? this.forwardPass(target.originInput) : pass;
@@ -511,9 +515,20 @@ export class DrivingGpuModel {
                         this.device.queue.writeBuffer(values, 3 * 4, new Float32Array([step]));
                         this.device.queue.writeBuffer(values, sacCurrentGearLimitOffset * 4, new Float32Array([drivingGearIndex(gears.max) + 1]));
                     }
+                    // Measured motion trains its own heads at the original plan input, not the execution state.
+                    let stateTarget: GPUBuffer | undefined;
+                    if (planStates?.length) {
+                        const values = new Float32Array(this.config.actions.planTimesSeconds.length * drivingPlanStateTargetStride);
+                        for (const state of planStates) {
+                            values.set([sampleWeight, ...encodeDrivingPlanState(this.config, state)], state.step * drivingPlanStateTargetStride);
+                        }
+                        stateTarget = this.scratch(this.training, 'planStateTarget', values.byteLength);
+                        this.device.queue.writeBuffer(stateTarget, 0, values);
+                    }
                     this.update(origin, undefined, [], (commands, outputGradient) => {
                         for (const { values } of future) this.sacGradients(commands, origin, features, values, outputGradient);
-                    }, false);
+                        if (stateTarget) this.dispatch(commands, 'planStateGradient', [origin.outputs, stateTarget, outputGradient], Math.ceil(this.outputs / 64));
+                    }, !transitions.length);
                 } finally { if (origin !== pass) this.release(origin); }
             }
             commit = true;

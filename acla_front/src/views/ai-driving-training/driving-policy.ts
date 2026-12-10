@@ -8,6 +8,8 @@ import { DRIVING_CAMERA_CONV_OUTPUTS, drivingCameraConvInputs, DRIVING_CAMERA_FI
     sameDrivingVisionLabels, validDrivingVisionLabels } from './driving-vision-frame';
 import { DrivingDynamicsModel, readDrivingDynamicsState, type DrivingDynamicsObservation, type DrivingDynamicsState,
     type DrivingDynamicsCommand, type DrivingMpcLimits } from './driving-mpc';
+import { decodeDrivingPlanState, drivingPlanOutputCount, drivingPlanStepOutputCount, encodeDrivingPlanState,
+    type DrivingPlanState } from './driving-plan-state';
 
 type ObservationLayout = Pick<DrivingObservation, 'features' | 'featureEncoding'> & Partial<Pick<DrivingObservation, 'vision'>>;
 
@@ -15,7 +17,7 @@ type ObservationLayout = Pick<DrivingObservation, 'features' | 'featureEncoding'
 export interface GearAvailability { max: number }
 const allGears: GearAvailability = { max: DRIVING_FORWARD_TARGET };
 const LIVE_REPLAY_SLICE_MS = 8;
-export interface PlannedAction {
+export interface PlannedAction extends DrivingPlanState {
     timeSeconds: number;
     action: DrivingAction;
 }
@@ -38,8 +40,10 @@ export interface PolicyDecision {
     /** The learned MPC model assessed this SAC plan. */
     mpcPlan?: true;
 }
-export interface PlannedActionTarget {
+export interface DrivingPlanStateTarget extends DrivingPlanState {
     step: number;
+}
+export interface PlannedActionTarget extends DrivingPlanStateTarget {
     action: DrivingAction;
     gearWeight?: number;
 }
@@ -123,6 +127,7 @@ interface TrainingTransition {
     terminal: boolean;
     nextGears: GearAvailability;
     actions: (PlanStepCredit & { action: DrivingAction })[];
+    planStates?: readonly DrivingPlanStateTarget[];
 }
 
 type ReplayTransition = TrainingTransition & { appliedAt: number };
@@ -167,7 +172,8 @@ export class DrivingPolicy {
     get dynamicsTrainingSteps() { return this.dynamics.steps; }
     readonly configuration: DrivingModelConfig;
     private get actionOutputs() { return this.configuration.actions.outputs.length; }
-    private get criticOutput() { return this.planTimes.length * this.actionOutputs; }
+    private get planStepOutputs() { return drivingPlanStepOutputCount(this.configuration); }
+    private get criticOutput() { return drivingPlanOutputCount(this.configuration) - 1; }
     /** Execution offsets after live control takes over, not offsets from a recorded observation. */
     get planTimes() { return this.configuration.actions.planTimesSeconds; }
     /** Recorded targets begin after the input by the configured replay lead time. */
@@ -203,9 +209,13 @@ export class DrivingPolicy {
                 return Math.max(-limit, Math.min(limit, value));
             }));
         // Preserve the public scalar output as zero; SAC values live in private Q networks.
-        const outputWeights = Array.from({ length: this.criticOutput + 1 }, (_, i) => Array.from({ length: this.configuration.network.hiddenUnits + 1 },
-            (_, j) => i === this.criticOutput ? 0 : j === this.configuration.network.hiddenUnits ? this.configuration.network.initialActionBias[i % this.actionOutputs]
-                : (random() * 2 - 1) * this.configuration.network.initialOutputWeightScale));
+        const { criticOutput, planStepOutputs } = this;
+        const outputWeights = Array.from({ length: criticOutput + 1 }, (_, i) => {
+            const component = i % planStepOutputs;
+            if (i === criticOutput || component >= this.actionOutputs) return Array(units + 1).fill(0);
+            return Array.from({ length: units + 1 }, (_, j) => j === units ? configuration.network.initialActionBias[component]
+                : (random() * 2 - 1) * configuration.network.initialOutputWeightScale);
+        });
         const encoder: DrivingEncoderWeights = { cameraConvolutionWeights, cameraProjectionWeights, gruWeights };
         if (configuration.network.cameraLayerNorm) {
             encoder.cameraNormWeights = [Array(projected).fill(1), Array(projected).fill(0)];
@@ -273,9 +283,9 @@ export class DrivingPolicy {
     }
 
     /** SAC inference and learning require the hardware GPU. */
-    initializeGpu(): Promise<void> {
+    initializeGpu(...samplingRandom: [random?: () => number]): Promise<void> {
         if (this.disposed) return Promise.reject(new Error('The driving model has been released.'));
-        if (!this.gpuInitialization) this.gpuInitialization = DrivingGpuModel.create(this.configuration, this.checkpoint().model).then((gpu) => {
+        if (!this.gpuInitialization) this.gpuInitialization = DrivingGpuModel.create(this.configuration, this.checkpoint().model, ...samplingRandom).then((gpu) => {
             if (this.disposed) { gpu.dispose(); throw new Error('The driving model has been released.'); }
             this.gpu = gpu;
             this.initialWeights = undefined;
@@ -297,7 +307,7 @@ export class DrivingPolicy {
                 ? this.exploration.plan(input, Date.now()) : undefined;
             const gearTargets = new Map<number, number>();
             const plan = this.planTimes.map((timeSeconds, step) => this.actionDecision(
-                outputs.slice(step * this.actionOutputs, (step + 1) * this.actionOutputs), timeSeconds,
+                outputs.slice(step * this.planStepOutputs, (step + 1) * this.planStepOutputs), timeSeconds,
                 samples?.[step], logStds.slice(step * DRIVING_ANALOG_AXES, (step + 1) * DRIVING_ANALOG_AXES), gears, gearTargets));
             const decision: PolicyDecision = { input, gpu: pass, value: outputs[this.criticOutput], plan,
                 explorationGearAt: samples ? (elapsed) => gearTargets.get(gearExplorationBucket(elapsed, gearExplorationUpdateHz)) : undefined };
@@ -321,13 +331,12 @@ export class DrivingPolicy {
         await this.gpuBatch;
         const outputs = await this.requireGpu().predictRecorded(input);
         return this.recordedForecastTimes.map((timeSeconds, step) => {
-            const offset = step * this.actionOutputs;
+            const offset = step * this.planStepOutputs;
             const gearLogits = Array.from(outputs.subarray(offset + DRIVING_ANALOG_AXES, offset + this.actionOutputs));
-            return { timeSeconds, action: {
-                pedal: Math.tanh(outputs[offset]),
-                steering: Math.tanh(outputs[offset + 1]),
-                gear: this.chooseGear(this.gearProbabilities(gearLogits, allGears)),
-            } };
+            return { timeSeconds,
+                action: { pedal: Math.tanh(outputs[offset]), steering: Math.tanh(outputs[offset + 1]),
+                    gear: this.chooseGear(this.gearProbabilities(gearLogits, allGears)) },
+                ...decodeDrivingPlanState(this.configuration, outputs, offset + this.actionOutputs) };
         });
     }
 
@@ -351,7 +360,7 @@ export class DrivingPolicy {
         const sigmas = logStds.map((value, axis) => Math.exp(value) * initialSigmas[axis] / 0.05);
         const latent = means.map((mean, axis) => mean + (exploration ? sigmas[axis] * exploration.axes[axis] : 0));
         // The execution mask is also retained with the off-policy transition.
-        const gearLogits = outputs.slice(DRIVING_ANALOG_AXES);
+        const gearLogits = outputs.slice(DRIVING_ANALOG_AXES, this.actionOutputs);
         const gearProbabilities = this.gearProbabilities(gearLogits, gears);
         const heldGear = exploration ? gearTargets.get(exploration.gearBucket) : undefined;
         const gear = heldGear ?? this.chooseGear(gearProbabilities, exploration?.gear);
@@ -359,7 +368,7 @@ export class DrivingPolicy {
         const action = { pedal: Math.tanh(latent[0]), steering: Math.tanh(latent[1]), gear };
         return { timeSeconds, means, latent, variances: sigmas.map((sigma, axis) => sigma * sigma
             * (exploration ? exploration.variances[axis] / initialSigmas[axis] ** 2 : 1)),
-            gearProbabilities, gears: { ...gears }, action };
+            gearProbabilities, gears: { ...gears }, action, ...decodeDrivingPlanState(this.configuration, outputs, this.actionOutputs) };
     }
 
     private chooseGear(probabilities: number[], draw?: number): number {
@@ -388,10 +397,10 @@ export class DrivingPolicy {
      * the GPU samples the current actor independently for its SAC objective. */
     async learnAsync(decision: Pick<PolicyDecision, 'input' | 'plan'>, reward: number, next: DrivingPolicyInput, elapsedSeconds: number,
         credits: PlanStepCredit[], terminal = false, nextGears: GearAvailability = allGears, originInput = decision.input,
-        sampleWeight = 1): Promise<void> {
+        sampleWeight = 1, planStates?: readonly DrivingPlanStateTarget[]): Promise<void> {
         const gpu = this.requireGpu();
-        const transition = this.transition(decision, reward, next, elapsedSeconds, credits, terminal, nextGears, originInput);
-        if (!transition.actions.length) return;
+        const transition = this.transition(decision, reward, next, elapsedSeconds, credits, terminal, nextGears, originInput, planStates);
+        if (!transition.actions.length && !transition.planStates?.length) return;
         const pass = gpu.replay(transition.input);
         try {
             gpu.learnTransition(pass, next, { ...transition, sampleWeight });
@@ -400,7 +409,8 @@ export class DrivingPolicy {
     }
 
     private transition(decision: Pick<PolicyDecision, 'input' | 'plan'>, reward: number, next: DrivingPolicyInput, elapsedSeconds: number,
-        credits: PlanStepCredit[], terminal: boolean, nextGears: GearAvailability, originInput = decision.input): TrainingTransition {
+        credits: PlanStepCredit[], terminal: boolean, nextGears: GearAvailability, originInput = decision.input,
+        planStates?: readonly DrivingPlanStateTarget[]): TrainingTransition {
         if (!Number.isFinite(reward) || !Number.isFinite(elapsedSeconds) || elapsedSeconds <= 0) throw new Error('Invalid training transition.');
         const actions = credits.map((credit) => {
             if (!Number.isFinite(credit.weight) || credit.weight < 0 || !Number.isFinite(credit.gearWeight ?? credit.weight)
@@ -409,8 +419,17 @@ export class DrivingPolicy {
             if (!source) throw new Error('Missing executed training action.');
             return { ...credit, gears: { ...credit.gears }, action: { ...source, gear: credit.gear } };
         });
-        this.validateTargets(actions);
-        return { input: decision.input, originInput, next, reward, elapsedSeconds, actions, terminal, nextGears: { ...nextGears } };
+        for (const { step, action } of actions) {
+            this.validatePlanStep(step);
+            this.validateAction(action);
+        }
+        const motion = planStates?.map((state): DrivingPlanStateTarget => {
+            this.validatePlanStep(state.step);
+            this.validatePlanState(state);
+            return { ...state, localVelocity: [...state.localVelocity] };
+        });
+        return { input: decision.input, originInput, next, reward, elapsedSeconds, actions, terminal, nextGears: { ...nextGears },
+            ...(motion?.length && { planStates: motion }) };
     }
 
     /** Bounded off-policy replay stores multi-step returns with CPU observations
@@ -425,9 +444,9 @@ export class DrivingPolicy {
             if (!endpoint) return [];
             const transition = this.transition({ input: target.input, plan: target.decision.plan },
                 target.reward, endpoint, target.elapsedSeconds, target.credits, target.terminal,
-                target.nextGears ?? allGears, target.decision.input);
+                target.nextGears ?? allGears, target.decision.input, target.planStates);
             return { ...transition, appliedAt: target.appliedAt };
-        }).filter((target) => target.actions.length);
+        }).filter((target) => target.actions.length || target.planStates?.length);
         const replay = [...this.replayBuffer, ...incoming].slice(-this.configuration.learning.replayCapacity);
         // Consequences can arrive out of execution order. Keep the clock advancing across evictions.
         const newestActionAt = incoming.reduce((latest, { appliedAt }) => Math.max(latest, appliedAt), this.latestReplayActionAt);
@@ -454,7 +473,7 @@ export class DrivingPolicy {
                 const sampleStartedAt = performance.now();
                 const sampleWeight = 0.5 ** ((newestActionAt - target.appliedAt) / halfLifeMs);
                 const learning = this.learnAsync({ input: target.input, plan: [] }, target.reward, target.next, target.elapsedSeconds,
-                    target.actions, target.terminal, target.nextGears, target.originInput, sampleWeight);
+                    target.actions, target.terminal, target.nextGears, target.originInput, sampleWeight, target.planStates);
                 sliceMs += performance.now() - sampleStartedAt;
                 await learning;
             }
@@ -469,9 +488,9 @@ export class DrivingPolicy {
         }
     }
 
-    async learnDemonstrationAsync(input: DrivingPolicyInput, action: DrivingAction,
+    async learnDemonstrationAsync(input: DrivingPolicyInput, target: Omit<PlannedActionTarget, 'step'>,
         objective: DrivingImitationObjective = 'standard'): Promise<void> {
-        await this.learnTargetsAsync(input, [{ step: 0, action }], true, objective);
+        await this.learnTargetsAsync(input, [{ ...target, step: 0 }], true, objective);
     }
 
     async learnRecordedPlanAsync(input: DrivingPolicyInput, targets: PlannedActionTarget[]): Promise<void> {
@@ -586,9 +605,23 @@ export class DrivingPolicy {
     }
 
     private validateTargets(targets: PlannedActionTarget[]) {
-        for (const { step, action } of targets) {
-            if (!Number.isInteger(step) || step < 0 || step >= this.planTimes.length) throw new Error('Invalid action plan step.');
-            this.validateAction(action);
+        for (const target of targets) {
+            this.validatePlanStep(target.step);
+            this.validateAction(target.action);
+            this.validatePlanState(target);
+        }
+    }
+
+    private validatePlanStep(step: number) {
+        if (!Number.isInteger(step) || step < 0 || step >= this.planTimes.length) throw new Error('Invalid action plan step.');
+    }
+
+    private validatePlanState(state: DrivingPlanState) {
+        const { speedKmh, localVelocity } = state;
+        if (!Number.isFinite(speedKmh) || speedKmh < 0 || !Array.isArray(localVelocity) || localVelocity.length !== 3
+            || !Number.isFinite(localVelocity[0]) || !Number.isFinite(localVelocity[1]) || !Number.isFinite(localVelocity[2])
+            || !encodeDrivingPlanState(this.configuration, state).every((value) => Number.isFinite(Math.fround(value)))) {
+            throw new Error('Invalid action plan motion target.');
         }
     }
 
@@ -646,7 +679,7 @@ export class DrivingPolicy {
 
     dispose() { this.disposed = true; this.resetExploration(); this.replayBuffer = []; this.gpu?.dispose(); }
 
-    static restore(value: unknown): DrivingPolicy {
+    static restore(value: unknown, random = Math.random): DrivingPolicy {
         const document = value as PolicyCheckpoint;
         const invalid = () => { throw new Error('Invalid or incompatible self-driving model checkpoint.'); };
         if (!document || document.format !== 'kestrel-self-driving-model' || document.algorithm !== 'soft-actor-critic'
@@ -672,7 +705,7 @@ export class DrivingPolicy {
             || Object.keys(data.context).some((key) => !['game', 'car', 'map'].includes(key))
             || data.inputs !== drivingPolicyInputs(config)
             || !validEncoder(data)
-            || !matrix(data.outputWeights, config.actions.planTimesSeconds.length * actionCount + 1, units + 1)
+            || !matrix(data.outputWeights, drivingPlanOutputCount(config), units + 1)
             || !data.sac || Object.keys(data.sac).some((key) => !['logStds', 'criticWeights', 'targetCriticWeights', 'targetEncoder'].includes(key))
             || !Array.isArray(data.sac.logStds) || data.sac.logStds.length !== config.actions.planTimesSeconds.length * DRIVING_ANALOG_AXES
             || !data.sac.logStds.every((v) => typeof v === 'number' && Number.isFinite(v) && v >= -7 && v <= 1)
@@ -680,7 +713,7 @@ export class DrivingPolicy {
             || !validEncoder(data.sac.targetEncoder)
             || Object.keys(data.sac.targetEncoder).some((key) => !encoderKeys.includes(key))) return invalid();
         const dynamics = data.dynamics === undefined ? undefined : readDrivingDynamicsState(data.dynamics, config);
-        const policy = new DrivingPolicy(data.context, drivingObservationInputs(config), Math.random, config, {
+        const policy = new DrivingPolicy(data.context, drivingObservationInputs(config), random, config, {
             cameraConvolutionWeights: data.cameraConvolutionWeights.map((row) => row.slice()),
             cameraProjectionWeights: data.cameraProjectionWeights.map((row) => row.slice()),
             ...(data.cameraNormWeights && { cameraNormWeights: data.cameraNormWeights.map((row) => row.slice()) }),

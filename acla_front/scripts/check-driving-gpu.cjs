@@ -38,6 +38,7 @@ async function checks(soakIterations, targetGearsOnly) {
         drivingCameraInputs, drivingGearIndex: gearIndex, drivingGearFromIndex,
         drivingObservationInputs, drivingPolicyInputs } = require('views/ai-driving-training/driving-model-config');
     const { sacPolicySampleFloats } = require('views/ai-driving-training/driving-sac-shaders');
+    const { drivingPlanOutputCount, drivingPlanStepOutputCount } = require('views/ai-driving-training/driving-plan-state');
     const { DRIVING_CAMERA_CONV_HEIGHT, DRIVING_CAMERA_CONV_OUTPUTS, DRIVING_CAMERA_CONV_WIDTH,
         DRIVING_CAMERA_FILTERS, DRIVING_CAMERA_KERNEL_SIZE, DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH,
         drivingCameraConvInputs, drivingVisionInputs } = require('views/ai-driving-training/driving-vision-frame');
@@ -49,6 +50,14 @@ async function checks(soakIterations, targetGearsOnly) {
     const encoderWeightKeys = ['cameraConvolutionWeights', 'cameraProjectionWeights', 'cameraNormWeights', 'gruWeights', 'gruNormWeights'];
     const allWeightKeys = [...encoderWeightKeys, 'outputWeights'];
     const actionOutputs = DEFAULT_DRIVING_CONFIG.actions.outputs.length;
+    const planStride = drivingPlanStepOutputCount(DEFAULT_DRIVING_CONFIG);
+    const controlRows = (step, start = 0) => [step * planStride + start, step * planStride + actionOutputs];
+    const motionRows = (step) => [step * planStride + actionOutputs, (step + 1) * planStride];
+    const planMotion = { speedKmh: 144, localVelocity: [-20, 15, 40] };
+    const idleMotion = { speedKmh: 0, localVelocity: [0, 0, 0] };
+    const demonstrationTarget = (action, motion = planMotion) => ({ action, ...motion });
+    const normalizedMotion = ({ speedKmh, localVelocity }, { observation }) =>
+        [speedKmh / observation.speedScale, ...localVelocity.map(v => v / observation.velocityScale)];
     const gearRow = gear => DRIVING_ANALOG_AXES + gearIndex(gear);
     // Exercise the optional unnormalized encoder as well as the default encoder.
     const unnormalizedConfig = (source) => {
@@ -255,11 +264,11 @@ async function checks(soakIterations, targetGearsOnly) {
             const reverse = await predict(gpu, sample, reverseOnly);
             close(reverse.plan[0].gearProbabilities, [1, 0], 'A reverse-only mask excludes forward');
         }
-        await withoutReadbacks('demonstration', () => gpu.learnDemonstrationAsync(input, action));
+        await withoutReadbacks('demonstration', () => gpu.learnDemonstrationAsync(input, demonstrationTarget(action)));
         const demonstration = await gpu.checkpointAsync();
         assertTrained(initial, demonstration, 'demonstration');
-        close(initial.model.outputWeights.slice(actionOutputs).flat(), demonstration.model.outputWeights.slice(actionOutputs).flat(), 'Only the demonstrated slot learns');
-        await withoutReadbacks('distinct historical images', () => gpu.learnDemonstrationAsync(makeInput(config, 5, true, true), action));
+        close(initial.model.outputWeights.slice(planStride).flat(), demonstration.model.outputWeights.slice(planStride).flat(), 'Only the demonstrated slot learns');
+        await withoutReadbacks('distinct historical images', () => gpu.learnDemonstrationAsync(makeInput(config, 5, true, true), demonstrationTarget(action)));
         gpu.random = () => 0.99;
         for (const [reward, terminal, available] of [[0.8, false, bothDirections], [-20, false, reverseOnly],
             [20, true, reverseOnly], [-0.6, true, bothDirections]]) {
@@ -274,8 +283,8 @@ async function checks(soakIterations, targetGearsOnly) {
                 assert(changed(before.model.sac.criticWeights[index], rows), `SAC critic ${index} learns`));
             for (const key of ['criticWeights', 'targetCriticWeights']) assert(changed(before.model.sac[key], after.model.sac[key]), `SAC ${key} updates`);
             for (let step = 0; step < decision.plan.length; step++) {
-                const from = before.model.outputWeights.slice(step * actionOutputs, (step + 1) * actionOutputs);
-                const to = after.model.outputWeights.slice(step * actionOutputs, (step + 1) * actionOutputs);
+                const from = before.model.outputWeights.slice(...controlRows(step));
+                const to = after.model.outputWeights.slice(...controlRows(step));
                 if (executed.includes(step)) assert(changed(from, to), `Executed plan slot ${step} receives reward`);
                 else close(from.flat(), to.flat(), `Unexecuted slot ${step} receives no reward`);
             }
@@ -283,27 +292,29 @@ async function checks(soakIterations, targetGearsOnly) {
         }
         for (const [pedal, steering, gear] of [[-1, -1, DRIVING_MIN_GEAR], [1, 1, DRIVING_FORWARD_TARGET]]) {
             await withoutReadbacks('boundary demonstration', () => gpu.learnDemonstrationAsync(input,
-                { pedal, steering, gear }));
+                demonstrationTarget({ pedal, steering, gear })));
             finite(await gpu.checkpointAsync());
         }
-        const targets = [{ step: 1, action }], finalSlot = config.actions.planTimesSeconds.length - 1;
+        const targets = [{ step: 1, ...demonstrationTarget(action) }], finalSlot = config.actions.planTimesSeconds.length - 1;
         const beforePlan = await gpu.checkpointAsync();
-        await withoutReadbacks('delayed targets', () => gpu.learnPlannedActionsAsync(input, [{ step: finalSlot, action }]));
+        await withoutReadbacks('delayed targets', () => gpu.learnPlannedActionsAsync(input, [{ step: finalSlot, ...demonstrationTarget(action) }]));
         const afterPlan = await gpu.checkpointAsync();
         assertTrained(beforePlan, afterPlan, 'delayed target');
         assert(afterPlan.model.steps === beforePlan.model.steps, 'Delayed targets do not count transitions');
-        close(beforePlan.model.outputWeights.slice(0, finalSlot * actionOutputs).flat(), afterPlan.model.outputWeights.slice(0, finalSlot * actionOutputs).flat(), 'Earlier slots receive no delayed gradient');
+        close(beforePlan.model.outputWeights.slice(0, finalSlot * planStride).flat(), afterPlan.model.outputWeights.slice(0, finalSlot * planStride).flat(), 'Earlier slots receive no delayed gradient');
+        assert(afterPlan.model.outputWeights.slice(...motionRows(finalSlot)).every((row, axis) =>
+            changed(row, beforePlan.model.outputWeights[motionRows(finalSlot)[0] + axis])), 'All four delayed motion heads learn');
         close(beforePlan.model.outputWeights.slice(-1).flat(), afterPlan.model.outputWeights.slice(-1).flat(), 'No critic gradient from demonstrations');
-        const twin = await create(config, afterPlan), finalTarget = { step: finalSlot, action: { pedal: -0.9, steering: 0.4, gear: 1 } };
-        await gpu.learnPlannedActionsAsync(input, [{ step: finalSlot, action }, finalTarget]);
+        const twin = await create(config, afterPlan), finalTarget = { step: finalSlot, ...demonstrationTarget({ pedal: -0.9, steering: 0.4, gear: 1 }) };
+        await gpu.learnPlannedActionsAsync(input, [{ step: finalSlot, ...demonstrationTarget(action, idleMotion) }, finalTarget]);
         await twin.learnPlannedActionsAsync(input, [finalTarget]);
         compare(await gpu.checkpointAsync(), await twin.checkpointAsync(), 'Duplicate target slots use the last target'); twin.dispose();
         const unchanged = await gpu.checkpointAsync(), bufferCount = gpu.gpu.buffers.size;
         await withoutReadbacks('empty targets', () => gpu.learnPlannedActionsAsync(input, []));
-        for (const invalid of [[{ step: -1, action }], [{ step: 0, action: { ...action, pedal: NaN } }],
-            [{ step: 0, action: { ...action, gear: 0 } }],
-            [{ step: 0, action: { ...action, gear: DRIVING_MIN_GEAR - 1 } }],
-            [{ step: 0, action: { ...action, gear: DRIVING_FORWARD_TARGET + 1 } }]]) {
+        for (const invalid of [[{ step: -1, ...demonstrationTarget(action) }], [{ step: 0, ...demonstrationTarget({ ...action, pedal: NaN }) }],
+            [{ step: 0, ...demonstrationTarget({ ...action, gear: 0 }) }],
+            [{ step: 0, ...demonstrationTarget({ ...action, gear: DRIVING_MIN_GEAR - 1 }) }],
+            [{ step: 0, ...demonstrationTarget({ ...action, gear: DRIVING_FORWARD_TARGET + 1 }) }]]) {
             let rejected = false;
             try { await gpu.learnPlannedActionsAsync(input, invalid); } catch { rejected = true; }
             assert(rejected, 'Invalid targets must be rejected');
@@ -313,7 +324,7 @@ async function checks(soakIterations, targetGearsOnly) {
         let pendingCheckpoint;
         await gpu.trainBatchAsync(async () => {
             const beforeReadbacks = readbacks;
-            await gpu.learnDemonstrationAsync(input, action);
+            await gpu.learnDemonstrationAsync(input, demonstrationTarget(action));
             pendingCheckpoint = gpu.checkpointAsync();
             await gpu.learnPlannedActionsAsync(input, targets);
             await gpu.learnPlannedActionsAsync(next, targets);
@@ -331,7 +342,7 @@ async function checks(soakIterations, targetGearsOnly) {
             for (let iteration = 0; iteration < 2; iteration++) {
                 const start = performance.now(), beforeReadbacks = readbacks;
                 await withoutReadbacks('Full training tick', () => gpu.trainBatchAsync(async () => {
-                    await gpu.learnDemonstrationAsync(samples[0], action);
+                    await gpu.learnDemonstrationAsync(samples[0], demonstrationTarget(action));
                     for (const sample of samples.slice(1)) await gpu.learnPlannedActionsAsync(sample, targets);
                 }));
                 await predict(gpu, next);
@@ -347,7 +358,7 @@ async function checks(soakIterations, targetGearsOnly) {
         }
         const validation = await gpu.gpu.device.popErrorScope(); assert(!validation, validation?.message);
         gpu.gpu.device.destroy(); await gpu.gpu.device.lost;
-        for (const operation of [() => gpu.decideAsync(input, false), () => gpu.learnDemonstrationAsync(input, action)]) {
+        for (const operation of [() => gpu.decideAsync(input, false), () => gpu.learnDemonstrationAsync(input, demonstrationTarget(action))]) {
             let lost = false; try { await operation(); } catch (error) { lost = /GPU lost/.test(error.message); }
             assert(lost, 'Device loss must fail without a CPU path');
         }
@@ -547,7 +558,7 @@ async function checks(soakIterations, targetGearsOnly) {
     const distributionConfig = cloneConfig(sacConfig);
     distributionConfig.learning.pedalExplorationSigma = 0.1;
     const distribution = await create(distributionConfig), distributionGpu = distribution.gpu;
-    const outputValues = new Array(distributionConfig.actions.planTimesSeconds.length * actionOutputs + 1).fill(0);
+    const outputValues = new Array(drivingPlanOutputCount(distributionConfig)).fill(0);
     outputValues.splice(0, DRIVING_ANALOG_AXES, 0, 0.1);
     const distributionOutputs = distributionGpu.upload(outputValues);
     const distributionStds = distributionGpu.upload(new Array(distributionConfig.actions.planTimesSeconds.length * DRIVING_ANALOG_AXES).fill(Math.log(0.05)));
@@ -594,7 +605,7 @@ async function checks(soakIterations, targetGearsOnly) {
         const decision = await policy.decideAsync(sacInput, true, bothDirections);
         decision.plan.forEach(({ means, latent }, step) => {
             assert(reward * means[0] > 0 && reward * means[1] < 0, `Outcome steers preferred controls at step ${step}`);
-            const rows = learned.model.outputWeights.slice(step * actionOutputs + DRIVING_ANALOG_AXES, (step + 1) * actionOutputs);
+            const rows = learned.model.outputWeights.slice(...controlRows(step, DRIVING_ANALOG_AXES));
             assert(reward * rows[gearIndex(1)][h] > 0 && reward * rows[gearIndex(-1)][h] < 0,
                 `Outcome steers the two directions at step ${step}`);
             assert(reward * (learned.model.sac.logStds[step * DRIVING_ANALOG_AXES] - Math.fround(Math.log(0.05))) < 0,
@@ -610,9 +621,9 @@ async function checks(soakIterations, targetGearsOnly) {
     const beforeAnalogOnly = await blended.checkpointAsync();
     await blended.learnAsync(blendedDecision, 1, blendedInput, 0.2, [analog], true);
     const afterAnalogOnly = await blended.checkpointAsync();
-    assert(changed(beforeAnalogOnly.model.outputWeights.slice(actionOutputs, actionOutputs + DRIVING_ANALOG_AXES), afterAnalogOnly.model.outputWeights.slice(actionOutputs, actionOutputs + DRIVING_ANALOG_AXES)),
+    assert(changed(beforeAnalogOnly.model.outputWeights.slice(planStride, planStride + DRIVING_ANALOG_AXES), afterAnalogOnly.model.outputWeights.slice(planStride, planStride + DRIVING_ANALOG_AXES)),
         'Interpolated future analog controls receive an SAC update');
-    close(beforeAnalogOnly.model.outputWeights.slice(actionOutputs + DRIVING_ANALOG_AXES, 2 * actionOutputs).flat(), afterAnalogOnly.model.outputWeights.slice(actionOutputs + DRIVING_ANALOG_AXES, 2 * actionOutputs).flat(),
+    close(beforeAnalogOnly.model.outputWeights.slice(...controlRows(1, DRIVING_ANALOG_AXES)).flat(), afterAnalogOnly.model.outputWeights.slice(...controlRows(1, DRIVING_ANALOG_AXES)).flat(),
         'Interpolation gives no gradient to an unexecuted future gear choice');
     blended.releaseDecision(blendedDecision); blended.dispose();
 
@@ -648,17 +659,31 @@ async function checks(soakIterations, targetGearsOnly) {
     for (const pedal of [-1, -0.7, 0, 0.7, 1]) {
         pedals.gpu.device.queue.writeBuffer(pedals.gpu.outputWeights, 0, new Float32Array(pedalSeed.model.outputWeights.flat()));
         const targetAction = { pedal, steering: -0.3, gear: 1 };
-        await pedals.learnPlannedActionsAsync(pedalInput, [0, 1].map(step => ({ step, action: targetAction, gearWeight: 0 })));
+        await pedals.learnPlannedActionsAsync(pedalInput, [0, 1].map(step => ({ step, ...demonstrationTarget(targetAction, idleMotion), gearWeight: 0 })));
         const saved = await pedals.checkpointAsync();
         const limit = 1 - config.learning.actionEpsilon;
         const expected = config.learning.demonstrationRate * Math.atanh(Math.max(-limit, Math.min(limit, pedal)));
-        close([saved.model.outputWeights[0][2], saved.model.outputWeights[actionOutputs][2]], [expected, expected],
+        close([saved.model.outputWeights[0][2], saved.model.outputWeights[planStride][2]], [expected, expected],
             'Signed immediate and delayed pedal targets');
-        close([saved.model.outputWeights[1][2], saved.model.outputWeights[actionOutputs + 1][2]],
+        close([saved.model.outputWeights[1][2], saved.model.outputWeights[planStride + 1][2]],
             [config.learning.demonstrationRate * Math.atanh(-0.3), config.learning.demonstrationRate * Math.atanh(-0.3)], 'Steering learns independently');
         close(saved.model.outputWeights.slice(DRIVING_ANALOG_AXES, actionOutputs).flat(), pedalSeed.model.outputWeights.slice(DRIVING_ANALOG_AXES, actionOutputs).flat(), 'Missing gear labels leave logits unchanged');
     }
     pedals.dispose();
+
+    const liveMotion = await create(config, pedalSeed);
+    const liveMotionSlot = config.actions.planTimesSeconds.length - 1;
+    const motionDecision = await predict(liveMotion, pedalInput);
+    await withoutReadbacks('Measured live motion', () => liveMotion.learnAsync(motionDecision, 0, pedalInput, 0.1,
+        [], true, bothDirections, pedalInput, 0.5, [{ step: liveMotionSlot, ...planMotion }]));
+    const liveMotionWeights = (await liveMotion.checkpointAsync()).model.outputWeights;
+    const [motionStart, motionEnd] = motionRows(liveMotionSlot);
+    close(liveMotionWeights.slice(0, motionStart).flat(), pedalSeed.model.outputWeights.slice(0, motionStart).flat(),
+        'Measured live motion does not train controls or earlier slots');
+    close(liveMotionWeights.slice(motionStart, motionEnd).map(row => row[config.network.hiddenUnits]),
+        normalizedMotion(planMotion, config).map(value => value * 0.5 * config.learning.demonstrationRate),
+        'Measured live motion trains all four late-slot forecasts');
+    liveMotion.dispose();
 
     // Check the separate recorded control gradients on the real GPU, including
     // the last slot's target stride and recovery from wrong saturation.
@@ -682,12 +707,12 @@ async function checks(soakIterations, targetGearsOnly) {
             means: [0, 0] },
         { step: finalRecordedSlot, action: { pedal: -0.35, steering: -0.2, gear: 1 },
             means: [0.7, 0.2] },
-    ];
+    ].map(target => ({ ...target, ...planMotion }));
     for (const { step, means } of recordedCases) {
-        means.forEach((value, axis) => { recordedSeed.model.outputWeights[step * actionOutputs + axis][biasColumn] = value; });
+        means.forEach((value, axis) => { recordedSeed.model.outputWeights[step * planStride + axis][biasColumn] = value; });
     }
     const recorded = await create(recordedSeed.configuration, recordedSeed);
-    const standardTarget = { step: 2, action: { pedal: 0.7, steering: -0.3, gear: 1 }, gearWeight: 0 };
+    const standardTarget = { step: 2, ...demonstrationTarget({ pedal: 0.7, steering: -0.3, gear: 1 }), gearWeight: 0 };
     await withoutReadbacks('Recorded analog update', () => recorded.trainBatchAsync(async () => {
         recorded.gpu.learnTargets(pedalInput, [recordedCases[0]], 'recorded');
         recorded.gpu.learnTargets(pedalInput, [standardTarget]);
@@ -706,10 +731,12 @@ async function checks(soakIterations, targetGearsOnly) {
         clipRecordedGradient(directionGradient(logit, Math.max(target, 0)) - directionGradient(-logit, Math.max(-target, 0)));
     const expectedRecordedBias = ({ action, means }, scale = 1) => [action.pedal, action.steering]
         .map((value, axis) => means[axis] + config.learning.demonstrationRate * scale * recordedGradient(means[axis], value));
-    const analogBias = (model, step) => model.outputWeights.slice(step * actionOutputs, step * actionOutputs + DRIVING_ANALOG_AXES)
+    const analogBias = (model, step) => model.outputWeights.slice(step * planStride, step * planStride + DRIVING_ANALOG_AXES)
         .map((row) => row[biasColumn]);
     for (const target of recordedCases) {
         close(analogBias(recordedAfter.model, target.step), expectedRecordedBias(target), `Recorded directional finite differences at slot ${target.step}`);
+        close(recordedAfter.model.outputWeights.slice(...motionRows(target.step)).map(row => row[biasColumn]),
+            normalizedMotion(target, config).map(value => value * config.learning.demonstrationRate), `Recorded speed and local velocity gradients at slot ${target.step}`);
     }
     const expectedGearGradient = (target) => Array.from({ length: DRIVING_GEAR_COUNT }, (_, i) =>
         clipRecordedGradient((Number(i === gearIndex(target)) - 1 / DRIVING_GEAR_COUNT) / config.learning.shiftTemperature)
@@ -717,9 +744,9 @@ async function checks(soakIterations, targetGearsOnly) {
     close(recordedAfter.model.outputWeights.slice(DRIVING_ANALOG_AXES, actionOutputs).map((row) => row[biasColumn]),
         expectedGearGradient(-1),
         'Recorded reverse uses the categorical cross-entropy derivative');
-    close(recordedAfter.model.outputWeights.slice(actionOutputs + DRIVING_ANALOG_AXES, 2 * actionOutputs).map((row) => row[biasColumn]),
+    close(recordedAfter.model.outputWeights.slice(...controlRows(1, DRIVING_ANALOG_AXES)).map((row) => row[biasColumn]),
         Array(DRIVING_GEAR_COUNT).fill(0), 'The recorded gear mask leaves logits unchanged');
-    close(recordedAfter.model.outputWeights.slice(finalRecordedSlot * actionOutputs + DRIVING_ANALOG_AXES, (finalRecordedSlot + 1) * actionOutputs)
+    close(recordedAfter.model.outputWeights.slice(...controlRows(finalRecordedSlot, DRIVING_ANALOG_AXES))
         .map((row) => row[biasColumn]), expectedGearGradient(1),
         'Recorded forward uses the categorical cross-entropy derivative');
     close(analogBias(recordedAfter.model, standardTarget.step), [standardTarget.action.pedal, standardTarget.action.steering]
@@ -737,7 +764,7 @@ async function checks(soakIterations, targetGearsOnly) {
         close(analogBias(linkedWeights, target.step), expectedRecordedBias(target),
             `Uniform recorded analog weight at slot ${target.step}`);
     }
-    close(linkedWeights.outputWeights.slice(actionOutputs + DRIVING_ANALOG_AXES, 2 * actionOutputs).map((row) => row[biasColumn]),
+    close(linkedWeights.outputWeights.slice(...controlRows(1, DRIVING_ANALOG_AXES)).map((row) => row[biasColumn]),
         expectedGearGradient(1),
         'Delayed recorded forward uses the same weight as immediate direction targets');
     linkedRecorded.dispose();
@@ -745,7 +772,7 @@ async function checks(soakIterations, targetGearsOnly) {
     if (targetGearsOnly) {
         assert(errors.length === 0, errors.join('\n'));
         return { adapter: { vendor: adapter.info.vendor, architecture: adapter.info.architecture },
-            checks: 'Reverse and forward distributions, twin-Q SAC gradients, recorded SAC, recorded critic pretraining, recorded control targets, and delayed direction labels passed', results };
+            checks: 'Reverse and forward distributions, twin-Q SAC gradients, recorded SAC, critic pretraining, and live and recorded per-step motion targets passed', results };
     }
 
     const clippedRecordedSeed = JSON.parse(JSON.stringify(recordedSeed));
@@ -799,7 +826,7 @@ async function checks(soakIterations, targetGearsOnly) {
     const headWidth = DEFAULT_DRIVING_CONFIG.network.hiddenUnits + 1;
     const planSlots = DEFAULT_DRIVING_CONFIG.actions.planTimesSeconds.length;
     const steeringIndices = [0, Math.floor(planSlots / 2), planSlots - 1]
-        .map(slot => (slot * actionOutputs + 2) * headWidth - 1);
+        .map(slot => (slot * planStride + 2) * headWidth - 1);
     const expectedBias = steeringIndices.map(() => DEFAULT_DRIVING_CONFIG.network.initialActionBias[1]);
     const expectedFirst = steeringIndices.map(() => 0);
     const expectedSecond = steeringIndices.map(() => 0);
@@ -880,7 +907,7 @@ async function checks(soakIterations, targetGearsOnly) {
         input.features.fill(0);
         input.features.splice(0, 3, ...Array.from({ length: 3 }, (_, j) => j === cue ? 1 : -1));
         input.history = [{ capturedAt: 1000, vision: input.vision }];
-        return { input, targets: [{ step: 0, action }] };
+        return { input, targets: [{ step: 0, ...demonstrationTarget(action) }] };
     });
     const nativePredictions = () => Promise.all(nativeBatch.map(async ({ input }) => (await predict(nativePolicy, input)).plan[0]));
     const nativeBefore = await nativePredictions();
@@ -919,8 +946,8 @@ async function checks(soakIterations, targetGearsOnly) {
         const fresh = await create(config, await reused.checkpointAsync());
         const held = await reused.decideAsync(sample, false), expected = await fresh.decideAsync(sample, false);
         const replay = makeInput(config, iteration + 1, true, true);
-        await reused.learnDemonstrationAsync(replay, action);
-        await fresh.learnDemonstrationAsync(replay, action);
+        await reused.learnDemonstrationAsync(replay, demonstrationTarget(action));
+        await fresh.learnDemonstrationAsync(replay, demonstrationTarget(action));
         await reused.learnAsync(held, 0.4, replay, 0.2, credits(held), iteration % 2 === 0);
         await fresh.learnAsync(expected, 0.4, replay, 0.2, credits(expected), iteration % 2 === 0);
         reused.releaseDecision(held); fresh.releaseDecision(expected);
@@ -933,14 +960,19 @@ async function checks(soakIterations, targetGearsOnly) {
     seed.model.cameraConvolutionWeights.forEach((row, filter) => {
         for (let i = 0; i < DRIVING_CAMERA_CONV_INPUTS; i++) row[i] = Math.sin((filter + 1) * (i + 1)) * 0.06;
     });
-    seed.model.outputWeights.forEach(row => { row[0] = 0.1; row[1] = -0.05; });
+    seed.model.outputWeights.forEach((row, index) => {
+        row[0] = 0.1; row[1] = -0.05;
+        if (index % planStride === actionOutputs) row[2] = 0.5;
+    });
     const gpu = await create(config, seed), input = makeInput(config, 1, true, true);
     const target = { pedal: Math.tanh(0.4), steering: Math.tanh(0.15), gear: -1 };
     const objective = async () => {
         const decision = await predict(gpu, input);
-        const means = decision.plan[0].means;
+        const [point] = decision.plan;
+        const means = point.means;
         return -0.5 * means.reduce((sum, mean, i) => sum + (mean - [0.4, 0.15][i]) ** 2, 0)
-            + Math.log(decision.plan[0].gearProbabilities[gearIndex(target.gear)]);
+            - 0.5 * normalizedMotion(point, config).reduce((sum, value, i) => sum + (value - normalizedMotion(planMotion, config)[i]) ** 2, 0)
+            + Math.log(point.gearProbabilities[gearIndex(target.gear)]);
     };
     const before = await gpu.checkpointAsync(), coordinates = [];
     for (const row of [0, DRIVING_CAMERA_FILTERS - 1]) {
@@ -959,8 +991,8 @@ async function checks(soakIterations, targetGearsOnly) {
         for (const column of [0, inputs, inputs + 1, inputs + h]) coordinates.push({ key: 'gruWeights', row, column,
             buffer: gpu.gpu.gruWeights, index: row * (inputs + h + 1) + column, value: before.model.gruWeights[row][column] });
     }
-    // Include all gear logits so the temperature's chain-rule factor is checked directly.
-    for (let row = 0; row < actionOutputs; row++) for (const column of [0, h]) coordinates.push({ key: 'outputWeights', row, column,
+    // Check all direction logits and all four motion rows.
+    for (let row = 0; row < planStride; row++) for (const column of [0, h]) coordinates.push({ key: 'outputWeights', row, column,
         buffer: gpu.gpu.outputWeights, index: row * (h + 1) + column, value: before.model.outputWeights[row][column] });
     for (const coordinate of coordinates) {
         const epsilon = 0.01;
@@ -971,7 +1003,7 @@ async function checks(soakIterations, targetGearsOnly) {
         gpu.gpu.device.queue.writeBuffer(coordinate.buffer, coordinate.index * 4, new Float32Array([coordinate.value]));
         coordinate.derivative = (plus - minus) / (2 * epsilon);
     }
-    await withoutReadbacks('Finite-difference update', () => gpu.learnDemonstrationAsync(input, target));
+    await withoutReadbacks('Finite-difference update', () => gpu.learnDemonstrationAsync(input, demonstrationTarget(target)));
     const after = await gpu.checkpointAsync();
     let maxDerivativeError = 0;
     for (const coordinate of coordinates) {
@@ -1072,7 +1104,7 @@ async function checks(soakIterations, targetGearsOnly) {
         const policy = await create(c), sample = makeInput(c, 0, visionHistory);
         sample.vision = { classNames, features: new Float32Array(DRIVING_VISION_INPUTS) };
         const start = await policy.checkpointAsync();
-        await policy.learnDemonstrationAsync(sample, action);
+        await policy.learnDemonstrationAsync(sample, demonstrationTarget(action));
         const finish = await policy.checkpointAsync();
         for (const key of ['cameraConvolutionWeights', 'cameraProjectionWeights']) {
             assert(changed(start.model[key].map(row => row.slice(0, -1)),
@@ -1092,11 +1124,11 @@ async function checks(soakIterations, targetGearsOnly) {
         }
         const policy = await create(c, document), sample = makeInput(c), start = await policy.checkpointAsync();
         if (variant === 'large-logits') assert((await predict(policy, sample)).plan[0].gearProbabilities[gearIndex(gear)] === 1, 'Large logits remain stable');
-        await policy.learnDemonstrationAsync(sample, { pedal: -1, steering: -1, gear });
+        await policy.learnDemonstrationAsync(sample, demonstrationTarget({ pedal: -1, steering: -1, gear }));
         if (variant === 'zero-rates') {
             const decision = await policy.decideAsync(sample, true);
             await policy.learnAsync(decision, 2, sample, 0.2, credits(decision)); policy.releaseDecision(decision);
-            await policy.learnPlannedActionsAsync(sample, [{ step: 1, action }]);
+            await policy.learnPlannedActionsAsync(sample, [{ step: 1, ...demonstrationTarget(action) }]);
         }
         const finish = await policy.checkpointAsync(); finite(finish);
         if (variant === 'zero-rates') {
@@ -1120,6 +1152,7 @@ async function checks(soakIterations, targetGearsOnly) {
     const normalizedSeed = await normalized.checkpointAsync();
     normalizedSeed.model.outputWeights.forEach((row, r) => row.forEach((_value, c) => {
         if (c < normH) row[c] = Math.sin(1 + r * 0.7 + c) * 0.2;
+        else if (r % planStride === actionOutputs) row[c] = 0.9;
     }));
     // Give the reset gate a visible effect and start both encoders at the same weights.
     for (let unit = 0; unit < normH; unit++) {
@@ -1187,10 +1220,12 @@ async function checks(soakIterations, targetGearsOnly) {
     close(normalizedPass.outputs, expectedOutputs, 'Normalized GRU output CPU oracle');
     normalizedPolicy.gpu.release(normalizedPass.pass);
     const normalizedTarget = { pedal: Math.tanh(0.4), steering: Math.tanh(-0.2), gear: 1 };
-    const normalizedGearlessTarget = { step: 0, action: normalizedTarget, gearWeight: 0 };
+    const normalizedGearlessTarget = { step: 0, ...demonstrationTarget(normalizedTarget), gearWeight: 0 };
     const normalizedObjective = async () => {
         const decision = await predict(normalizedPolicy, normalizedInput, reverseOnly);
-        return -0.5 * decision.plan[0].means.reduce((sum, value, i) => sum + (value - [0.4, -0.2][i]) ** 2, 0);
+        const [point] = decision.plan;
+        return -0.5 * point.means.reduce((sum, value, i) => sum + (value - [0.4, -0.2][i]) ** 2, 0)
+            - 0.5 * normalizedMotion(point, normalizedConfig).reduce((sum, value, i) => sum + (value - normalizedMotion(planMotion, normalizedConfig)[i]) ** 2, 0);
     };
     const normBefore = await normalizedPolicy.checkpointAsync(), normCoordinates = [];
     const addCoordinates = (key, rows, buffer, rowIndices, columns) => {
@@ -1209,7 +1244,7 @@ async function checks(soakIterations, targetGearsOnly) {
     }
     for (const key of ['cameraNormWeights', 'gruNormWeights']) addCoordinates(key, normBefore.model[key], normalizedPolicy.gpu[key],
         [0, 1], key === 'cameraNormWeights' ? [0, 7, 15] : [0, normH, 2 * normH]);
-    addCoordinates('outputWeights', normBefore.model.outputWeights, normalizedPolicy.gpu.outputWeights, [0, 1, 2], [0, normH]);
+    addCoordinates('outputWeights', normBefore.model.outputWeights, normalizedPolicy.gpu.outputWeights, [0, 1, 2, ...Array.from({ length: planStride - actionOutputs }, (_, i) => actionOutputs + i)], [0, normH]);
     for (const coordinate of normCoordinates) {
         const epsilon = 0.002;
         normalizedPolicy.gpu.device.queue.writeBuffer(coordinate.buffer, coordinate.index * 4, new Float32Array([coordinate.value + epsilon]));
@@ -1296,7 +1331,7 @@ async function checks(soakIterations, targetGearsOnly) {
     // Equal plan targets add their full trunk gradients and retain each head's contribution.
     const planSumSeed = JSON.parse(JSON.stringify(normBefore));
     for (let step = 1; step < normalizedConfig.actions.planTimesSeconds.length; step++) {
-        for (let row = 0; row < actionOutputs; row++) planSumSeed.model.outputWeights[step * actionOutputs + row] = planSumSeed.model.outputWeights[row].slice();
+        for (let row = 0; row < planStride; row++) planSumSeed.model.outputWeights[step * planStride + row] = planSumSeed.model.outputWeights[row].slice();
     }
     const oneHead = await create(normalizedConfig, planSumSeed), allHeads = await create(normalizedConfig, planSumSeed);
     const equalTargets = normalizedConfig.actions.planTimesSeconds.map((_time, step) => ({ ...normalizedGearlessTarget, step }));
@@ -1310,8 +1345,8 @@ async function checks(soakIterations, targetGearsOnly) {
             `Plan targets sum trunk gradients/${key}`, 0.0000003);
     }
     for (const { step } of equalTargets) {
-        close(allHeadsAfter.model.outputWeights.slice(step * actionOutputs, (step + 1) * actionOutputs).flat(),
-            oneHeadAfter.model.outputWeights.slice(0, actionOutputs).flat(),
+        close(allHeadsAfter.model.outputWeights.slice(step * planStride, (step + 1) * planStride).flat(),
+            oneHeadAfter.model.outputWeights.slice(0, planStride).flat(),
             `Plan loss preserves each active head contribution/${step}`, 0.0000003);
     }
     oneHead.dispose(); allHeads.dispose();
@@ -1353,7 +1388,7 @@ async function checks(soakIterations, targetGearsOnly) {
 
     const productionConfig = cloneConfig(), productionPolicy = await create(productionConfig);
     const productionSample = makeInput(productionConfig), productionBefore = await productionPolicy.checkpointAsync();
-    await withoutReadbacks('Default 256-feature normalized training', () => productionPolicy.learnDemonstrationAsync(productionSample, action));
+    await withoutReadbacks('Default 256-feature normalized training', () => productionPolicy.learnDemonstrationAsync(productionSample, demonstrationTarget(action)));
     const productionAfter = await productionPolicy.checkpointAsync();
     assertTrained(productionBefore, productionAfter, 'Default normalized model');
     for (const key of ['cameraNormWeights', 'gruNormWeights']) assert(changed(productionBefore.model[key], productionAfter.model[key]), `Default normalized model trains ${key}`);
@@ -1410,8 +1445,8 @@ async function checks(soakIterations, targetGearsOnly) {
             try {
                 await withoutReadbacks('Soak training', () => policy.trainBatchAsync(async () => {
                     await policy.learnAsync(decision, (iteration % 21) - 10, next, 0.2, credits(decision), iteration % 17 === 0);
-                    await policy.learnDemonstrationAsync(sample, target);
-                    await policy.learnPlannedActionsAsync(sample, [{ step: c.actions.planTimesSeconds.length - 1, action: target }]);
+                    await policy.learnDemonstrationAsync(sample, demonstrationTarget(target));
+                    await policy.learnPlannedActionsAsync(sample, [{ step: c.actions.planTimesSeconds.length - 1, ...demonstrationTarget(target) }]);
                 }));
             } finally { policy.releaseDecision(decision); }
             if ((iteration + 1) % 100 === 0) {

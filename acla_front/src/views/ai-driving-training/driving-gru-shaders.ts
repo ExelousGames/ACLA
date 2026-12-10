@@ -1,4 +1,5 @@
 import { DRIVING_GRU_GATES, DrivingModelConfig, drivingPolicyInputs } from './driving-model-config';
+import { drivingPlanOutputCount } from './driving-plan-state';
 
 // Each step stores h, update, reset, candidate, and the candidate recurrent affine sum.
 export const drivingGruStateWidth = DRIVING_GRU_GATES + 2;
@@ -10,7 +11,7 @@ export function drivingGruShaders(config: DrivingModelConfig): Record<string, st
 const INPUTS = ${drivingPolicyInputs(config)}u;
 const H = ${config.network.hiddenUnits}u;
 const COLS = INPUTS + H + 1u;
-const OUTPUTS = ${config.actions.planTimesSeconds.length * config.actions.outputs.length + 1}u;
+const OUTPUTS = ${drivingPlanOutputCount(config)}u;
 const GATE_SIZE = ${DRIVING_GRU_GATES}u * H;
 const STATE_STRIDE = ${drivingGruStateWidth}u * H;
 const DELTA_STRIDE = ${drivingGruDeltaWidth}u * H;

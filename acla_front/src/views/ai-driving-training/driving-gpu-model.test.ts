@@ -1,7 +1,8 @@
 import { DrivingGpuModel, GpuPolicyPass } from './driving-gpu-model';
 import { DrivingPolicy } from './driving-policy';
 import { cloneConfig, drivingPolicyInputs, drivingObservationInputs } from './driving-model-config';
-import { drivingDemonstrationTargetStride, drivingRecordedTargetStride } from './driving-learning-shaders';
+import { drivingDemonstrationTargetStride, drivingPlanStateTargetStride, drivingRecordedTargetStride } from './driving-learning-shaders';
+import { drivingPlanOutputCount } from './driving-plan-state';
 import { drivingVisionInputs } from './driving-vision-frame';
 
 function deferred<T>() {
@@ -64,7 +65,8 @@ it('convolves and projects the three history frames and current frame in chronol
     const sample = input(3, true);
     sample.features[0] = 0.25;
     device.queue.writeBuffer.mockClear();
-    const { pass } = await model.forward(sample);
+    const { pass, outputs } = await model.forward(sample);
+    expect(outputs).toHaveLength(drivingPlanOutputCount(config));
     expect(pass.steps).toBe(4);
     expect(pass.vision).toHaveLength(4);
     const uploaded = device.queue.writeBuffer.mock.calls
@@ -85,7 +87,9 @@ it('convolves and projects the three history frames and current frame in chronol
     model.release(pass);
 });
 
-const targets = [{ step: 0, action: { pedal: -0.1, steering: -0.3, gear: 1 } }];
+const motion = { speedKmh: 180, localVelocity: [-25, 12.5, 50] as [number, number, number] };
+const normalizedMotion = [0.5, -0.25, 0.125, 0.5];
+const targets = [{ step: 0, action: { pedal: -0.1, steering: -0.3, gear: 1 }, ...motion }];
 const transition = { reward: 1, elapsedSeconds: 0.2, terminal: false,
     nextGears: { max: -1 },
     actions: [{ step: 0, weight: 0.25, action: { pedal: -0.2, steering: -0.2, gear: -1 }, gear: -1, gears: { max: 1 } },
@@ -155,36 +159,54 @@ it.each([
     model.release(pass);
 });
 
-it('uploads four directional targets with equal slot weights and masks unknown gear labels', async () => {
+it('uploads directional controls and motion through the last recorded slot even without a gear label', async () => {
     const { model, input, device, config, compute } = await setup();
     const finalStep = config.actions.planTimesSeconds.length - 1;
     device.queue.writeBuffer.mockClear();
     model.learnTargets(input(), [
-        { step: 0, action: { pedal: 0, steering: 0, gear: -1 } },
-        { step: 1, action: { pedal: -0.75, steering: 0.125, gear: 1 } },
-        { step: finalStep, action: { pedal: 0.5, steering: -0.25, gear: 1 }, gearWeight: 0 },
+        { step: 0, action: { pedal: 0, steering: 0, gear: -1 }, ...motion },
+        { step: 1, action: { pedal: -0.75, steering: 0.125, gear: 1 }, ...motion },
+        { step: finalStep, action: { pedal: 0.5, steering: -0.25, gear: 1 }, gearWeight: 0, ...motion, speedKmh: 270 },
     ], 'recorded');
     const stride = drivingRecordedTargetStride;
     const target = device.queue.writeBuffer.mock.calls.map(([, , values]) => values).find((values) =>
         values instanceof Float32Array && values.length === config.actions.planTimesSeconds.length * stride);
     expect(Array.from(target.slice(0, 3 * stride))).toEqual([
-        1, 0, 0, 0, 0, 0, 1,
-        1, 0, 0.75, 0.125, 0, 1, 1,
-        0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 1, ...normalizedMotion,
+        1, 0, 0.75, 0.125, 0, 1, 1, ...normalizedMotion,
+        ...new Array(stride).fill(0),
     ]);
-    expect(Array.from(target.slice(finalStep * stride))).toEqual([1, 0.5, 0, 0, 0.25, 1, 0]);
+    expect(Array.from(target.slice(finalStep * stride))).toEqual([1, 0.5, 0, 0, 0.25, 1, 0, 0.75, ...normalizedMotion.slice(1)]);
     expect(compute.setPipeline.mock.calls.map(([{ label }]) => label)).toContain('Driving recordedDemonstrationGradient');
 });
 
 it('retains signed action targets and the standard imitation shader outside recorded training', async () => {
     const { model, input, device, config, compute } = await setup();
     device.queue.writeBuffer.mockClear();
-    model.learnTargets(input(), [{ step: 0, action: { pedal: -0.75, steering: 0.125, gear: 1 } }]);
+    model.learnTargets(input(), [{ step: 0, action: { pedal: -0.75, steering: 0.125, gear: 1 }, ...motion }]);
     const stride = drivingDemonstrationTargetStride;
     const target = device.queue.writeBuffer.mock.calls.map(([, , values]) => values).find((values) =>
         values instanceof Float32Array && values.length === config.actions.planTimesSeconds.length * stride);
-    expect(Array.from(target.slice(0, stride))).toEqual([1, -0.75, 0.125, 1, 1]);
+    expect(Array.from(target.slice(0, stride))).toEqual([1, -0.75, 0.125, 1, 1, ...normalizedMotion]);
     expect(compute.setPipeline.mock.calls.map(([{ label }]) => label)).toContain('Driving demonstrationGradient');
+});
+
+it('trains measured live motion at the original plan input, independently of SAC control credits', async () => {
+    const { model, input, device, config, compute } = await setup();
+    const { pass } = await model.forward(input(0));
+    const plans = config.actions.planTimesSeconds.length;
+    device.queue.writeBuffer.mockClear();
+    compute.setPipeline.mockClear();
+    model.learnTransition(pass, input(0), { ...transition, actions: [], terminal: true, originInput: input(3),
+        planStates: [{ step: plans - 1, ...motion }] });
+    const values = device.queue.writeBuffer.mock.calls.map(([, , data]) => data);
+    const target = values.find((data) => data instanceof Float32Array && data.length === plans * drivingPlanStateTargetStride);
+    expect(Array.from(target)).toEqual([...new Array((plans - 1) * drivingPlanStateTargetStride).fill(0), 1, ...normalizedMotion]);
+    expect(values.some((data) => data instanceof Uint32Array && data[0] === 4)).toBe(true);
+    const shaders = compute.setPipeline.mock.calls.map(([{ label }]) => label);
+    expect(shaders).toContain('Driving planStateGradient');
+    expect(shaders).not.toContain('Driving sacSample');
+    model.release(pass);
 });
 
 it('uses recorded behavior at both critic states and only dispatches critic weight updates', async () => {

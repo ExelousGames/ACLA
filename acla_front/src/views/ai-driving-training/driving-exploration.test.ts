@@ -44,14 +44,14 @@ it('uses the configured current feature layout and ignores history and category 
     expect(sampler.plan(sample, 1000)[0].axes).not.toEqual(first[0].axes);
 });
 
-it('conditions exploration on centerline while ignoring reserved lap-position and speed slots', () => {
+it('conditions exploration on centerline while ignoring lap progress and speed targets', () => {
     const { config, sampler, input } = setup();
     config.observation.features = ['position', 'speed', 'centerline', 'targetSpeed', 'referenceSpeed', 'yawRate'];
     const { centerline } = drivingFeatureSizes(config);
     const missingCenterline = new Array(centerline).fill(0);
     const before = sampler.plan(input([0, 0, 0.4, ...missingCenterline, 0, 0, 0.2]), 1000);
-    const changedReserved = input([0.9, -0.3, 0.4, ...missingCenterline, 0.8, 0.9, 0.2]);
-    expect(analogSamples(sampler.plan(changedReserved, 1000))).toEqual(analogSamples(before));
+    const changedLapAndSpeeds = input([0.9, -0.3, 0.4, ...missingCenterline, 0.8, 0.9, 0.2]);
+    expect(analogSamples(sampler.plan(changedLapAndSpeeds, 1000))).toEqual(analogSamples(before));
     const changedCenterline = sampler.plan(input([0.9, -0.3, 0.4, ...new Array(centerline).fill(0.6), 0.8, 0.9, 0.2]), 1000);
     expect(changedCenterline[0].axes).not.toEqual(before[0].axes);
     expect(changedCenterline[0].variances[0]).toBeGreaterThan(before[0].variances[0]);

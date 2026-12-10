@@ -18,11 +18,34 @@ it('holds out a whole source and keeps annotations sharing its video or telemetr
     expect(partitions.slice(train.length)).toEqual([...original, ...overlapping, ...alternateAngle].map(() => 'validation'));
 });
 
+it('uses the random order to choose between equally suitable source holdouts', () => {
+    const first = clip('first-video', 0, 3);
+    const second = clip('second-video', 0, 3);
+    const main = clip('main-video', 0, 10);
+    const frames = [...first, ...second, ...main];
+
+    expect(splitRecordedEpochs(frames, undefined, () => 0.99)).toEqual([
+        ...first.map(() => 'validation'), ...second.map(() => 'train'), ...main.map(() => 'train'),
+    ]);
+    expect(splitRecordedEpochs(frames, undefined, () => 0)).toEqual([
+        ...first.map(() => 'train'), ...second.map(() => 'validation'), ...main.map(() => 'train'),
+    ]);
+});
+
 it('reserves a chronological tail for validation when one source is available', () => {
     const frames = clip('only-source', 0, 11);
     expect(splitRecordedEpochs(frames)).toEqual([
         'train', 'train', 'train', 'train', 'train', 'train', 'train', 'train',
         'validation', 'validation', 'validation',
+    ]);
+});
+
+it('uses the random preference when either chronological side fits equally well', () => {
+    const frames = clip('only-source', 0, 11);
+    expect(splitRecordedEpochs(frames, undefined, () => 0.99)).toEqual(splitRecordedEpochs(frames));
+    expect(splitRecordedEpochs(frames, undefined, () => 0)).toEqual([
+        'validation', 'validation', 'validation',
+        'train', 'train', 'train', 'train', 'train', 'train', 'train', 'train',
     ]);
 });
 
