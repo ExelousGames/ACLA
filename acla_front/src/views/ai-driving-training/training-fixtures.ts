@@ -7,7 +7,11 @@ import type { TopLapReferenceEntry } from 'services/topLapReferenceService';
 import type { CircuitMapDto } from 'views/circuit-maps/circuit-map-types';
 import { cloneConfig, type DrivingModelConfig } from './driving-model-config';
 
-const fixtureClassNames = ['road', 'car'];
+const fixtureSegmentationLayers = [
+    { name: 'road-surface', classNames: ['road', 'car'] },
+    { name: 'driving-use', classNames: ['alternative road', 'directly drivable'] },
+];
+const fixtureClassNames = fixtureSegmentationLayers.flatMap((layer) => layer.classNames);
 
 export function withFixtureVision(config: DrivingModelConfig = cloneConfig()): DrivingModelConfig {
     return { ...config, segmentationLabels: [...fixtureClassNames] };
@@ -59,8 +63,10 @@ export function trainingFixture(now = 1000, aggression = 50, referenceLap = refe
     const live = { ...store.getSnapshot(), receivedAt: now, currentTelemetry: { ...store.getSnapshot().currentTelemetry } };
     const vision: TrackVisionDetection & DrivingVisionObservationFrame = { capturedAt: now, width: 4, height: 4, telemetry: { ...live },
         position: { coordinateFrame: 'car_local', referenceDelta: [2, 0, 0], normalizedPosition: 0.25, references: { reference: { x: 3, y: 0, z: 0 } }, inferenceMs: 1, referenceLap },
-        detections: { segment: { task: 'segment', width: 4, height: 4, classNames: fixtureClassNames, inferenceMs: 1,
-            instances: [{ classId: 0, confidence: 1, box: [0, 0, 1, 1], mask: Uint8Array.from({ length: 16 }, (_, i) => Number(i % 4 === 1 || i % 4 === 2)) }] },
+        detections: { segment: { task: 'segment', width: 4, height: 4, classNames: fixtureClassNames,
+            segmentationLayers: fixtureSegmentationLayers, inferenceMs: 1,
+            instances: [0, 3].map((classId) => ({ classId, confidence: 1, box: [0, 0, 1, 1],
+                mask: Uint8Array.from({ length: 16 }, (_, i) => Number(i % 4 === 1 || i % 4 === 2)) })) },
             depth: { task: 'depth', width: 8, height: 8, scale: 'relative', classNames: [], inferenceMs: 1,
                 values: Float32Array.from({ length: 64 }, (_, i) => (i + 1) / 64) } },
         reconstruction: null, geometry: null };

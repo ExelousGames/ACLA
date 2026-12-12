@@ -29,7 +29,7 @@ export function sameDrivingVisionLabels(a: readonly string[], b: readonly string
 }
 
 export interface DrivingVisionFrame {
-    /** Segmentation model labels in class-ID order. The final channel is relative depth. */
+    /** Segmentation classes in layer order, then class ID order within each layer. The final channel is relative depth. */
     readonly classNames: readonly string[];
     /** Channel-major, row-major grids of mask coverage and relative depth in capture coordinates. */
     features: Float32Array;

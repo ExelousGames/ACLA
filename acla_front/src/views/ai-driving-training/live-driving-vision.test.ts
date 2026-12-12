@@ -57,6 +57,24 @@ it('updates a late depth readback in place and clears history when the source st
     expect(reader.getHistory()).toEqual([]);
 });
 
+it('publishes the same layered feature grid for a live Kestrel observation and does not accept an unlayered capture', () => {
+    const reader = new LiveDrivingVisionReader();
+    const { publish, source } = publicationSource();
+    const { vision } = trainingFixture();
+    const segment = vision.detections.segment!;
+    expect(segment.task).toBe('segment');
+    if (segment.task !== 'segment') throw new Error('Missing fixture segmentation.');
+
+    reader.read(source);
+    publish({ ...vision, detections: { ...vision.detections, segment: { ...segment, segmentationLayers: undefined } } });
+    expect(reader.read(source)).toMatchObject({ visionError: expect.stringContaining('complete Track Vision segmentation layer set') });
+    expect(reader.read(source)?.vision).toBeUndefined();
+
+    publish(vision);
+    expect(reader.read(source)?.vision).toEqual(vision.vision);
+    expect(reader.read(source)?.vision?.classNames).toEqual(['road', 'car', 'alternative road', 'directly drivable']);
+});
+
 it('reuses vision and continuity metadata across polls and rejects invalid captures', () => {
     const reader = new LiveDrivingVisionReader();
     const { publish, source } = publicationSource();

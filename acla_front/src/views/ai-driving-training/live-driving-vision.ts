@@ -8,7 +8,7 @@ import { encodeDrivingVisionFrame } from './driving-vision';
 
 type LiveDrivingFrame = DrivingVisionObservationFrame & Pick<TrackVisionFrame, 'timing'>;
 
-/** Read only the same-frame segmentation and depth products, never Track Vision's position model. */
+/** Read only same-frame segmentation layers and depth, never Track Vision's position model. */
 export class LiveDrivingVisionReader {
     private readonly encoded = new WeakMap<TrackVisionFrame['detections'], Pick<DrivingVisionObservationFrame, 'vision' | 'visionError'>>();
     private readonly pending = new WeakSet<TrackVisionHandle>();

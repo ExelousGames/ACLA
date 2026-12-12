@@ -1,14 +1,14 @@
 # Track Vision
 
-Track Vision runs locally in the Electron desktop app. Select and share a simulator window from the **Session Recording** bar, then open **Live Session → Add Visualization → Track Vision** to analyze that stream. The uploaded `track-segments` and `track-position` ONNX models supply segmentation and position in separate GPU inference passes. Optional **Depth** uses the bundled Depth-Anything-V2-Small model. Each captured frame runs through the enabled segmentation and depth models while retaining the car interior. **Reconstructed scene** shows left and right track boundaries plus all accepted cars and car packs in 2D camera image space. The final **Bird's-eye view** projects that scene onto a flat road and includes your car as the reference point. **Capture** shows the clean source frame; **Depth map** shows the full-frame depth heatmap.
+Track Vision runs locally in the Electron desktop app. Select and share a simulator window from the **Session Recording** bar, then open **Live Session → Add Visualization → Track Vision** to analyze that stream. The uploaded `track-segments` model links the ONNX graphs for the road-surface and driving-use segmentation layers. Track Vision runs every layer on the same captured image and keeps their overlapping masks. Position inference uses a separate model. Optional **Depth** uses the bundled Depth-Anything-V2-Small model. **Reconstructed scene** shows left and right track boundaries plus all accepted cars and car packs in 2D camera image space. The final **Bird's-eye view** projects that scene onto a flat road and includes your car as the reference point. **Capture** shows the clean source frame; **Depth map** shows the full-frame depth heatmap.
 
 Car interior masks remain available through filtering, including detections accepted below the stricter track confidence threshold. They do not cut other masks upstream. Depth receives the full captured image, including cockpit and unlabelled pixels; only letterbox-padding output is discarded. The final scene uses the interior mask to suppress track-outline points on or near cockpit edges. If an enabled segmentation or depth model is unavailable or fails, publication waits for those models to be ready; no partial result or previous-frame mask is published. Empty or interior-only segmentation still permits depth inference. Disabling segmentation allows depth to run independently; masks and reconstructed track boundaries are unavailable until segmentation is enabled again.
 
 Use **Expand capture** in the preview to fill most of the app window. Capture, detections, and the optional camera grid continue at the larger size. Choose **Restore capture** or press **Escape** to return to the panel; **Stop capture** is also available in the expanded view.
 
-Use **Display label** in the bottom **Settings** section to show only one label's masks, boxes, and captions, or choose **All labels** (the default). Changing the selection updates the current preview immediately. Detection and scene reconstruction continue using every label.
+Use **Display label** in the bottom **Settings** section to show one label's masks, boxes, and captions. The picker groups labels by segmentation layer. **All labels** shows the full set by default. Changing the selection updates the current preview immediately. Detection and scene reconstruction continue using every layer.
 
-In **Settings → Track models**, **Segmentation** and **Position** each show their ONNX model, fixed training resolution, and independent load/retry status. Position has a **Model version** dropdown with **V1** (the default, `track-position`) and **V2** (`position_model_v2`). The choice is saved when Track Vision is reopened. Switching clears previous position results and history, releases the old position model, and loads the selected version while capture, segmentation and depth continue. Depth has an **Input resolution** dropdown with Low (252 × 252), Medium (392 × 392) and High (518 × 518, default) presets. Changing depth resolution reloads only depth while capture continues.
+In **Settings → Track models**, **Segmentation** and **Position** have independent load/retry status. Preparing segmentation loads the primary ONNX graph and every linked layer as a set. Position has a **Model version** dropdown with **V1** (the default, `track-position`) and **V2** (`position_model_v2`). The choice is saved when Track Vision is reopened. Switching clears previous position results and history, releases the old position model, and loads the selected version while capture, segmentation and depth continue. Depth has an **Input resolution** dropdown with Low (252 × 252), Medium (392 × 392) and High (518 × 518, default) presets. Changing depth resolution reloads only depth while capture continues.
 
 Use **Enable segmentation model**, **Enable depth model**, and **Enable position model** to turn the models on or off independently. Turning a model off releases its GPU resources and cancels retries. Track Vision saves each choice. Turning position off clears the position markers from the bird's-eye view while capture and the other enabled models continue. Re-enabling position loads the saved model version.
 
@@ -34,22 +34,21 @@ Window selection and capture start/stop controls live in the **Session Recording
 
 ## Backend model contract
 
-Track Vision requests `GET /ai-model/ultralytics?name=track-segments` and either `GET /ai-model/ultralytics?name=track-position` (V1) or `GET /ai-model/ultralytics?name=position_model_v2` (V2) with the normal JWT. It filters for each exact name, its corresponding `segment` or `position` task, and a `.onnx` filename (case-insensitive), then independently selects the newest ONNX upload by its parsed `createdAt` timestamp. Equal timestamps use descending `_id` as a deterministic tie-breaker. Selection within each model name does not depend on catalogue order or format labels; missing or invalid upload dates are reported as an error. If a matching model is unavailable, its loader reports an error without falling back to another position version. A selected segmentation catalogue entry is converted to:
+Track Vision requests `GET /ai-model/ultralytics?name=track-segments` with the normal JWT. It selects the newest ONNX upload marked as a segmentation primary by `createdAt`, with descending `_id` breaking timestamp ties. The primary upload's metadata defines the ordered layers and links to the exact uploaded companions. The default set declares:
 
 ```json
 {
-  "id": "MongoDB model ID",
-  "name": "track-segments",
-  "task": "segment",
-  "filename": "best.onnx",
-  "classNames": ["track", "curb"],
-  "sizeBytes": 123456,
-  "sha256": "ONNX SHA-256",
-  "downloadPath": "/ai-model/ultralytics/<id>/file"
+  "imgsz": 768,
+  "segmentationLayer": "road-surface",
+  "segmentationLayers": ["road-surface", "driving-use"],
+  "segmentationPrimary": true,
+  "segmentationLayerModelIds": {
+    "driving-use": "0123456789abcdef01234567"
+  }
 }
 ```
 
-`POST /ai-model/ultralytics` publishes a `.onnx` model with metadata. For segmentation, array positions in `classNames` are class IDs; position metadata uses the three reference-delta regression axis names. The frontend checks the metadata when loading a model and uses the authenticated `GET /ai-model/ultralytics/:id/file` route only if verified ONNX bytes are missing locally. Upload a new ONNX model named `track-segments` or `track-position` to update that model on the next load. Cache entries use the selected model ID and checksum, so repeated uploads under the same name remain separate versions.
+Each companion is resolved through `GET /ai-model/ultralytics/:id`. Its record uses `task: "segment"`, an ONNX filename, the corresponding layer name, and the same ordered layer list. Within each graph, class IDs are the array indices in its own `classNames`. Track Vision combines them in layer order for the display and driving observation. A missing companion or invalid layer declaration prevents the set from loading. To update segmentation, publish the parent training run through the [image segmentation upload workflow](../../../../../acla_ai_training/training/image_segmentation/README.md). The workflow publishes the companions before the primary so its links identify the models from the same run. Position model selection is independent and documented below.
 
 ## Local storage and inference
 
@@ -60,9 +59,9 @@ Electron stores the original backend ONNX bytes under:
   weights.onnx
 ```
 
-Downloads and cached files are checked against the backend byte length and SHA-256 before use. Each downloaded model goes directly into its own ONNX Runtime Web session at its published `metadata.imgsz` training resolution, with no local conversion or Python dependency. `track-segments` takes only the image and returns segmentation predictions and mask prototypes (Ultralytics `output0`/`output1`, in graph output order). Both raw and end-to-end segmentation outputs are supported. `track-position` returns only signed car-local `deltas`; its regression labels are never used for segmentation.
+Downloads use `GET /ai-model/ultralytics/:id/file` when a verified local file is unavailable. Each cache entry is keyed by the exact model ID and SHA-256, and its bytes are verified against the backend byte length and checksum. Every layer has its own ONNX Runtime Web session and runs at its own published `metadata.imgsz`, with no local conversion or Python dependency. Each segmentation graph takes the image and returns predictions and mask prototypes (Ultralytics `output0`/`output1`, in graph output order). Raw and end-to-end segmentation outputs are supported. The position model returns signed car-local `deltas` independently.
 
-Verified ONNX files survive app restarts; damaged files trigger a fresh download. Both models’ metadata is requested from the backend when loading, so Track Vision requires a backend connection. Depth loads independently from the bundled `public/vision-models/depth-anything-v2-small.onnx` and needs no backend connection.
+Verified ONNX files survive app restarts and damaged files trigger a fresh download. Segmentation and position request backend metadata each time they load. Depth loads independently from the bundled `public/vision-models/depth-anything-v2-small.onnx` and needs no backend connection.
 
 `npm run setup:vision` copies the pinned ONNX Runtime Web assets from node_modules into the app; it never downloads models.
 
@@ -156,24 +155,25 @@ required orientation, paused or
 stale telemetry skip position inference while image-only segmentation continues; resetting telemetry or changing the loaded
 map/reference during inference discards the pending position prediction.
 
-The browser loads segmentation predictions and prototypes from its separate
-segmentation graph. The standalone `train-position` export supplies car-local position deltas.
+The standalone `train-position` export supplies car-local position deltas.
 
-Kestrel self-driving uses a 64 × 36 grid for each segmentation class in model label order
-and a relative depth grid from the same frame, along with paired telemetry and relative map centerline samples. Normalized lap
-progress aligns the map centerline and supports reward scoring. The Track Vision position
-detector can stay off during self-driving. Choose **New model** on the training page to
-retrain checkpoints that used grouped segmentation channels.
+Kestrel self-driving uses a 64 × 36 grid for each segmentation class in the published
+layer and class order, followed by a relative depth grid from the same frame. Mask
+coverage is independent per channel, so a pixel can contribute to both an asphalt grid
+and a driving-use grid. These visual features accompany capture-time telemetry and
+relative map centerline samples. Normalized lap progress aligns the map centerline and
+supports reward scoring. The Track Vision position detector can stay off during
+self-driving. Choose **New model** on the training page and retrain for the layered inputs.
 The complete model is saved to a user-selected JSON file. Browser model saves,
 including numbered legacy checkpoints, are deleted without migration.
 
 ### Detector results
 
-`TrackVisionModel.loadBackend()` loads the segmentation graph through the desktop cache. Its `detect(canvas, confidence)` returns a GPU segmentation frame, inference time and ordered class names; `await readSegmentInstances(result)` populates the CPU instances with final masks, normalized boxes and class IDs. `TrackPositionModel.load()` separately loads the position graph; `detect(canvas, references, context?)` returns the signed car-local reference-lap XYZ delta triple, `coordinateFrame: "car_local"`, and inference time. It retains at most `sequenceLength` aligned frames; callers must call `resetHistory()` at session, recording, game/map/reference, seek or input-continuity boundaries. Position inference runs only with fresh telemetry and reference points. `TrackVisionModel.loadBuiltin('depth', inputSize = 518)` loads bundled depth weights. Depth uses `detect(canvas, confidence, region?)`; omitting `region` processes the full frame, including car interior, without allocating or resizing CPU masks. An explicit `region` still neutralizes excluded input pixels and zeros their output. Both depth paths return a GPU depth frame with `scale: 'relative'`; padding and excluded pixels are ignored by GPU rendering and zeroed during optional CPU readback. `LiveTrackVision` submits depth immediately after same-frame segmentation submission, before mask readback. It reads final segmentation masks before publishing to scene analysis and rejects the entire frame on segmentation failure. Disparity is converted to `1 / (1 + disparity)` so smaller values remain nearer and zero disparity remains finite; these values are not meters. All models letterbox the full capture into their square inputs. Segmentation boxes are normalized using the training input size. Call `dispose()` when finished.
+`TrackVisionModel.loadBackend()` loads the linked segmentation graphs through the desktop cache. Its `detect(canvas, confidence)` returns the GPU segmentation results, inference time, and ordered layer and class names. `await readSegmentInstances(result)` reads final instances, offsets each layer's local class IDs, and maps masks to the primary graph's letterbox space at a common resolution. The normalized boxes use that same space. `TrackPositionModel.load()` separately loads the position graph; `detect(canvas, references, context?)` returns the signed car-local reference-lap XYZ delta triple, `coordinateFrame: "car_local"`, and inference time. It retains at most `sequenceLength` aligned frames; callers must call `resetHistory()` at session, recording, game/map/reference, seek or input-continuity boundaries. Position inference runs only with fresh telemetry and reference points. `TrackVisionModel.loadBuiltin('depth', inputSize = 518)` loads bundled depth weights. Depth uses `detect(canvas, confidence, region?)`; omitting `region` processes the full frame, including car interior, without allocating or resizing CPU masks. An explicit `region` still neutralizes excluded input pixels and zeros their output. Both depth paths return a GPU depth frame with `scale: 'relative'`; padding and excluded pixels are ignored by GPU rendering and zeroed during optional CPU readback. `LiveTrackVision` submits depth immediately after same-frame segmentation submission, before mask readback. It reads final masks before publishing to scene analysis and rejects the entire frame if any segmentation layer fails. Disparity is converted to `1 / (1 + disparity)` so smaller values remain nearer and zero disparity remains finite; these values are not meters. All models letterbox the full capture into their square inputs. Call `dispose()` when finished.
 
 `LiveTrackVision` registers a `TrackVisionHandle` as `visualization:track-vision`. Consumers use `getLatestDetection()` or `subscribeDetection(listener)`. Results include the source timestamp and dimensions, successful segmentation under `detections.segment`, and depth under `detections.depth`. Masks, boxes, and depth maps refer to the letterboxed model input; drawing segmentation removes its padding. Results clear on stop, configuration changes, and unmount. CPU consumers request values explicitly with `await handle.requestDepthValues()` (or `await readDepthValues(depth)` for a directly owned result). `depth.values` is absent until that cached readback completes. A polling consumer renews CPU demand for one second, so subsequent captures arrive with CPU values while it remains active. Filtering requests CPU values for retained-mask analysis; hovering over the Depth map requests values for the pointer readout.
 
-AI Driving Training uses the same capture's segmentation masks and relative depth and pairs them with capture-time telemetry. It requests CPU depth values while live input is active and ignores the Track Vision position result. Recorded training runs its own model instances instead of reading this visualization.
+AI Driving Training uses the same capture's segmentation layers and relative depth and pairs them with capture-time telemetry. It requests CPU depth values while live input is active. Recorded training uses the same segmentation loader with its own model instances. Neither path uses the Track Vision position output as a driving observation.
 
 AI Driving Training's **Input profiling → Published frame timing breakdown** shows `inferenceTiming` for segmentation and depth: application queue wait, input preparation/submission, the ONNX Runtime call, and output processing. Both models return GPU buffers, so their runtime calls do not measure completed GPU execution. Segmentation output processing submits GPU candidate selection, class-aware NMS and prototype-mask generation; the separate mask-readback stage maps only the final byte masks and instance metadata. Segmentation's `readbackTiming` separates staging/copy submission, GPU wait/mapping, and CPU instance assembly; `readbackMs` is their total. Mapping includes pending shared-device work (including earlier depth submissions), transfer and callback scheduling. It does not hold the ONNX application queue or add an explicit device-wide completion wait. Depth's `readbackTiming` separates application queue wait, previously submitted GPU work (`onSubmittedWorkDone()`), tensor download/mapping, and CPU disparity conversion/masking. The **Shared GPU completion wait (before depth download)** includes unfinished segmentation inference and postprocessing, depth inference, and any other work already submitted to the same GPU queue, plus callback scheduling. It cannot attribute GPU execution time to either model. This wait is included in the depth readback total, runs only when CPU depth is requested and can add synchronization overhead. These are wall-clock phases, not per-kernel GPU timings; readback totals include their breakdown rows. Concurrent and cached reads retain one measurement; deferred readbacks update the same published frame. The latest-capture stage table lists GPU submission before final mask readback and remains separate so an in-flight frame cannot be confused with the image currently used by AI.
 
@@ -181,9 +181,9 @@ AI Driving Training's **Input profiling → Published frame timing breakdown** s
 
 Segmentation and depth preprocessing copy the captured canvas into a GPU texture, sample the shared letterbox geometry, and write CHW float32 data into a reusable GPU storage buffer. Depth normalization and optional exclusion masks run in the compute shader. `Tensor.fromGpuBuffer` binds that buffer directly to ONNX; no image pixels are read back for either model.
 
-Position preprocessing preserves high-quality canvas resizing and ties-to-even letterboxing, then uses the same GPU shader to produce RGB CHW values in `[0, 1]`, without `getImageData` or a CPU image tensor. Temporal position models alternate two reusable GPU history buffers: retained frames are copied on the GPU and the newest frame is appended, with earliest-frame padding after loading or resetting. The complete history is bound directly to ONNX instead of being rebuilt and uploaded from CPU memory. Only the small reference, context and orientation inputs and the three output deltas use CPU tensors. These buffers are released after pending inference, including failed initialization. Driving-policy RGB capture retains its existing CPU input.
+Position preprocessing preserves high-quality canvas resizing and ties-to-even letterboxing, then uses the same GPU shader to produce RGB CHW values in `[0, 1]`, without `getImageData` or a CPU image tensor. Temporal position models alternate two reusable GPU history buffers: retained frames are copied on the GPU and the newest frame is appended, with earliest-frame padding after loading or resetting. The complete history is bound directly to ONNX instead of being rebuilt and uploaded from CPU memory. Only the small reference, context and orientation inputs and the three output deltas use CPU tensors. These buffers are released after pending inference, including failed initialization.
 
-Segmentation sessions also use `preferredOutputLocation: 'gpu-buffer'`. Raw predictions and prototypes remain on the GPU through candidate filtering, stable confidence selection (top 300), class-aware NMS for raw outputs (up to 30 instances), box cropping and mask generation. End-to-end exports skip NMS as before. Raw output tensors are released after all mask commands are submitted; each frame owns the resulting GPU metadata and byte-packed masks. Only final instances are copied for the existing CPU scene analysis and overlay. Concurrent reads share one mapping, disposal waits for pending mapping, and cancelled or replaced frames release their buffers. No segmentation output download or CPU mask reconstruction sits between segmentation and depth submission.
+Segmentation sessions use `preferredOutputLocation: 'gpu-buffer'`. Raw predictions and prototypes remain on the GPU through candidate filtering, stable confidence selection (top 300 per layer), class-aware NMS for raw outputs (up to 30 instances per layer), box cropping and mask generation. End-to-end exports skip NMS. Raw output tensors are released after mask commands are submitted. Each frame owns the resulting GPU metadata and byte-packed masks for all layers. Only final instances are copied for CPU scene analysis and overlay. Concurrent reads share readback, disposal waits for pending mapping, and cancelled or replaced frames release their buffers. Depth submission precedes segmentation mask readback.
 
 Depth sessions use `preferredOutputLocation: 'gpu-buffer'`. Each capture owns its output tensor until replacement, cancellation, stop, model disposal, or unmount. A two-stage GPU reduction computes the visible near/far range; a fragment shader applies the shared color palette. The WebGPU canvas is composited into the preview with `drawImage`, without pixel readback or CPU coloring. Only the numeric legend downloads the eight-byte range. Hover inspection, filtering, and driving training request the full CPU depth map when needed. Concurrent readers share one download; the GPU tensor remains usable for drawing after readback and is released only after pending reads finish. CPU-only fixtures and imported depth still use the existing canvas renderer.
 
@@ -191,16 +191,17 @@ Run `npx electron scripts/check-vision-gpu.cjs` to verify actual shader arithmet
 
 `scripts/prepare-vision-runtime.js` sets ONNX 1.22's internal WebGPU submission limit to 64 dispatches (upstream defaults to 16) to reduce submission overhead. The existing start/build hooks apply this patch to all exported WebGPU bundles before bundling the app; `npm run setup:vision` also applies it. When a bundle changes, preparation invalidates Webpack's development and production cache indexes. Restart the dev server and app after applying the patch. The script rejects an unexpected runtime layout so dependency upgrades cannot silently restore the smaller batch size.
 
-The Segmentation tab draws the model's returned masks, boxes and confidence labels
+The Segmentation tab draws the layers' returned masks, boxes and confidence labels
 directly, including `car interior`. Only the selected **Display label** controls
 which returned instances are drawn; overlapping masks are composited in detection
 order. Interior subtraction, filtering confidence thresholds, depth ordering and
 hidden-mask completion do not modify the capture overlay.
 
 Filtering uses `amodal-masks.ts` for retained instances, including track, traffic,
-roadside and arbitrary uploaded labels. Visible pixels are assigned by depth support,
-with smaller silhouettes and confidence breaking ties. Car interior masks are retained
-independently without cutting other labels. Raw masks and published depth stay unchanged.
+roadside and arbitrary uploaded labels. Within a layer, visible pixels are assigned by
+depth support, with smaller silhouettes and confidence breaking ties. Across layers,
+overlap is preserved. Car interior masks are retained independently without cutting
+other labels. Raw masks and published depth stay unchanged.
 
 ## Scene data and Live Phrases
 
@@ -215,23 +216,26 @@ on every completed frame regardless of the selected tab; clearing calibration or
 clears it, and Live Phrases expires it after 2 s. Remembered BEV points carry their original
 `observedAt` timestamp.
 
-Track Vision must run with a **fixed, forward-facing driving view**. The uploaded
-model's existing labels are sufficient; class IDs follow its returned label order.
-Label matching ignores case and normalizes whitespace.
+Track Vision must run with a **fixed, forward-facing driving view**. Label matching
+ignores case and normalizes whitespace.
 
 | Labels | Use in scene reconstruction |
 | --- | --- |
-| `track` | Identifies the racing corridor and anchors left/right boundary construction |
+| `directly drivable` | Identifies the current route and anchors left/right boundary construction |
+| `alternative road` | Identifies a secondary route that can overlap the same asphalt surface |
+| `asphalt road` | Identifies the physical surface, including track, pit lanes and outfield asphalt |
 | `car` | Locate an individual opponent relative to track edges at its depth |
 | `car pack` | Establish traffic ahead and bridge road occlusion; a group does not supply an individual opponent position |
-| `curb`, `grass`, `sand`, `Outfield asphalt road` | Their nearby inner edges refine the track outline; their surfaces remain excluded even where they overlap track |
+| `curb`, `grass`, `sand` | Their nearby inner edges refine the track outline; their surfaces remain excluded even where they overlap track |
 | `car interior` | Retained through filtering and depth; rejects nearby track outline points in the final 2D scene and excludes bodywork from coaching geometry |
 | `other`, `fence` | Excluded obstacles that block boundary expansion |
 
-Legacy track aliases (`road`, `asphalt`, `tarmac`) and individual-car aliases
-remain supported, but are not required. `Outfield asphalt road` is never a track
-alias. The 2D scene requires segmentation; metric reconstruction requires segmentation, metric depth and applied calibration. Depth-Anything-V2-Small supplies relative depth, so metric reconstruction and geometry remain unavailable even with camera calibration; 2D reconstruction and the calibrated BEV remain available.
-Road geometry requires track labels; vehicle reconstruction additionally requires car or car-pack masks. Scene reconstruction
+The 2D scene requires segmentation. Metric reconstruction requires metric depth
+and applied calibration. The bundled Depth-Anything-V2-Small supplies relative depth,
+sufficient for the 2D reconstruction and calibrated BEV. Route geometry requires a
+directly drivable detection. Asphalt and alternative-road detections remain separate from
+the current-route mask, including at pit-lane splits and merges. Vehicle reconstruction
+uses car or car-pack masks. Scene reconstruction
 uses the configured filtering confidence (65% by default), carried on each frame as `filterConfidence`.
 
 ## Camera position

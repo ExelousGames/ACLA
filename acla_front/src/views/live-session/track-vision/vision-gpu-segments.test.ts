@@ -1,5 +1,5 @@
 import type { Tensor } from 'onnxruntime-web';
-import { GpuSegments, readSegmentInstances } from './vision-gpu-segments';
+import { GpuLayeredSegments, GpuSegments, readSegmentInstances } from './vision-gpu-segments';
 import { mockGpuDevice } from './vision-gpu-test-device';
 import { runWithVisionGpuQueue } from './vision-gpu-queue';
 import type { SegmentResult } from './track-vision-types';
@@ -92,4 +92,25 @@ it('propagates invalid backend labels and cleans up failed readbacks', async () 
     const discarded = fixture();
     await discarded.gpu.dispose();
     await expect(discarded.gpu.read()).rejects.toThrow('released');
+});
+it('aligns companion masks and boxes to the primary grid without deleting overlapping pixels', async () => {
+    const primaryInstance: SegmentResult['instances'][number] = { classId: 0, confidence: 0.9,
+        box: [0, 0.25, 1, 0.75], mask: Uint8Array.from([0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0]) };
+    const companionInstance: SegmentResult['instances'][number] = { classId: 1, confidence: 0.8,
+        box: [0.25, 0.25, 0.75, 0.75], mask: Uint8Array.from([1, 0, 0, 1]) };
+    const primary = { width: 4, height: 4, read: jest.fn().mockResolvedValue([primaryInstance]), dispose: jest.fn().mockResolvedValue(undefined) };
+    const companion = { width: 2, height: 2, read: jest.fn().mockResolvedValue([companionInstance]), dispose: jest.fn().mockResolvedValue(undefined) };
+    const gpu = new GpuLayeredSegments([
+        { gpu: primary, rect: [0, 0.25, 1, 0.5], classOffset: 0 },
+        { gpu: companion, rect: [0.25, 0, 0.5, 1], classOffset: 2 },
+    ], jest.fn());
+    const result: SegmentResult = { task: 'segment', width: gpu.width, height: gpu.height, instances: [], gpu };
+    await Promise.all([readSegmentInstances(result), readSegmentInstances(result)]);
+    expect(result.instances).toEqual([primaryInstance, { classId: 3, confidence: 0.8,
+        box: [0, 0.375, 1, 0.625], mask: Uint8Array.from([0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0]) }]);
+    expect(primary.read).toHaveBeenCalledTimes(1);
+    expect(companion.read).toHaveBeenCalledTimes(1);
+    await Promise.all([gpu.dispose(), gpu.dispose()]);
+    expect(primary.dispose).toHaveBeenCalledTimes(1);
+    expect(companion.dispose).toHaveBeenCalledTimes(1);
 });

@@ -56,7 +56,8 @@ let stream: MediaStream;
 let getDisplayMedia: jest.Mock;
 let depthModel: { detect: jest.Mock; dispose: jest.Mock; executionProvider: string; name: string; classNames: string[]; inputSize: number };
 let positionModel: { detect: jest.Mock; dispose: jest.Mock; resetHistory: jest.Mock; name: string; inputSize: number; requiresOrientation?: boolean };
-let model: { detect: jest.Mock; dispose: jest.Mock; executionProvider: 'webgpu'; name: string; classNames: string[]; inputSize: number };
+let model: { detect: jest.Mock; dispose: jest.Mock; executionProvider: 'webgpu'; name: string; classNames: string[]; inputSize: number;
+    segmentationLayers: Array<{ name: string; classNames: string[] }> };
 const detection = { task: 'segment' as const, width: 2, height: 2, instances: [{
     classId: 0, confidence: 0.9, box: [0, 0, 1, 1] as [number, number, number, number], mask: new Uint8Array(4).fill(1),
 }], classNames: ['track', 'curb'], inferenceMs: 50 };
@@ -189,7 +190,9 @@ beforeEach(() => {
         if (!contexts.has(this)) contexts.set(this, { canvas: this, drawImage: jest.fn(), clearRect: jest.fn(), save: jest.fn(), restore: jest.fn(), fillRect: jest.fn(), fillText: jest.fn(), measureText: jest.fn(() => ({ width: 80 })), getImageData: jest.fn((_x, _y, width, height) => ({ data: new Uint8ClampedArray(width * height * 4).fill(64) })), createImageData: jest.fn((width, height) => ({ data: new Uint8ClampedArray(width * height * 4) })), putImageData: jest.fn() } as any);
         return contexts.get(this)!;
     });
-    model = { name: 'track-segments', classNames: ['track', 'curb'], detect: jest.fn().mockResolvedValue(detection), dispose: jest.fn().mockResolvedValue(undefined), executionProvider: 'webgpu', inputSize: 768 };
+    model = { name: 'track-segments', classNames: ['track', 'curb'], detect: jest.fn().mockResolvedValue(detection),
+        dispose: jest.fn().mockResolvedValue(undefined), executionProvider: 'webgpu', inputSize: 768,
+        get segmentationLayers() { return [{ name: 'road-surface', classNames: this.classNames }]; } };
     (TrackVisionModel.loadBackend as jest.Mock).mockResolvedValue(model);
     positionModel = { name: 'track-position', inputSize: 512, detect: jest.fn(), resetHistory: jest.fn(), dispose: jest.fn().mockResolvedValue(undefined) };
     (TrackPositionModel.load as jest.Mock).mockResolvedValue(positionModel);
@@ -282,6 +285,21 @@ it('keeps all settings together below every pipeline step', async () => {
         expect(settings.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
     }
     expect(settings.compareDocumentPosition(screen.getByRole('status')) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+});
+
+it('offers each published segmentation layer in the display label picker', async () => {
+    (TrackVisionModel.loadBackend as jest.Mock).mockResolvedValue({ ...model,
+        classNames: ['asphalt road', 'alternative road', 'directly drivable'], segmentationLayers: [
+            { name: 'road-surface', classNames: ['asphalt road'] },
+            { name: 'driving-use', classNames: ['alternative road', 'directly drivable'] },
+        ] });
+    render(<LiveTrackVision name="vision" />);
+    await flush();
+    const picker = screen.getByRole('combobox', { name: 'Display label' });
+    expect(within(within(picker).getByRole('group', { name: 'road surface' })).getByRole('option', { name: 'asphalt road' })).toBeVisible();
+    expect(within(within(picker).getByRole('group', { name: 'driving use' })).getByRole('option', { name: 'directly drivable' })).toBeVisible();
+    fireEvent.change(picker, { target: { value: 'alternative road' } });
+    expect(picker).toHaveValue('alternative road');
 });
 
 it('restores local settings and applied calibration when Track Vision is reopened', async () => {
@@ -1247,7 +1265,9 @@ it('disables label selection without segmentation and resets labels missing from
     model.detect.mockRejectedValueOnce(new Error('GPU device lost'));
     await startCapture();
     expect(selector).toBeDisabled();
-    (TrackVisionModel.loadBackend as jest.Mock).mockResolvedValue({ ...model, classNames: ['track', 'grass'] });
+    const classNames = ['track', 'grass'];
+    (TrackVisionModel.loadBackend as jest.Mock).mockResolvedValue({ ...model, classNames,
+        segmentationLayers: [{ name: 'road-surface', classNames }] });
     fireEvent.click(screen.getByRole('button', { name: 'Retry Segmentation' }));
     await flush();
     expect(selector).toBeEnabled();

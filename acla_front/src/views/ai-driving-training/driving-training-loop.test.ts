@@ -271,7 +271,6 @@ it('keeps the training sample alive until pending GPU backprop finishes after St
     const learn = jest.spyOn(run.policy, 'learnAsync').mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
     const sequences = jest.spyOn(run.policy, 'learnSequenceAsync');
     const release = jest.spyOn(run.policy, 'releaseDecision');
-    const plans = jest.spyOn(run.policy, 'learnPlannedActionsAsync');
     run.input({ observation: { ...run.fixture.observation, capturedAt: 1200 } }, 1200);
     jest.advanceTimersByTime(200); await flush();
     const sample = sequences.mock.calls[0][0][0].samples[0].decision;
@@ -283,7 +282,7 @@ it('keeps the training sample alive until pending GPU backprop finishes after St
     expect(release).not.toHaveBeenCalledWith(sample);
     finish(); await flush();
     expect(release).toHaveBeenCalledWith(sample);
-    expect(plans).not.toHaveBeenCalled();
+    expect(sequences).toHaveBeenCalledTimes(1);
     expect(run.loop.getModelTimingSnapshot()).toEqual(interrupted);
     expect(run.loop.state).toMatchObject({ mode: 'idle', action: NEUTRAL, plan: null });
 });
@@ -293,7 +292,7 @@ it('publishes five-second evaluation plans, keeps inferring and refreshes after 
     run.policy.configuration.runtime.inferencePlanTolerance = 0.4;
     const infer = run.policy.decideAsync.bind(run.policy);
     const decide = jest.spyOn(run.policy, 'decideAsync').mockImplementation(async (...args) => holdGear(await infer(...args)));
-    const planned = jest.spyOn(run.policy, 'learnPlannedActionsAsync');
+    const train = jest.spyOn(run.policy, 'trainBatchAsync');
     run.loop.start(run.policy, false); await flush();
     const plan = run.loop.state.plan!;
     expect(plan.map(({ timeSeconds }) => timeSeconds)).toEqual(Array.from({ length: 51 }, (_, step) => step / 10));
@@ -310,7 +309,7 @@ it('publishes five-second evaluation plans, keeps inferring and refreshes after 
     }
     expect(decide).toHaveBeenCalledTimes(28);
     expect(run.controller.apply).toHaveBeenLastCalledWith(run.loop.state.action);
-    expect(planned).not.toHaveBeenCalled();
+    expect(train).not.toHaveBeenCalled();
     await run.loop.stop();
     expect(run.loop.state.plan).toBeNull();
 });
@@ -318,13 +317,13 @@ it('publishes five-second evaluation plans, keeps inferring and refreshes after 
 it.each(['stop', 'handoff', 'invalid', 'gap'] as const)('discards unfinished plan training after %s', async (boundary) => {
     const run = setup();
     run.policy = new DrivingPolicy(run.fixture.observation.context, run.fixture.observation.features.length, () => 0.1);
-    const planned = jest.spyOn(run.policy, 'learnPlannedActionsAsync');
+    const learn = jest.spyOn(run.policy, 'learnSequenceAsync');
     run.loop.start(run.policy, true); await flush();
     for (const capturedAt of [1200, 1400]) {
         run.input({ observation: { ...run.fixture.observation, capturedAt } }, capturedAt);
         jest.advanceTimersByTime(200); await flush();
     }
-    expect(planned).not.toHaveBeenCalled();
+    expect(learn).toHaveBeenCalled();
     if (boundary === 'stop') await run.loop.stop();
     if (boundary === 'handoff') { run.loop.setControlSource('manual'); run.loop.setControlSource('ai'); }
     if (boundary === 'invalid') {
@@ -333,6 +332,7 @@ it.each(['stop', 'handoff', 'invalid', 'gap'] as const)('discards unfinished pla
     }
     expect(run.loop.state.plan).toEqual(boundary === 'gap' ? expect.any(Array) : null);
     const restartAt = boundary === 'gap' ? 3000 : 1800;
+    learn.mockClear();
     run.input({ observation: { ...run.fixture.observation, capturedAt: restartAt } }, restartAt);
     if (boundary === 'stop') run.loop.start(run.policy, true);
     jest.advanceTimersByTime(200); await flush();
@@ -340,7 +340,9 @@ it.each(['stop', 'handoff', 'invalid', 'gap'] as const)('discards unfinished pla
         run.input({ observation: { ...run.fixture.observation, capturedAt } }, capturedAt);
         jest.advanceTimersByTime(200); await flush();
     }
-    expect(planned).not.toHaveBeenCalled();
+    const intervals = learn.mock.calls.flatMap(([sequence]) => sequence);
+    expect(intervals.length).toBeGreaterThan(0);
+    expect(intervals.every(({ startedAt }) => startedAt >= restartAt)).toBe(true);
     await run.loop.stop();
 });
 

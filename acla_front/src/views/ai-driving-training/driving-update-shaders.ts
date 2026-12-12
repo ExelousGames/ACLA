@@ -35,42 +35,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let delta = gradient[id.x] * stats[1] * stats[3];
     weights[id.x] = clamp(weights[id.x] + delta, -${limit.toExponential()}f, ${limit.toExponential()}f);
 }`;
-    const adamRate = config.learning.demonstrationRate.toExponential();
-    const applyAdam = (limit: number) => reduction + `
-@group(0) @binding(0) var<storage, read_write> weights: array<f32>;
-@group(0) @binding(1) var<storage, read> gradient: array<f32>;
-@group(0) @binding(2) var<storage, read> stats: array<f32>;
-@group(0) @binding(3) var<storage, read_write> firstMoment: array<f32>;
-@group(0) @binding(4) var<storage, read_write> secondMoment: array<f32>;
-@group(0) @binding(5) var<storage, read> correction: array<f32>;
-@group(0) @binding(6) var<storage, read_write> partials: array<f32>;
-@group(0) @binding(7) var<storage, read> offset: array<u32>;
-@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) local: u32) {
-    let start = group.x * 256u;
-    let end = min(start + 256u, arrayLength(&weights));
-    var squares = 0.0;
-    // Evaluate both storage reads before the branch. The inline guard skipped valid updates on WebGPU.
-    let finiteGradient = stats[5] != 0.0;
-    let positiveRate = stats[3] > 0.0;
-    if (finiteGradient && positiveRate) {
-        for (var i = start + local; i < end; i += 64u) {
-            let g = gradient[i] * stats[1];
-            let m = 0.9 * firstMoment[i] + 0.1 * g;
-            let v = 0.999 * secondMoment[i] + 0.001 * g * g;
-            firstMoment[i] = m;
-            secondMoment[i] = v;
-            let delta = stats[3] * m * correction[2] / (sqrt(v * correction[3]) + 1e-8);
-            let old = weights[i];
-            let updated = clamp(old + delta, -${limit.toExponential()}f, ${limit.toExponential()}f);
-            weights[i] = updated;
-            let applied = updated - old;
-            squares += applied * applied;
-        }
-    }
-    let subtotal = total(squares, local);
-    if (local == 0u) { partials[offset[0] + group.x] = subtotal; }
-}`;
     return {
         gradientPartialNorm: reduction + `
 @group(0) @binding(0) var<storage, read> gradient: array<f32>;
@@ -123,31 +87,5 @@ fn main(@builtin(local_invocation_index) local: u32) {
 }`,
         applyGradient: apply(config.learning.weightLimit),
         applyNormGradient: apply(Math.max(1, config.learning.weightLimit)),
-        recordedAdamAdvance: `
-@group(0) @binding(0) var<storage, read_write> stats: array<f32>;
-@group(0) @binding(1) var<storage, read_write> correction: array<f32>;
-@compute @workgroup_size(1)
-fn main() {
-    stats[3] = ${adamRate}f;
-    if (stats[5] == 0.0 || stats[3] == 0.0) { return; }
-    correction[0] *= 0.9;
-    correction[1] *= 0.999;
-    correction[2] = 1.0 / (1.0 - correction[0]);
-    correction[3] = 1.0 / (1.0 - correction[1]);
-}`,
-        recordedAdamApply: applyAdam(config.learning.weightLimit),
-        recordedAdamApplyNorm: applyAdam(Math.max(1, config.learning.weightLimit)),
-        recordedAdamUpdateNorm: reduction + `
-@group(0) @binding(0) var<storage, read> partials: array<f32>;
-@group(0) @binding(1) var<storage, read_write> stats: array<f32>;
-@compute @workgroup_size(64)
-fn main(@builtin(local_invocation_index) local: u32) {
-    var squares = 0.0;
-    for (var i = local; i < arrayLength(&partials); i += 64u) {
-        squares += max(0.0, partials[i]);
-    }
-    let norm = sqrt(total(squares, local));
-    if (local == 0u) { stats[2] = norm; }
-}`,
     };
 }

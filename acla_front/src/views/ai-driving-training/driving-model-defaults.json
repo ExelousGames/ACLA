@@ -23,7 +23,7 @@
     "rpmScale": 20000,
     "yawRateScale": 3.141592653589793,
     "gForceScale": 5,
-    "visionEncoding": "track-vision-segmentation-depth-64x36-v3",
+    "visionEncoding": "track-vision-layered-segmentation-depth-64x36-v4",
     "centerlineEncoding": "fixed-distance-relative-xyz",
     "centerlineStepsPerSide": 50,
     "centerlineStepMeters": 5,
@@ -66,7 +66,6 @@
     "policyGradientLimit": 10,
     "demonstrationGradientLimit": 5,
     "gradientNormLimit": 1,
-    "actionEpsilon": 0.001,
     "weightLimit": 5
   },
   "recordedBatchSize": 8,

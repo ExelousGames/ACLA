@@ -30,12 +30,6 @@ export function drivingControllerAction({ pedal, steering }: Pick<DrivingAction,
     return { steering, throttle: Math.max(0, pedal), brake: Math.max(0, -pedal) };
 }
 
-/** Four nonnegative control magnitudes for recorded imitation and validation. */
-export function splitDrivingAction({ pedal, steering }: Pick<DrivingAction, 'pedal' | 'steering'>) {
-    return { throttle: Math.max(0, pedal), brake: Math.max(0, -pedal),
-        left: Math.max(0, -steering), right: Math.max(0, steering) };
-}
-
 /** Encode human controls with brake priority when both pedals are pressed. */
 export function encodeDrivingAction({ throttle, brake, steering }: ControllerAction, gear: number): DrivingAction {
     return { steering, pedal: brake > 0 ? -brake : throttle, gear };

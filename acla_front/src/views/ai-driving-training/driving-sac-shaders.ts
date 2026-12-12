@@ -53,8 +53,8 @@ fn gearChoice(evaluation: u32) -> u32 {
 }
 fn usesTarget(evaluation: u32) -> bool { return evaluation >= NEXT_EVALUATION; }
 `;
-    const recordedActionFunctions = `
-// The two evaluations use the controls the human applied at these states.
+    const behaviorActionFunctions = `
+// The critic weight gradient evaluates the replayed action.
 fn actionOffset(evaluation: u32) -> u32 { return BEHAVIOR_ACTION + evaluation * (AXES + 1u); }
 fn actionValue(evaluation: u32, axis: u32) -> f32 { return transition[actionOffset(evaluation) + axis]; }
 fn gearChoice(evaluation: u32) -> u32 { return u32(transition[actionOffset(evaluation) + AXES]); }
@@ -68,16 +68,16 @@ fn inputValue(evaluation: u32, column: u32) -> f32 {
     return 1.0;
 }
 `;
-    const criticForward = (recorded: boolean) => constants + (recorded ? '' : sampleType) + `
+    const criticForward = constants + sampleType + `
 @group(0) @binding(0) var<storage, read> weights: array<f32>;
 @group(0) @binding(1) var<storage, read> targetWeights: array<f32>;
 @group(0) @binding(2) var<storage, read> features: array<f32>;
 @group(0) @binding(3) var<storage, read> transition: array<f32>;
-${recorded ? '' : '@group(0) @binding(4) var<storage, read> samples: array<PolicySample>;'}
-@group(0) @binding(${recorded ? 4 : 5}) var<storage, read_write> activations: array<f32>;
-@group(0) @binding(${recorded ? 5 : 6}) var<storage, read_write> values: array<f32>;
+@group(0) @binding(4) var<storage, read> samples: array<PolicySample>;
+@group(0) @binding(5) var<storage, read_write> activations: array<f32>;
+@group(0) @binding(6) var<storage, read_write> values: array<f32>;
 var<workgroup> sums: array<f32, 64>;
-${recorded ? recordedActionFunctions : actionFunctions}
+${actionFunctions}
 ${inputFunction}
 fn weightValue(useTarget: bool, index: u32) -> f32 {
     if (useTarget) { return targetWeights[index]; }
@@ -160,8 +160,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     for (var gear = 0u; gear < GEARS; gear++) { samples[id.x].gearProbabilities[gear] /= total; }
 }`,
-        sacCriticForward: criticForward(false),
-        sacRecordedCriticForward: criticForward(true),
+        sacCriticForward: criticForward,
         sacLoss: constants + sampleType + `
 @group(0) @binding(0) var<storage, read> transition: array<f32>;
 @group(0) @binding(1) var<storage, read> samples: array<PolicySample>;
@@ -230,20 +229,6 @@ fn main() {
         outputGradient[slot * PLAN_STRIDE + AXES + gear] += transition[5] * ACTOR_RATE * clamp(samples[0].gearProbabilities[gear] * (gearObjectives[gear] - currentValue) / TEMPERATURE, -POLICY_LIMIT, POLICY_LIMIT);
     }
 }`,
-        sacRecordedCriticLoss: constants + `
-@group(0) @binding(0) var<storage, read> transition: array<f32>;
-@group(0) @binding(1) var<storage, read> values: array<f32>;
-@group(0) @binding(2) var<storage, read_write> errors: array<f32>;
-@compute @workgroup_size(1)
-fn main() {
-    var bellmanTarget = transition[0];
-    if (transition[2] == 0.0 && ${learning.discount.toExponential()}f > 0.0) {
-        let discount = pow(${learning.discount.toExponential()}f, transition[1] / ${learning.discountIntervalSeconds.toExponential()}f);
-        bellmanTarget += discount * min(values[2], values[3]);
-    }
-    errors[0] = CRITIC_RATE * clamp(bellmanTarget - values[0], -CRITIC_LIMIT, CRITIC_LIMIT);
-    errors[1] = CRITIC_RATE * clamp(bellmanTarget - values[1], -CRITIC_LIMIT, CRITIC_LIMIT);
-}`,
         sacCriticWeightGradient: constants + `
 @group(0) @binding(0) var<storage, read> weights: array<f32>;
 @group(0) @binding(1) var<storage, read> features: array<f32>;
@@ -251,7 +236,7 @@ fn main() {
 @group(0) @binding(3) var<storage, read> activations: array<f32>;
 @group(0) @binding(4) var<storage, read> errors: array<f32>;
 @group(0) @binding(5) var<storage, read_write> gradients: array<f32>;
-${recordedActionFunctions}
+${behaviorActionFunctions}
 ${inputFunction}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {

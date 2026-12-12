@@ -2,7 +2,7 @@ import { VISION_INPUT_SIZE } from './vision-config';
 import { createSegmentationLayers } from './segmentation-layers';
 import { VISION_CONFIDENCE } from './semantic-scene';
 import type { TrackVisionFrame } from './track-vision-types';
-import { letterbox } from './yolo-segmentation';
+import { letterboxRect } from './yolo-segmentation';
 import { fitTrackRibbon } from './track-ribbon';
 import type { ImagePoint, TrackRibbon, TrackRibbonPair } from './track-ribbon';
 
@@ -32,14 +32,14 @@ export function reconstructScene(frame: TrackVisionFrame | null): ReconstructedS
     if (!layers) return null;
     const { width, height } = segment;
     const { trackMask, carInteriorMask } = layers;
-    const box = letterbox(frame.width, frame.height, VISION_INPUT_SIZE);
-    const firstColumn = Math.max(0, Math.ceil(box.padX / VISION_INPUT_SIZE * width - 0.5));
-    const endColumn = Math.min(width, Math.ceil((box.padX + box.resizedWidth) / VISION_INPUT_SIZE * width - 0.5));
-    const firstRow = Math.max(0, Math.ceil(box.padY / VISION_INPUT_SIZE * height - 0.5));
-    const endRow = Math.min(height, Math.ceil((box.padY + box.resizedHeight) / VISION_INPUT_SIZE * height - 0.5));
+    const [imageLeft, imageTop, imageWidth, imageHeight] = segment.imageRect ?? letterboxRect(frame.width, frame.height, VISION_INPUT_SIZE);
+    const firstColumn = Math.max(0, Math.ceil(imageLeft * width - 0.5));
+    const endColumn = Math.min(width, Math.ceil((imageLeft + imageWidth) * width - 0.5));
+    const firstRow = Math.max(0, Math.ceil(imageTop * height - 0.5));
+    const endRow = Math.min(height, Math.ceil((imageTop + imageHeight) * height - 0.5));
     const imagePoint = (x: number, y: number): ImagePoint => ({
-        x: ((x + 0.5) / width * VISION_INPUT_SIZE - box.padX) / box.resizedWidth * frame.width,
-        y: ((y + 0.5) / height * VISION_INPUT_SIZE - box.padY) / box.resizedHeight * frame.height,
+        x: ((x + 0.5) / width - imageLeft) / imageWidth * frame.width,
+        y: ((y + 0.5) / height - imageTop) / imageHeight * frame.height,
     });
     const margin = Math.max(2, Math.ceil(Math.max(width, height) * 0.01));
     const nearInterior = (x: number, y: number) => {
@@ -54,10 +54,10 @@ export function reconstructScene(frame: TrackVisionFrame | null): ReconstructedS
     const cars: ImageCar[] = layers.instances.flatMap((item) => {
         if ((item.kind !== 'car' && item.kind !== 'car pack') || !item.box.every(Number.isFinite)) return [];
         const [x1, y1, x2, y2] = item.box;
-        const left = Math.max(0, (x1 * VISION_INPUT_SIZE - box.padX) / box.resizedWidth * frame.width);
-        const top = Math.max(0, (y1 * VISION_INPUT_SIZE - box.padY) / box.resizedHeight * frame.height);
-        const right = Math.min(frame.width, (x2 * VISION_INPUT_SIZE - box.padX) / box.resizedWidth * frame.width);
-        const bottom = Math.min(frame.height, (y2 * VISION_INPUT_SIZE - box.padY) / box.resizedHeight * frame.height);
+        const left = Math.max(0, (x1 - imageLeft) / imageWidth * frame.width);
+        const top = Math.max(0, (y1 - imageTop) / imageHeight * frame.height);
+        const right = Math.min(frame.width, (x2 - imageLeft) / imageWidth * frame.width);
+        const bottom = Math.min(frame.height, (y2 - imageTop) / imageHeight * frame.height);
         return right > left && bottom > top ? [{ classId: item.classId, confidence: item.confidence,
             pack: item.kind === 'car pack', box: [left, top, right, bottom] as ImageCar['box'] }] : [];
     });

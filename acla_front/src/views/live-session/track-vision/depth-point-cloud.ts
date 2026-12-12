@@ -1,8 +1,8 @@
 import { VISION_INPUT_SIZE } from './vision-config';
 import { createCameraProjection, validCalibration } from './camera-projection';
-import { letterbox } from './yolo-segmentation';
+import { letterboxRect } from './yolo-segmentation';
 import type { CameraCalibration, GroundPoint, TrackVisionFrame } from './track-vision-types';
-import { createWorldMask, resizeMask } from './world-mask';
+import { createWorldMask } from './world-mask';
 
 export interface SurfacePoint extends GroundPoint {
     u: number;
@@ -30,21 +30,25 @@ export function createDepthPointCloud(frame: TrackVisionFrame): DepthPointCloud 
         || !Number.isInteger(depth.width) || !Number.isInteger(depth.height) || depth.width <= 0 || depth.height <= 0
         || !depth.values || depth.values.length !== depth.width * depth.height) return null;
     const camera = createCameraProjection(frame.calibration);
-    const { padX, padY, resizedWidth, resizedHeight } = letterbox(frame.width, frame.height, VISION_INPUT_SIZE);
-    const columns = Float64Array.from({ length: depth.width }, (_, x) => ((x + 0.5) / depth.width * VISION_INPUT_SIZE - padX) / resizedWidth);
-    const rows = Float64Array.from({ length: depth.height }, (_, y) => ((y + 0.5) / depth.height * VISION_INPUT_SIZE - padY) / resizedHeight);
+    const defaultRect = letterboxRect(frame.width, frame.height, VISION_INPUT_SIZE);
+    const [left, top, imageWidth, imageHeight] = depth.imageRect ?? defaultRect;
+    const columns = Float64Array.from({ length: depth.width }, (_, x) => ((x + 0.5) / depth.width - left) / imageWidth);
+    const rows = Float64Array.from({ length: depth.height }, (_, y) => ((y + 0.5) / depth.height - top) / imageHeight);
     const positions = new Float64Array(depth.values.length * 3);
     const depths = new Float32Array(depth.values.length);
     const segment = frame.detections.segment;
     const region = segment?.task === 'segment' ? createWorldMask(segment) : null;
     if (segment && !region) return null;
-    const mask = region ? resizeMask(region, depth.width, depth.height) : null;
+    const [segmentLeft, segmentTop, segmentWidth, segmentHeight] = segment?.imageRect ?? defaultRect;
+    const maskColumns = region && Int32Array.from(columns, (u) => Math.floor((segmentLeft + u * segmentWidth) * region.width));
     for (let row = 0; row < depth.height; row++) {
         const v = rows[row];
         if (v < 0 || v >= 1) continue;
+        const maskRow = region ? Math.floor((segmentTop + v * segmentHeight) * region.height) * region.width : 0;
         for (let column = 0; column < depth.width; column++) {
             const u = columns[column], index = row * depth.width + column, depthM = depth.values[index];
-            if ((mask && !mask[index]) || u < 0 || u >= 1 || !Number.isFinite(depthM) || depthM <= 0 || depthM > 200) continue;
+            if (u < 0 || u >= 1 || !Number.isFinite(depthM) || depthM <= 0 || depthM > 200
+                || (region && maskColumns && !region.mask[maskRow + maskColumns[column]])) continue;
             const point = camera.imageToLocal(u, v, depthM)!;
             if (point.y <= 0 || point.y > 200) continue;
             positions[index * 3] = point.x;
@@ -54,7 +58,7 @@ export function createDepthPointCloud(frame: TrackVisionFrame): DepthPointCloud 
         }
     }
     return { calibration: { ...frame.calibration }, width: depth.width, height: depth.height, positions, depths, columns, rows,
-        pixelWidth: VISION_INPUT_SIZE / depth.width / resizedWidth, pixelHeight: VISION_INPUT_SIZE / depth.height / resizedHeight };
+        pixelWidth: 1 / depth.width / imageWidth, pixelHeight: 1 / depth.height / imageHeight };
 }
 
 export function cloudPoint(cloud: DepthPointCloud, column: number, row: number): SurfacePoint | null {

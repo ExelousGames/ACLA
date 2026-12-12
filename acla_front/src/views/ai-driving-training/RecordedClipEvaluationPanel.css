@@ -1,0 +1,190 @@
+.recorded-clip-evaluation {
+    --forecast-predicted: var(--lp-green, #00e676);
+    --forecast-recorded: #ffd195;
+    --forecast-muted: var(--lp-muted, #a3adb7);
+    min-width: 0;
+    grid-column: 1 / -1;
+    font-variant-numeric: tabular-nums;
+}
+
+.recorded-clip-evaluation-filters {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+    gap: 12px;
+    max-width: 36rem;
+    margin-top: 16px;
+}
+
+.recorded-clip-evaluation-filters label {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    font-size: 12px;
+}
+
+.recorded-clip-evaluation select {
+    width: 100%;
+    padding: 8px;
+    border: 1px solid #3a414d;
+    border-radius: 6px;
+    background: #232934;
+    color: var(--lp-white, #edf3f2);
+    font: inherit;
+}
+
+.recorded-clip-evaluation :is(select, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--forecast-predicted);
+    outline-offset: 3px;
+}
+
+.recorded-clip-evaluation .recorded-clip-evaluation-context {
+    margin: 10px 0 12px;
+    font-size: 12px;
+}
+
+.recorded-clip-evaluation h3 {
+    margin: 20px 0 0;
+    font-size: 14px;
+}
+
+.recorded-clip-evaluation-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 18px;
+    list-style: none;
+    margin: 0 0 12px;
+    padding: 0;
+    color: var(--forecast-muted);
+    font-size: 12px;
+}
+
+.recorded-clip-evaluation-legend li {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.recorded-clip-evaluation-legend li::before {
+    content: '';
+    width: 21px;
+    border-top: 2px solid var(--forecast-predicted);
+}
+
+.recorded-clip-evaluation-legend li[data-series="recorded"]::before {
+    border-top: 2px dashed var(--forecast-recorded);
+}
+
+.recorded-clip-evaluation-graphs {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr));
+    gap: 10px;
+}
+
+.recorded-clip-evaluation-graph {
+    min-width: 0;
+    margin: 0;
+    border: 1px solid var(--lp-border, #303441);
+    border-radius: 8px;
+    background: #12161f;
+}
+
+.recorded-clip-evaluation-graph figcaption {
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    padding: 10px 12px 0;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.recorded-clip-evaluation-graph figcaption small {
+    align-self: center;
+    color: var(--forecast-muted);
+    font-size: 11px;
+    font-weight: 400;
+}
+
+.recorded-clip-evaluation-graph svg {
+    display: block;
+    width: 100%;
+    height: auto;
+}
+
+.recorded-clip-evaluation-graph svg text {
+    fill: var(--forecast-muted);
+    font-size: 12px;
+}
+
+.recorded-clip-evaluation-gridline {
+    stroke: #ffffff21;
+    vector-effect: non-scaling-stroke;
+}
+
+.recorded-clip-evaluation-graph [data-series] {
+    color: var(--forecast-predicted);
+}
+
+.recorded-clip-evaluation-graph [data-series="recorded"] {
+    color: var(--forecast-recorded);
+}
+
+.recorded-clip-evaluation-graph [data-series] path {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    vector-effect: non-scaling-stroke;
+}
+
+.recorded-clip-evaluation-graph [data-series="recorded"] path {
+    stroke-dasharray: 5 4;
+}
+
+.recorded-clip-evaluation-graph [data-series] circle {
+    fill: currentColor;
+}
+
+.recorded-clip-evaluation-values {
+    margin-top: 16px;
+    font-size: 13px;
+}
+
+.recorded-clip-evaluation-values summary {
+    width: fit-content;
+    cursor: pointer;
+}
+
+.recorded-clip-evaluation .recorded-clip-evaluation-table {
+    max-height: 28rem;
+    margin-top: 10px;
+    overflow: auto;
+}
+
+.recorded-clip-evaluation-table table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+}
+
+.recorded-clip-evaluation-table thead {
+    position: sticky;
+    top: 0;
+    background: #232934;
+}
+
+.recorded-clip-evaluation-table th,
+.recorded-clip-evaluation-table td {
+    padding: 7px 10px;
+    border: 1px solid var(--lp-border, #303441);
+    text-align: right;
+    white-space: nowrap;
+}
+
+.recorded-clip-evaluation-table th[scope="colgroup"] {
+    text-align: center;
+}
+
+@media (max-width: 500px) {
+    .recorded-clip-evaluation-filters { grid-template-columns: minmax(0, 1fr); }
+}

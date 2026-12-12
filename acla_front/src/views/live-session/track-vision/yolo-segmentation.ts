@@ -11,6 +11,11 @@ export function letterbox(width: number, height: number, size: number) {
     };
 }
 
+export function letterboxRect(width: number, height: number, size: number): [number, number, number, number] {
+    const box = letterbox(width, height, size);
+    return [box.padX / size, box.padY / size, box.resizedWidth / size, box.resizedHeight / size];
+}
+
 export function rgbaToChw(rgba: Uint8ClampedArray): Float32Array {
     const pixels = rgba.length / 4;
     const data = new Float32Array(pixels * 3);

@@ -5,7 +5,8 @@ type Span = { left: number; right: number };
 
 /** Construct a road corridor from track seeds and the inner edges of nearby ground labels. */
 export function createTrackBoundaryMask(layers: Layers, width: number, height: number) {
-    const { trackMask, trafficMask, excludedMask, roadsideMask, obstacleMask, carInteriorMask } = layers;
+    const { trackMask, trafficMask, excludedMask, roadsideMask, obstacleMask, carInteriorMask, alternativeRoadMask } = layers;
+    const alternativeOnly = (i: number) => alternativeRoadMask[i] && !trackMask[i];
     // Keep overlapping cockpit pixels until the final cutout, so holes in the road do not
     // masquerade as a narrow corridor followed by an abrupt widening.
     const mask = trackMask.map((active, i) => excludedMask[i] && !carInteriorMask[i] ? 0 : active);
@@ -17,7 +18,7 @@ export function createTrackBoundaryMask(layers: Layers, width: number, height: n
             const column = start + direction * step;
             if (column < 0 || column >= width) return null;
             const i = row * width + column;
-            if (trafficMask[i] || obstacleMask[i]) return null;
+            if (trafficMask[i] || obstacleMask[i] || alternativeOnly(i)) return null;
             if (roadsideMask[i]) return column - direction;
             if (excludedMask[i] || trackMask[i]) return null;
         }
@@ -29,7 +30,7 @@ export function createTrackBoundaryMask(layers: Layers, width: number, height: n
             if (!trackMask[offset + column] || excludedMask[offset + column] || trafficMask[offset + column]) continue;
             const start = column;
             while (column + 1 < width && !excludedMask[offset + column + 1]
-                && (trackMask[offset + column + 1] || trafficMask[offset + column + 1])) column++;
+                && (trackMask[offset + column + 1] || (trafficMask[offset + column + 1] && !alternativeOnly(offset + column + 1)))) column++;
             if (column - start < 3) continue;
             const span = { left: start, right: column }, distance = reach(span);
             span.left = margin(row, start, -1, distance) ?? start;
@@ -58,6 +59,7 @@ export function createTrackBoundaryMask(layers: Layers, width: number, height: n
             if (left === null || right === null || right - left < 3) continue;
             const offset = row * width;
             if (excludedMask.subarray(offset + left, offset + right + 1).some(Boolean)
+                || alternativeRoadMask.subarray(offset + left, offset + right + 1).some((active, i) => active && !trackMask[offset + left + i])
                 || trafficMask[offset + left] || trafficMask[offset + right]) continue;
             mask.fill(1, offset + left, offset + right + 1);
         }
@@ -72,7 +74,7 @@ export function createTrackBoundaryMask(layers: Layers, width: number, height: n
             if (!mask[offset + column] || (trafficMask[offset + column] && !trackMask[offset + column])) continue;
             const span = { left: column, right: column };
             let visible = !carInteriorMask[offset + column] && !trafficMask[offset + column];
-            while (column + 1 < width && (mask[offset + column + 1] || trafficMask[offset + column + 1])) {
+            while (column + 1 < width && (mask[offset + column + 1] || (trafficMask[offset + column + 1] && !alternativeOnly(offset + column + 1)))) {
                 column++;
                 // Traffic may bridge road observations, but its overhang is not road width.
                 if (mask[offset + column] && (!trafficMask[offset + column] || trackMask[offset + column])) span.right = column;

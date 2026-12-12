@@ -1,6 +1,6 @@
 import { VISION_INPUT_SIZE } from './vision-config';
 import type { SegmentResult, TrackVisionFrame } from './track-vision-types';
-import { letterbox } from './yolo-segmentation';
+import { letterboxRect } from './yolo-segmentation';
 import { createSegmentationLayers } from './segmentation-layers';
 import { createTrackBoundaryMask } from './track-boundary-mask';
 
@@ -13,11 +13,11 @@ export function createSemanticScene(vision: TrackVisionFrame, constructBoundarie
     if (segment?.task !== 'segment') return null;
     const layers = createSegmentationLayers(segment, vision.filterConfidence ?? VISION_CONFIDENCE);
     if (!layers) return null;
-    const { padX, padY, resizedWidth, resizedHeight } = letterbox(vision.width, vision.height, VISION_INPUT_SIZE);
+    const [left, top, imageWidth, imageHeight] = segment.imageRect ?? letterboxRect(vision.width, vision.height, VISION_INPUT_SIZE);
     const traffic = layers.instances.filter((item) => item.kind === 'car' || item.kind === 'car pack')
         .map((item) => ({ ...item, pack: item.kind === 'car pack', box: [
-            (item.box[0] * VISION_INPUT_SIZE - padX) / resizedWidth, (item.box[1] * VISION_INPUT_SIZE - padY) / resizedHeight,
-            (item.box[2] * VISION_INPUT_SIZE - padX) / resizedWidth, (item.box[3] * VISION_INPUT_SIZE - padY) / resizedHeight,
+            (item.box[0] - left) / imageWidth, (item.box[1] - top) / imageHeight,
+            (item.box[2] - left) / imageWidth, (item.box[3] - top) / imageHeight,
         ] as Box }))
         .filter(({ box: [left, top, right, bottom], pack }) =>
             [left, top, right, bottom].every(Number.isFinite) && left >= 0.05 && right <= 0.95
@@ -25,11 +25,13 @@ export function createSemanticScene(vision: TrackVisionFrame, constructBoundarie
             && top >= 0.2 && bottom >= 0.35 && bottom <= 0.85 && bottom - top >= 0.025);
     const inMask = (mask: Uint8Array, u: number, v: number) => {
         if (u < 0 || u >= 1 || v < 0 || v >= 1 || mask.length !== segment.width * segment.height) return false;
-        const x = Math.floor((padX + u * resizedWidth) / VISION_INPUT_SIZE * segment.width);
-        const y = Math.floor((padY + v * resizedHeight) / VISION_INPUT_SIZE * segment.height);
+        const x = Math.floor((left + u * imageWidth) * segment.width);
+        const y = Math.floor((top + v * imageHeight) * segment.height);
         return mask[y * segment.width + x] === 1;
     };
-    const road = (u: number, v: number) => inMask(layers.trackMask, u, v) && !inMask(layers.excludedMask, u, v);
+    // Cars can sit on any visible asphalt, while boundary sampling follows only the current route.
+    const road = (u: number, v: number) => (inMask(layers.asphaltRoadMask, u, v) || inMask(layers.trackMask, u, v))
+        && !inMask(layers.excludedMask, u, v);
     const occluded = (u: number, v: number) => inMask(layers.trafficMask, u, v);
     const boundaryMask = constructBoundaries ? createTrackBoundaryMask(layers, segment.width, segment.height) : layers.trackMask;
     const boundaryRoad = (u: number, v: number) => inMask(boundaryMask, u, v) && !inMask(layers.excludedMask, u, v);
@@ -37,11 +39,10 @@ export function createSemanticScene(vision: TrackVisionFrame, constructBoundarie
     return {
         traffic, road, inMask, width: segment.width, height: segment.height,
         sourcePixel(x: number, y: number) {
-            return { u: (x / segment.width * VISION_INPUT_SIZE - padX) / resizedWidth,
-                v: (y / segment.height * VISION_INPUT_SIZE - padY) / resizedHeight };
+            return { u: (x / segment.width - left) / imageWidth, v: (y / segment.height - top) / imageHeight };
         },
-        pixelHeight: VISION_INPUT_SIZE / resizedHeight / segment.height,
-        pixelWidth: VISION_INPUT_SIZE / resizedWidth / segment.width,
+        pixelHeight: 1 / imageHeight / segment.height,
+        pixelWidth: 1 / imageWidth / segment.width,
         excluded: (u: number, v: number) => inMask(layers.excludedMask, u, v),
         occluded,
         hasCarLabels: layers.hasCarLabels,

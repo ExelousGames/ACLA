@@ -1,7 +1,8 @@
 import { DrivingGpuModel, GpuPolicyPass } from './driving-gpu-model';
 import { DrivingPolicy } from './driving-policy';
 import { cloneConfig, drivingPolicyInputs, drivingObservationInputs } from './driving-model-config';
-import { drivingDemonstrationTargetStride, drivingPlanStateTargetStride, drivingRecordedTargetStride } from './driving-learning-shaders';
+import { drivingGruStateWidth } from './driving-gru-shaders';
+import { drivingPlanStateTargetStride } from './driving-learning-shaders';
 import { drivingPlanOutputCount } from './driving-plan-state';
 import { drivingVisionInputs } from './driving-vision-frame';
 
@@ -39,7 +40,7 @@ async function setup() {
     Object.defineProperty(navigator, 'gpu', { configurable: true,
         value: { requestAdapter: async () => ({ requestDevice: async () => device }) } });
     const config = cloneConfig();
-    config.segmentationLabels = ['pit lane', 'grass', 'car'];
+    config.segmentationLabels = ['asphalt road', 'grass', 'car', 'alternative road', 'directly drivable'];
     config.network.hiddenUnits = 2;
     config.network.cameraProjectionUnits = 32;
     config.observation.features = ['vision', 'speed', 'centerline'];
@@ -89,7 +90,6 @@ it('convolves and projects the three history frames and current frame in chronol
 
 const motion = { speedKmh: 180, localVelocity: [-25, 12.5, 50] as [number, number, number] };
 const normalizedMotion = [0.5, -0.25, 0.125, 0.5];
-const targets = [{ step: 0, action: { pedal: -0.1, steering: -0.3, gear: 1 }, ...motion }];
 const transition = { reward: 1, elapsedSeconds: 0.2, terminal: false,
     nextGears: { max: -1 },
     actions: [{ step: 0, weight: 0.25, action: { pedal: -0.2, steering: -0.2, gear: -1 }, gear: -1, gears: { max: 1 } },
@@ -159,38 +159,6 @@ it.each([
     model.release(pass);
 });
 
-it('uploads directional controls and motion through the last recorded slot even without a gear label', async () => {
-    const { model, input, device, config, compute } = await setup();
-    const finalStep = config.actions.planTimesSeconds.length - 1;
-    device.queue.writeBuffer.mockClear();
-    model.learnTargets(input(), [
-        { step: 0, action: { pedal: 0, steering: 0, gear: -1 }, ...motion },
-        { step: 1, action: { pedal: -0.75, steering: 0.125, gear: 1 }, ...motion },
-        { step: finalStep, action: { pedal: 0.5, steering: -0.25, gear: 1 }, gearWeight: 0, ...motion, speedKmh: 270 },
-    ], 'recorded');
-    const stride = drivingRecordedTargetStride;
-    const target = device.queue.writeBuffer.mock.calls.map(([, , values]) => values).find((values) =>
-        values instanceof Float32Array && values.length === config.actions.planTimesSeconds.length * stride);
-    expect(Array.from(target.slice(0, 3 * stride))).toEqual([
-        1, 0, 0, 0, 0, 0, 1, ...normalizedMotion,
-        1, 0, 0.75, 0.125, 0, 1, 1, ...normalizedMotion,
-        ...new Array(stride).fill(0),
-    ]);
-    expect(Array.from(target.slice(finalStep * stride))).toEqual([1, 0.5, 0, 0, 0.25, 1, 0, 0.75, ...normalizedMotion.slice(1)]);
-    expect(compute.setPipeline.mock.calls.map(([{ label }]) => label)).toContain('Driving recordedDemonstrationGradient');
-});
-
-it('retains signed action targets and the standard imitation shader outside recorded training', async () => {
-    const { model, input, device, config, compute } = await setup();
-    device.queue.writeBuffer.mockClear();
-    model.learnTargets(input(), [{ step: 0, action: { pedal: -0.75, steering: 0.125, gear: 1 }, ...motion }]);
-    const stride = drivingDemonstrationTargetStride;
-    const target = device.queue.writeBuffer.mock.calls.map(([, , values]) => values).find((values) =>
-        values instanceof Float32Array && values.length === config.actions.planTimesSeconds.length * stride);
-    expect(Array.from(target.slice(0, stride))).toEqual([1, -0.75, 0.125, 1, 1, ...normalizedMotion]);
-    expect(compute.setPipeline.mock.calls.map(([{ label }]) => label)).toContain('Driving demonstrationGradient');
-});
-
 it('trains measured live motion at the original plan input, independently of SAC control credits', async () => {
     const { model, input, device, config, compute } = await setup();
     const { pass } = await model.forward(input(0));
@@ -209,36 +177,52 @@ it('trains measured live motion at the original plan input, independently of SAC
     model.release(pass);
 });
 
-it('uses recorded behavior at both critic states and only dispatches critic weight updates', async () => {
-    const { model, input, device, compute, mapping } = await setup();
-    const current = { input: input(), action: { pedal: -0.5, steering: 0.25, gear: 1 } };
-    const next = { input: input(0), action: { pedal: 0.75, steering: -0.25, gear: -1 } };
-    model.beginRecordedCriticSequence();
-    model.learnRecordedCriticTransition({ ...current, reward: 1, elapsedSeconds: 0.25, next });
-    model.learnRecordedCriticTransition({ ...next, reward: -2, elapsedSeconds: 0.5 });
+it('trains the first and final recorded SAC outputs at their aligned execution states', async () => {
+    const { model, input, device, config, compute } = await setup();
+    const slots = config.actions.planTimesSeconds.length;
+    const lastStep = slots - 1;
+    const action = { pedal: -0.5, steering: 0.25, gear: 1 };
+    const plan = [
+        { input: input(1), step: 0, action: { ...action, gear: -1 }, ...motion },
+        { input: input(2), step: lastStep, action, ...motion, speedKmh: 270 },
+    ];
+    device.queue.writeBuffer.mockClear();
+    device.createCommandEncoder.mockClear();
+    model.beginRecordedSacSequence();
+    model.learnRecordedSacTransition({ input: input(0), action, reward: 3, elapsedSeconds: 0.25, plan });
     model.endSequence(true);
 
-    const uploaded = device.queue.writeBuffer.mock.calls.map(([, , values]) => values)
-        .filter((values): values is Float32Array => values instanceof Float32Array && values.length === 15);
-    expect(uploaded.map((values) => Array.from(values))).toEqual([
-        [1, 0.25, 0, 0, 0, 0, 1, 0, 0, -0.5, 0.25, 1, 0.75, -0.25, 0],
-        [-2, 0.5, 1, 0, 0, 0, 1, 0, 0, 0.75, -0.25, 0, 0, 0, 0],
+    const uploads = device.queue.writeBuffer.mock.calls.map(([, , values]) => values);
+    const transitions = uploads.filter((values) => values instanceof Float32Array && values.length === 16);
+    expect(transitions.map((values) => Array.from(values.slice(0, 12)))).toEqual([
+        [0, 0, 1, 0, 1, 1, 0, 2, 2, -0.5, 0.25, 0],
+        [0, 0, 1, lastStep, 1, 1, 0, 2, 2, -0.5, 0.25, 1],
+        [3, 0.25, 1, 0, 0, 0, 1, 2, 2, -0.5, 0.25, 1],
     ]);
-    const recordedCriticForwards = compute.setPipeline.mock.calls.flatMap(([{ label }], index) =>
-        label === 'Driving sacRecordedCriticForward' ? [compute.dispatchWorkgroups.mock.calls[index][0]] : []);
-    expect(recordedCriticForwards).toEqual([4, 2]);
+    const motionTargets = uploads.find((values) => values instanceof Float32Array && values.length === slots * drivingPlanStateTargetStride);
+    expect(Array.from(motionTargets.slice(0, drivingPlanStateTargetStride))).toEqual([1, ...normalizedMotion]);
+    expect(Array.from(motionTargets.slice(lastStep * drivingPlanStateTargetStride))).toEqual([1, 0.75, ...normalizedMotion.slice(1)]);
+
     const labels = compute.setPipeline.mock.calls.map(([{ label }]) => label);
-    expect(labels.filter((label) => label.startsWith('Driving sac'))).toEqual([
-        'Driving sacRecordedCriticForward', 'Driving sacRecordedCriticLoss', 'Driving sacCriticWeightGradient',
-        'Driving sacRecordedCriticForward', 'Driving sacRecordedCriticLoss', 'Driving sacCriticWeightGradient',
-        'Driving sacTargetUpdate',
-    ]);
-    expect(labels).not.toContain('Driving output');
-    expect(labels.filter((label) => label === 'Driving applyGradient')).toHaveLength(1);
-    expect(mapping).not.toHaveBeenCalled();
+    expect(device.createComputePipelineAsync.mock.calls.map(([{ label }]) => label)).not.toContain('Driving demonstrationGradient');
+    const sampleDispatches = labels.flatMap((label, i) => label === 'Driving sacSample' ? [compute.dispatchWorkgroups.mock.calls[i][0]] : []);
+    expect(sampleDispatches).toEqual([2, 1, 1]);
+    for (const name of ['output', 'outputWeightGradient', 'sacCriticWeightGradient', 'planStateGradient']) {
+        expect(labels.filter((label) => label === `Driving ${name}`)).toHaveLength(1);
+    }
     const [, normBindings] = compute.setBindGroup.mock.calls[labels.indexOf('Driving gradientGlobalNorm')];
-    const sampleCount = normBindings.entries[1].resource.buffer;
-    expect(device.queue.writeBuffer).toHaveBeenCalledWith(sampleCount, 0, new Uint32Array([2]));
+    expect(device.queue.writeBuffer).toHaveBeenCalledWith(normBindings.entries[1].resource.buffer, 0, new Uint32Array([1]));
+
+    const stateBytes = config.network.hiddenUnits * 4;
+    const cacheBytes = slots * config.recordedBatchSize * stateBytes;
+    const copies = device.createCommandEncoder.mock.results.flatMap(({ value }) => value.copyBufferToBuffer.mock.calls);
+    const staged = copies.filter(([, , target]) => target.size === cacheBytes);
+    expect(staged.map(([, sourceOffset, , targetOffset]) => [sourceOffset, targetOffset])).toEqual([
+        [2 * drivingGruStateWidth * stateBytes, 0],
+        [3 * drivingGruStateWidth * stateBytes, stateBytes],
+    ]);
+    const cache = staged[0][2];
+    expect(copies.filter(([source]) => source === cache).map(([, offset]) => offset)).toEqual([0, stateBytes]);
 });
 
 it('retains distinct interpolation actions instead of replacing them with a plan endpoint', async () => {
@@ -267,9 +251,6 @@ it('reuses buffers and bind groups across predictions, training, history lengths
         const { pass } = await model.forward(input(3, true));
         model.learnTransition(pass, input(3, true), transition);
         model.learnTransition(pass, input(0), { ...transition, terminal: true });
-        model.learnTargets(input(3, true), targets);
-        model.learnTargets(input(0), targets);
-        model.learnTargets(input(), targets);
         model.release(pass);
         await model.weights();
     };
@@ -284,7 +265,9 @@ it('keeps retained decisions exclusive and ignores stale duplicate releases', as
     const { model, input, device } = await setup();
     const first = (await model.forward(input())).pass;
     device.queue.writeBuffer.mockClear();
-    model.learnTargets(input(3, true), targets);
+    const training = model.replay(input(3, true));
+    model.learnTransition(training, input(), { ...transition, terminal: true });
+    model.release(training);
     const second = (await model.forward(input())).pass;
     const retained = [first.features, first.states, first.count, first.outputs,
         ...first.vision.flatMap(({ offset, projection }) => [offset, ...Object.values(projection)])];
@@ -360,7 +343,7 @@ it('bounds idle forward workspaces after a burst of retained decisions', async (
 it.each(['dispose', 'device loss'])('does not recycle resources after %s during a pending map', async (failure) => {
     const { model, input, mapping, lost, device, buffers } = await setup();
     const retained = (await model.forward(input())).pass;
-    model.learnTargets(input(), targets);
+    model.learnTransition(retained, input(), { ...transition, terminal: true });
     const pending = deferred<void>();
     mapping.mockImplementationOnce(() => pending.promise);
     const prediction = model.forward(input());

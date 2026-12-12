@@ -34,3 +34,22 @@ it('keeps excluded surfaces separate from both overlapping track and traffic', (
     expect(layers.trafficMask).toEqual(new Uint8Array([1]));
     expect(layers.excludedMask).toEqual(new Uint8Array([1]));
 });
+
+it('uses the current driving route for the track while preserving independent surface and alternate masks', () => {
+    const segmentationLayers = [
+        { name: 'road-surface', classNames: ['asphalt road', 'white line'] },
+        { name: 'driving-use', classNames: ['alternative road', 'directly drivable'] },
+    ];
+    const segment: SegmentResult & { classNames: string[] } = { task: 'segment', width: 4, height: 1,
+        segmentationLayers, classNames: segmentationLayers.flatMap(({ classNames }) => classNames),
+        instances: [[1, 1, 1, 1], [0, 1, 0, 0], [0, 0, 1, 1], [0, 1, 1, 0]].map((mask, classId) => ({
+            classId, confidence: 0.9, box: [0, 0, 1, 1], mask: Uint8Array.from(mask),
+        })) };
+    const layers = createSegmentationLayers(segment)!;
+    expect(layers.trackMask).toEqual(Uint8Array.from([0, 1, 1, 0]));
+    expect(layers.asphaltRoadMask).toEqual(Uint8Array.from([1, 1, 1, 1]));
+    expect(layers.alternativeRoadMask).toEqual(Uint8Array.from([0, 0, 1, 1]));
+    expect(layers.excludedMask.some(Boolean)).toBe(false);
+    segment.instances.pop();
+    expect(createSegmentationLayers(segment)!.trackMask.some(Boolean)).toBe(false);
+});

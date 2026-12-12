@@ -13,6 +13,8 @@ import { isDrivingVisionFrame, sameDrivingVisionLabels, type DrivingVisionFrame 
 
 export interface RecordedDrivingRow {
     sample: StandardTelemetrySample;
+    /** Compact player pose for clip evaluation, separate from replay and model inputs. */
+    trajectory?: RecordedTrajectoryPoint;
     index: number;
     /** Presentation timestamp of the paired video frame, in seconds. */
     timeSeconds: number;
@@ -37,6 +39,27 @@ export type RecordedHistoryResult = { observation: DrivingHistoryCapture; error?
 let nextSessionId = 0;
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 const object = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+type RecordedTrajectoryPoint = {
+    playerId: number;
+    position: { x: number; y: number; z: number };
+    heading?: number;
+    pitch?: number;
+    roll?: number;
+};
+
+function selectPlayerTrajectory(sample: StandardTelemetrySample): RecordedTrajectoryPoint | undefined {
+    const { Graphics_player_car_id: playerId, Graphics_status: status } = sample;
+    if (status !== ACC_STATUS.ACC_LIVE || playerId === undefined || playerId < 0) return undefined;
+    const slot = sample.Graphics_car_id?.indexOf(playerId) ?? -1;
+    const position = slot >= 0 ? sample.Graphics_car_coordinates?.[slot] : undefined;
+    if (!position || !finite(position.x) || !finite(position.y) || !finite(position.z)) return undefined;
+    return { playerId, position, heading: sample.Physics_heading, pitch: sample.Physics_pitch, roll: sample.Physics_roll };
+}
+
+export function recordedPlayerTrajectory({ trajectory, sample }: RecordedDrivingRow) {
+    return trajectory ?? selectPlayerTrajectory(sample);
+}
 
 // Keep replay inputs and the lap clock used by the timeline.
 const REPLAY_TELEMETRY_FIELDS = [
@@ -94,7 +117,9 @@ function createRecordedDrivingParser(fallbackGame: DesktopGame, projectSample?: 
         if (rows.length && time <= rows[rows.length - 1].timeSeconds) return fail('paired video timestamps must strictly increase.');
         const context = JSON.stringify([sample.Static_car_model, sample.Static_track, sample.Static_number_of_session]);
         if (previousContext !== undefined && context !== previousContext) segment++;
-        rows.push({ sample: projectSample?.(sample) ?? sample, index: rows.length, timeSeconds: time, segment });
+        const trajectory = projectSample && rowGame === 'acc' ? selectPlayerTrajectory(sample) : undefined;
+        rows.push({ sample: projectSample?.(sample) ?? sample, index: rows.length, timeSeconds: time, segment,
+            ...(trajectory && { trajectory }) });
         previousContext = context;
     };
     const finish = (): RecordedDrivingSession => {

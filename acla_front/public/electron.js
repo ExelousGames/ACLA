@@ -14,6 +14,7 @@ const { registerSessionVideo, TRAINING_MEDIA_SCHEME } = require('../electron/ses
 const { registerTrackVisionModels } = require('../electron/track-vision-models');
 const { registerVirtualController } = require('../electron/virtual-controller');
 const { registerDrivingModelFiles } = require('../electron/driving-model-files');
+const { registerPreparedDrivingSamples } = require('../electron/prepared-driving-samples');
 const {
   DESKTOP_GAME_SET,
   recordingStartFailure,
@@ -73,6 +74,7 @@ const serveTrainingMedia = registerSessionVideo({
 registerTrackVisionModels({ app, ipcMain, getMainWindow: () => mainWindow });
 registerVirtualController({ app, ipcMain, getMainWindow: () => mainWindow, getPythonExecutable });
 registerDrivingModelFiles({ app, ipcMain, dialog, getMainWindow: () => mainWindow });
+registerPreparedDrivingSamples({ ipcMain, getMainWindow: () => mainWindow });
 let isAppQuitting = false;
 let latestDetectedGame = null;
 let recordingIpcRegistered = false;

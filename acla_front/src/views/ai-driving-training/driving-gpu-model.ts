@@ -3,14 +3,14 @@ import { DRIVING_SEQUENCE_STEPS, type DrivingPolicyInput } from './driving-memor
 import { DRIVING_ANALOG_AXES, DRIVING_FORWARD_TARGET, DRIVING_GEAR_COUNT, DRIVING_GRU_GATES, DrivingModelConfig, drivingCameraInputs, drivingGearIndex, drivingPolicyInputs } from './driving-model-config';
 import { drivingGruDeltaWidth, drivingGruShaders, drivingGruStateWidth } from './driving-gru-shaders';
 import { drivingCameraShaders } from './driving-camera-shaders';
-import { drivingDemonstrationTargetStride, drivingLearningShaders, drivingPlanStateTargetStride, drivingRecordedTargetStride } from './driving-learning-shaders';
+import { drivingLearningShaders, drivingPlanStateTargetStride } from './driving-learning-shaders';
 import { drivingSacShaders, sacCurrentGearLimitOffset, sacPolicySampleFloats } from './driving-sac-shaders';
 import { drivingNormalizationShaders } from './driving-normalization-shaders';
 import { drivingUpdateShaders } from './driving-update-shaders';
-import type { DrivingImitationObjective, DrivingPlanStateTarget, GearAvailability, PlannedActionTarget, PlanStepCredit, PolicyModelState, PolicyWeights, RecordedCriticTransition } from './driving-policy';
+import type { DrivingPlanStateTarget, GearAvailability, PlanStepCredit, PolicyModelState, PolicyWeights, RecordedSacPlanStep, RecordedSacTransition } from './driving-policy';
 import { drivingPlanOutputCount, encodeDrivingPlanState } from './driving-plan-state';
 import { assembleDrivingInput } from './driving-policy-input';
-import { splitDrivingAction, type DrivingAction } from './driving-observation';
+import type { DrivingAction } from './driving-observation';
 
 type VisionProjection = { input: GPUBuffer; encoded: GPUBuffer; output: GPUBuffer; normalizationCache?: GPUBuffer };
 
@@ -26,7 +26,8 @@ export interface GpuPolicyPass {
 }
 
 type GpuWorkspace = Map<string, GPUBuffer>;
-type GradientBatchMode = 'live' | 'recorded-imitation' | 'recorded-critics' | 'recorded-sac';
+type GradientBatchMode = 'live' | 'recorded-sac';
+type RecordedSacStateCache = { offsets: WeakMap<DrivingPolicyInput, number>; count: number };
 type SacTransitionTarget = {
     reward: number;
     elapsedSeconds: number;
@@ -48,9 +49,7 @@ export class DrivingGpuModel {
     private idlePasses: GpuWorkspace[] = [];
     private passWorkspaces = new WeakMap<GpuPolicyPass, GpuWorkspace>();
     private training: GpuWorkspace = new Map();
-    private sequence?: { samples: number; mode: GradientBatchMode };
-    private readonly recordedAdamMoments = new WeakMap<GPUBuffer, [GPUBuffer, GPUBuffer]>();
-    private recordedAdamCorrection?: GPUBuffer;
+    private sequence?: { samples: number; mode: GradientBatchMode; recordedStates?: RecordedSacStateCache };
     private readbacks = new Map<number, GPUBuffer>();
     private failure?: string;
     private disposed = false;
@@ -99,7 +98,7 @@ export class DrivingGpuModel {
     }
 
     static async create(config: DrivingModelConfig, state: PolicyModelState, random = Math.random): Promise<DrivingGpuModel> {
-        if (!config.segmentationLabels.length) throw new Error('Waiting for the segmentation model’s labels before starting the driving policy.');
+        if (!config.segmentationLabels.length) throw new Error('Waiting for multilayer segmentation labels before starting the driving policy.');
         const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
         if (!adapter || adapter.info?.isFallbackAdapter) {
             throw new Error('AI driving requires a hardware WebGPU device for policy inference and training. Enable GPU acceleration and restart the desktop app.');
@@ -272,14 +271,6 @@ export class DrivingGpuModel {
         this.beginGradientBatch('live');
     }
 
-    beginRecordedSequence() {
-        this.beginGradientBatch('recorded-imitation');
-    }
-
-    beginRecordedCriticSequence() {
-        this.beginGradientBatch('recorded-critics');
-    }
-
     beginRecordedSacSequence() {
         this.beginGradientBatch('recorded-sac');
     }
@@ -288,9 +279,10 @@ export class DrivingGpuModel {
         this.assertReady();
         if (this.sequence) throw new Error('A training sequence is already being updated.');
         const commands = this.device.createCommandEncoder();
-        this.parameters(mode).forEach(({ gradient }) => commands.clearBuffer(gradient));
+        this.parameters().forEach(({ gradient }) => commands.clearBuffer(gradient));
         this.device.queue.submit([commands.finish()]);
-        this.sequence = { samples: 0, mode };
+        const recordedStates = mode === 'recorded-sac' ? { offsets: new WeakMap<DrivingPolicyInput, number>(), count: 0 } : undefined;
+        this.sequence = { samples: 0, mode, recordedStates };
     }
 
     endSequence(commit: boolean) {
@@ -300,83 +292,55 @@ export class DrivingGpuModel {
         if (commit && sequence.samples) {
             this.assertReady();
             const commands = this.device.createCommandEncoder();
-            this.applyGradients(commands, sequence.samples, sequence.mode);
+            this.applyGradients(commands, sequence.samples);
             this.device.queue.submit([commands.finish()]);
         }
     }
 
-    private parameters(mode: GradientBatchMode = 'live') {
-        const critic: [string, GPUBuffer, boolean] = ['criticGradient', this.criticWeights, false];
-        const entries: [string, GPUBuffer, boolean][] = mode === 'recorded-critics' ? [critic] : [
+    private parameters() {
+        const entries: [string, GPUBuffer, boolean][] = [
             ['convolutionGradient', this.cameraConvolutionWeights, false],
             ['projectionGradient', this.cameraProjectionWeights, false],
             ['gruGradient', this.gruWeights, false], ['headGradient', this.outputWeights, false],
-            critic, ['logStdGradient', this.logStds, false],
+            ['criticGradient', this.criticWeights, false], ['logStdGradient', this.logStds, false],
         ];
-        if (mode !== 'recorded-critics') {
-            if (this.cameraNormWeights) entries.push(['cameraNormGradient', this.cameraNormWeights, true]);
-            if (this.gruNormWeights) entries.push(['gruNormGradient', this.gruNormWeights, true]);
-        }
+        if (this.cameraNormWeights) entries.push(['cameraNormGradient', this.cameraNormWeights, true]);
+        if (this.gruNormWeights) entries.push(['gruNormGradient', this.gruNormWeights, true]);
         return entries.map(([name, weights, normalized]) => ({ weights, normalized,
             gradient: this.scratch(this.training, name, weights.size) }));
     }
 
-    private applyGradients(commands: GPUCommandEncoder, samples: number, mode: GradientBatchMode = 'live') {
-        const parameters = this.parameters(mode), recorded = mode === 'recorded-imitation';
+    private applyGradients(commands: GPUCommandEncoder, samples: number) {
+        const parameters = this.parameters();
         const count = this.scratch(this.training, 'gradientSamples', 4);
         const stats = this.scratch(this.training, 'gradientStats', 6 * 4);
         const partialCount = parameters.reduce((sum, { gradient }) => sum + Math.ceil(gradient.size / (4 * 256)), 0);
-        const partials = this.scratch(this.training, mode === 'recorded-critics' ? 'criticGradientPartials' : 'gradientPartials', partialCount * 4);
+        const partials = this.scratch(this.training, 'gradientPartials', partialCount * 4);
         this.device.queue.writeBuffer(count, 0, new Uint32Array([samples]));
         let offset = 0;
-        const ranges = parameters.map(({ gradient }, i) => {
+        parameters.forEach(({ gradient }, i) => {
             const position = this.scratch(this.training, `gradientOffset${i}`, 4);
             this.device.queue.writeBuffer(position, 0, new Uint32Array([offset]));
             const groups = Math.ceil(gradient.size / (4 * 256));
             this.dispatch(commands, 'gradientPartialNorm', [gradient, partials, position], groups);
             offset += groups;
-            return { position, groups };
         });
         this.dispatch(commands, 'gradientGlobalNorm', [partials, count, stats], 1);
-        if (recorded) {
-            const correction = this.recordedAdamCorrection ??= this.upload([1, 1, 0, 0]);
-            this.dispatch(commands, 'recordedAdamAdvance', [stats, correction], 1);
-            parameters.forEach(({ weights, gradient, normalized }, index) => {
-                if (weights === this.criticWeights || weights === this.logStds) return;
-                let moments = this.recordedAdamMoments.get(weights);
-                if (!moments) {
-                    moments = [this.buffer(weights.size), this.buffer(weights.size)];
-                    this.recordedAdamMoments.set(weights, moments);
-                }
-                const { position, groups } = ranges[index];
-                const shader = normalized ? 'recordedAdamApplyNorm' : 'recordedAdamApply';
-                this.dispatch(commands, shader,
-                    [weights, gradient, stats, ...moments, correction, partials, position], groups);
-            });
-            this.dispatch(commands, 'recordedAdamUpdateNorm', [partials, stats], 1);
-        } else {
-            parameters.forEach(({ weights, gradient, normalized }) => this.dispatch(commands,
-                weights === this.logStds ? 'sacApplyLogStd' : normalized ? 'applyNormGradient' : 'applyGradient',
-                [weights, gradient, stats], Math.ceil(weights.size / (4 * 64))));
-        }
-        const criticTarget: [GPUBuffer, GPUBuffer] = [this.criticWeights, this.targetCriticWeights];
-        if (mode === 'recorded-critics') {
-            this.dispatch(commands, 'sacTargetUpdate', [...criticTarget, stats], Math.ceil(this.criticWeights.size / (4 * 64)));
-            return;
-        }
+        parameters.forEach(({ weights, gradient, normalized }) => this.dispatch(commands,
+            weights === this.logStds ? 'sacApplyLogStd' : normalized ? 'applyNormGradient' : 'applyGradient',
+            [weights, gradient, stats], Math.ceil(weights.size / (4 * 64))));
         const targets: [GPUBuffer, GPUBuffer][] = [
             [this.cameraConvolutionWeights, this.targetEncoder.cameraConvolutionWeights],
             [this.cameraProjectionWeights, this.targetEncoder.cameraProjectionWeights],
             [this.gruWeights, this.targetEncoder.gruWeights],
+            [this.criticWeights, this.targetCriticWeights],
         ];
-        if (!recorded) targets.push(criticTarget);
         if (this.cameraNormWeights) targets.push([this.cameraNormWeights, this.targetEncoder.cameraNormWeights!]);
         if (this.gruNormWeights) targets.push([this.gruNormWeights, this.targetEncoder.gruNormWeights!]);
         targets.forEach(([weights, target]) => this.dispatch(commands, 'sacTargetUpdate', [weights, target, stats], Math.ceil(weights.size / (4 * 64))));
     }
 
-    /** Optional diagnostic readback; normal training keeps all gradients on the GPU.
-     * updateNorm describes the SGD proposal or the applied Adam step. */
+    /** Optional diagnostic readback. Normal training keeps all gradients on the GPU. */
     async trainingDiagnostics() {
         const stats = this.training.get('gradientStats');
         if (!stats) return undefined;
@@ -384,74 +348,15 @@ export class DrivingGpuModel {
         return { gradientNorm, clipScale, updateNorm, learningRate, samples, finite: valid === 1 };
     }
 
-    learnTargets(input: DrivingPolicyInput, targets: PlannedActionTarget[],
-        objective: DrivingImitationObjective = 'standard') {
-        const recorded = objective === 'recorded';
-        if (this.sequence?.mode === 'recorded-critics' || this.sequence?.mode === 'recorded-sac'
-            || (this.sequence?.mode === 'recorded-imitation' && !recorded)) throw new Error('The training batch cannot accept these action targets.');
-        const stride = recorded ? drivingRecordedTargetStride : drivingDemonstrationTargetStride;
-        const values = new Float32Array(this.config.actions.planTimesSeconds.length * stride);
-        for (const target of targets) {
-            const { step, action, gearWeight = 1 } = target;
-            const offset = step * stride, state = encodeDrivingPlanState(this.config, target);
-            const gearIndex = drivingGearIndex(action.gear);
-            if (recorded) {
-                const { throttle, brake, right, left } = splitDrivingAction(action);
-                values.set([1, throttle, brake, right, left, gearIndex, gearWeight, ...state], offset);
-            } else {
-                values.set([1, action.pedal, action.steering, gearIndex, gearWeight, ...state], offset);
-            }
-        }
-        const pass = this.forwardPass(input);
-        try {
-            const target = this.scratch(this.training, recorded ? 'recordedDemonstrationTarget' : 'demonstrationTarget', values.byteLength);
-            this.device.queue.writeBuffer(target, 0, values);
-            this.update(pass, recorded ? 'recordedDemonstrationGradient' : 'demonstrationGradient', [pass.outputs, target]);
-        } finally { this.release(pass); }
-    }
-
-    learnRecordedCriticTransition({ input, action, reward, elapsedSeconds, next }: RecordedCriticTransition) {
-        this.assertReady();
-        if (this.sequence?.mode !== 'recorded-critics') throw new Error('Begin a recorded critic batch before adding transitions.');
-        const current = this.forwardPass(input, { includeActionPlan: false });
-        let endpoint: GpuPolicyPass | undefined;
-        try {
-            if (next) endpoint = this.forwardPass(next.input, { target: true, includeActionPlan: false });
-            const commands = this.device.createCommandEncoder();
-            const buffer = (name: string, size: number) => this.scratch(this.training, name, size);
-            // Keep the current action at the live SAC behavior offset for the shared Q gradient.
-            const data = new Float32Array([reward, elapsedSeconds, Number(!next), 0, 0, 0, 1, 0, 0,
-                action.pedal, action.steering, drivingGearIndex(action.gear),
-                next?.action.pedal ?? 0, next?.action.steering ?? 0, next ? drivingGearIndex(next.action.gear) : 0]);
-            const transition = buffer('sacRecordedTransition', data.byteLength);
-            this.device.queue.writeBuffer(transition, 0, data);
-            const stateBytes = this.hidden * 4, stateStride = drivingGruStateWidth * stateBytes;
-            const features = buffer('sacFeatures', 2 * stateBytes);
-            commands.copyBufferToBuffer(current.states, current.steps * stateStride, features, 0, stateBytes);
-            if (endpoint) commands.copyBufferToBuffer(endpoint.states, endpoint.steps * stateStride, features, stateBytes, stateBytes);
-            const activations = buffer('recordedCriticActivations', 4 * stateBytes);
-            const values = buffer('recordedCriticValues', 4 * 4), errors = buffer('sacErrors', 2 * 4);
-            this.dispatch(commands, 'sacRecordedCriticForward', [this.criticWeights, this.targetCriticWeights, features,
-                transition, activations, values], endpoint ? 4 : 2);
-            this.dispatch(commands, 'sacRecordedCriticLoss', [transition, values, errors], 1);
-            this.sacCriticWeightGradient(commands, features, transition, activations, errors);
-            this.device.queue.submit([commands.finish()]);
-            this.sequence.samples++;
-        } finally {
-            this.release(current);
-            if (endpoint) this.release(endpoint);
-        }
-    }
-
-    learnRecordedSacTransition({ input, action, reward, elapsedSeconds, next }: RecordedCriticTransition) {
+    learnRecordedSacTransition({ input, action, reward, elapsedSeconds, next, plan }: RecordedSacTransition) {
         if (this.sequence?.mode !== 'recorded-sac') throw new Error('Begin a recorded SAC batch before adding transitions.');
         const pass = this.forwardPass(input);
         const gears = { max: DRIVING_FORWARD_TARGET };
         try {
             this.learnSacTransition(pass, next?.input ?? input, {
-                reward, elapsedSeconds, terminal: !next, nextGears: gears,
+                reward, elapsedSeconds, terminal: !next, nextGears: gears, originInput: input,
                 actions: [{ step: 0, weight: 1, gear: action.gear, gears, action }],
-            });
+            }, plan);
         } finally { this.release(pass); }
     }
 
@@ -461,16 +366,74 @@ export class DrivingGpuModel {
         this.learnSacTransition(pass, next, target);
     }
 
-    private learnSacTransition(pass: GpuPolicyPass, next: DrivingPolicyInput, target: SacTransitionTarget) {
+    private sacPolicyNoise() {
+        return Array.from({ length: 2 * DRIVING_ANALOG_AXES }, () => {
+            const radius = Math.sqrt(-2 * Math.log(Math.max(1e-12, this.random())));
+            return radius * Math.cos(2 * Math.PI * this.random());
+        });
+    }
+
+    private stageRecordedSacCredits(steps: readonly RecordedSacPlanStep[], originInput: DrivingPolicyInput | undefined,
+        origin: GpuPolicyPass, gears: GearAvailability) {
+        const cache = this.sequence?.recordedStates;
+        if (!cache) throw new Error('Begin a recorded SAC batch before adding plan credits.');
+        // Cache only detached execution features while the batch shares fixed encoder weights.
+        const capacity = this.config.recordedBatchSize * this.config.actions.planTimesSeconds.length;
+        const stateBytes = this.hidden * 4;
+        const stateStride = drivingGruStateWidth * stateBytes;
+        const states = this.scratch(this.training, 'recordedSacExecutionStates', capacity * stateBytes);
+        const allowedGears = drivingGearIndex(gears.max) + 1;
+        if (cache.count + steps.filter(({ input }) => !cache.offsets.has(input)).length > capacity) {
+            cache.offsets = new WeakMap();
+            cache.count = 0;
+        }
+        const credits = steps.map(({ input, step, action, gearWeight = 1 }) => {
+            let offset = cache.offsets.get(input);
+            if (offset === undefined) {
+                const execution = input === originInput ? origin : this.forwardPass(input, { includeActionPlan: false });
+                try {
+                    offset = cache.count * stateBytes;
+                    const commands = this.device.createCommandEncoder();
+                    commands.copyBufferToBuffer(execution.states, execution.steps * stateStride, states, offset, stateBytes);
+                    this.device.queue.submit([commands.finish()]);
+                    cache.offsets.set(input, offset);
+                    cache.count++;
+                } finally { if (execution !== origin) this.release(execution); }
+            }
+            // Actor-only passes have no next state and do not accumulate critic errors.
+            const data = new Float32Array([0, 0, 1, step, 1, gearWeight, 0, allowedGears, allowedGears,
+                action.pedal, action.steering, drivingGearIndex(action.gear), ...this.sacPolicyNoise()]);
+            const transition = this.scratch(this.training, `recordedSacPlanStep${step}`, data.byteLength);
+            this.device.queue.writeBuffer(transition, 0, data);
+            return { transition, offset };
+        });
+        return { states, credits };
+    }
+
+    private writePlanStateTarget(planStates: readonly DrivingPlanStateTarget[] | undefined, weight: number) {
+        if (!planStates?.length) return undefined;
+        const values = new Float32Array(this.config.actions.planTimesSeconds.length * drivingPlanStateTargetStride);
+        for (const state of planStates) {
+            values.set([weight, ...encodeDrivingPlanState(this.config, state)], state.step * drivingPlanStateTargetStride);
+        }
+        const buffer = this.scratch(this.training, 'planStateTarget', values.byteLength);
+        this.device.queue.writeBuffer(buffer, 0, values);
+        return buffer;
+    }
+
+    private learnSacTransition(pass: GpuPolicyPass, next: DrivingPolicyInput, target: SacTransitionTarget,
+        recordedPlan?: readonly RecordedSacPlanStep[]) {
         if (pass.released) throw new Error('The GPU training sample was already released.');
         const actions = target.actions.filter(({ weight, gearWeight = weight }) => weight > 0 || gearWeight > 0);
-        const planStates = this.config.learning.demonstrationRate ? target.planStates : undefined;
+        const planStates = this.config.learning.demonstrationRate ? recordedPlan ?? target.planStates : undefined;
         if (!actions.length && !planStates?.length) return;
         const localSequence = !this.sequence;
         if (localSequence) this.beginSequence();
         let commit = false;
         let nextPolicy: GpuPolicyPass | undefined, nextTarget: GpuPolicyPass | undefined;
         try {
+            const recorded = recordedPlan?.length
+                ? this.stageRecordedSacCredits(recordedPlan, target.originInput, pass, target.nextGears) : undefined;
             if (actions.length && !target.terminal) {
                 nextPolicy = this.forwardPass(next);
                 nextTarget = this.forwardPass(next, { target: true });
@@ -479,34 +442,41 @@ export class DrivingGpuModel {
             const weightSum = analogWeight || actions.reduce((sum, { weight, gearWeight = weight }) => sum + gearWeight, 0);
             const sampleWeight = target.sampleWeight ?? 1;
             const commandGears = actions.find(({ weight, gearWeight = weight }) => gearWeight > 0)?.gears;
-            const normal = () => Math.sqrt(-2 * Math.log(Math.max(1e-12, this.random()))) * Math.cos(2 * Math.PI * this.random());
             const transitions = actions.map(({ step, weight, gearWeight = weight, action, gears }, index) => {
-                // The immediate actor learns at the observed execution state.
+                // Recorded plans credit the actor at the separately aligned states below.
                 const samplingGears = commandGears ?? gears;
                 const criticShare = (analogWeight ? weight : gearWeight) / weightSum;
                 const data = new Float32Array([target.reward, target.elapsedSeconds, Number(target.terminal), 0,
-                    weight * sampleWeight, gearWeight * sampleWeight, criticShare * sampleWeight,
+                    recordedPlan ? 0 : weight * sampleWeight, recordedPlan ? 0 : gearWeight * sampleWeight, criticShare * sampleWeight,
                     drivingGearIndex(samplingGears.max) + 1, drivingGearIndex(target.nextGears.max) + 1,
                     action.pedal, action.steering, drivingGearIndex(action.gear),
-                    ...Array.from({ length: 2 * DRIVING_ANALOG_AXES }, normal)]);
+                    ...this.sacPolicyNoise()]);
                 const values = this.scratch(this.training, `sacTransition${index}`, data.byteLength);
                 this.device.queue.writeBuffer(values, 0, data);
                 return { values, step, gears };
             });
             const features = this.scratch(this.training, 'sacFeatures', this.hidden * 2 * 4);
-            if (transitions.length) this.update(pass, undefined, [], (commands, outputGradient, criticHidden) => {
-                const stateStride = drivingGruStateWidth * this.hidden * 4;
-                commands.copyBufferToBuffer(pass.states, pass.steps * stateStride, features, 0, this.hidden * 4);
+            const recordedStateTarget = recordedPlan ? this.writePlanStateTarget(planStates, sampleWeight) : undefined;
+            if (transitions.length) this.update(pass, (commands, outputGradient, criticHidden) => {
+                const stateBytes = this.hidden * 4, stateStride = drivingGruStateWidth * stateBytes;
+                commands.copyBufferToBuffer(pass.states, pass.steps * stateStride, features, 0, stateBytes);
                 const endpoint = nextTarget ?? pass;
-                commands.copyBufferToBuffer(endpoint.states, endpoint.steps * stateStride, features, this.hidden * 4, this.hidden * 4);
+                commands.copyBufferToBuffer(endpoint.states, endpoint.steps * stateStride, features, stateBytes, stateBytes);
                 for (const { values } of transitions) {
                     this.sacGradients(commands, pass, features, values, outputGradient, criticHidden, nextPolicy);
                 }
+                if (recorded) {
+                    for (const { transition, offset } of recorded.credits) {
+                        commands.copyBufferToBuffer(recorded.states, offset, features, 0, stateBytes);
+                        this.sacGradients(commands, pass, features, transition, outputGradient);
+                    }
+                }
+                if (recordedStateTarget) this.dispatch(commands, 'planStateGradient', [pass.outputs, recordedStateTarget, outputGradient], Math.ceil(this.outputs / 64));
             });
             if (nextPolicy) { this.release(nextPolicy); nextPolicy = undefined; }
             if (nextTarget) { this.release(nextTarget); nextTarget = undefined; }
             const future = transitions.filter(({ step }) => step > 0);
-            if (future.length || planStates?.length) {
+            if (!recordedPlan && (future.length || planStates?.length)) {
                 // Sample each credited head from its original plan input. Score its actions
                 // with the critics at the state reached when that step controlled the car.
                 const origin = target.originInput ? this.forwardPass(target.originInput) : pass;
@@ -516,16 +486,8 @@ export class DrivingGpuModel {
                         this.device.queue.writeBuffer(values, sacCurrentGearLimitOffset * 4, new Float32Array([drivingGearIndex(gears.max) + 1]));
                     }
                     // Measured motion trains its own heads at the original plan input, not the execution state.
-                    let stateTarget: GPUBuffer | undefined;
-                    if (planStates?.length) {
-                        const values = new Float32Array(this.config.actions.planTimesSeconds.length * drivingPlanStateTargetStride);
-                        for (const state of planStates) {
-                            values.set([sampleWeight, ...encodeDrivingPlanState(this.config, state)], state.step * drivingPlanStateTargetStride);
-                        }
-                        stateTarget = this.scratch(this.training, 'planStateTarget', values.byteLength);
-                        this.device.queue.writeBuffer(stateTarget, 0, values);
-                    }
-                    this.update(origin, undefined, [], (commands, outputGradient) => {
+                    const stateTarget = this.writePlanStateTarget(planStates, sampleWeight);
+                    this.update(origin, (commands, outputGradient) => {
                         for (const { values } of future) this.sacGradients(commands, origin, features, values, outputGradient);
                         if (stateTarget) this.dispatch(commands, 'planStateGradient', [origin.outputs, stateTarget, outputGradient], Math.ceil(this.outputs / 64));
                     }, !transitions.length);
@@ -565,8 +527,8 @@ export class DrivingGpuModel {
             Math.ceil(this.criticWeights.size / (4 * 64)));
     }
 
-    private update(pass: GpuPolicyPass, gradientShader: string | undefined, targets: GPUBuffer[],
-        sac?: (commands: GPUCommandEncoder, outputGradient: GPUBuffer, criticHidden: GPUBuffer) => void, countSample = true) {
+    private update(pass: GpuPolicyPass,
+        sac: (commands: GPUCommandEncoder, outputGradient: GPUBuffer, criticHidden: GPUBuffer) => void, countSample = true) {
         this.assertReady();
         if (pass.released) throw new Error('The GPU training sample was already released.');
         // This method encodes and submits synchronously. Later writes/clears on
@@ -583,13 +545,11 @@ export class DrivingGpuModel {
         const projectionDelta = buffer('projectionDelta', this.cameraInputs * 4);
         if (!this.sequence) this.parameters().forEach(({ gradient }) => commands.clearBuffer(gradient));
         const criticHidden = buffer('criticHidden', this.hidden * 4);
-        if (sac) {
-            commands.clearBuffer(outputGradient);
-            commands.clearBuffer(criticHidden);
-            sac(commands, outputGradient, criticHidden);
-        } else this.dispatch(commands, gradientShader!, [...targets, outputGradient], Math.ceil(this.outputs / 64));
+        commands.clearBuffer(outputGradient);
+        commands.clearBuffer(criticHidden);
+        sac(commands, outputGradient, criticHidden);
         this.dispatch(commands, 'hiddenGradient', [this.outputWeights, outputGradient, upstream], Math.ceil(this.hidden / 64));
-        if (sac) this.dispatch(commands, 'sacAddHidden', [criticHidden, upstream], Math.ceil(this.hidden / 64));
+        this.dispatch(commands, 'sacAddHidden', [criticHidden, upstream], Math.ceil(this.hidden / 64));
         const hiddenGroups = Math.ceil(this.hidden / 64);
         for (let t = pass.steps - 1; t >= 0; t--) {
             const time = this.times[t];

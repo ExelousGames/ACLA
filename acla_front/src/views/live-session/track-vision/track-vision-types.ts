@@ -4,6 +4,12 @@ export const DETECTION_TASKS = [
 ] as const;
 
 export type DetectionTask = typeof DETECTION_TASKS[number]['id'];
+export type VisionImageRect = readonly [number, number, number, number];
+
+export interface SegmentationLayer {
+    readonly name: string;
+    readonly classNames: readonly string[];
+}
 
 export interface DepthResult {
     task: 'depth';
@@ -24,8 +30,10 @@ export interface SegmentResult {
     task: 'segment';
     width: number;
     height: number;
+    /** Published layer order; class IDs index the concatenated label lists. */
+    segmentationLayers?: readonly SegmentationLayer[];
     /** Owned by the captured frame; CPU instances are populated by readSegmentInstances. */
-    gpu?: import('./vision-gpu-segments').GpuSegments;
+    gpu?: import('./vision-gpu-segments').GpuSegmentReadback;
     readbackMs?: number;
     readbackTiming?: import('./vision-timing').SegmentReadbackTiming;
     instances: Array<{
@@ -42,7 +50,7 @@ export type VisionResult = (SegmentResult | DepthResult) & {
     inferenceTiming?: import('./vision-timing').VisionModelTiming;
     classNames: string[];
     /** Non-padding area of the model output in normalized letterbox coordinates. */
-    imageRect?: readonly [number, number, number, number];
+    imageRect?: VisionImageRect;
 };
 export interface CameraParameters {
     heightM: number;

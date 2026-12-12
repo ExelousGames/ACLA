@@ -6,7 +6,7 @@ import { DrivingGpuModel, GpuPolicyPass } from './driving-gpu-model';
 import { DrivingRolloutInterval, drivingSequenceTargets } from './driving-rollout';
 import { DRIVING_CAMERA_CONV_OUTPUTS, drivingCameraConvInputs, DRIVING_CAMERA_FILTERS,
     sameDrivingVisionLabels, validDrivingVisionLabels } from './driving-vision-frame';
-import { DrivingDynamicsModel, readDrivingDynamicsState, type DrivingDynamicsObservation, type DrivingDynamicsState,
+import { DrivingDynamicsModel, readDrivingDynamicsState, type DrivingDynamicsState,
     type DrivingDynamicsCommand, type DrivingMpcLimits } from './driving-mpc';
 import { decodeDrivingPlanState, drivingPlanOutputCount, drivingPlanStepOutputCount, encodeDrivingPlanState,
     type DrivingPlanState } from './driving-plan-state';
@@ -16,7 +16,7 @@ type ObservationLayout = Pick<DrivingObservation, 'features' | 'featureEncoding'
 /** Largest available direction: -1 for reverse only or 1 for both directions. */
 export interface GearAvailability { max: number }
 const allGears: GearAvailability = { max: DRIVING_FORWARD_TARGET };
-const LIVE_REPLAY_SLICE_MS = 8;
+const REPLAY_SLICE_MS = 8;
 export interface PlannedAction extends DrivingPlanState {
     timeSeconds: number;
     action: DrivingAction;
@@ -47,37 +47,31 @@ export interface PlannedActionTarget extends DrivingPlanStateTarget {
     action: DrivingAction;
     gearWeight?: number;
 }
-export interface RecordedPlanTarget {
-    input: DrivingPolicyInput;
-    targets: PlannedActionTarget[];
-}
-interface RecordedCriticSample {
+interface RecordedSacSample {
     input: DrivingPolicyInput;
     action: DrivingAction;
 }
-export interface RecordedCriticTransition extends RecordedCriticSample {
+export interface RecordedSacPlanStep extends PlannedActionTarget {
+    /** Recorded state where the action for this forecast step was taken. */
+    input: DrivingPolicyInput;
+}
+export interface RecordedSacTransition extends RecordedSacSample {
     reward: number;
     elapsedSeconds: number;
     /** Omitted at a recording boundary, where the target uses only the observed reward. */
-    next?: RecordedCriticSample;
+    next?: RecordedSacSample;
+    /** Forecast targets from this transition's origin, aligned to their execution states. */
+    plan?: readonly RecordedSacPlanStep[];
 }
-export interface DrivingDynamicsTransition {
+export interface DrivingDynamicsSequence {
     input: Pick<DrivingPolicyInput, 'features'>;
-    action: DrivingAction;
     next: Pick<DrivingPolicyInput, 'features'>;
     reward: number;
     elapsedSeconds: number;
-}
-export interface DrivingDynamicsSequence extends Omit<DrivingDynamicsTransition, 'action'> {
     spans: readonly DrivingDynamicsCommand[];
     currentGear?: number;
     nextGear?: number;
 }
-export interface RecordedDynamicsTransition extends Omit<DrivingDynamicsTransition, 'input' | 'next'> {
-    input: DrivingDynamicsObservation;
-    next: DrivingDynamicsObservation;
-}
-export type DrivingImitationObjective = 'standard' | 'recorded';
 export type DrivingTrainingTarget = 'standard' | 'dynamics-only';
 export interface PlanStepCredit {
     step: number;
@@ -94,6 +88,7 @@ export interface PolicyModelState {
     context: DrivingObservation['context'];
     inputs: number;
     steps: number;
+    /** Historical counter retained for existing checkpoints. */
     criticPretrainingSteps?: number;
     /** One row per filter, with input-channel-major kernel values followed by a bias. */
     cameraConvolutionWeights: number[][];
@@ -156,7 +151,7 @@ export function readTrainingDocument(value: unknown): DrivingTrainingDocument {
 
 /** Hybrid SAC with Track Vision frame history and a signed pedal action plan. */
 export class DrivingPolicy {
-    private dynamics: DrivingDynamicsModel;
+    private readonly dynamics: DrivingDynamicsModel;
     private initialWeights?: PolicyWeights;
     private gpu?: DrivingGpuModel;
     private gpuInitialization?: Promise<void>;
@@ -246,7 +241,7 @@ export class DrivingPolicy {
         return this.seedVisualWeights(DRIVING_CAMERA_FILTERS, inputs, Math.sqrt(3 / inputs));
     }
 
-    /** Bind a fresh or dynamics-only policy to the model's ordered class names before camera training. */
+    /** Bind a fresh or dynamics-only policy to the ordered classes of all segmentation layers before camera training. */
     bindSegmentationLabels(labels: readonly string[]): void {
         if (!labels.length || !validDrivingVisionLabels(labels)) throw new Error('Invalid driving segmentation model labels.');
         if (this.disposed) throw new Error('The driving model has been released.');
@@ -465,7 +460,7 @@ export class DrivingPolicy {
             for (const target of batch) {
                 // WebGPU command encoding is synchronous. Yield a task so the controller
                 // can poll between replay samples without splitting the optimizer batch.
-                if (sliceMs >= LIVE_REPLAY_SLICE_MS) {
+                if (sliceMs >= REPLAY_SLICE_MS) {
                     await new Promise<void>((resolve) => setTimeout(resolve, 0));
                     sliceMs = 0;
                 }
@@ -488,81 +483,56 @@ export class DrivingPolicy {
         }
     }
 
-    async learnDemonstrationAsync(input: DrivingPolicyInput, target: Omit<PlannedActionTarget, 'step'>,
-        objective: DrivingImitationObjective = 'standard'): Promise<void> {
-        await this.learnTargetsAsync(input, [{ ...target, step: 0 }], true, objective);
-    }
-
-    async learnRecordedPlanAsync(input: DrivingPolicyInput, targets: PlannedActionTarget[]): Promise<void> {
-        await this.learnTargetsAsync(input, targets, true, 'recorded');
-    }
-
-    async learnRecordedBatchAsync(batch: readonly RecordedPlanTarget[], active: () => boolean): Promise<boolean> {
-        if (!batch.length || !active()) return false;
-        const gpu = this.requireGpu(), steps = this.steps;
-        gpu.beginRecordedSequence();
-        let commit = false;
-        try {
-            for (const { input, targets } of batch) {
-                if (!active()) return false;
-                await this.learnRecordedPlanAsync(input, targets);
-            }
-            if (!active()) return false;
-            gpu.endSequence(true);
-            commit = true;
-            return true;
-        } finally {
-            if (!commit) {
-                this.steps = steps;
-                gpu.endSequence(false);
-            }
-        }
-    }
-
-    async pretrainRecordedCriticsAsync(batch: readonly RecordedCriticTransition[], active: () => boolean): Promise<boolean> {
-        if (!batch.length || !active()) return false;
-        if (!this.configuration.learning.criticRate) throw new Error('Set a positive critic learning rate before pretraining.');
-        const steps = this.criticPretrainingSteps + batch.length;
-        if (!Number.isSafeInteger(steps)) throw new Error('The critic pretraining step limit has been reached.');
-        if (!this.applyRecordedTransitions(batch, active, 'critic')) return false;
-        this.criticPretrainingSteps = steps;
-        return true;
-    }
-
-    /** Replay human controls into the critics and improve the current actor from its own action samples. */
-    async trainRecordedSacAsync(batch: readonly RecordedCriticTransition[], active: () => boolean): Promise<boolean> {
+    /** Fit the critics to recorded controls and improve the actor at the aligned forecast steps. */
+    async trainRecordedSacAsync(batch: readonly RecordedSacTransition[], active: () => boolean,
+        remaining?: AsyncIterable<readonly RecordedSacTransition[]>): Promise<boolean> {
         if (!batch.length || !active()) return false;
         const { actorRate, criticRate } = this.configuration.learning;
         if (!actorRate || !criticRate) throw new Error('Set positive actor and critic learning rates before SAC training.');
-        const steps = this.steps + batch.length;
-        if (!Number.isSafeInteger(steps)) throw new Error('The SAC learning step limit has been reached.');
-        if (!this.applyRecordedTransitions(batch, active, 'SAC')) return false;
-        this.steps = steps;
-        return true;
-    }
-
-    private applyRecordedTransitions(batch: readonly RecordedCriticTransition[], active: () => boolean, method: 'critic' | 'SAC') {
         const gpu = this.requireGpu();
-        if (method === 'SAC') gpu.beginRecordedSacSequence();
-        else gpu.beginRecordedCriticSequence();
-        let commit = false;
-        try {
-            for (const transition of batch) {
+        let steps = this.steps;
+        let sliceStartedAt = performance.now();
+        const apply = async (transitions: readonly RecordedSacTransition[]) => {
+            steps += transitions.length;
+            if (!Number.isSafeInteger(steps)) throw new Error('The SAC learning step limit has been reached.');
+            for (const transition of transitions) {
+                if (performance.now() - sliceStartedAt >= REPLAY_SLICE_MS) {
+                    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+                    sliceStartedAt = performance.now();
+                }
                 if (!active()) return false;
-                const { action, next, reward, elapsedSeconds } = transition;
+                const { action, reward, elapsedSeconds, plan } = transition;
                 if (!Number.isFinite(Math.fround(reward)) || !Number.isFinite(Math.fround(elapsedSeconds)) || Math.fround(elapsedSeconds) <= 0) {
-                    throw new Error(`Invalid recorded ${method} transition.`);
+                    throw new Error('Invalid recorded SAC transition.');
                 }
                 this.validateAction(action);
-                if (method === 'SAC') gpu.learnRecordedSacTransition(transition);
-                else {
-                    if (next) this.validateAction(next.action);
-                    gpu.learnRecordedCriticTransition(transition);
+                if (plan) {
+                    this.validateTargets(plan);
+                    const slots = new Set<number>();
+                    for (const { step, gearWeight = 1 } of plan) {
+                        if (slots.has(step) || !Number.isFinite(gearWeight) || gearWeight < 0 || gearWeight > 1) {
+                            throw new Error('Invalid recorded SAC plan target.');
+                        }
+                        slots.add(step);
+                    }
+                }
+                gpu.learnRecordedSacTransition(transition);
+            }
+            return true;
+        };
+        gpu.beginRecordedSacSequence();
+        let commit = false;
+        try {
+            if (!await apply(batch)) return false;
+            if (remaining) {
+                for await (const chunk of remaining) {
+                    if (!await apply(chunk)) return false;
                 }
             }
             if (!active()) return false;
             gpu.endSequence(true);
             commit = true;
+            this.steps = steps;
             return true;
         } finally {
             if (!commit) gpu.endSequence(false);
@@ -575,36 +545,7 @@ export class DrivingPolicy {
         this.dynamics.observeCommands(input, spans, next, reward, currentGear, nextGear);
     }
 
-    encodeDynamicsObservation(input: Pick<DrivingPolicyInput, 'features'>, gear?: number) { return this.dynamics.encode(input, gear); }
-
-    async trainRecordedDynamicsAsync(batch: readonly RecordedDynamicsTransition[], active: () => boolean): Promise<boolean> {
-        if (this.disposed) throw new Error('The driving model has been released.');
-        if (!batch.length || !active()) return false;
-        const updated = new DrivingDynamicsModel(this.configuration, this.dynamics.checkpoint());
-        for (const { input, action, next, reward, elapsedSeconds } of batch) {
-            if (!active()) return false;
-            updated.observeEncoded(input, action, next, reward, elapsedSeconds);
-        }
-        if (!active()) return false;
-        if (updated.steps !== this.dynamics.steps) this.dynamics = updated;
-        return true;
-    }
-
-    async learnPlannedActionsAsync(input: DrivingPolicyInput, targets: PlannedActionTarget[],
-        objective: DrivingImitationObjective = 'standard'): Promise<void> {
-        await this.learnTargetsAsync(input, targets, false, objective);
-    }
-
-    private async learnTargetsAsync(input: DrivingPolicyInput, targets: PlannedActionTarget[], countStep: boolean,
-        objective: DrivingImitationObjective = 'standard') {
-        const gpu = this.requireGpu();
-        if (!targets.length) return;
-        this.validateTargets(targets);
-        gpu.learnTargets(input, targets, objective);
-        if (countStep) this.steps++;
-    }
-
-    private validateTargets(targets: PlannedActionTarget[]) {
+    private validateTargets(targets: readonly PlannedActionTarget[]) {
         for (const target of targets) {
             this.validatePlanStep(target.step);
             this.validateAction(target.action);
@@ -628,7 +569,7 @@ export class DrivingPolicy {
     private validateAction(action: DrivingAction) {
         if (![action.pedal, action.steering].every(Number.isFinite) || Math.abs(action.pedal) > 1
             || Math.abs(action.steering) > 1 || !isDrivingTargetGear(action.gear)) {
-            throw new Error('Invalid demonstration action.');
+            throw new Error('Invalid training action.');
         }
     }
 

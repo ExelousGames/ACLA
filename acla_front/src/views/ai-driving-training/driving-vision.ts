@@ -3,8 +3,8 @@ import type { TrackVisionFrame, VisionResult } from 'views/live-session/track-vi
 import { VISION_INPUT_SIZE } from 'views/live-session/track-vision/vision-config';
 import { readDepthValues } from 'views/live-session/track-vision/vision-gpu-depth';
 import { readSegmentInstances } from 'views/live-session/track-vision/vision-gpu-segments';
-import { letterbox } from 'views/live-session/track-vision/yolo-segmentation';
-import { DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH, drivingVisionInputs, validDrivingVisionLabels,
+import { letterboxRect } from 'views/live-session/track-vision/yolo-segmentation';
+import { DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH, drivingVisionInputs, sameDrivingVisionLabels, validDrivingVisionLabels,
     type DrivingVisionFrame } from './driving-vision-frame';
 
 export * from './driving-vision-frame';
@@ -31,11 +31,7 @@ function axisCoverage(size: number, start: number, length: number, bins: number)
 function visitCaptureGrid(capture: VisionCapture, result: VisionResult,
     visit: (cell: number, pixel: number, weight: number) => void) {
     const { width, height } = result;
-    const letterboxRect = () => {
-        const { padX, padY, resizedWidth, resizedHeight } = letterbox(capture.width, capture.height, VISION_INPUT_SIZE);
-        return [padX, padY, resizedWidth, resizedHeight].map((value) => value / VISION_INPUT_SIZE);
-    };
-    const [left, top, captureWidth, captureHeight] = result.imageRect ?? letterboxRect();
+    const [left, top, captureWidth, captureHeight] = result.imageRect ?? letterboxRect(capture.width, capture.height, VISION_INPUT_SIZE);
     if (![left, top, captureWidth, captureHeight].every(Number.isFinite) || captureWidth <= 0 || captureHeight <= 0) {
         throw new Error(`Invalid ${result.task} capture rectangle for driving.`);
     }
@@ -55,11 +51,11 @@ function visitCaptureGrid(capture: VisionCapture, result: VisionResult,
     }
 }
 
-/** Encode both same-frame predictions in capture space, independent of their model resolutions. */
+/** Encode every same-frame segmentation layer and relative depth in capture space. */
 export function encodeDrivingVisionFrame(capture: VisionCapture): DrivingVisionFrame {
     const { segment, depth } = capture.detections;
     if (segment?.task !== 'segment' || depth?.task !== 'depth' || depth.scale !== 'relative') {
-        throw new Error('Driving requires segmentation and relative depth from the same capture.');
+        throw new Error('Driving requires layered segmentation and relative depth from the same capture.');
     }
     if (!Number.isInteger(capture.width) || !Number.isInteger(capture.height) || capture.width <= 0 || capture.height <= 0) {
         throw new Error('Invalid capture size for driving vision.');
@@ -69,9 +65,15 @@ export function encodeDrivingVisionFrame(capture: VisionCapture): DrivingVisionF
             throw new Error(`Invalid ${task} grid for driving.`);
         }
     }
-    const { classNames, instances } = segment, { values: depths } = depth;
+    const { classNames, instances, segmentationLayers } = segment, { values: depths } = depth;
     if (!validDrivingVisionLabels(classNames) || !classNames.length) {
         throw new Error('Driving requires valid labels from the segmentation model.');
+    }
+    if (!segmentationLayers || segmentationLayers.length < 2
+        || new Set(segmentationLayers.map((layer) => layer.name)).size !== segmentationLayers.length
+        || segmentationLayers.some((layer) => !layer.name.trim() || !layer.classNames.length)
+        || !sameDrivingVisionLabels(classNames, segmentationLayers.flatMap((layer) => layer.classNames))) {
+        throw new Error('Driving requires the complete Track Vision segmentation layer set in model label order.');
     }
     if (!depths) throw new Error('Driving is waiting for relative depth values.');
     if (depths.length !== depth.width * depth.height) throw new Error('The driving depth grid does not match its dimensions.');
@@ -79,7 +81,7 @@ export function encodeDrivingVisionFrame(capture: VisionCapture): DrivingVisionF
     const depthChannel = classNames.length;
     const samples = new Float64Array(drivingVisionInputs(depthChannel));
     const segmentPixels = segment.width * segment.height;
-    // A pixel can belong to overlapping classes. Additional words keep class IDs above 31 distinct.
+    // A pixel can belong to classes from several layers. Additional words keep class IDs above 31 distinct.
     const wordsPerPixel = Math.ceil(classNames.length / 32);
     const masks = new Uint32Array(segmentPixels * wordsPerPixel);
     for (const { classId, mask } of instances) {

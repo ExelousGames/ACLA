@@ -15,14 +15,17 @@ const MIN_PLAYBACK_SPEED = 0.25;
 const MAX_PLAYBACK_SPEED = 2;
 const PLAYBACK_SPEED_STEP = 0.25;
 const RECENT_REPLAY_FRAMES = 64;
-const IMITATION_FRAME_SECONDS = 0.1;
-const IMITATION_ORIGIN_INTERVAL_FRAMES = 5;
-const IMITATION_INITIAL_CLIP_SECONDS = 5.1;
+const RECORDED_FRAME_SECONDS = 0.1;
 const REPLAY_TIME_TOLERANCE_SECONDS = 1e-7;
 const PAIRED_FRAME_SEEK_TOLERANCE_SECONDS = 1e-6;
 
-export type RecordedImitationRole = 'history' | 'origin' | 'target';
-type ReplayFrameRequest = { time: number; imitationRole?: RecordedImitationRole; rowIndex?: number };
+export type RecordedReplayRole = 'history' | 'origin';
+type ReplayFrameRequest = { time: number; replayRole: RecordedReplayRole; rowIndex: number; sampleSeconds?: number };
+type ScheduledReplayFrame = {
+    count: number;
+    rowIndex: number;
+    frame?: (RecordedDrivingFrame & { telemetry: RecordedDrivingRow }) | null;
+};
 
 export interface RecordedReplayFrame {
     session: RecordedDrivingSession;
@@ -32,16 +35,22 @@ export interface RecordedReplayFrame {
     recordingName?: string;
     /** Shared by annotations that use the same physical media. */
     sourceId?: string;
+    videoSampleTime?: number;
     telemetrySourceId?: string;
     startsRange?: boolean;
     clipLabel?: string;
     /** Identifies the original video interval, including across replay gaps. */
     clipId?: string;
-    /** An origin can also label earlier plans in the same clip. */
-    imitationRole?: RecordedImitationRole;
+    /** Scheduled origin time before matching to the video and telemetry clocks. */
+    sampleSeconds?: number;
+    clipStartSeconds?: number;
+    clipEndSeconds?: number;
+    /** A current sample can also supply measured outcomes for earlier plans in the same clip. */
+    replayRole?: RecordedReplayRole;
 }
 export interface RecordedDrivingFrame extends RecordedReplayFrame {
     vision?: DrivingVisionFrame;
+    visionError?: string;
 }
 export interface RecordedReplayPosition {
     recordingNumber: number;
@@ -51,9 +60,9 @@ export interface RecordedReplayPosition {
 }
 export interface RecordedFrameViewerHandle {
     countTrainingClips(): number;
+    trainingClipLabels(): (string | null)[];
     replay(consume: (frame: RecordedDrivingFrame) => Promise<void>, signal: AbortSignal,
-        onProgress?: (position: RecordedReplayPosition) => void, controlIntervalMs?: number,
-        options?: { includeVision?: boolean; imitation?: boolean }): Promise<void>;
+        onProgress?: (position: RecordedReplayPosition) => void): Promise<void>;
 }
 interface Props {
     configuration: DrivingModelConfig;
@@ -63,6 +72,7 @@ interface Props {
     onBusyChange?: (busy: boolean) => void;
     onReplayReadyChange?: (ready: boolean) => void;
     onReplaySelectionChange?: () => void;
+    onWorkingFolderChange?: (folder: string | null) => void;
 }
 interface SelectionState {
     selection: TrainingSelection;
@@ -103,6 +113,7 @@ const matchingTelemetry = (video: File, files: File[]) => {
 };
 const abortError = () => new DOMException('Recording operation cancelled.', 'AbortError');
 const checkAbort = (signal: AbortSignal) => { if (signal.aborted) throw abortError(); };
+const isAbortError = (error: unknown) => (error instanceof Error || error instanceof DOMException) && error.name === 'AbortError';
 const message = (error: unknown) => error instanceof Error ? error.message : 'Could not read the recording.';
 const readTelemetry = async (source: File | string, game: DesktopGame, signal: AbortSignal) => {
     checkAbort(signal);
@@ -116,31 +127,26 @@ const alignedRange = (duration: number, session: RecordedDrivingSession): Traini
     return Number.isFinite(duration) && end >= 0 ? { start: 0, end } : null;
 };
 
-function imitationFrameRequests(recording: RecordedDrivingSession, times: readonly number[], duration: number): ReplayFrameRequest[] {
+function pairedFrameRequests(recording: RecordedDrivingSession, times: readonly number[]): ReplayFrameRequest[] {
     const { rows } = recording;
-    const extraSeconds = Math.max(0, duration - IMITATION_INITIAL_CLIP_SECONDS + REPLAY_TIME_TOLERANCE_SECONDS);
-    const extraOrigins = Math.floor(extraSeconds / (IMITATION_ORIGIN_INTERVAL_FRAMES * IMITATION_FRAME_SECONDS));
-    const lastOriginFrame = extraOrigins * IMITATION_ORIGIN_INTERVAL_FRAMES;
-    const roles = new Map<number, RecordedImitationRole>();
-    times.forEach((time, offset) => {
+    const sampleTimes = new Map<number, number | null>();
+    for (const time of times) {
         const row = findRecordedTelemetryAtTime(recording, time);
-        if (!row) return;
-        const origin = offset <= lastOriginFrame && offset % IMITATION_ORIGIN_INTERVAL_FRAMES === 0;
-        if (origin) {
-            roles.set(row.index, 'origin');
-            for (let back = 1; back <= DRIVING_HISTORY_FRAMES && row.index >= back; back++) {
-                const previous = rows[row.index - back];
-                if (previous.segment !== row.segment) break;
-                if (!roles.has(previous.index)) roles.set(previous.index, 'history');
-            }
-        } else if (roles.get(row.index) !== 'origin') roles.set(row.index, 'target');
-    });
-    return Array.from(roles).sort(([first], [second]) => first - second).map(([rowIndex, imitationRole]) => {
+        if (!row) continue;
+        if (typeof sampleTimes.get(row.index) !== 'number') sampleTimes.set(row.index, time);
+        for (let back = 1; back <= DRIVING_HISTORY_FRAMES && row.index >= back; back++) {
+            const previous = rows[row.index - back];
+            if (previous.segment !== row.segment) break;
+            if (!sampleTimes.has(previous.index)) sampleTimes.set(previous.index, null);
+        }
+    }
+    return Array.from(sampleTimes).sort(([first], [second]) => first - second).map(([rowIndex, sampleSeconds]) => {
         const { timeSeconds } = rows[rowIndex];
         const nextTime = rows[rowIndex + 1]?.timeSeconds ?? Infinity;
         // The decoder seeks at or before the request. Account for telemetry rounding without reaching the next frame.
         const time = timeSeconds + Math.min(PAIRED_FRAME_SEEK_TOLERANCE_SECONDS, (nextTime - timeSeconds) / 2);
-        return { time, rowIndex, imitationRole };
+        return sampleSeconds === null ? { time, rowIndex, replayRole: 'history' }
+            : { time, rowIndex, replayRole: 'origin', sampleSeconds };
     });
 }
 
@@ -425,13 +431,11 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
             if (operation.current === controller) { operation.current = null; changeBusy(''); if (mounted.current) publishLatestFrame.current(); }
         }
     };
-    const replay: RecordedFrameViewerHandle['replay'] = async (consume, signal, onProgress,
-        controlIntervalMs = current.current.configuration.runtime.controlIntervalMs, { includeVision = true, imitation = false } = {}) => {
+    const replay: RecordedFrameViewerHandle['replay'] = async (consume, signal, onProgress) => {
         if (!replayReady) throw new Error('Select at least one training annotation with footage.');
         await runOperation('Replaying recordings', async (active) => {
             const { ALL_FORMATS, Input, UrlSource, VideoSampleSink } = await import('mediabunny');
-            const recent = new Map<string, DrivingVisionFrame>();
-            const step = imitation ? IMITATION_FRAME_SECONDS : recordedReplayIntervalMs(controlIntervalMs) / 1000;
+            const recent = new Map<string, Pick<RecordedDrivingFrame, 'vision' | 'visionError'>>();
             let pairedFrames = 0;
             for (let recordingIndex = 0; recordingIndex < queued.length; recordingIndex++) {
                 checkAbort(active);
@@ -451,47 +455,51 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                         const track = await input.getPrimaryVideoTrack();
                         checkAbort(active);
                         if (!track) throw new Error('This recording has no video track.');
-                        const overlap = alignedRange(await track.computeDuration(), recording);
+                        const videoDuration = await track.computeDuration();
+                        const overlap = alignedRange(videoDuration, recording);
                         checkAbort(active);
                         if (!overlap) throw new Error('The video and telemetry timelines do not overlap.');
-                        const scheduled = new Map<number, { count: number; rowIndex?: number; frame?: RecordedDrivingFrame | null }>();
-                        const clips = (ranges ?? [{ ...overlap, label: fullRecordingLabel }]).map((range, index) => {
-                            const start = Math.max(range.start, overlap.start), end = Math.min(range.end, overlap.end);
+                        const scheduled = new Map<number, ScheduledReplayFrame>();
+                        const inclusiveEnd = Math.min(videoDuration, recording.durationSeconds);
+                        const clips = (ranges ?? [{ start: overlap.start, end: inclusiveEnd, label: fullRecordingLabel }]).map((range) => {
+                            const start = Math.max(range.start, overlap.start), end = Math.min(range.end, inclusiveEnd);
                             const duration = end - start;
-                            if (duration < step - REPLAY_TIME_TOLERANCE_SECONDS) {
-                                throw new Error(`Range ${index + 1} needs at least ${step} s of aligned video and telemetry.`);
-                            }
-                            const frameCount = Math.floor((duration + REPLAY_TIME_TOLERANCE_SECONDS) / step) + 1;
                             const clipId = JSON.stringify([videoUrl, telemetryUrl,
                                 ranges === null ? null : [range.start, range.end]]);
-                            const times = Array.from({ length: frameCount }, (_, index) => Math.min(start + index * step, end));
-                            const requests: ReplayFrameRequest[] = imitation
-                                ? imitationFrameRequests(recording, times, duration) : times.map(time => ({ time }));
+                            const bounds = { clipStartSeconds: start, clipEndSeconds: end };
+                            if (duration < RECORDED_FRAME_SECONDS - REPLAY_TIME_TOLERANCE_SECONDS) {
+                                return { requests: [], clipLabel: range.label, clipId, ...bounds };
+                            }
+                            const frameCount = Math.floor((duration + REPLAY_TIME_TOLERANCE_SECONDS) / RECORDED_FRAME_SECONDS) + 1;
+                            const times = Array.from({ length: frameCount }, (_, index) => Math.min(start + index * RECORDED_FRAME_SECONDS, end));
+                            const requests = pairedFrameRequests(recording, times);
                             for (const { time, rowIndex } of requests) {
                                 const target = scheduled.get(time);
                                 if (target) target.count++;
                                 else scheduled.set(time, { count: 1, rowIndex });
                             }
-                            return { requests, clipLabel: range.label, clipId };
+                            return { requests, clipLabel: range.label, clipId, ...bounds };
                         });
                         const totalFrames = clips.reduce((total, clip) => total + clip.requests.length, 0);
                         let processedFrames = 0;
                         const reportProgress = () => onProgress?.({ recordingNumber: recordingIndex + 1,
                             recordingCount: queued.length, processedFrames, totalFrames });
                         reportProgress();
+                        if (!totalFrames) continue;
 
                         // Decode shared targets in time order, and release each pair after its last clip uses it.
                         const times = Array.from(scheduled.keys()).sort((a, b) => a - b);
                         const clipOrder = (function* () {
-                            for (const { requests, clipLabel, clipId } of clips) {
+                            for (const { requests, ...clip } of clips) {
                                 for (let index = 0; index < requests.length; index++) {
-                                    const { time, imitationRole } = requests[index];
-                                    yield { time, clipLabel, clipId, startsClip: index === 0, imitationRole };
+                                    const { time, replayRole, sampleSeconds } = requests[index];
+                                    yield { time, ...clip, startsClip: index === 0, replayRole, sampleSeconds };
                                 }
                             }
                         })();
                         let pending = clipOrder.next();
                         let startsRange = true;
+                        let previousSegment: number | undefined;
                         let next = 0;
                         for await (const sample of new VideoSampleSink(track).samplesAtTimestamps(times)) {
                             const target = scheduled.get(times[next++])!;
@@ -499,19 +507,22 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                                 checkAbort(active);
                                 target.frame = null;
                                 const telemetry = sample && findRecordedFrameTelemetry(recording, sample.timestamp);
-                                if (sample && telemetry && (target.rowIndex === undefined || telemetry.index === target.rowIndex)) {
-                                    const videoSeconds = telemetry.timeSeconds;
-                                    const frame = { session: recording, telemetry, videoSeconds };
-                                    if (includeVision) {
-                                        const key = JSON.stringify([videoUrl, videoSeconds]);
-                                        let vision = recent.get(key);
-                                        if (!vision) {
-                                            vision = await detect(decodedFrame(sample), active);
-                                            if (recent.size === RECENT_REPLAY_FRAMES) recent.delete(recent.keys().next().value!);
-                                            recent.set(key, vision);
+                                if (sample && telemetry?.index === target.rowIndex) {
+                                    const key = JSON.stringify([videoUrl, sample.timestamp]);
+                                    let visual = recent.get(key);
+                                    if (!visual) {
+                                        try {
+                                            visual = { vision: await detect(decodedFrame(sample), active) };
+                                        } catch (reason) {
+                                            checkAbort(active);
+                                            if (isAbortError(reason)) throw reason;
+                                            visual = { visionError: message(reason) };
                                         }
-                                        target.frame = { ...frame, vision };
-                                    } else target.frame = frame;
+                                        if (recent.size === RECENT_REPLAY_FRAMES) recent.delete(recent.keys().next().value!);
+                                        recent.set(key, visual);
+                                    }
+                                    target.frame = { session: recording, telemetry, videoSeconds: telemetry.timeSeconds,
+                                        videoSampleTime: sample.timestamp, ...visual };
                                 }
                             } finally {
                                 sample?.close();
@@ -522,7 +533,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
 
                             while (!pending.done) {
                                 checkAbort(active);
-                                const { time, clipLabel, clipId, startsClip, imitationRole } = pending.value;
+                                const { time, clipLabel, startsClip, replayRole, ...clip } = pending.value;
                                 const pendingTarget = scheduled.get(time)!;
                                 const frame = pendingTarget.frame;
                                 if (frame === undefined) break;
@@ -530,15 +541,17 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                                 if (--pendingTarget.count === 0) scheduled.delete(time);
                                 startsRange ||= startsClip;
                                 if (!frame) {
-                                    if (imitationRole !== 'history') startsRange = true;
+                                    if (replayRole !== 'history') startsRange = true;
                                     continue;
                                 }
+                                const { segment } = frame.telemetry;
+                                startsRange ||= previousSegment !== undefined && segment !== previousSegment;
                                 await consume({ ...frame, recordingId: item.id, recordingName: name, sourceId: videoUrl,
-                                    telemetrySourceId: telemetryUrl, startsRange, clipId,
-                                    ...(imitationRole ? { imitationRole } : {}),
+                                    telemetrySourceId: telemetryUrl, startsRange, replayRole, ...clip,
                                     ...(clipLabel ? { clipLabel } : {}) });
                                 startsRange = false;
-                                if (imitationRole !== 'history') pairedFrames++;
+                                previousSegment = segment;
+                                if (replayRole !== 'history') pairedFrames++;
                             }
                         }
                     } finally {
@@ -547,6 +560,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                     }
                 } catch (reason) {
                     checkAbort(active);
+                    if (isAbortError(reason)) throw reason;
                     throw new Error(`${name}: ${message(reason)}`);
                 }
             }
@@ -556,6 +570,8 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
     };
     useImperativeHandle(ref, () => ({
         countTrainingClips: () => queued.reduce((count, { selection }) => count + (selection.ranges?.length ?? 1), 0),
+        trainingClipLabels: () => Array.from(new Set(queued.flatMap(({ selection }) =>
+            (selection.ranges ?? [{ label: selection.fullRecordingLabel }]).map(({ label }) => label?.trim() || null)))),
         replay,
     }));
 
@@ -642,8 +658,9 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         if (annotation && !next.has(annotation.id)) openEditor(null);
     };
     const chooseWorkingFolder = async (files: File[]) => {
-        const applyFolder = (loaded: ListedAnnotation[]) => {
+        const applyFolder = (loaded: ListedAnnotation[], folder: string | null) => {
             setWorkingFolder(files);
+            current.current.onWorkingFolderChange?.(folder);
             const videos = appendFiles(pickedVideos, folderVideosWithoutAnnotations(files, loaded));
             if (!selectedVideo || !videos.includes(selectedVideo)) {
                 setSelectedVideo(videos.length === 1 ? videos[0] : null);
@@ -651,11 +668,15 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
             }
         };
         const bridge = window.recordedTrainingRanges;
-        if (!bridge) { applyFolder([]); return; }
+        const preparedSamples = window.preparedDrivingSamples;
+        if (!bridge && !preparedSamples) { applyFolder([], null); return; }
         try {
             await runOperation('Searching working folder', async (signal) => {
                 const jsonFiles = files.filter((file) => /\.json$/i.test(file.name));
-                const results = jsonFiles.length ? await bridge.scan(jsonFiles) : [];
+                const [folder, results] = await Promise.all([
+                    files[0] && preparedSamples ? preparedSamples.selectWorkingFolder(files[0], files[0].webkitRelativePath) : null,
+                    bridge && jsonFiles.length ? bridge.scan(jsonFiles) : [],
+                ]);
                 checkAbort(signal);
                 const loaded: ListedAnnotation[] = [], errors: string[] = [];
                 results.forEach((result, index) => {
@@ -664,8 +685,8 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                     if ('error' in result) errors.push(`${folderPath}: ${result.error}`);
                     else loaded.push({ ...result, folderPath });
                 });
-                applyFolder(loaded);
-                rememberAnnotations(loaded, 'folder');
+                applyFolder(loaded, folder);
+                if (bridge) rememberAnnotations(loaded, 'folder');
                 setAnnotationErrors(errors);
             });
         } catch (reason) { reportError(reason); }

@@ -63,6 +63,18 @@ it('handles overlapping amodal inputs independently of instance order', () => {
     expect(predictAmodalMasks(frame)).toEqual(before);
 });
 
+it('preserves overlap between the surface and driving-use layers during filtering', () => {
+    const frame = fixture('asphalt road', true);
+    const segment = frame.detections.segment!;
+    if (segment.task !== 'segment') throw new Error('segment');
+    segment.classNames[1] = 'directly drivable';
+    segment.segmentationLayers = [{ name: 'road-surface', classNames: ['asphalt road'] },
+        { name: 'driving-use', classNames: ['directly drivable'] }];
+    const masks = predictAmodalMasks(frame);
+    expect(masks.map((mask) => mask.visibleMask[210])).toEqual([1, 1]);
+    expect(masks.map((mask) => mask.hiddenMask[210])).toEqual([0, 0]);
+});
+
 it.each(['unlabelled gap', 'missing depth', 'farther instance', 'no depth'])(
     'leaves unsupported regions unresolved with %s', (reason) => {
         const frame = fixture();

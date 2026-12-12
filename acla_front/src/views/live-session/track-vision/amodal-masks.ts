@@ -1,6 +1,6 @@
 import { VISION_INPUT_SIZE } from './vision-config';
 import type { SegmentResult, TrackVisionFrame } from './track-vision-types';
-import { letterbox } from './yolo-segmentation';
+import { letterboxRect } from './yolo-segmentation';
 import { isCarInteriorLabel } from './vision-labels';
 
 export type AmodalMask = SegmentResult['instances'][number] & {
@@ -23,23 +23,43 @@ export function predictAmodalMasks(frame: TrackVisionFrame, minimumConfidence = 
     if (segment?.task !== 'segment' || !Number.isInteger(segment.width) || !Number.isInteger(segment.height)
         || segment.width <= 0 || segment.height <= 0 || frame.width <= 0 || frame.height <= 0) return [];
     const { width, height } = segment, size = width * height;
-    const box = letterbox(frame.width, frame.height, VISION_INPUT_SIZE);
-    const inCapture = (x: number, y: number) => (x + 0.5) / width * VISION_INPUT_SIZE >= box.padX
-        && (x + 0.5) / width * VISION_INPUT_SIZE < box.padX + box.resizedWidth
-        && (y + 0.5) / height * VISION_INPUT_SIZE >= box.padY
-        && (y + 0.5) / height * VISION_INPUT_SIZE < box.padY + box.resizedHeight;
+    const defaultRect = letterboxRect(frame.width, frame.height, VISION_INPUT_SIZE);
+    const [left, top, imageWidth, imageHeight] = segment.imageRect ?? defaultRect;
+    const captureX = (x: number) => ((x + 0.5) / width - left) / imageWidth;
+    const captureY = (y: number) => ((y + 0.5) / height - top) / imageHeight;
+    const inCapture = (x: number, y: number) => captureX(x) >= 0 && captureX(x) < 1 && captureY(y) >= 0 && captureY(y) < 1;
     const observed = new Float32Array(size);
     const validDepth = depth?.task === 'depth' && Number.isInteger(depth.width) && Number.isInteger(depth.height)
         && depth.width > 0 && depth.height > 0 && depth.values?.length === depth.width * depth.height;
-    if (validDepth) for (let i = 0; i < size; i++) {
-        const x = i % width, y = Math.floor(i / width);
-        const value = depth.values![Math.floor((y + 0.5) / height * depth.height) * depth.width
-            + Math.floor((x + 0.5) / width * depth.width)];
-        if (inCapture(x, y) && Number.isFinite(value) && value > 0 && value <= 200) observed[i] = value;
+    if (validDepth) {
+        const [depthLeft, depthTop, depthWidth, depthHeight] = depth.imageRect ?? defaultRect;
+        for (let i = 0; i < size; i++) {
+            const x = i % width, y = Math.floor(i / width);
+            if (!inCapture(x, y)) continue;
+            const column = Math.floor((depthLeft + captureX(x) * depthWidth) * depth.width);
+            const row = Math.floor((depthTop + captureY(y) * depthHeight) * depth.height);
+            const value = depth.values![row * depth.width + column];
+            if (Number.isFinite(value) && value > 0 && value <= 200) observed[i] = value;
+        }
     }
+    // Occlusion ownership is solved within each label layer so a route and a surface can share pixels.
+    let offset = 0;
+    const layers = segment.segmentationLayers?.map(({ classNames }) => {
+        const start = offset;
+        offset += classNames.length;
+        return segment.instances.filter(({ classId }) => classId >= start && classId < offset);
+    }) ?? [segment.instances];
+    return layers.flatMap((instances) => completeLayerMasks(instances, segment.classNames, width, height,
+        minimumConfidence, observed, inCapture, nearer));
+}
+
+function completeLayerMasks(instances: SegmentResult['instances'], labels: string[], width: number, height: number,
+    minimumConfidence: number, observed: Float32Array, inCapture: (x: number, y: number) => boolean,
+    nearer: (observed: number, predicted: number) => boolean): AmodalMask[] {
+    const size = width * height;
     const coverage = new Uint16Array(size);
-    const candidates = segment.instances.filter((item) => Number.isFinite(item.confidence)
-        && item.confidence >= 0 && (item.confidence >= minimumConfidence || isCarInteriorLabel(segment.classNames[item.classId]))
+    const candidates = instances.filter((item) => Number.isFinite(item.confidence)
+        && item.confidence >= 0 && (item.confidence >= minimumConfidence || isCarInteriorLabel(labels[item.classId]))
         && item.confidence <= 1 && item.mask.length === size
         && item.box.every(Number.isFinite)).map((item) => {
         const mask = item.mask.map((active, i) => Number(Boolean(active) && inCapture(i % width, Math.floor(i / width))));
@@ -62,7 +82,7 @@ export function predictAmodalMasks(frame: TrackVisionFrame, minimumConfidence = 
     const owners = new Int32Array(size).fill(-1);
     candidates.forEach((candidate, index) => candidate.mask.forEach((active, i) => {
         // Keep cockpit masks as an independent downstream input, without cutting other labels here.
-        if (!active || isCarInteriorLabel(segment.classNames[candidate.classId])) return;
+        if (!active || isCarInteriorLabel(labels[candidate.classId])) return;
         const previous = owners[i];
         if (previous < 0 || (observed[i] && candidate.depth && candidates[previous].depth
             && Math.abs(candidate.depth - observed[i]) < Math.abs(candidates[previous].depth - observed[i]))) owners[i] = index;
@@ -71,7 +91,7 @@ export function predictAmodalMasks(frame: TrackVisionFrame, minimumConfidence = 
         let left = width, top = height, right = 0, bottom = 0;
         const depths = new Float32Array(size), mask = new Uint8Array(size);
         const visibleMask = candidate.mask.map((active, i) => {
-            if (!active || (owners[i] !== index && !isCarInteriorLabel(segment.classNames[candidate.classId]))) return 0;
+            if (!active || (owners[i] !== index && !isCarInteriorLabel(labels[candidate.classId]))) return 0;
             const x = i % width, y = Math.floor(i / width);
             left = Math.min(left, x); top = Math.min(top, y);
             right = Math.max(right, x + 1); bottom = Math.max(bottom, y + 1);
@@ -117,7 +137,7 @@ export function predictAmodalMasks(frame: TrackVisionFrame, minimumConfidence = 
             depths[i] = count / sums[local];
         }
         return { classId: candidate.classId, confidence: candidate.confidence, box: candidate.box,
-            label: segment.classNames[candidate.classId] ?? `Class ${candidate.classId}`,
+            label: labels[candidate.classId] ?? `Class ${candidate.classId}`,
             mask, visibleMask, hiddenMask, depths, bounds };
     });
 }

@@ -9,15 +9,22 @@ jest.mock('views/live-session/track-vision/track-vision-model', () => ({
 }));
 
 const capture = (segment: VisionResult, depth: VisionResult) => ({ width: 640, height: 320, detections: { segment, depth } });
+const surfaceLabels = ['Car pack', 'ASPHALT', 'Fence'];
+const drivingUseLabels = ['alternative road', 'directly drivable'];
 const segment: Extract<VisionResult, SegmentResult> = {
-    task: 'segment', width: 128, height: 144, classNames: ['Car pack', 'ASPHALT', 'Fence'], inferenceMs: 0, instances: [],
+    task: 'segment', width: 128, height: 144, classNames: [...surfaceLabels, ...drivingUseLabels], inferenceMs: 0, instances: [],
+    segmentationLayers: [{ name: 'road-surface', classNames: surfaceLabels }, { name: 'driving-use', classNames: drivingUseLabels }],
 };
+const withLabels = (surface: string[], companion = drivingUseLabels) => ({
+    ...segment, classNames: [...surface, ...companion],
+    segmentationLayers: [{ name: 'road-surface', classNames: surface }, { name: 'driving-use', classNames: companion }],
+});
 const depth: VisionResult & { values: Float32Array } = { task: 'depth', width: 12, height: 12, scale: 'relative', classNames: [], inferenceMs: 0,
     values: new Float32Array(144).fill(0.5) };
 
 beforeEach(() => jest.resetAllMocks());
 
-it('aligns both result grids to the capture and preserves independent overlapping semantic coverage', () => {
+it('aligns segmentation and depth to the capture and preserves overlapping classes from different layers', () => {
     const instance = (classId: number, pixels: number[]): SegmentResult['instances'][number] => {
         const mask = new Uint8Array(segment.width * segment.height);
         for (const pixel of pixels) mask[pixel] = 1;
@@ -27,30 +34,36 @@ it('aligns both result grids to the capture and preserves independent overlappin
     const car = instance(0, [pixel]);
     const road = instance(1, [pixel, pixel + 1, pixel + width, pixel + width + 1]);
     const fenceInPadding = instance(2, [0]);
+    const alternative = instance(3, [pixel + 2, pixel + 3, pixel + width + 2, pixel + width + 3]);
+    const directlyDrivable = instance(4, [pixel, pixel + 1]);
     const depths = new Float32Array(64 * 72).fill(0.5);
     // Use the depth model's rectangle even though it differs from segmentation's letterbox.
     depths[64 * 12] = 0.25;
     depths[64 * 12 + 1] = NaN;
-    const frame = encodeDrivingVisionFrame(capture({ ...segment, instances: [car, car, road, fenceInPadding] }, {
+    const frame = encodeDrivingVisionFrame(capture({ ...segment, instances: [car, car, road, fenceInPadding, alternative, directlyDrivable] }, {
         ...depth, width: 64, height: 72, values: depths, imageRect: [0, 1 / 6, 1, 0.5],
     }));
     const plane = DRIVING_VISION_WIDTH * DRIVING_VISION_HEIGHT;
     const channel = (index: number, cell = 0) => frame.features[index * plane + cell];
     expect(isDrivingVisionFrame(frame)).toBe(true);
-    expect(frame.classNames).toEqual(['Car pack', 'ASPHALT', 'Fence']);
+    expect(frame.classNames).toEqual(['Car pack', 'ASPHALT', 'Fence', 'alternative road', 'directly drivable']);
     expect(channel(1)).toBe(1);
     expect(channel(0)).toBe(0.25);
     expect(channel(0, 1)).toBe(0);
     expect(channel(2)).toBe(0);
-    expect(channel(3)).toBe(0.25);
-    expect(channel(3, 1)).toBe(0);
-    expect(channel(3, 2)).toBe(0.5);
+    expect(channel(3)).toBe(0);
+    expect(channel(3, 1)).toBe(1);
+    expect(channel(4)).toBe(0.5);
+    expect(channel(4, 1)).toBe(0);
+    expect(channel(5)).toBe(0.25);
+    expect(channel(5, 1)).toBe(0);
+    expect(channel(5, 2)).toBe(0.5);
 });
 
 it('fills all 64 × 36 pixels of both inputs when the source predictions are smaller', () => {
     const mask = new Uint8Array(4).fill(1);
     const frame = encodeDrivingVisionFrame(capture({
-        ...segment, width: 2, height: 2, classNames: ['Track'], imageRect: [0, 0, 1, 1],
+        ...withLabels(['Track']), width: 2, height: 2, imageRect: [0, 0, 1, 1],
         instances: [{ mask, classId: 0, confidence: 1, box: [0, 0, 1, 1] }],
     }, {
         ...depth, width: 2, height: 2, values: new Float32Array([0.25, 0.5, 0.75, 1]), imageRect: [0, 0, 1, 1],
@@ -82,7 +95,7 @@ it('keeps every model label in class-ID order and ignores predictions for undecl
     };
     const instances = labels.map((_, classId) => instance(classId, classId));
     instances.push(instance(32, 0), instance(37, 37), instance(-1, 37), instance(1.5, 37));
-    const frame = encodeDrivingVisionFrame(capture({ ...segment, classNames: labels, instances }, depth));
+    const frame = encodeDrivingVisionFrame(capture({ ...withLabels(labels.slice(0, 32), labels.slice(32)), instances }, depth));
     const plane = DRIVING_VISION_WIDTH * DRIVING_VISION_HEIGHT;
     expect(frame.classNames).toEqual(labels);
     expect(frame.classNames).not.toBe(labels);
@@ -106,10 +119,15 @@ it('requires declared model labels even when the capture has no detections', () 
     expect(frame.features.subarray(0, depthOffset).every((value) => value === 0)).toBe(true);
 });
 
+it('rejects old unlayered results, partial layer sets, and class names out of layer order', () => {
+    for (const segmentationLayers of [undefined, segment.segmentationLayers!.slice(0, 1), [...segment.segmentationLayers!].reverse(),
+        segment.segmentationLayers!.map((layer) => ({ ...layer, name: 'road-surface' }))]) {
+        expect(() => encodeDrivingVisionFrame(capture({ ...segment, segmentationLayers }, depth))).toThrow('complete Track Vision segmentation layer set');
+    }
+});
+
 it('archives the literal model labels and feature planes together', async () => {
-    const frame = encodeDrivingVisionFrame(capture({
-        ...segment, classNames: ['Outfield asphalt road', 'Bordúre', '道路'],
-    }, depth));
+    const frame = encodeDrivingVisionFrame(capture(withLabels(['Asphalt road', 'Bordúre', '道路']), depth));
     const archive = archiveRecordedVisionFrame(frame);
     expect(archive.classNames).toBe(frame.classNames);
     await expect(restoreRecordedVisionFrame(archive)).resolves.toEqual(frame);

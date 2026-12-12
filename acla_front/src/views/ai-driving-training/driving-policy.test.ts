@@ -1,4 +1,4 @@
-import { DrivingPolicy, readTrainingDocument } from './driving-policy';
+import { DrivingPolicy, readTrainingDocument, type RecordedSacTransition } from './driving-policy';
 import { DrivingGpuModel } from './driving-gpu-model';
 import { mockDrivingGpu } from './driving-gpu-test-model';
 import { DrivingMemory } from './driving-memory';
@@ -22,7 +22,6 @@ const gears = { max: DRIVING_FORWARD_TARGET };
 const reverseOnly = [1, ...Array(DRIVING_GEAR_COUNT - 1).fill(0)];
 const action = { pedal: -0.1, steering: -0.3, gear: 1 };
 const planState = (step: number): DrivingPlanState => ({ speedKmh: 75 + step, localVelocity: [-2 - step / 10, 20 + step / 5, 0.2 - step / 10] });
-const demonstration = { action, ...planState(0) };
 const explorationFrequencies = (frequency: number) => ({ pedalExplorationUpdateHz: frequency,
     steeringExplorationUpdateHz: frequency, gearExplorationUpdateHz: frequency });
 
@@ -31,58 +30,31 @@ it('requires GPU initialization for every prediction and learning entry point', 
     await expect(policy.decideAsync(input, false)).rejects.toThrow(/Initialize.*GPU/);
     await expect(policy.predictRecordedPlanAsync(input)).rejects.toThrow(/Initialize.*GPU/);
     await expect(policy.learnAsync({} as any, 1, input, 0.2, [])).rejects.toThrow(/Initialize.*GPU/);
-    await expect(policy.learnDemonstrationAsync(input, demonstration)).rejects.toThrow(/Initialize.*GPU/);
-    await expect(policy.learnPlannedActionsAsync(input, [])).rejects.toThrow(/Initialize.*GPU/);
-    await expect(policy.pretrainRecordedCriticsAsync([{ input, action, reward: 1, elapsedSeconds: 0.2 }], () => true))
-        .rejects.toThrow(/Initialize.*GPU/);
     await expect(policy.trainRecordedSacAsync([{ input, action, reward: 1, elapsedSeconds: 0.2 }], () => true))
         .rejects.toThrow(/Initialize.*GPU/);
     const train = jest.fn(async () => undefined);
     await expect(policy.trainBatchAsync(train)).rejects.toThrow(/Initialize.*GPU/);
     expect(train).not.toHaveBeenCalled();
     expect(policy.steps).toBe(0);
-    for (const retired of ['decide', 'learn', 'learnDemonstration', 'learnPlannedActions', 'lstm', 'cameraEncoder']) {
+    for (const retired of ['decide', 'learn', 'learnDemonstration', 'learnPlannedActions', 'learnDemonstrationAsync',
+        'learnPlannedActionsAsync', 'lstm', 'cameraEncoder']) {
         expect(policy).not.toHaveProperty(retired);
     }
 });
 
-it('pretrains both SAC critics on recorded controls and persists a separate sample count', async () => {
-    const { policy, input } = setup(), before = policy.checkpoint();
-    await policy.initializeGpu();
-    const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
-    const endpoint = { input, action: { ...action, gear: -1 } };
-    const terminal = { ...endpoint, reward: -1, elapsedSeconds: 0.1 };
-    const bootstrapped = { input, action, reward: 0.5, elapsedSeconds: 0.2, next: endpoint };
-    await expect(policy.pretrainRecordedCriticsAsync([bootstrapped, terminal], () => true)).resolves.toBe(true);
-    expect(gpu.learnRecordedCriticTransition).toHaveBeenNthCalledWith(1, bootstrapped);
-    expect(gpu.learnRecordedCriticTransition).toHaveBeenNthCalledWith(2, terminal);
-    expect(gpu.endSequence).toHaveBeenCalledWith(true);
+it('preserves historical critic pretraining metadata when continuing with recorded SAC', async () => {
+    const { policy, input } = setup();
+    const historical = policy.checkpoint();
+    historical.model.criticPretrainingSteps = 2;
+    const restored = DrivingPolicy.restore(readTrainingDocument(JSON.parse(JSON.stringify(historical))));
+    expect(restored.checkpoint()).toEqual(historical);
 
-    const after = await policy.checkpointAsync();
-    const { criticPretrainingSteps, sac: { criticWeights, targetCriticWeights, ...fixedSac }, ...fixedModel } = after.model;
-    const { sac: { criticWeights: initialCritics, targetCriticWeights: initialTargets, ...initialFixedSac }, ...initialFixedModel } = before.model;
-    expect(criticPretrainingSteps).toBe(2);
-    expect(fixedModel).toEqual(initialFixedModel);
-    expect(fixedSac).toEqual(initialFixedSac);
-    criticWeights.forEach((row, i) => expect(row).not.toEqual(initialCritics[i]));
-    targetCriticWeights.forEach((row, i) => expect(row).not.toEqual(initialTargets[i]));
-    expect(readTrainingDocument(JSON.parse(JSON.stringify(after)))).toEqual(after);
-    expect(DrivingPolicy.restore(before).criticPretrainingSteps).toBe(0);
-});
-
-it('discards all recorded critic gradients if a batch is interrupted or invalid', async () => {
-    const { policy, input } = setup(), before = policy.checkpoint();
-    await policy.initializeGpu();
-    const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
+    await restored.initializeGpu();
     const sample = { input, action, reward: 1, elapsedSeconds: 0.2 };
-    let checks = 0;
-    await expect(policy.pretrainRecordedCriticsAsync([sample], () => ++checks < 3)).resolves.toBe(false);
-    expect(gpu.learnRecordedCriticTransition).toHaveBeenCalledTimes(1);
-    expect(gpu.endSequence).toHaveBeenLastCalledWith(false);
-    await expect(policy.pretrainRecordedCriticsAsync([sample, { ...sample, reward: Infinity }], () => true))
-        .rejects.toThrow(/Invalid recorded critic transition/);
-    expect(gpu.endSequence).toHaveBeenLastCalledWith(false);
-    expect(await policy.checkpointAsync()).toEqual(before);
+    await expect(restored.trainRecordedSacAsync([sample], () => true)).resolves.toBe(true);
+    const after = await restored.checkpointAsync();
+    expect(after.model).toMatchObject({ steps: 1, criticPretrainingSteps: 2 });
+    expect(readTrainingDocument(JSON.parse(JSON.stringify(after)))).toEqual(after);
 });
 
 it('commits recorded SAC actor and critic learning together and discards canceled or invalid batches', async () => {
@@ -107,7 +79,6 @@ it('commits recorded SAC actor and critic learning together and discards cancele
     expect(gpu.learnRecordedSacTransition).toHaveBeenNthCalledWith(1, nonterminal);
     expect(gpu.learnRecordedSacTransition).toHaveBeenNthCalledWith(2, sample);
     expect(gpu.endSequence).toHaveBeenLastCalledWith(true);
-    expect(gpu.learnRecordedCriticTransition).not.toHaveBeenCalled();
     const after = await policy.checkpointAsync();
     expect(after.model.steps).toBe(2);
     expect(after.model.criticPretrainingSteps).toBeUndefined();
@@ -118,20 +89,39 @@ it('commits recorded SAC actor and critic learning together and discards cancele
     expect(readTrainingDocument(JSON.parse(JSON.stringify(after)))).toEqual(after);
 });
 
-it('persists recorded dynamics updates without initializing or changing SAC', async () => {
-    const { policy, input } = setup(), before = policy.checkpoint();
-    const encoded = policy.encodeDynamicsObservation(input)!;
-    const transition = { input: encoded, next: encoded, action, reward: 0.5, elapsedSeconds: 0.1 };
-    let checks = 0;
-    await expect(policy.trainRecordedDynamicsAsync([transition], () => ++checks < 3)).resolves.toBe(false);
-    expect(await policy.checkpointAsync()).toEqual(before);
+it('applies decoded SAC chunks as one update and rolls back if decoding is interrupted', async () => {
+    const { policy, input } = setup();
+    await policy.initializeGpu();
+    const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
+    const sample = { input, action, reward: 1, elapsedSeconds: 0.2, plan: [] };
+    async function* remaining() { yield [sample, sample]; }
 
-    await expect(policy.trainRecordedDynamicsAsync([transition, transition], () => true)).resolves.toBe(true);
+    await expect(policy.trainRecordedSacAsync([sample], () => true, remaining())).resolves.toBe(true);
+    expect(gpu.learnRecordedSacTransition).toHaveBeenCalledTimes(3);
+    expect(gpu.endSequence).toHaveBeenCalledTimes(1);
+    expect(gpu.endSequence).toHaveBeenLastCalledWith(true);
+    const checkpoint = await policy.checkpointAsync();
+    expect(checkpoint.model.steps).toBe(3);
+
+    let active = true;
+    async function* interrupted() {
+        active = false;
+        yield [sample];
+    }
+    await expect(policy.trainRecordedSacAsync([sample], () => active, interrupted())).resolves.toBe(false);
+    expect(gpu.endSequence).toHaveBeenLastCalledWith(false);
+    expect(await policy.checkpointAsync()).toEqual(checkpoint);
+});
+
+it('persists live dynamics updates without initializing or changing SAC', async () => {
+    const { policy, input } = setup(), before = policy.checkpoint();
+    policy.observeDynamicsSequence({ input, next: input, spans: [{ action, durationSeconds: 0.1 }],
+        reward: 0.5, elapsedSeconds: 0.1, currentGear: action.gear, nextGear: action.gear });
     expect(DrivingGpuModel.create).not.toHaveBeenCalled();
     const after = await policy.checkpointAsync();
     const { dynamics, ...fixedModel } = after.model;
     expect(fixedModel).toEqual(before.model);
-    expect(dynamics?.steps).toBe(2);
+    expect(dynamics?.steps).toBe(1);
     expect(dynamics?.outputWeights.some((row) => row.some((weight) => weight !== 0))).toBe(true);
     expect(readTrainingDocument(JSON.parse(JSON.stringify(after)))).toEqual(after);
     expect(() => DrivingPolicy.restore({ ...after, model: { ...after.model, dynamics: { ...dynamics, steps: -1 } } }))
@@ -282,8 +272,11 @@ it.each([-1, 1])('predicts and learns direction %s', async (gear) => {
     const decision = await policy.decideAsync(input, false);
     expect(decision.plan.every((step) => step.action.gear === gear)).toBe(true);
     expect(decision.plan[0].gearProbabilities).toHaveLength(2);
-    await policy.learnDemonstrationAsync(input, { ...demonstration, action: decision.plan[0].action });
-    expect(gpu.learnTargets).toHaveBeenCalledWith(input, [{ ...demonstration, step: 0, action: { pedal: 0, steering: 0, gear } }], 'standard');
+    const chosen = decision.plan[0].action;
+    const sample = { input, action: chosen, reward: 1, elapsedSeconds: 0.2,
+        plan: [{ input, step: 0, action: chosen, ...planState(0) }] };
+    await expect(policy.trainRecordedSacAsync([sample], () => true)).resolves.toBe(true);
+    expect(gpu.learnRecordedSacTransition).toHaveBeenCalledWith(sample);
     policy.releaseDecision(decision);
 });
 
@@ -599,76 +592,19 @@ it.each([[0.001, -1], [0.02, 1], [0.5, 1], [0.999, 1]])('samples reverse or forw
     policy.dispose();
 });
 
-it('sends raw demonstration and delayed targets straight to GPU learning without inference readback', async () => {
+it('sends each recorded SAC plan target to the GPU without inference readback', async () => {
     const { policy, input } = setup();
     await policy.initializeGpu();
     const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
-    await policy.learnDemonstrationAsync(input, demonstration);
-    const targets = [{ step: 6, action, ...planState(6) }];
-    await policy.learnPlannedActionsAsync(input, targets);
-    expect(gpu.learnTargets).toHaveBeenNthCalledWith(1, input, [{ ...demonstration, step: 0 }], 'standard');
-    expect(gpu.learnTargets).toHaveBeenNthCalledWith(2, input, targets, 'standard');
+    const finalStep = policy.planTimes.length - 1;
+    const sample = { input, action, reward: 1, elapsedSeconds: 0.2,
+        plan: [0, finalStep].map(step => ({ input, step, action, ...planState(step) })) };
+    await expect(policy.trainRecordedSacAsync([sample], () => true)).resolves.toBe(true);
+    expect(gpu.learnRecordedSacTransition).toHaveBeenCalledTimes(1);
+    expect(gpu.learnRecordedSacTransition).toHaveBeenCalledWith(sample);
     expect(gpu.forward).not.toHaveBeenCalled();
     expect(gpu.weights).not.toHaveBeenCalled();
     expect(policy.steps).toBe(1);
-});
-
-it('rejects neutral as a demonstrated target gear', async () => {
-    const { policy, input } = setup();
-    await policy.initializeGpu();
-    await expect(policy.learnDemonstrationAsync(input, { ...demonstration, action: { ...action, gear: 0 } }))
-        .rejects.toThrow('Invalid demonstration action.');
-    const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
-    expect(gpu.learnTargets).not.toHaveBeenCalled();
-});
-
-it('sends both recorded target types to the recorded loss, including neutral steering', async () => {
-    const { policy, input } = setup();
-    await policy.initializeGpu();
-    const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
-    const neutralSteering = { ...demonstration, action: { ...action, steering: 0 } };
-    const future = [{ step: 2, action, ...planState(2) }];
-    await policy.learnDemonstrationAsync(input, neutralSteering, 'recorded');
-    await policy.learnPlannedActionsAsync(input, future, 'recorded');
-    expect(gpu.learnTargets).toHaveBeenNthCalledWith(1, input,
-        [{ step: 0, ...neutralSteering }], 'recorded');
-    expect(gpu.learnTargets).toHaveBeenNthCalledWith(2, input, future, 'recorded');
-    expect(policy.steps).toBe(1);
-});
-
-it('counts a grouped recorded plan once', async () => {
-    const { policy, input } = setup();
-    await policy.initializeGpu();
-    const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
-    const targets = [0, 1, 8].map((step) => ({ step, action, ...planState(step) }));
-    await policy.learnRecordedPlanAsync(input, targets);
-    expect(gpu.learnTargets).toHaveBeenCalledTimes(1);
-    expect(gpu.learnTargets).toHaveBeenCalledWith(input, targets, 'recorded');
-    expect(policy.steps).toBe(1);
-});
-
-it('commits recorded optimizer batches together and rolls back interrupted sample counts', async () => {
-    const { policy, input } = setup();
-    await policy.initializeGpu();
-    const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
-    const sample = { input, targets: [{ step: 0, ...demonstration }] };
-    const batch = [sample, sample];
-
-    expect(await policy.learnRecordedBatchAsync(batch, () => policy.steps < 1)).toBe(false);
-    expect(gpu.endSequence).toHaveBeenLastCalledWith(false);
-    const cancelled = await policy.checkpointAsync();
-    expect(cancelled.model.steps).toBe(0);
-
-    jest.mocked(gpu.endSequence).mockImplementationOnce(() => { throw new Error('GPU submission failed'); });
-    await expect(policy.learnRecordedBatchAsync(batch, () => true)).rejects.toThrow('GPU submission failed');
-    expect(policy.steps).toBe(0);
-
-    expect(await policy.learnRecordedBatchAsync(batch, () => true)).toBe(true);
-    expect(gpu.beginRecordedSequence).toHaveBeenCalledTimes(3);
-    expect(gpu.endSequence).toHaveBeenLastCalledWith(true);
-    const committed = await policy.checkpointAsync();
-    expect(committed.model.steps).toBe(2);
-    expect(committed.model.gruWeights[0][0]).not.toBe(cancelled.model.gruWeights[0][0]);
 });
 
 it('rejects checkpoints with obsolete fitted heads', () => {
@@ -703,23 +639,28 @@ it('rejects invalid targets and transitions before submitting GPU learning', asy
     const { policy, input } = setup();
     await policy.initializeGpu();
     const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
+    const sample = { input, action, reward: 1, elapsedSeconds: 0.2 };
+    const target = { input, step: 2, action, ...planState(2) };
+    const train = (update: Partial<RecordedSacTransition>) =>
+        policy.trainRecordedSacAsync([{ ...sample, ...update }], () => true);
     for (const step of [-1, 0.5, policy.planTimes.length]) {
-        await expect(policy.learnPlannedActionsAsync(input, [{ step, ...demonstration }])).rejects.toThrow(/plan step/);
+        await expect(train({ plan: [{ ...target, step }] })).rejects.toThrow(/plan step/);
     }
     for (const invalid of [{ ...action, pedal: NaN }, { ...action, pedal: -2 }, { ...action, steering: -2 },
-        ...[-2, 2, 2.5, 10].map((gear) => ({ ...action, gear }))]) {
-        await expect(policy.learnDemonstrationAsync(input, { ...demonstration, action: invalid })).rejects.toThrow(/demonstration/);
+        ...[-2, 0, 2, 2.5, 10].map((gear) => ({ ...action, gear }))]) {
+        await expect(train({ action: invalid })).rejects.toThrow(/training action/);
+        await expect(train({ plan: [{ ...target, action: invalid }] })).rejects.toThrow(/training action/);
     }
     for (const state of [{ ...planState(2), speedKmh: -1 }, { ...planState(2), speedKmh: NaN },
         { ...planState(2), localVelocity: [0, Infinity, 0] as [number, number, number] }]) {
-        await expect(policy.learnRecordedPlanAsync(input, [{ step: 2, action, ...state }])).rejects.toThrow(/motion target/);
+        await expect(train({ plan: [{ ...target, ...state }] })).rejects.toThrow(/motion target/);
     }
     const decision = await policy.decideAsync(input, false);
     for (const [reward, elapsed] of [[NaN, 0.2], [1, 0], [1, -1], [1, Infinity]]) {
         await expect(policy.learnAsync(decision, reward, input, elapsed, [])).rejects.toThrow(/transition/);
     }
-    await policy.learnPlannedActionsAsync(input, []);
-    expect(gpu.learnTargets).not.toHaveBeenCalled();
+    await expect(policy.trainRecordedSacAsync([], () => true)).resolves.toBe(false);
+    expect(gpu.learnRecordedSacTransition).not.toHaveBeenCalled();
     expect(gpu.learnTransition).not.toHaveBeenCalled();
     expect(policy.steps).toBe(0);
 });
@@ -730,11 +671,13 @@ it('waits once for GPU batch completion before allowing a checkpoint readback', 
     const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
     let finish!: () => void;
     const submitted = jest.fn(() => {
-        expect(gpu.learnTargets).toHaveBeenCalledTimes(1);
+        expect(gpu.learnRecordedSacTransition).toHaveBeenCalledTimes(1);
         expect(gpu.finishTraining).not.toHaveBeenCalled();
     });
     jest.mocked(gpu.finishTraining).mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
-    const batch = policy.trainBatchAsync(async () => { await policy.learnDemonstrationAsync(input, demonstration); }, submitted);
+    const batch = policy.trainBatchAsync(async () => {
+        await policy.trainRecordedSacAsync([{ input, action, reward: 1, elapsedSeconds: 0.2 }], () => true);
+    }, submitted);
     const saved = policy.checkpointAsync();
     for (let i = 0; i < 10; i++) await Promise.resolve();
     expect(gpu.finishTraining).toHaveBeenCalledTimes(1);
@@ -763,8 +706,9 @@ it('propagates GPU failures and never switches to CPU computation', async () => 
     const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
     jest.mocked(gpu.forward).mockRejectedValue(new Error('GPU lost'));
     await expect(policy.decideAsync(input, false)).rejects.toThrow('GPU lost');
-    jest.mocked(gpu.learnTargets).mockImplementation(() => { throw new Error('GPU lost'); });
-    await expect(policy.learnDemonstrationAsync(input, demonstration)).rejects.toThrow('GPU lost');
+    jest.mocked(gpu.learnRecordedSacTransition).mockImplementation(() => { throw new Error('GPU lost'); });
+    await expect(policy.trainRecordedSacAsync([{ input, action, reward: 1, elapsedSeconds: 0.2 }], () => true))
+        .rejects.toThrow('GPU lost');
     expect(policy.steps).toBe(0);
     policy.dispose();
     await expect(policy.decideAsync(input, false)).rejects.toThrow(/released/);

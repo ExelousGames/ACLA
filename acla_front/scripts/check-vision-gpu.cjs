@@ -27,7 +27,7 @@ const server = http.createServer((req, res) => {
 async function checks() {
     const { VisionGpuInput, imageGeometry } = require('./vision-gpu-input');
     const { GpuDepth, readDepthValues } = require('./vision-gpu-depth');
-    const { GpuSegments } = require('./vision-gpu-segments');
+    const { GpuSegments, GpuLayeredSegments, readSegmentInstances } = require('./vision-gpu-segments');
     const { decodeSegments } = require('./vision-decoding');
     const { TrackPositionModel } = require('./track-position-model');
     const assert = (condition, text) => { if (!condition) throw new Error(text); };
@@ -39,12 +39,12 @@ async function checks() {
     device.addEventListener('uncapturederror', (event) => errors.push(event.error.message));
     device.pushErrorScope('validation');
     const segmentChecks = [];
+    const upload = (value) => {
+        const buffer = device.createBuffer({ size: value.data.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        device.queue.writeBuffer(buffer, 0, value.data);
+        return { dims: value.dims, type: 'float32', location: 'gpu-buffer', gpuBuffer: buffer };
+    };
     const checkSegments = async (name, predictions, prototypes, threshold = 0.5, classCount = 2) => {
-        const upload = (value) => {
-            const buffer = device.createBuffer({ size: value.data.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-            device.queue.writeBuffer(buffer, 0, value.data);
-            return { dims: value.dims, type: 'float32', location: 'gpu-buffer', gpuBuffer: buffer };
-        };
         const p = upload(predictions), m = upload(prototypes);
         const gpu = new GpuSegments(device, p, m, 64, threshold, classCount);
         try {
@@ -91,6 +91,42 @@ async function checks() {
     const rawMany = many.map(([x1, y1, x2, y2, score, , a, b], i) => [32, 32, 64, 64, i < 300 ? score : 0, i < 300 ? 0 : score, a, b]);
     await checkSegments('raw top-300 cap and complete suppression', { dims: [1, 8, 350],
         data: Float32Array.from({ length: 8 * 350 }, (_, i) => rawMany[i % 350][Math.floor(i / 350)]) }, prototypes);
+    const checkLayeredSegments = async () => {
+        const surfaceRect = [0, 0.125, 1, 0.75];
+        const routeRect = [0, 0.25, 1, 0.5];
+        const buffers = [];
+        const layers = [];
+        let layered;
+        const createLayer = (box, label, resolution, modelSize, rect, classOffset) => {
+            const predictions = upload({ dims: [1, 1, 7], data: new Float32Array([...box, 0.9, label, 1]) });
+            const prototypes = upload({ dims: [1, 1, resolution, resolution], data: new Float32Array(resolution ** 2).fill(1) });
+            buffers.push(predictions.gpuBuffer, prototypes.gpuBuffer);
+            layers.push({ gpu: new GpuSegments(device, predictions, prototypes, modelSize, 0.5, 2), rect, classOffset });
+        };
+        try {
+            createLayer([0, 8, 64, 56], 0, 8, 64, surfaceRect, 0);
+            createLayer([0, 8, 16, 24], 1, 4, 32, routeRect, 2);
+            layered = new GpuLayeredSegments(layers, () => {});
+            const frame = { task: 'segment', width: layered.width, height: layered.height, instances: [], gpu: layered };
+            const [instances, concurrent] = await Promise.all([readSegmentInstances(frame), readSegmentInstances(frame)]);
+            assert(instances === concurrent && instances.length === 2, 'layered segmentation shares a complete readback');
+            assert(instances[0].classId === 0 && instances[1].classId === 3, 'layered segmentation class offsets');
+            assert(frame.width === 8 && frame.height === 8, 'layered segmentation output dimensions');
+            [0, 0.125, 0.5, 0.875].forEach((value, i) => close(instances[1].box[i], value, `layered route box ${i}`));
+            for (let i = 0; i < 64; i++) {
+                const row = Math.floor(i / 8), column = i % 8;
+                const insideSurface = row > 0 && row < 7;
+                assert(instances[0].mask[i] === Number(insideSurface), `layered surface mask ${i}`);
+                assert(instances[1].mask[i] === Number(insideSurface && column < 4), `layered route mask ${i}`);
+            }
+            segmentChecks.push({ name: 'layered remap, overlapping coverage and class order', instances: instances.length });
+        } finally {
+            if (layered) await layered.dispose();
+            else await Promise.all(layers.map(({ gpu }) => gpu.dispose()));
+            buffers.forEach((buffer) => buffer.destroy());
+        }
+    };
+    await checkLayeredSegments();
     const download = async (buffer, count) => {
         const staging = device.createBuffer({ size: count * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
         try {

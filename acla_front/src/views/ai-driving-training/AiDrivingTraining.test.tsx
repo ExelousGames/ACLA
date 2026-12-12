@@ -130,7 +130,7 @@ it('shows measured controls and vision history for a current frame without lap p
     expect(getDefinition('Measured brake')).toHaveTextContent('12.5%');
     expect(getDefinition('Measured steering')).toHaveTextContent('-40.0%');
     expect(getDefinition('Vision history')).toHaveTextContent('3 consecutive previous frames required');
-    expect(screen.getByText(/Previous frames supply segmentation and relative depth only/)).toBeInTheDocument();
+    expect(screen.getByText(/Previous frames supply layered segmentation and relative depth only/)).toBeInTheDocument();
     expect(getDefinition('Centerline')).toHaveTextContent('Unavailable');
     expect(screen.getByText('The model receives zero centerline offsets while the map centerline is unavailable.')).toBeInTheDocument();
     expect(screen.queryByRole('img', { name: 'Centerline input map (X/Y)' })).not.toBeInTheDocument();
@@ -788,14 +788,14 @@ it('shows direct observation inputs without summary metadata', async () => {
     ['Current observation', 'Observation history', 'Total policy inputs'].forEach((label) => {
         expect(screen.queryByText(label)).not.toBeInTheDocument();
     });
-    expect(getDefinition('Driving vision')).toHaveTextContent('64 × 36 segmentation and relative depth');
+    expect(getDefinition('Driving vision')).toHaveTextContent('64 × 36 layered segmentation and relative depth');
     expect(getDefinition('Driving vision')).not.toHaveTextContent(/Waiting/);
     for (const label of ['Reconstructed scene', 'Depth model', 'Segmentation labels']) {
         expect(screen.queryByText(label)).not.toBeInTheDocument();
     }
     mockInput = { error: 'Invalid segmentation and depth features.' };
     act(() => { jest.advanceTimersByTime(250); });
-    expect(getDefinition('Driving vision')).toHaveTextContent('64 × 36 segmentation and relative depth · Waiting');
+    expect(getDefinition('Driving vision')).toHaveTextContent('64 × 36 layered segmentation and relative depth · Waiting');
     expect(screen.getByText('Invalid segmentation and depth features.')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Start training' })).toBeDisabled();
 });
@@ -956,9 +956,10 @@ it('omits the AI driver overview while keeping the recorded-session guidance', a
 
     fireEvent.change(screen.getByLabelText('AI observation input source'), { target: { value: 'recorded' } });
     await flush();
+    const training = within(screen.getByRole('region', { name: 'Training' }));
     expect(screen.queryByRole('checkbox', { name: 'Enable profiling' })).not.toBeInTheDocument();
-    expect(aiDriver.queryByText(overview)).not.toBeInTheDocument();
-    expect(aiDriver.getByText(/drive direction from later telemetry/)).toBeInTheDocument();
+    expect(training.queryByText(overview)).not.toBeInTheDocument();
+    expect(training.getByText(/Preparation aligns frames every 100 ms/)).toBeInTheDocument();
 });
 
 it('shows motion inputs with axes and units, and clears them when observations are unavailable', async () => {
@@ -2005,6 +2006,23 @@ it.each(['mount', 'start'])('does not overwrite corrupt saved JSON discovered at
     expect(screen.getByRole('alert')).toBeInTheDocument();
     view.unmount();
     expect(files.get(MODEL_PATH)).toBe('{broken');
+});
+
+it('does not open or rewrite a single-layer model and directs the driver to retrain', async () => {
+    const { observation } = trainingFixture(Date.now());
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision()).checkpoint();
+    const oldModel = JSON.stringify({ ...checkpoint, configuration: { ...checkpoint.configuration,
+        observation: { ...checkpoint.configuration.observation, visionEncoding: 'track-vision-segmentation-depth-64x36-v3' } } });
+    files.set(MODEL_PATH, oldModel);
+    mockInput = { observation };
+
+    const view = await renderTraining();
+    expect(screen.getByRole('alert')).toHaveTextContent(/Choose New model to train with multilayer Track Vision/);
+    expect(screen.getByRole('button', { name: 'Start training' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeDisabled();
+    view.unmount();
+    expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
+    expect(files.get(MODEL_PATH)).toBe(oldModel);
 });
 
 it('discards browser models and requires a chosen file before training', async () => {

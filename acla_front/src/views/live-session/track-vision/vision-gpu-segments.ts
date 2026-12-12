@@ -1,5 +1,5 @@
 import type { Tensor } from 'onnxruntime-web';
-import type { SegmentResult } from './track-vision-types';
+import type { SegmentResult, VisionImageRect } from './track-vision-types';
 import type { SegmentReadbackTiming } from './vision-timing';
 
 const MAX_INSTANCES = 30;
@@ -258,6 +258,90 @@ export class GpuSegments {
         })();
         return this.releasePromise;
     }
+}
+
+export interface GpuSegmentReadback {
+    readonly width: number;
+    readonly height: number;
+    readonly readbackTiming?: SegmentReadbackTiming;
+    read(): Promise<SegmentResult['instances']>;
+    dispose(): Promise<void>;
+}
+
+interface CapturedSegmentationLayer {
+    gpu: GpuSegmentReadback;
+    rect: VisionImageRect;
+    classOffset: number;
+}
+
+/** One frame owns all decoded layers. The primary letterbox grid is the shared output space. */
+export class GpuLayeredSegments implements GpuSegmentReadback {
+    readonly width: number;
+    readonly height: number;
+    readbackTiming?: SegmentReadbackTiming;
+    private reading?: Promise<SegmentResult['instances']>;
+    private releasePromise?: Promise<void>;
+
+    constructor(private layers: CapturedSegmentationLayer[], private onRelease: () => void) {
+        this.width = layers[0].gpu.width;
+        this.height = layers[0].gpu.height;
+    }
+
+    read(): Promise<SegmentResult['instances']> {
+        if (this.reading) return this.reading;
+        if (this.releasePromise) return Promise.reject(new Error('The segmentation frame has been released.'));
+        const started = performance.now();
+        this.reading = Promise.all(this.layers.map(async (layer) => {
+            const instances = await layer.gpu.read();
+            const mappedAt = performance.now();
+            const aligned = alignLayerInstances(layer, instances, this.width, this.height, this.layers[0].rect);
+            return { aligned, alignmentMs: performance.now() - mappedAt, timing: layer.gpu.readbackTiming };
+        })).then((layers) => {
+            this.readbackTiming = { submissionMs: layers.reduce((ms, layer) => ms + (layer.timing?.submissionMs ?? 0), 0),
+                mapMs: Math.max(...layers.map((layer) => layer.timing?.mapMs ?? 0)),
+                assemblyMs: layers.reduce((ms, layer) => ms + (layer.timing?.assemblyMs ?? 0) + layer.alignmentMs, 0),
+                totalMs: performance.now() - started };
+            return layers.flatMap((layer) => layer.aligned);
+        });
+        return this.reading;
+    }
+
+    dispose(): Promise<void> {
+        if (!this.releasePromise) {
+            this.onRelease();
+            this.releasePromise = Promise.all(this.layers.map((layer) => layer.gpu.dispose())).then(() => undefined);
+        }
+        return this.releasePromise;
+    }
+}
+
+function alignLayerInstances(layer: CapturedSegmentationLayer, instances: SegmentResult['instances'],
+    width: number, height: number, target: VisionImageRect): SegmentResult['instances'] {
+    const { gpu, rect, classOffset } = layer;
+    if (rect.every((value, i) => value === target[i]) && gpu.width === width && gpu.height === height) {
+        return classOffset ? instances.map((item) => ({ ...item, classId: item.classId + classOffset })) : instances;
+    }
+    const [sourceX, sourceY, sourceWidth, sourceHeight] = rect;
+    const [targetX, targetY, targetWidth, targetHeight] = target;
+    const sourceColumn = Int32Array.from({ length: width }, (_, x) => Math.floor(
+        (sourceX + ((x + 0.5) / width - targetX) / targetWidth * sourceWidth) * gpu.width));
+    const sourceRow = Int32Array.from({ length: height }, (_, y) => Math.floor(
+        (sourceY + ((y + 0.5) / height - targetY) / targetHeight * sourceHeight) * gpu.height));
+    const toX = (x: number) => targetX + (x - sourceX) / sourceWidth * targetWidth;
+    const toY = (y: number) => targetY + (y - sourceY) / sourceHeight * targetHeight;
+    return instances.map(({ classId, confidence, box, mask }) => {
+        const aligned = new Uint8Array(width * height);
+        for (let y = 0; y < height; y++) {
+            const row = sourceRow[y];
+            if (row < 0 || row >= gpu.height) continue;
+            for (let x = 0; x < width; x++) {
+                const column = sourceColumn[x];
+                if (column >= 0 && column < gpu.width) aligned[y * width + x] = mask[row * gpu.width + column];
+            }
+        }
+        return { classId: classId + classOffset, confidence,
+            box: [toX(box[0]), toY(box[1]), toX(box[2]), toY(box[3])], mask: aligned };
+    });
 }
 
 export async function readSegmentInstances(segment: SegmentResult) {

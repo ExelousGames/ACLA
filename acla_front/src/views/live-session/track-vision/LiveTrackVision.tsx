@@ -7,7 +7,7 @@ import { useSessionScreenCapture } from '../live-session-recording/SessionScreen
 import { GpuInferenceError, TrackVisionModel } from './track-vision-model';
 import { TrackPositionModel } from './track-position-model';
 import { MODEL_INPUT_RESOLUTIONS, POSITION_MODEL_NAMES, PositionModelVersion } from './vision-config';
-import { CameraCalibration, DETECTION_TASKS, TrackVisionDetection, TrackVisionFrame } from './track-vision-types';
+import { CameraCalibration, DETECTION_TASKS, SegmentationLayer, TrackVisionDetection, TrackVisionFrame } from './track-vision-types';
 import { reconstructTrack } from './track-reconstruction';
 import { validCalibration } from './camera-projection';
 import { readTrackVisionSettings, saveTrackVisionSettings } from './track-vision-settings';
@@ -46,7 +46,8 @@ const disposeGpuFrame = (frame: TrackVisionFrame | null, next?: TrackVisionFrame
     }
 };
 type ModelTask = typeof VISION_MODELS[number]['id'];
-type DetectorState = { status: 'loading' | 'ready' | 'retrying' | 'error' | 'disabled'; error?: string; classNames?: string[] };
+type DetectorState = { status: 'loading' | 'ready' | 'retrying' | 'error' | 'disabled'; error?: string; classNames?: string[];
+    segmentationLayers?: readonly SegmentationLayer[] };
 
 const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name }, forwardedRef) => {
     const directory = useOptionalOperationComponentRefDirectory();
@@ -311,6 +312,7 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
             const model = models.current[id];
             return [id, model ? {
                 status: 'ready', classNames: id === 'position' ? undefined : models.current[id]?.classNames,
+                segmentationLayers: id === 'segment' ? models.current.segment?.segmentationLayers : undefined,
             } : { status: 'loading' }];
         })) as Record<ModelTask, DetectorState>);
         // Serialize retries, version, toggle and resolution changes so only one session per model is loaded.
@@ -330,6 +332,7 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
                     else models.current.position = model as TrackPositionModel;
                     setDetectors((current) => ({ ...current, [id]: {
                         status: 'ready', classNames: id === 'position' ? undefined : (model as TrackVisionModel).classNames,
+                        segmentationLayers: id === 'segment' ? (model as TrackVisionModel).segmentationLayers : undefined,
                     } }));
                 } catch (reason) {
                     if (version === modelVersion.current) setDetectors((current) => ({ ...current, [id]: {
@@ -631,7 +634,10 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
                         <select value={displayLabel} disabled={!detectors.segment.classNames?.length}
                             onChange={(event) => setDisplayLabel(event.target.value)}>
                             <option value="">All labels</option>
-                            {detectors.segment.classNames?.map((label, index) => <option key={index} value={label}>{label}</option>)}
+                            {detectors.segment.segmentationLayers?.map(({ name, classNames }) =>
+                                <optgroup key={name} label={name.replace(/[-_]/g, ' ')}>
+                                    {classNames.map((label) => <option key={label} value={label}>{label}</option>)}
+                                </optgroup>)}
                         </select>
                     </label>
                     <label>Segmentation confidence {Math.round(confidence * 100)}%

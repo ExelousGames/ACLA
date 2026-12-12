@@ -8,7 +8,7 @@ import { DrivingMemory } from './driving-memory';
 import { DRIVING_CAMERA_CONV_OUTPUTS, drivingCameraConvInputs, DRIVING_CAMERA_FILTERS, DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH } from './driving-vision-frame';
 import { DrivingPolicy, emptyTrainingDocument, readTrainingDocument } from './driving-policy';
 import { drivingReward, readDrivingObservation, NEUTRAL } from './driving-observation';
-import { DrivingPlanTraining } from './driving-plan-training';
+import { RecordedPlanAlignment } from './driving-plan-training';
 import { DrivingTrainingLoop } from './driving-training-loop';
 import { DrivingControlOutput } from './driving-control-output';
 import { circuitMapFixture, trainingFixture } from './training-fixtures';
@@ -217,7 +217,7 @@ it.each([
     expect(() => validateDrivingConfig(config)).toThrow(/configuration/);
 });
 
-it('convolves both 64 × 36 segmentation and depth before projecting to 256 visual GRU inputs', () => {
+it('convolves all multilayer 64 × 36 segmentation channels and depth before projecting to 256 visual GRU inputs', () => {
     const config = cloneConfig();
     const { observation } = trainingFixture();
     config.segmentationLabels = [...observation.vision.classNames];
@@ -237,29 +237,30 @@ it('convolves both 64 × 36 segmentation and depth before projecting to 256 visu
     expect(() => DrivingPolicy.restore(saved)).toThrow(/checkpoint/);
 });
 
-it('migrates blank model files from grouped segmentation and rejects grouped weights', () => {
-    const config = cloneConfig();
-    config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
-    const blank = emptyTrainingDocument(config);
-    const oldConfig = JSON.parse(JSON.stringify(config));
-    oldConfig.observation.visionEncoding = 'track-vision-segmentation-depth-64x36-v2';
-    delete oldConfig.segmentationLabels;
-    expect(readTrainingDocument({ ...blank, configuration: oldConfig })).toEqual(blank);
+it.each(['track-vision-segmentation-depth-64x36-v2', 'track-vision-segmentation-depth-64x36-v3'])(
+    'rejects single-layer configuration %s even when the class list matches', (visionEncoding) => {
+        const config = cloneConfig();
+        config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
+        const { observation } = trainingFixture();
+        config.segmentationLabels = [...observation.vision.classNames];
+        const blank = emptyTrainingDocument(config);
+        const oldConfig = { ...config, observation: { ...config.observation, visionEncoding } };
+        const saved = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+        const retrain = /Choose New model to train with multilayer/;
+        expect(() => readTrainingDocument({ ...blank, configuration: oldConfig })).toThrow(retrain);
+        expect(() => readTrainingDocument({ ...saved, configuration: oldConfig })).toThrow(retrain);
+        expect(() => DrivingPolicy.restore({ ...saved, configuration: oldConfig })).toThrow(retrain);
+    });
 
-    const { observation } = trainingFixture();
-    const saved = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
-    expect(() => DrivingPolicy.restore({ ...saved, configuration: oldConfig })).toThrow(/grouped segmentation channels/);
-});
-
-it('binds ordered visual labels without replacing previously trained telemetry dynamics', async () => {
+it('binds ordered visual labels without replacing previously trained telemetry dynamics', () => {
     const config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
     const { observation } = trainingFixture();
     const policy = new DrivingPolicy(observation.context, observation.features.length, Math.random, config);
     const input = new DrivingMemory(config).encode(observation);
-    const encoded = policy.encodeDynamicsObservation(input, 1)!;
-    await policy.trainRecordedDynamicsAsync([{ input: encoded, next: encoded, action: { pedal: 0.4, steering: 0.1, gear: 1 },
-        reward: 0.5, elapsedSeconds: 0.1 }], () => true);
+    const action = { pedal: 0.4, steering: 0.1, gear: 1 };
+    policy.observeDynamicsSequence({ input, next: input, spans: [{ action, durationSeconds: 0.1 }],
+        reward: 0.5, elapsedSeconds: 0.1, currentGear: action.gear, nextGear: action.gear });
 
     const unbound = DrivingPolicy.restore(policy.checkpoint());
     const before = unbound.checkpoint();
@@ -429,29 +430,31 @@ it.each([20, 50, 100, 500])('drops the retired %i ms recorded target tolerance w
     expect(legacy.configuration.learning.planTargetToleranceMs).toBe(planTargetToleranceMs);
 });
 
-it('uses saved plan spacing and the fixed 100 ms late tolerance for future targets', async () => {
+it('drops the retired action imitation epsilon while preserving an existing checkpoint', () => {
+    const { observation } = trainingFixture();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length).checkpoint();
+    const legacy = { ...checkpoint, configuration: { ...checkpoint.configuration,
+        learning: { ...checkpoint.configuration.learning, actionEpsilon: 0.001 } } };
+    expect(readTrainingDocument(legacy)).toEqual(checkpoint);
+    expect(legacy.configuration.learning.actionEpsilon).toBe(0.001);
+});
+
+it('uses saved plan spacing and the fixed 100 ms late tolerance for future targets', () => {
     const { observation } = trainingFixture();
     const config = cloneConfig();
     config.actions.planTimesSeconds = [0, 0.3, 1.2];
     const policy = DrivingPolicy.restore(new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint());
     expect(policy.recordedForecastTimes).toEqual([0.1, 0.4, 1.3]);
-    const learn = jest.spyOn(policy, 'learnRecordedPlanAsync').mockResolvedValue(undefined);
-    jest.spyOn(policy, 'learnRecordedBatchAsync').mockImplementation(async (plans) => {
-        for (const { input, targets } of plans) await policy.learnRecordedPlanAsync(input, targets);
-        return true;
-    });
-    const training = new DrivingPlanTraining();
+    const training = new RecordedPlanAlignment();
     const features = new DrivingMemory(config).encode(observation);
     const motion = { speedKmh: observation.speed, localVelocity: observation.localVelocity };
     const target = { action: { pedal: 0, steering: 0, gear: 1 }, ...motion };
-    training.record(policy, features, { action: { pedal: 1, steering: -1, gear: -1 }, ...motion }, 1000);
-    training.record(policy, undefined, target, 1200);
-    training.record(policy, undefined, target, 1400);
-    expect(learn).not.toHaveBeenCalled();
-    training.record(policy, undefined, target, 2401);
-    for await (const { plans } of training.batches(1)) await policy.learnRecordedBatchAsync(plans, () => true);
-    expect(learn).toHaveBeenCalledTimes(1);
-    expect(learn).toHaveBeenCalledWith(features, [{ step: 0, ...target }, { step: 1, ...target }]);
+    expect(training.record(policy, features, { action: { pedal: 1, steering: -1, gear: -1 }, ...motion }, 1000)).toEqual([]);
+    expect(training.record(policy, undefined, target, 1200)).toEqual([]);
+    expect(training.record(policy, undefined, target, 1400)).toEqual([]);
+    expect(training.record(policy, undefined, target, 2401)).toMatchObject([
+        { origin: features, targets: [{ step: 0, ...target }, { step: 1, ...target }] },
+    ]);
 });
 
 it('uses configured reward coefficients and freshness instead of current defaults', () => {

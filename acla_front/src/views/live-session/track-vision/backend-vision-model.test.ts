@@ -7,6 +7,15 @@ const metadata: BackendVisionModel = {
     sha256: 'b'.repeat(64), sizeBytes: 4, downloadPath: `/ai-model/ultralytics/${'a'.repeat(24)}/file`,
 };
 const catalogueModel = { ...metadata, _id: metadata.id, createdAt: '2026-10-15T12:00:00Z', metadata: { imgsz: 768 } };
+const layerNames = ['road-surface', 'driving-use'];
+const companionId = 'b'.repeat(24);
+const primaryLayer = { ...catalogueModel, classNames: ['asphalt road', 'curb'], metadata: {
+    imgsz: 768, segmentationLayer: 'road-surface', segmentationLayers: layerNames, segmentationPrimary: true,
+    segmentationLayerModelIds: { 'driving-use': companionId },
+} };
+const companionLayer = { ...catalogueModel, _id: companionId, name: 'track-driving-use', classNames: ['alternative road', 'directly drivable'], metadata: {
+    imgsz: 512, segmentationLayer: 'driving-use', segmentationLayers: layerNames, segmentationPrimary: false,
+} };
 const positionMetadata: BackendVisionModel = { ...metadata, name: 'track-position', task: 'position',
     classNames: ['reference_delta_x', 'reference_delta_y', 'reference_delta_z'] };
 const localCoordinates = { coordinateFrame: 'car_local', coordinateAxes: ['right', 'forward', 'up'] };
@@ -249,7 +258,6 @@ it.each([
 
 describe.each([
     { task: 'position', model: positionCatalogueModel, load: () => loadBackendPositionModel() },
-    { task: 'segment', model: catalogueModel, load: () => loadBackendSegmentationModel() },
 ])('$task model selection', ({ model, load }) => {
     it('selects the latest upload date for the exact model name and task, regardless of catalogue order', async () => {
         const older = { ...model, _id: 'f'.repeat(24), createdAt: '2026-10-15T12:30:00Z', updatedAt: '2026-10-16T12:00:00Z' };
@@ -291,28 +299,66 @@ describe.each([
     });
 });
 
-it('downloads and coalesces each separate ONNX model at its published resolution', async () => {
+it('loads the latest layered segmentation and its exact linked companion at their published resolutions', async () => {
     const position = { ...positionCatalogueModel, _id: 'c'.repeat(24) };
-    (apiService.get as jest.Mock).mockResolvedValue({ data: [catalogueModel, position,
-        { ...catalogueModel, filename: 'best.pt', createdAt: '2026-10-18T12:00:00Z' }] });
+    (apiService.get as jest.Mock).mockImplementation(async (path: string) => ({ data: path.endsWith(companionId) ? companionLayer : [
+        { ...catalogueModel, createdAt: '2026-10-18T12:00:00Z' },
+        { ...primaryLayer, _id: 'd'.repeat(24), createdAt: '2026-10-14T12:00:00Z' },
+        position, primaryLayer,
+    ] }));
     prepare.mockImplementation(async (_model, bytes) => bytes ? new Uint8Array(bytes) : null);
     const [segment, sameSegment, regression, sameRegression] = await Promise.all([
         loadBackendSegmentationModel(), loadBackendSegmentationModel(), loadBackendPositionModel(), loadBackendPositionModel(),
     ]);
     expect(segment).toBe(sameSegment);
     expect(regression).toBe(sameRegression);
-    expect(segment).toMatchObject({ inputSize: 768, metadata });
+    expect(segment).toMatchObject([
+        { name: 'road-surface', inputSize: 768, metadata: { id: primaryLayer._id, classNames: primaryLayer.classNames } },
+        { name: 'driving-use', inputSize: 512, metadata: { id: companionId, classNames: companionLayer.classNames } },
+    ]);
     expect(regression).toMatchObject({ inputSize: 512, metadata: { id: position._id, task: 'position' } });
-    expect(apiService.get).toHaveBeenCalledTimes(2);
+    expect(apiService.get).toHaveBeenCalledTimes(3);
     expect(apiService.get).toHaveBeenCalledWith('/ai-model/ultralytics', { name: 'track-segments' });
-    expect(apiService.getBinary).toHaveBeenCalledTimes(2);
+    expect(apiService.get).toHaveBeenCalledWith(`/ai-model/ultralytics/${companionId}`);
+    expect(apiService.getBinary).toHaveBeenCalledTimes(3);
     expect(apiService.getBinary).toHaveBeenCalledWith(metadata.downloadPath, { timeoutMs: 300000 });
+    expect(apiService.getBinary).toHaveBeenCalledWith(`/ai-model/ultralytics/${companionId}/file`, { timeoutMs: 300000 });
     expect(apiService.getBinary).toHaveBeenCalledWith(`/ai-model/ultralytics/${position._id}/file`, { timeoutMs: 300000 });
 });
 
 it.each([undefined, '768', 0, 518, 4096])('rejects an unusable segmentation input size (%s)', async (imgsz) => {
-    (apiService.get as jest.Mock).mockResolvedValue({ data: [{ ...catalogueModel, metadata: { imgsz } }] });
+    (apiService.get as jest.Mock).mockResolvedValueOnce({ data: [primaryLayer] })
+        .mockResolvedValueOnce({ data: { ...companionLayer, metadata: { ...companionLayer.metadata, imgsz } } });
     await expect(loadBackendSegmentationModel()).rejects.toThrow('metadata.imgsz');
+    expect(prepare).not.toHaveBeenCalled();
+});
+
+it('skips segmentation releases without named layers', async () => {
+    (apiService.get as jest.Mock).mockResolvedValue({ data: [catalogueModel] });
+    await expect(loadBackendSegmentationModel()).resolves.toBeNull();
+    expect(prepare).not.toHaveBeenCalled();
+});
+
+it('rejects incomplete segmentation manifests before any weight is downloaded', async () => {
+    (apiService.get as jest.Mock).mockResolvedValue({ data: [{ ...primaryLayer,
+        metadata: { ...primaryLayer.metadata, segmentationLayerModelIds: {} } }] });
+    await expect(loadBackendSegmentationModel()).rejects.toThrow('invalid layer manifest');
+    expect(prepare).not.toHaveBeenCalled();
+});
+
+it.each([
+    { ...companionLayer, _id: 'e'.repeat(24) },
+    { ...companionLayer, metadata: { ...companionLayer.metadata, segmentationLayers: [...layerNames].reverse() } },
+])('rejects a mismatched linked companion before preparing any weights', async (companion) => {
+    (apiService.get as jest.Mock).mockResolvedValueOnce({ data: [primaryLayer] }).mockResolvedValueOnce({ data: companion });
+    await expect(loadBackendSegmentationModel()).rejects.toThrow('does not match the published layers');
+    expect(prepare).not.toHaveBeenCalled();
+});
+
+it('rejects ambiguous labels across segmentation layers before preparing any weights', async () => {
+    (apiService.get as jest.Mock).mockResolvedValueOnce({ data: [primaryLayer] })
+        .mockResolvedValueOnce({ data: { ...companionLayer, classNames: [...companionLayer.classNames, ' Asphalt  Road '] } });
+    await expect(loadBackendSegmentationModel()).rejects.toThrow('must have distinct labels');
     expect(prepare).not.toHaveBeenCalled();
 });
 

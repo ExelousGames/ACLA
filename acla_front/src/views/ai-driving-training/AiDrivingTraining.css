@@ -55,7 +55,30 @@
 .driving-sampling-fields input, .driving-recorded-batch input, .driving-exploration-fields input, .driving-exploration-fields select { box-sizing: border-box; min-width: 0; width: 100%; padding: 8px; border: 1px solid #3a414d; border-radius: 6px; background: #232934; color: #edf3f2; color-scheme: dark; }
 .driving-sampling-fields input:focus-visible, .driving-recorded-batch input:focus-visible, .driving-exploration-fields input:focus-visible, .driving-exploration-fields select:focus-visible { outline: 2px solid #00e676; outline-offset: 3px; }
 .driving-exploration-fields select:disabled { opacity: .4; }
-.driving-recorded-method { max-width: 280px; margin-top: 14px; }
+.driving-option { display: flex; align-items: center; gap: 11px; width: fit-content; min-height: 32px; margin-top: 8px; font-size: 15px; font-weight: 600; cursor: pointer; }
+.driving-option input { appearance: auto; flex: none; width: 24px; height: 24px; margin: 0; cursor: inherit; }
+.driving-option:has(input:disabled) { opacity: .55; cursor: default; }
+.driving-option input:focus-visible { outline: 2px solid var(--lp-green, #00e676); outline-offset: 3px; }
+@media (forced-colors: none) {
+    .driving-option input {
+        appearance: none;
+        display: grid;
+        place-items: center;
+        box-sizing: border-box;
+        border: 1px solid #8792a1;
+        border-radius: 5px;
+        background: #232934;
+    }
+    .driving-option input:checked { border-color: var(--lp-green, #00e676); background: var(--lp-green, #00e676); }
+    .driving-option input:checked::before {
+        content: '';
+        width: 6px;
+        height: 11px;
+        border: solid #101820;
+        border-width: 0 2.5px 2.5px 0;
+        transform: translateY(-1px) rotate(45deg);
+    }
+}
 .driving-sampling-weights .driving-buttons { align-items: center; }
 .driving-recorded-batch-settings { display: flex; flex-wrap: wrap; gap: 12px 24px; }
 .driving-sampling-weights .driving-recorded-batch { align-items: end; margin-top: 0; }
@@ -81,20 +104,6 @@
 .driving-centerline-behind-key::before { width: 12px; border-top: 2px dashed #a3adb7; }
 .driving-centerline-ahead-key::before { width: 12px; border-top: 2px solid var(--lp-green, #00e676); }
 .driving-centerline-origin-key::before { width: 5px; height: 5px; border: 1px solid #edf3f2; border-radius: 50%; }
-.driving-plan-diagnostics { margin-top: 22px; }
-.driving-plan-diagnostics h3 { margin: 0; font-size: 14px; }
-.driving-plan-diagnostics h4, .driving-plan-diagnostics-select { margin: 16px 0 0; font-size: 13px; }
-.driving-plan-diagnostics-select { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.driving-plan-diagnostics-select select { max-width: 100%; padding: 8px; border: 1px solid #3a414d; border-radius: 6px; background: #232934; color: #edf3f2; }
-.driving-plan-diagnostics-select select:focus-visible,
-.driving-plan-diagnostics-scroll:focus-visible { outline: 2px solid #00e676; outline-offset: 3px; }
-.driving-plan-diagnostics-scroll { overflow: auto; max-height: 24rem; margin-top: 12px; }
-.driving-plan-diagnostics table { width: 100%; border-spacing: 0; font-size: 12px; font-variant-numeric: tabular-nums; }
-.driving-plan-diagnostics th, .driving-plan-diagnostics td { padding: 8px; border-bottom: 1px solid #ffffff0d; text-align: right; white-space: nowrap; }
-.driving-plan-diagnostics th { font-weight: 500; }
-.driving-plan-diagnostics thead th { position: sticky; top: 0; background: #232934; }
-.driving-plan-diagnostics th:first-child { text-align: left; }
-.driving-plan-diagnostics-overview th { white-space: normal; }
 .driving-input-delays { grid-column: 1 / -1; }
 .driving-profiling-toggle { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .driving-profiling-toggle input { margin: 0; accent-color: var(--lp-green, #00e676); }

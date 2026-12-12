@@ -2,7 +2,7 @@
 import type { Tensor } from 'onnxruntime-web';
 import { VISION_INPUT_SIZE } from './vision-config';
 import type { MaskRegion } from './world-mask';
-import { letterbox } from './yolo-segmentation';
+import { letterboxRect } from './yolo-segmentation';
 
 export interface GpuImageGeometry {
     rect: [number, number, number, number];
@@ -11,8 +11,7 @@ export interface GpuImageGeometry {
 
 export function imageGeometry(frame: HTMLCanvasElement, size: number, depth: boolean, region?: MaskRegion): GpuImageGeometry {
     const grid = depth ? VISION_INPUT_SIZE : size;
-    const box = letterbox(frame.width, frame.height, grid);
-    return { rect: [box.padX / grid, box.padY / grid, box.resizedWidth / grid, box.resizedHeight / grid],
+    return { rect: letterboxRect(frame.width, frame.height, grid),
         region: depth && region ? { ...region, mask: region.mask.slice() } : undefined };
 }
 

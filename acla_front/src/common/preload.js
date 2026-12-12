@@ -8,6 +8,17 @@ contextBridge.exposeInMainWorld('drivingModelFiles', {
     read: (filePath) => ipcRenderer.invoke('driving-model-read', filePath),
     write: (filePath, json) => ipcRenderer.invoke('driving-model-write', filePath, json),
 });
+contextBridge.exposeInMainWorld('preparedDrivingSamples', {
+    selectWorkingFolder: (file, relativePath = file.webkitRelativePath) =>
+        ipcRenderer.invoke('prepared-driving-samples-select-folder', webUtils.getPathForFile(file), relativePath),
+    begin: (folder) => ipcRenderer.invoke('prepared-driving-samples-begin', folder),
+    append: (token, samples) => ipcRenderer.invoke('prepared-driving-samples-append', token, samples),
+    commit: (token, metadata) => ipcRenderer.invoke('prepared-driving-samples-commit', token, metadata),
+    cancel: (token) => ipcRenderer.invoke('prepared-driving-samples-cancel', token),
+    open: (folder) => ipcRenderer.invoke('prepared-driving-samples-open', folder),
+    read: (token, index) => ipcRenderer.invoke('prepared-driving-samples-read', token, index),
+    close: (token) => ipcRenderer.invoke('prepared-driving-samples-close', token),
+});
 contextBridge.exposeInMainWorld('virtualController', {
     readPhysicalControls: () => ipcRenderer.invoke('virtual-controller-read-physical'),
     connect: (options) => ipcRenderer.invoke('virtual-controller-connect', options),

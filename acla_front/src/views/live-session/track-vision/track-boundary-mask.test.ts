@@ -2,8 +2,8 @@ import { createSegmentationLayers } from './segmentation-layers';
 import { createTrackBoundaryMask } from './track-boundary-mask';
 
 function outline(rows: string[], confidence = 0.9) {
-    const labels = ['track', 'curb', 'grass', 'sand', 'Outfield asphalt road', 'car', 'fence', 'other', 'car interior'];
-    const symbols = 'tcgsaCfoi';
+    const labels = ['track', 'curb', 'grass', 'sand', 'Outfield asphalt road', 'car', 'fence', 'other', 'car interior', 'alternative road'];
+    const symbols = 'tcgsaCfoid';
     const pixels = rows.join(''), width = rows[0].length, height = rows.length;
     const layers = createSegmentationLayers({ task: 'segment', width, height, classNames: labels,
         instances: labels.map((_, classId) => ({ classId, confidence: classId === 0 ? 0.9 : confidence,
@@ -25,7 +25,7 @@ it('retains track edges when nearby surface labels are absent or low confidence'
     expect(outline(['..c.tttttt.g..'], 0.64)).toEqual(['....tttttt....']);
 });
 
-it.each(['C', 'f', 'o'])('does not bridge %s to reach a roadside label', (obstacle) => {
+it.each(['C', 'f', 'o', 'd'])('does not bridge %s to reach a roadside label', (obstacle) => {
     expect(outline([`.c${obstacle}.tttttt.${obstacle}g.`])).toEqual(['....tttttt....']);
 });
 
@@ -48,6 +48,8 @@ it('does not fill a long missing section or an excluded surface inside the corri
     expect(outline(['..c.tttttt.g..', '..c........g..', '..c........g..', '..c........g..', '..c.tttttt.g..']))
         .toEqual(['...tttttttt...', '..............', '..............', '..............', '...tttttttt...']);
     expect(outline(['..c.tttttt.g..', '..c....o...g..', '..c.tttttt.g..']))
+        .toEqual(['...tttttttt...', '..............', '...tttttttt...']);
+    expect(outline(['..c.tttttt.g..', '..c....d...g..', '..c.tttttt.g..']))
         .toEqual(['...tttttttt...', '..............', '...tttttttt...']);
 });
 

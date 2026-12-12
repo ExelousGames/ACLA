@@ -45,18 +45,26 @@ it('imports split UTF-8, BOM, CRLF, blank lines and an unterminated final line f
     expect(stream.locked).toBe(false);
 });
 
-it('keeps only the telemetry fields needed for driving replay', async () => {
+it('keeps replay telemetry and stores only the player’s trajectory point separately', async () => {
     const text = jsonl({
         Graphics_analyst_session_time: 0,
         Graphics_game_time: 7,
         Graphics_session_time_left: 64000,
-        Graphics_car_coordinates: Array.from({ length: 60 }, () => ({ x: 1, y: 2, z: 3 })),
+        Graphics_status: 2,
+        Graphics_player_car_id: 3,
+        Graphics_car_id: Array.from({ length: 60 }, (_, slot) => slot + 1),
+        Graphics_car_coordinates: Array.from({ length: 60 }, (_, slot) => slot === 2
+            ? { x: 1, y: 2, z: 3 } : { x: 10, y: 20, z: 30 }),
+        Physics_heading: 0.1,
+        Physics_pitch: 0,
+        Physics_roll: -0.1,
         Physics_fuel: 18.125,
         Physics_ignition_on: true,
         Physics_gear: 3,
     });
     const replay = await parseRecordedDrivingSessionStream(byteStream(text), 'acc');
-    expect(replay.rows[0].sample).toEqual({ Graphics_session_time_left: 64000, Physics_gear: 3 });
+    expect(replay.rows[0].sample).toEqual({ Graphics_session_time_left: 64000, Graphics_status: 2, Physics_gear: 3 });
+    expect(replay.rows[0].trajectory).toEqual({ playerId: 3, position: { x: 1, y: 2, z: 3 }, heading: 0.1, pitch: 0, roll: -0.1 });
 });
 
 it.each([

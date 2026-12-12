@@ -3,7 +3,7 @@ import { drivingGruDeltaWidth } from './driving-gru-shaders';
 import { DRIVING_CAMERA_CONV_HEIGHT, drivingCameraConvInputs, DRIVING_CAMERA_CONV_OUTPUTS, DRIVING_CAMERA_CONV_WIDTH,
     DRIVING_CAMERA_FILTERS, DRIVING_CAMERA_KERNEL_SIZE, DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH } from './driving-vision-frame';
 
-/** Encode the Track Vision grids before the dense projection into the GRU. */
+/** Convolve all segmentation layer classes and relative depth before the dense projection into the GRU. */
 export function drivingCameraShaders(config: DrivingModelConfig): Record<string, string> {
     const projected = drivingCameraInputs(config);
     const convolution = `

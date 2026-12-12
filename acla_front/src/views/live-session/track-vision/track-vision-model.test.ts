@@ -27,14 +27,22 @@ const session = () => ({
     release: jest.fn().mockResolvedValue(undefined),
 });
 
-it('loads segmentation ONNX separately and runs only its image input at its published resolution', async () => {
-    const bytes = new ArrayBuffer(16);
-    (loadBackendSegmentationModel as jest.Mock).mockResolvedValue({ bytes, inputSize: 512,
-        metadata: { name: 'track-segments', classNames: ['track', 'curb'] } });
+const primaryLayer = { name: 'road-surface', bytes: new ArrayBuffer(16), inputSize: 512,
+    metadata: { name: 'track-segments', classNames: ['asphalt road', 'curb'] } };
+const companionLayer = { name: 'driving-use', bytes: new ArrayBuffer(24), inputSize: 768,
+    metadata: { name: 'track-driving-use', classNames: ['alternative road', 'directly drivable'] } };
+
+it('runs every segmentation graph on the same capture at its published resolution', async () => {
+    (loadBackendSegmentationModel as jest.Mock).mockResolvedValue([primaryLayer, companionLayer]);
+    const companion = session();
     gpu.outputNames = ['output0', 'output1'];
+    companion.outputNames = gpu.outputNames;
     const predictions = tensor([1, 7, 1], new Float32Array([256, 256, 256, 256, 0.9, 0, 1]));
     const prototypes = tensor([1, 1, 4, 4], new Float32Array(16).fill(1));
     gpu.run.mockResolvedValue({ output1: prototypes, output0: predictions });
+    companion.run.mockResolvedValue({ output0: tensor([1, 7, 1], new Float32Array(7)),
+        output1: tensor([1, 1, 8, 8], new Float32Array(64)) });
+    (gpuRuntime.InferenceSession.create as jest.Mock).mockResolvedValueOnce(gpu).mockResolvedValueOnce(companion);
     const drawImage = jest.fn();
     jest.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
         fillRect: jest.fn(), drawImage, getImageData: () => ({ data: new Uint8ClampedArray(512 * 512 * 4).fill(255) }),
@@ -51,18 +59,22 @@ it('loads segmentation ONNX separately and runs only its image input at its publ
     const priorWork = runWithVisionGpuQueue(async () => { now += 11; });
     const result = await model.detect(frame, 0.5);
     await priorWork;
-    expect(result.inferenceTiming).toEqual({ queueMs: 11, inputMs: 3, runMs: 20, outputMs: 0 });
-    expect(result.inferenceMs).toBe(34);
-    expect(gpuRuntime.InferenceSession.create).toHaveBeenCalledWith(bytes, { executionProviders: ['webgpu'], preferredOutputLocation: 'gpu-buffer' });
+    expect(result.inferenceTiming).toEqual({ queueMs: 11, inputMs: 6, runMs: 20, outputMs: 0 });
+    expect(result.inferenceMs).toBe(37);
+    const options = { executionProviders: ['webgpu'], preferredOutputLocation: 'gpu-buffer' };
+    expect(gpuRuntime.InferenceSession.create).toHaveBeenNthCalledWith(1, primaryLayer.bytes, options);
+    expect(gpuRuntime.InferenceSession.create).toHaveBeenNthCalledWith(2, companionLayer.bytes, options);
     expect(readVisionModel).not.toHaveBeenCalled();
     expect(gpu.run).toHaveBeenLastCalledWith({ images: expect.objectContaining({ dims: [1, 3, 512, 512] }) });
+    expect(companion.run).toHaveBeenLastCalledWith({ images: expect.objectContaining({ dims: [1, 3, 768, 768] }) });
     expect(drawImage).not.toHaveBeenCalled();
     expect(device.calls.queue.copyExternalImageToTexture).toHaveBeenCalledWith({ source: frame }, expect.anything(), [1280, 720]);
     expect(gpu.run.mock.calls[1][0].images.location).toBe('gpu-buffer');
     expect(device.calls.queue.writeBuffer).toHaveBeenCalledWith(expect.anything(), 0,
         new Float32Array([512, 512, 0, 0, 0, 112 / 512, 1, 288 / 512, 0, 0, 0, 0]));
-    expect(result).toMatchObject({ task: 'segment', classNames: ['track', 'curb'], width: 4, height: 4,
-        instances: [], gpu: expect.anything() });
+    expect(result).toMatchObject({ task: 'segment', classNames: ['asphalt road', 'curb', 'alternative road', 'directly drivable'],
+        segmentationLayers: [primaryLayer, companionLayer].map(({ name, metadata }) => ({ name, classNames: metadata.classNames })),
+        width: 4, height: 4, instances: [], gpu: expect.anything() });
     expect(predictions.getData).not.toHaveBeenCalled();
     expect(prototypes.getData).not.toHaveBeenCalled();
     expect(device.calls.queue.onSubmittedWorkDone).not.toHaveBeenCalled();
@@ -72,6 +84,7 @@ it('loads segmentation ONNX separately and runs only its image input at its publ
     expect(prototypes.dispose).toHaveBeenCalledTimes(3);
     await model.dispose();
     expect(gpu.release).toHaveBeenCalledTimes(1);
+    expect(companion.release).toHaveBeenCalledTimes(1);
 });
 
 it('reports missing segmentation independently of position', async () => {
@@ -80,13 +93,40 @@ it('reports missing segmentation independently of position', async () => {
     expect(gpuRuntime.InferenceSession.create).not.toHaveBeenCalled();
 });
 
-it('releases a segmentation session when its output does not match its labels', async () => {
-    (loadBackendSegmentationModel as jest.Mock).mockResolvedValue({ bytes: new ArrayBuffer(16), inputSize: 512,
-        metadata: { name: 'track-segments', classNames: ['track', 'curb'] } });
+it('releases all segmentation sessions when a companion output does not match its labels', async () => {
+    (loadBackendSegmentationModel as jest.Mock).mockResolvedValue([primaryLayer, companionLayer]);
+    const companion = session();
     gpu.outputNames = ['output0', 'output1'];
-    gpu.run.mockResolvedValue({ output0: tensor([1, 8, 1], new Float32Array(8)), output1: tensor([1, 1, 4, 4], new Float32Array(16)) });
+    companion.outputNames = gpu.outputNames;
+    const prototype = tensor([1, 1, 4, 4], new Float32Array(16));
+    gpu.run.mockResolvedValue({ output0: tensor([1, 7, 1], new Float32Array(7)), output1: prototype });
+    companion.run.mockResolvedValue({ output0: tensor([1, 8, 1], new Float32Array(8)), output1: prototype });
+    (gpuRuntime.InferenceSession.create as jest.Mock).mockResolvedValueOnce(gpu).mockResolvedValueOnce(companion);
     await expect(TrackVisionModel.loadBackend()).rejects.toThrow('backend labels');
     expect(gpu.release).toHaveBeenCalledTimes(1);
+    expect(companion.release).toHaveBeenCalledTimes(1);
+});
+
+it('discards partial masks on a companion failure and reuses equal-size input when retrying the frame', async () => {
+    (loadBackendSegmentationModel as jest.Mock).mockResolvedValue([primaryLayer, { ...companionLayer, inputSize: primaryLayer.inputSize }]);
+    const companion = session();
+    gpu.outputNames = companion.outputNames = ['output0', 'output1'];
+    const outputs = { output0: tensor([1, 7, 1], new Float32Array(7)), output1: tensor([1, 1, 4, 4], new Float32Array(16)) };
+    gpu.run.mockResolvedValue(outputs);
+    companion.run.mockResolvedValue(outputs);
+    (gpuRuntime.InferenceSession.create as jest.Mock).mockResolvedValueOnce(gpu).mockResolvedValueOnce(companion);
+    const model = await TrackVisionModel.loadBackend();
+    const frame = document.createElement('canvas');
+    device.calls.createBuffer.mockClear();
+    companion.run.mockRejectedValueOnce(new Error('Companion inference failed'));
+    await expect(model.detect(frame, 0.5)).rejects.toThrow('Companion inference failed');
+    const masks = device.calls.createBuffer.mock.results.map(({ value }) => value).find(({ size }) => size === 30 * 4 * 4);
+    expect(masks?.destroy).toHaveBeenCalledTimes(1);
+    expect(device.calls.queue.copyExternalImageToTexture).toHaveBeenCalledTimes(1);
+    await expect(model.detect(frame, 0.5)).resolves.toMatchObject({ task: 'segment', width: 4, height: 4 });
+    expect(device.calls.queue.copyExternalImageToTexture).toHaveBeenCalledTimes(2);
+    expect(companion.run.mock.calls[2][0].images).toBe(gpu.run.mock.calls[2][0].images);
+    await model.dispose();
 });
 let gpu: ReturnType<typeof session>;
 let device: ReturnType<typeof mockGpuDevice>;

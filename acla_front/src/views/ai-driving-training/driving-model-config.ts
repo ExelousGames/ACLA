@@ -11,7 +11,7 @@ export type RecordedSamplingCategory = typeof RECORDED_SAMPLING_CATEGORIES[numbe
 export type RecordedSamplingWeights = Record<RecordedSamplingCategory, number>;
 export type DrivingExplorationMode = 'random' | 'mpc';
 export type DrivingModelConfig = Omit<typeof defaults, 'segmentationLabels' | 'recordedSamplingWeights' | 'learning'> & {
-    /** Segmentation model class names in class ID order. Empty until camera inputs are bound. */
+    /** Class names in segmentation layer order, then class ID order within each layer. Empty until bound. */
     segmentationLabels: string[];
     recordedSamplingWeights: RecordedSamplingWeights;
     learning: Omit<typeof defaults.learning, 'explorationMode'> & { explorationMode: DrivingExplorationMode };
@@ -84,7 +84,6 @@ function migrateRecordedSamplingWeights(value: unknown): RecordedSamplingWeights
 export const DRIVING_ANALOG_AXES = 2;
 export const DRIVING_GRU_GATES = 3;
 export const DRIVING_HISTORY_FRAMES = 3;
-export const DRIVING_DEMONSTRATION_BACKLOG = 512;
 export const DRIVING_MIN_GEAR = -1;
 export const DRIVING_MAX_GEAR = 10;
 export const DRIVING_FORWARD_TARGET = 1;
@@ -127,7 +126,7 @@ const compatibleLearningKeys = ['throttleExplorationSpeedLimitKmh', 'exploration
     'explorationPlanIntervalSeconds', 'reverseExplorationEnabled', 'reverseExplorationDurationSeconds', 'reverseSteeringExploration'] as const;
 const retiredLearningKeys = ['directedExplorationEnabled', 'directedSteeringMin', 'directedSteeringMax',
     'directedSteeringSamples', 'directedPedalMin', 'directedPedalMax', 'directedPedalSamples',
-    'maneuverExplorationEnabled', 'planTargetToleranceMs'] as const;
+    'maneuverExplorationEnabled', 'planTargetToleranceMs', 'actionEpsilon'] as const;
 
 export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } = {}): DrivingModelConfig {
     const outputs = (value as Partial<DrivingModelConfig> | null)?.actions?.outputs;
@@ -143,19 +142,16 @@ export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } =
     const saved = value as { observation?: { cameraEncoding?: unknown; centerlineEncoding?: unknown; visionEncoding?: unknown; features?: unknown };
         memory?: { encoding?: unknown; intervalMs?: unknown; windowMs?: unknown; features?: unknown };
         network?: { type?: unknown } } | null;
+    const visionEncoding = saved?.observation?.visionEncoding;
+    if (typeof visionEncoding === 'string' && visionEncoding.startsWith('track-vision-segmentation-depth-')) {
+        throw new Error('This Kestrel model configuration uses single-layer segmentation. Choose New model to train with multilayer Track Vision segmentation and depth.');
+    }
     if (saved?.observation?.cameraEncoding === 'rgb-bytes-cnn' || saved?.network?.type === 'cnn-gru') {
         throw new Error('This checkpoint uses the retired camera CNN. Create a new model file to train with Track Vision segmentation and depth.');
     }
     const usesMapBinCenterline = saved?.observation?.centerlineEncoding === 'fixed-map-resolution-relative-xyz';
     if (saved?.observation?.centerlineEncoding === 'map-resolution-relative-xyz' || (usesMapBinCenterline && !allowLegacyBlank)) {
         throw new Error('This checkpoint uses the previous centerline encoding. Create a new model file to train with distance-based centerline samples.');
-    }
-    if (saved?.observation?.visionEncoding === 'track-vision-segmentation-depth-64x36-v2') {
-        if (!allowLegacyBlank) {
-            throw new Error('This checkpoint uses grouped segmentation channels. Create a new model file to train with the segmentation model’s labels.');
-        }
-        value = { ...saved, segmentationLabels: [],
-            observation: { ...saved.observation, visionEncoding: defaults.observation.visionEncoding } };
     }
     if (usesMapBinCenterline) {
         // Blank files contain settings only. Learned weights depend on the original sample spacing.
@@ -310,7 +306,6 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
         || c.aggression > 100 || l.discount > 1 || drivingExplorationSigmas(c).some((sigma) => sigma < 1e-6)
         || l.entropyTemperature <= 0 || l.targetTau <= 0 || l.targetTau > 1
         || !integer(l.replayCapacity, 1, 2048) || !integer(l.replayBatchSize, 1, 64) || l.replayBatchSize > l.replayCapacity
-        || l.actionEpsilon < 1e-9 || l.actionEpsilon >= 0.5
         || l.shiftTemperature < 0.001 || l.shiftTemperature > 1
         || !integer(l.throttleExplorationSpeedLimitKmh, 0, defaults.learning.throttleExplorationSpeedLimitKmh)
         || drivingExplorationFrequencies(c).some((frequency) => frequency < 0.1 || frequency > 10)
