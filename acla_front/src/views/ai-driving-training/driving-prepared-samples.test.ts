@@ -17,7 +17,7 @@ function mockBinaryStorage() {
         selectWorkingFolder: jest.fn(),
         begin: jest.fn(async () => 'write'),
         append: async (_token, batch) => { batches.push(deserialize(serialize(batch))); },
-        merge: jest.fn(),
+        listSessions: jest.fn(),
         commit: async (_token, value) => { metadata = deserialize(serialize(value)); },
         cancel: jest.fn(),
         open: async () => ({ token: 'read', metadata, batchCount: batches.length }),

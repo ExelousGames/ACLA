@@ -60,6 +60,7 @@ export async function extractRecordings(jobs: ExtractionJob[], openWriter: OpenP
     // A snapshot fixes layer ordering across workers. Each worker builds its own two inference sessions.
     const workers: Worker[] = [];
     const outputs: PreparedClipOutput[] = [];
+    const opening: Promise<PreparedClipOutput>[] = [];
     let abort!: () => void;
     const stopped = new Promise<never>((_, reject) => { abort = () => reject(cancelled()); });
     signal.addEventListener('abort', abort, { once: true });
@@ -67,7 +68,7 @@ export async function extractRecordings(jobs: ExtractionJob[], openWriter: OpenP
         const [weights, { createRecordedWorker }] = await Promise.race([stopped,
             Promise.all([loadRecordedVisionWeights(), import('./create-recorded-worker')])]);
         for (let index = 0; index < workerCount; index++) {
-            outputs.push(await openWriter().catch(error => failed(index, error)));
+            outputs.push(await openWriter(index).catch(error => failed(index, error)));
             if (signal.aborted) throw cancelled();
         }
         let next = workerCount;
@@ -99,13 +100,17 @@ export async function extractRecordings(jobs: ExtractionJob[], openWriter: OpenP
                             report();
                             break;
                         case 'complete':
-                            output.finishRecording(index, data.recording);
+                            await output.finishRecording(data.recording);
+                            if (closed || signal.aborted) return;
                             completedRecordings++;
                             if (next < jobs.length) {
                                 index = next++;
                                 previous = { clips: 0, frames: 0 };
                                 positions[slot] = starting(slot, index);
                                 report();
+                                if (closed || signal.aborted) return;
+                                opening[slot] = openWriter(index);
+                                output = await opening[slot];
                                 send({ type: 'extract', job: jobs[index] });
                             } else {
                                 positions[slot] = { ...positions[slot], status: 'complete', fraction: 1 };
@@ -126,5 +131,7 @@ export async function extractRecordings(jobs: ExtractionJob[], openWriter: OpenP
         signal.removeEventListener('abort', abort);
         // A failed or cancelled recording must also stop workers blocked on GPU work, decoding or telemetry.
         for (const worker of workers) worker.terminate();
+        // Let the caller see every writer token before it discards unfinished session files.
+        await Promise.allSettled(opening);
     }
 }

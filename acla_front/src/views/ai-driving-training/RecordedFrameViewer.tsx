@@ -61,10 +61,11 @@ export type { RecordedExtractionPosition } from './recorded-extraction-pool';
 export interface RecordedFrameViewerHandle {
     countTrainingClips(): number;
     trainingClipLabels(): (string | null)[];
+    extractionSelection(): { sessions: string[]; excluded: string[] };
     replay(consume: (frame: RecordedDrivingFrame) => Promise<void>, signal: AbortSignal,
         onProgress?: (position: RecordedReplayPosition) => void): Promise<void>;
     extract(openWriter: OpenPreparedClipWriter, signal: AbortSignal,
-        onProgress?: (position: RecordedExtractionPosition) => void, workerLimit?: number): Promise<void>;
+        onProgress?: (position: RecordedExtractionPosition) => void, workerLimit?: number, sessionKeys?: ReadonlySet<string>): Promise<void>;
 }
 interface Props {
     configuration: DrivingModelConfig;
@@ -96,6 +97,7 @@ const inferRecordedGame = (name?: string): DesktopGame => {
 const fileLabel = (file: File) => file.webkitRelativePath || file.name;
 const folderRelativePath = (file: File) => fileLabel(file).replace(/^[^/]+\//, '');
 const annotationLabel = (item: ListedAnnotation) => item.folderPath ?? item.name;
+const sessionKey = (item: TrainingAnnotation) => item.sessionKey ?? item.id;
 function outcomeSummary({ ranges, fullRecordingOutcome }: TrainingSelection) {
     const counts = { success: 0, failed: 0, unspecified: 0 };
     for (const { outcome } of ranges ?? [{ outcome: fullRecordingOutcome }]) counts[outcome ?? 'unspecified']++;
@@ -440,8 +442,10 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
             }
         }
     };
-    const extract: RecordedFrameViewerHandle['extract'] = async (openWriter, signal, onProgress, workerLimit) => {
-        const jobs = queued.map(item => ({ ...item, name: annotationLabel(item),
+    const extract: RecordedFrameViewerHandle['extract'] = async (openWriter, signal, onProgress, workerLimit, sessionKeys) => {
+        const pending = sessionKeys ? queued.filter(item => sessionKeys.has(sessionKey(item))) : queued;
+        if (sessionKeys && !pending.length) return;
+        const jobs = pending.map(item => ({ ...item, name: annotationLabel(item),
             game: item.selection.game ?? inferRecordedGame(item.selection.telemetryFileName) }));
         await runOperation('Extracting recordings', async active => {
             // Leave GPU memory for the requested workers while preview is paused.
@@ -587,6 +591,10 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         countTrainingClips,
         trainingClipLabels: () => Array.from(new Set(queued.flatMap(({ selection }) =>
             (selection.ranges ?? [{ label: selection.fullRecordingLabel }]).map(({ label }) => label?.trim() || null)))),
+        extractionSelection: () => ({
+            sessions: queued.map(sessionKey),
+            excluded: annotations.filter(item => !included.includes(item.id)).map(sessionKey),
+        }),
         replay,
         extract,
     }));

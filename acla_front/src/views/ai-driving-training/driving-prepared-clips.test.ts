@@ -1,5 +1,5 @@
-import { createPreparedClipWriter, forEachPreparedRecordedClip, prepareRecordedClips as prepareArchive, readPreparedRecordedClipsSummary,
-    type PreparedClipConsumer, type PreparedRecordedClip } from './driving-prepared-clips';
+import { createPreparedClipWriter, forEachPreparedRecordedClip, inspectPreparedRecordedClips, prepareRecordedClips as prepareArchive,
+    type OpenPreparedClipWriter, type PreparedClipConsumer, type PreparedRecordedClip } from './driving-prepared-clips';
 import { DEFAULT_DRIVING_CONFIG, DRIVING_HISTORY_FRAMES } from './driving-model-config';
 import { archiveRecordedVisionFrame, restoreRecordedVisionFrame } from './driving-recorded-input-archive';
 import { recordedTrainingRandom } from './driving-recorded-random';
@@ -9,45 +9,48 @@ import { trainingFixture } from './training-fixtures';
 const folder = 'C:/recordings';
 const active = () => true;
 const seed = () => recordedTrainingRandom(42, 'split');
+const selection = (...sessions: string[]) => ({ sessions, excluded: [] });
 
 function prepareRecordedClips(path: string, write: (consumer: PreparedClipConsumer) => Promise<void>, random: () => number,
-    running: () => boolean) {
-    return prepareArchive(path, async open => {
-        const output = await open();
+    running: () => boolean, key = 'a') {
+    return prepareArchive(path, selection(key), async open => {
+        const output = await open(0);
         const writer = createPreparedClipWriter(output.append, running);
         await write(writer);
-        output.finishRecording(0, await writer.finish());
+        await output.finishRecording(await writer.finish());
     }, random, running);
 }
 
 function mockArchive() {
-    let metadata: unknown;
-    const staged = new Map<string, unknown[][]>();
+    const files = new Map<string | undefined, { metadata: unknown; batches: unknown[][] }>();
+    const staged = new Map<string, { key?: string; batches: unknown[][] }>();
     let next = 0;
-    let batches: unknown[][] = [];
     const api = {
         selectWorkingFolder: jest.fn(),
-        begin: jest.fn(async () => {
+        listSessions: jest.fn(async () => Array.from(files.keys()).filter((key): key is string =>
+            key !== undefined && key !== 'dataset').sort()),
+        begin: jest.fn(async (_folder: string, key?: string) => {
             const token = String(++next);
-            staged.set(token, []);
+            staged.set(token, { key, batches: [] });
             return token;
         }),
-        append: jest.fn(async (token: string, batch: unknown[]) => { staged.get(token)!.push(batch); }),
-        merge: jest.fn(async (target: string, source: string, start: number, count: number) => {
-            staged.get(target)!.push(...staged.get(source)!.slice(start, start + count));
-        }),
-        commit: jest.fn(async (token: string, manifest: unknown) => {
-            metadata = manifest;
-            batches = staged.get(token) ?? [];
+        append: jest.fn(async (token: string, batch: unknown[]) => { staged.get(token)!.batches.push(batch); }),
+        commit: jest.fn(async (token: string, metadata: unknown) => {
+            const { key, batches } = staged.get(token)!;
+            files.set(key, { metadata, batches });
             staged.delete(token);
         }),
         cancel: jest.fn(async (token: string) => { staged.delete(token); }),
-        open: jest.fn(async () => metadata === undefined ? null : { token: 'read', metadata, batchCount: batches.length }),
-        read: jest.fn(async (_token: string, index: number) => batches[index]),
+        open: jest.fn(async (_folder: string, key?: string) => {
+            const file = files.get(key);
+            return file ? { token: key ?? 'legacy', metadata: file.metadata, batchCount: file.batches.length } : null;
+        }),
+        read: jest.fn(async (token: string, index: number) => files.get(token === 'legacy' ? undefined : token)!.batches[index]),
         close: jest.fn(),
     };
     window.preparedDrivingSamples = api;
-    return { api, staged, batches: () => batches };
+    const reads = () => api.read.mock.calls.filter(([token]) => token !== 'dataset').map(([, index]) => index);
+    return { api, staged, files, reads, batches: () => files.get('a')!.batches };
 }
 
 function clip(id: string, startSeconds: number, endSeconds: number, sourceId = 'video', telemetrySourceId = 'telemetry'): PreparedRecordedClip {
@@ -109,7 +112,7 @@ async function preparedLabelCoverage(inputs: PreparedRecordedClip[]) {
 afterEach(() => { delete window.preparedDrivingSamples; });
 
 it('saves full telemetry and every frame, and replays segmentation and depth without loading the original images', async () => {
-    const { api, batches } = mockArchive();
+    const { api, batches, reads } = mockArchive();
     const input = clip('first', 1, 4);
     const { observation } = trainingFixture();
     const vision = archiveRecordedVisionFrame(observation.vision);
@@ -120,11 +123,10 @@ it('saves full telemetry and every frame, and replays segmentation and depth wit
         await frame({ videoSampleTime: 1.04, image: image(), visionError: 'No depth' });
         await frame({ videoSampleTime: 4, image: image(), vision });
     }, seed(), active)).resolves.toEqual({ clipCount: 1, frameCount: 4, visionFrameCount: 3, clipLabels: [null], labels: [...vision.classNames] });
-    expect(batches()).toHaveLength(4);
     expect(batches()[3]).toHaveLength(4);
     expect(batches()[3][0]).toEqual({ type: 'image/png', bytes: Uint8Array.of(1, 2, 3).buffer });
     expect(api.read).not.toHaveBeenCalled();
-    const summary = await readPreparedRecordedClipsSummary(folder);
+    const { summary } = await inspectPreparedRecordedClips(folder);
     expect(summary?.frameCount).toBe(4);
     expect(api.read).not.toHaveBeenCalled();
 
@@ -139,12 +141,12 @@ it('saves full telemetry and every frame, and replays segmentation and depth wit
         }
     }, active)).resolves.toEqual(summary);
     expect(restored).toEqual([1, 1.025, 1.04, 4]);
-    expect(api.read.mock.calls.map(([, index]) => index)).toEqual([0, 1, 2]);
-    expect(api.close).toHaveBeenCalledTimes(2);
+    expect(reads()).toEqual([0, 1, 2]);
+    expect(api.close).toHaveBeenCalledWith('a');
 });
 
 it('tracks archive batches across skipped clips and images and stops reporting on cancellation', async () => {
-    const { api } = mockArchive();
+    const { api, reads } = mockArchive();
     await prepareRecordedClips(folder, async ({ beginClip, frame }) => {
         for (const input of [clip('skip', 0, 2), clip('keep', 3, 5)]) {
             await beginClip(input);
@@ -156,7 +158,7 @@ it('tracks archive batches across skipped clips and images and stops reporting o
         if (saved.clipId === 'skip') return;
         for await (const frame of frames) expect(frame.videoSampleTime).toBe(3);
     }, active, progress);
-    expect(api.read.mock.calls.map(([, index]) => index)).toEqual([0, 1, 4, 5, 6]);
+    expect(reads()).toEqual([0, 1, 4, 5, 6]);
     expect(progress.mock.calls).toEqual([[0, 8], [1, 8], [4, 8], [5, 8], [6, 8], [8, 8]]);
 
     progress.mockClear();
@@ -165,8 +167,8 @@ it('tracks archive batches across skipped clips and images and stops reporting o
     await expect(forEachPreparedRecordedClip(folder, async () => { running = false; }, () => running, progress))
         .resolves.toBeNull();
     expect(progress.mock.calls).toEqual([[0, 8], [1, 8]]);
-    expect(api.read).toHaveBeenCalledTimes(2);
-    expect(api.close).toHaveBeenCalledTimes(2);
+    expect(reads()).toEqual([0, 1]);
+    expect(api.close.mock.calls.filter(([token]) => token === 'a')).toHaveLength(2);
 });
 
 it('holds out an independent source and keeps transitively shared video and telemetry together', async () => {
@@ -351,91 +353,194 @@ it('cancels a partial writer, preserves the prior archive and rejects an incompl
     await expect(prepareRecordedClips(folder, async ({ beginClip }) => {
         await beginClip(clip('cancelled', 0, 2));
         preparing = false;
-    }, seed(), () => preparing)).resolves.toBeNull();
+    }, seed(), () => preparing, 'b')).resolves.toBeNull();
     expect(api.cancel).toHaveBeenCalledTimes(1);
-    await expect(readPreparedRecordedClipsSummary(folder)).resolves.toEqual(saved);
+    await expect(inspectPreparedRecordedClips(folder)).resolves.toEqual({ available: true, summary: saved });
     batches()[2].length = 0;
     await expect(forEachPreparedRecordedClip(folder, async (_clip, frames) => {
         for await (const frame of frames) expect(frame.videoSampleTime).toBe(0);
     }, active)).rejects.toThrow(/incomplete or unsupported/);
-    expect(api.close).toHaveBeenCalledTimes(2);
+    expect(api.close).toHaveBeenLastCalledWith('a');
 });
 
 it('leaves legacy prepared samples for the legacy reader', async () => {
-    const { api } = mockArchive();
-    await api.commit('legacy', { version: 6, sampleCount: 2 });
+    const { api, files } = mockArchive();
+    files.set(undefined, { metadata: { version: 6, sampleCount: 2 }, batches: [] });
     const consume = jest.fn();
-    await expect(readPreparedRecordedClipsSummary(folder)).resolves.toBeNull();
+    await expect(inspectPreparedRecordedClips(folder)).resolves.toEqual({ available: true, summary: null });
     await expect(forEachPreparedRecordedClip(folder, consume, active)).resolves.toBeNull();
     expect(consume).not.toHaveBeenCalled();
     expect(api.close).toHaveBeenCalledTimes(2);
 });
 
-it('merges worker ranges in selection order and splits the combined footage once, independent of completion order', async () => {
-    const { api, staged, batches } = mockArchive();
-    const inputs = [clip('a', 0, 1), clip('b', 0, 1, 'other-video', 'other-telemetry'), clip('c', 0, 1)];
-    await prepareRecordedClips(folder, async writer => {
-        for (const input of inputs) await writeTrainingFootage(writer, input);
-    }, seed(), active);
-    const serialManifest = api.commit.mock.calls[0][1];
-    expect(api.merge).not.toHaveBeenCalled();
-    const order: string[] = [];
-    const random = seed();
-    await prepareArchive(folder, async open => {
-        const slow = await open();
-        const fast = await open();
-        for (const index of [1, 2, 0]) {
-            const output = index ? fast : slow;
-            const writer = createPreparedClipWriter(output.append, active);
-            await writeTrainingFootage(writer, inputs[index]);
-            output.finishRecording(index, await writer.finish());
-        }
-        order.push('extracted');
-    }, () => {
-        expect(order[order.length - 1]).toBe('preparing');
-        return random();
-    }, active, DEFAULT_DRIVING_CONFIG, {
-        onMerge(completed, total, workerCount) { order.push(`${workerCount}: ${completed}/${total}`); },
-        onPrepare() { order.push('preparing'); },
+it('replays the saved split from a version 1 combined clip archive without any session files', async () => {
+    const { files, reads } = mockArchive();
+    const input = clip('legacy-clip', 0, 2);
+    const { session: { rows, ...session }, ...header } = input;
+    files.set(undefined, {
+        metadata: { format: 'recorded-driving-clips', version: 1, labels: [], clips: [
+            { id: input.clipId, label: null, rowCount: 2, rowBatches: 1, frameCount: 1, visionFrameCount: 0,
+                frameBatches: 1, split: { prefix: 'validation', cut: 1 } },
+        ] },
+        batches: [[{ ...header, session }], rows, [{ videoSampleTime: 0 }], [image()]],
     });
-    expect(order).toEqual(['extracted', '2: 0/12', '2: 4/12', '2: 8/12', '2: 12/12', 'preparing']);
-    expect(api.merge.mock.calls).toEqual([['4', '2', 0, 4], ['4', '3', 0, 4], ['4', '3', 4, 4]]);
-    expect(api.commit).toHaveBeenLastCalledWith('4', serialManifest);
-    expect(batches().filter((_, index) => index % 4 === 0).map(([header]) => header))
-        .toEqual(inputs.map(({ clipId }) => expect.objectContaining({ clipId })));
-    const restored: string[] = [];
-    await forEachPreparedRecordedClip(folder, async (saved, frames) => {
-        restored.push(saved.clipId);
-        for await (const frame of frames) expect(frame.vision).toBeDefined();
-    }, active);
-    expect(restored).toEqual(['a', 'b', 'c']);
-    expect(staged.size).toBe(0);
+    const extract = jest.fn();
+    await expect(prepareArchive(folder, selection(), extract, seed(), active)).resolves.toBeNull();
+    expect(extract).not.toHaveBeenCalled();
+    const { summary } = await inspectPreparedRecordedClips(folder);
+    expect(summary).toMatchObject({ clipCount: 1, frameCount: 1 });
+    await expect(forEachPreparedRecordedClip(folder, async (saved, frames, partition) => {
+        expect(saved).toEqual(input);
+        expect(partition(0)).toBe('validation');
+        expect(partition(1)).toBe('train');
+        for await (const frame of frames) expect(frame.videoSampleTime).toBe(0);
+    }, active)).resolves.toEqual(summary);
+    expect(reads()).toEqual([0, 1, 2]);
 });
 
-it.each(['stop', 'write error', 'duplicate', 'label mismatch'])('discards unpublished files on %s', async failure => {
-    const { api, staged } = mockArchive();
-    const prior = await prepareRecordedClips(folder, writer => writer.beginClip(clip('prior', 0, 1)), seed(), active);
-    let running = true;
+async function writeSession(open: OpenPreparedClipWriter, index: number, input: PreparedRecordedClip) {
+    const output = await open(index);
+    const writer = createPreparedClipWriter(output.append, active);
+    await writeTrainingFootage(writer, input);
+    await output.finishRecording(await writer.finish());
+}
+
+async function readPartitions() {
+    const clips = new Map<string, Map<number, string>>();
+    await forEachPreparedRecordedClip(folder, async (saved, frames, partition) => {
+        const assignments = new Map<number, string>();
+        clips.set(saved.clipId, assignments);
+        for await (const { videoSampleTime } of frames) assignments.set(videoSampleTime, partition(videoSampleTime));
+    }, active);
+    return clips;
+}
+
+it('extracts only new sessions and splits cached and overlapping new footage together in stable order', async () => {
+    const { api, files } = mockArchive();
+    const inputs = [clip('c', 0, 4), clip('b', 0, 3, 'other-video', 'other-telemetry'), clip('a', 1, 3)];
+    await prepareArchive(folder, selection('c'), open => writeSession(open, 0, inputs[0]), seed(), active);
+    const original = files.get('c');
     const onPrepare = jest.fn();
-    if (failure === 'write error') api.merge.mockRejectedValueOnce(new Error('disk full'));
-    const run = prepareArchive(folder, async open => {
-        for (const index of [0, 1]) {
-            const output = await open();
-            const writer = createPreparedClipWriter(output.append, active);
-            await writeTrainingFootage(writer, clip(failure === 'duplicate' ? 'same' : String(index), 0, 1));
-            const recording = await writer.finish();
-            if (index === 1 && failure === 'label mismatch') recording.labels = ['other'];
-            output.finishRecording(index, recording);
-        }
+    // Only the newly added recordings are still present in the source folder. The second worker completes first.
+    await prepareArchive(folder, selection('b', 'a'), async (open, missing) => {
+        expect(Array.from(missing)).toEqual(['b', 'a']);
+        await writeSession(open, 1, inputs[2]);
+        await writeSession(open, 0, inputs[1]);
+    }, seed(), active, DEFAULT_DRIVING_CONFIG, { onPrepare });
+    expect(onPrepare).toHaveBeenCalledWith(2, 1, true);
+    expect(files.get('c')).toBe(original);
+    const combined = await readPartitions();
+    expect(Array.from(combined.keys())).toEqual(['c', 'b', 'a']);
+    combined.get('a')!.forEach((partition, time) => expect(combined.get('c')!.get(time)).toBe(partition));
+
+    const extract = jest.fn();
+    const random = jest.fn();
+    api.begin.mockClear();
+    await prepareArchive(folder, selection('a', 'b', 'c'), extract, random, active, DEFAULT_DRIVING_CONFIG, { onPrepare });
+    expect(onPrepare).toHaveBeenLastCalledWith(0, 3, false);
+    expect(extract).not.toHaveBeenCalled();
+    expect(api.begin).not.toHaveBeenCalled();
+    expect(random).not.toHaveBeenCalled();
+    expect(await readPartitions()).toEqual(combined);
+
+    // Compare against a fresh, one-pass split of the same clips.
+    mockArchive();
+    await prepareRecordedClips(folder, async consumer => {
+        for (const input of inputs) await writeTrainingFootage(consumer, input);
+    }, seed(), active);
+    expect(await readPartitions()).toEqual(combined);
+});
+
+it('omits explicitly excluded sessions without deleting their cached footage', async () => {
+    const { files } = mockArchive();
+    await prepareArchive(folder, selection('a', 'b'), async open => {
+        await writeSession(open, 0, clip('a', 0, 1));
+        await writeSession(open, 1, clip('b', 1, 2));
+    }, seed(), active);
+    const extract = jest.fn();
+    const saved = files.get('b');
+    await prepareArchive(folder, { ...selection('a'), excluded: ['b'] }, extract, seed(), active);
+    expect(Array.from((await readPartitions()).keys())).toEqual(['a']);
+    expect(files.get('b')).toBe(saved);
+    await expect(prepareArchive(folder, { sessions: [], excluded: ['a', 'b'] }, extract, seed(), active))
+        .rejects.toThrow(/Select at least one/);
+    await prepareArchive(folder, selection('a', 'b'), extract, seed(), active);
+    expect(Array.from((await readPartitions()).keys())).toEqual(['a', 'b']);
+    expect(extract).not.toHaveBeenCalled();
+});
+
+it.each(['missing', 'invalid', 'incomplete'])('replaces only the %s session and keeps the other recording', async cause => {
+    const { files } = mockArchive();
+    const selected = selection('a', 'b');
+    await prepareArchive(folder, selected, async open => {
+        await writeSession(open, 0, clip('a', 0, 1));
+        await writeSession(open, 1, clip('b', 1, 2));
+    }, seed(), active);
+    const first = files.get('a');
+    if (cause === 'missing') files.delete('b');
+    if (cause === 'invalid') files.get('b')!.metadata = {};
+    if (cause === 'incomplete') files.get('b')!.batches.pop();
+    await prepareArchive(folder, selected, async (open, missing) => {
+        expect(Array.from(missing)).toEqual(['b']);
+        await writeSession(open, 0, clip('replacement', 1, 2));
+    }, seed(), active);
+    expect(files.get('a')).toBe(first);
+    expect(Array.from((await readPartitions()).keys())).toEqual(['a', 'replacement']);
+});
+
+it('rebuilds a missing dataset index from session files without requiring the original recordings', async () => {
+    const { api, files } = mockArchive();
+    await prepareArchive(folder, selection('a'), open => writeSession(open, 0, clip('a', 0, 3)), seed(), active);
+    const original = await readPartitions();
+    files.delete('dataset');
+    const extract = jest.fn();
+    api.begin.mockClear();
+    await prepareArchive(folder, selection(), extract, seed(), active);
+    expect(extract).not.toHaveBeenCalled();
+    expect(api.begin.mock.calls).toEqual([[folder, 'dataset']]);
+    expect(await readPartitions()).toEqual(original);
+});
+
+it('keeps finished sessions after cancellation and retries only the unfinished recording', async () => {
+    const { files, staged } = mockArchive();
+    let running = true;
+    const selected = selection('a', 'b');
+    await expect(prepareArchive(folder, selected, async open => {
+        await writeSession(open, 0, clip('a', 0, 1));
+        const partial = await open(1);
+        await partial.append(['unfinished']);
+        running = false;
+    }, seed(), () => running)).resolves.toBeNull();
+    expect(Array.from(files.keys())).toEqual(['a']);
+    expect(staged.size).toBe(0);
+    await expect(inspectPreparedRecordedClips(folder)).resolves.toEqual({ available: true, summary: null });
+    await prepareArchive(folder, selected, async (open, missing) => {
+        expect(Array.from(missing)).toEqual(['b']);
+        await writeSession(open, 0, clip('b', 1, 2));
+    }, seed(), active);
+    expect(Array.from((await readPartitions()).keys())).toEqual(['a', 'b']);
+});
+
+it.each(['stop', 'write error', 'duplicate', 'label mismatch'])('preserves the prior dataset on %s', async failure => {
+    const { api, staged } = mockArchive();
+    const prior = await prepareRecordedClips(folder, writer => writeTrainingFootage(writer, clip('prior', 0, 1)), seed(), active);
+    let running = true;
+    if (failure === 'write error') api.append.mockRejectedValueOnce(new Error('disk full'));
+    const run = prepareArchive(folder, selection('b'), async open => {
+        const output = await open(0);
+        const writer = createPreparedClipWriter(output.append, active);
+        await writeTrainingFootage(writer, clip(failure === 'duplicate' ? 'prior' : 'next', 1, 2));
+        const recording = await writer.finish();
+        if (failure === 'label mismatch') recording.labels = ['other'];
+        await output.finishRecording(recording);
     }, seed(), () => running, DEFAULT_DRIVING_CONFIG, {
-        onMerge(completed) { if (failure === 'stop' && completed) running = false; }, onPrepare,
+        onPrepare() { if (failure === 'stop') running = false; },
     });
     const result = await run.catch(error => error);
     expect(result).toEqual(failure === 'stop' ? null : expect.objectContaining({
         message: expect.stringMatching(/disk full|incomplete or unsupported|labels changed/),
     }));
-    expect(onPrepare).not.toHaveBeenCalled();
-    expect(api.commit).toHaveBeenCalledTimes(1);
     expect(staged.size).toBe(0);
-    await expect(readPreparedRecordedClipsSummary(folder)).resolves.toEqual(prior);
+    expect((await inspectPreparedRecordedClips(folder)).summary).toEqual(prior);
+    expect(Array.from((await readPartitions()).keys())).toEqual(['prior']);
 });

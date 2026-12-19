@@ -22,6 +22,7 @@ let mockFrames: RecordedDrivingFrame[] = [];
 let mockExtract: RecordedFrameViewerHandle['extract'] | undefined;
 let mockWaitForCancel = false;
 let mockDecodedReplays = 0;
+let mockWorkerLimits: number[] = [];
 let mockTrainingReplays = 0;
 let mockSelectedTrainingClips = 1;
 const workingFolder = 'C:/recordings';
@@ -54,6 +55,18 @@ function mockIncludeRecordedContext(currents: RecordedDrivingFrame[]): RecordedD
     });
 }
 
+function mockRecordingJobs() {
+    const sessions = new Map<string, RecordedDrivingFrame[][]>();
+    for (const frame of mockIncludeRecordedContext(mockFrames)) {
+        const key = frame.recordingId ?? frame.session.id;
+        const clips = sessions.get(key) ?? [];
+        if (!clips.length || frame.startsRange) clips.push([]);
+        clips[clips.length - 1].push(frame);
+        sessions.set(key, clips);
+    }
+    return Array.from(sessions, ([key, clips]) => ({ key, clips }));
+}
+
 jest.mock('contexts/OperationComponentRefContext', () => ({ useOptionalOperationComponentRefDirectory: () => null }));
 jest.mock('./recorded-driving-reference', () => ({
     ...jest.requireActual('./recorded-driving-reference'), loadRecordedDrivingReferences: jest.fn(),
@@ -61,51 +74,49 @@ jest.mock('./recorded-driving-reference', () => ({
 jest.mock('./RecordedFrameViewer', () => {
     const React = require('react');
     return { __esModule: true, default: React.forwardRef((props: any, ref: any) => {
+        const loaded = React.useRef(false);
         const waitForCancel = async (signal: AbortSignal) => {
             if (mockWaitForCancel && !signal.aborted) {
                 await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
             }
         };
-        const extract: RecordedFrameViewerHandle['extract'] = async (openWriter, signal, onProgress, workerLimit = 1) => {
+        const extract: RecordedFrameViewerHandle['extract'] = async (openWriter, signal, onProgress, workerLimit = 1, sessionKeys) => {
             mockDecodedReplays++;
-            const replayFrames = mockIncludeRecordedContext(mockFrames);
-            const clips: RecordedDrivingFrame[][] = [];
-            for (const frame of replayFrames) {
-                const clip = clips[clips.length - 1];
-                if (!clip || frame.startsRange) clips.push([frame]);
-                else clip.push(frame);
-            }
+            mockWorkerLimits.push(workerLimit);
+            const jobs = mockRecordingJobs().filter(({ key }) => !sessionKeys || sessionKeys.has(key));
+            const totalFrames = jobs.flatMap(({ clips }) => clips.flat()).length;
             let processedFrames = 0;
-            const workerCount = Math.min(workerLimit, clips.length);
-            const writers = await Promise.all(Array.from({ length: workerCount }, () => openWriter()));
-            const report = (completedRecordings: number) => onProgress?.({ completedRecordings, recordingCount: clips.length,
-                workerCount, workers: [], processedFrames, fraction: processedFrames / replayFrames.length });
+            const workerCount = Math.min(workerLimit, jobs.length);
+            const report = (completedRecordings: number) => onProgress?.({ completedRecordings, recordingCount: jobs.length,
+                workerCount, workers: [], processedFrames, fraction: processedFrames / totalFrames });
             report(0);
-            for (let index = 0; index < clips.length; index++) {
-                const frames = clips[index];
-                const output = writers[index % workerCount];
+            for (let index = 0; index < jobs.length; index++) {
+                const output = await openWriter(index);
                 const consumer = mockCreatePreparedClipWriter(output.append, () => !signal.aborted);
-                const first = frames[0];
-                const last = frames[frames.length - 1];
-                const startSeconds = first.clipStartSeconds ?? first.videoSeconds;
-                // Most fixtures supply only the captured rows needed by the test's plan.
-                const endSeconds = first.clipEndSeconds ?? Math.max(last.videoSeconds, startSeconds + 5.1);
-                const clipId = `${first.clipId ?? first.session.id}/${startSeconds}/${endSeconds}`;
-                const rows = first.session.rows.filter(row => row.timeSeconds >= first.videoSeconds && row.timeSeconds <= last.videoSeconds);
-                await consumer.beginClip({ clipId, startSeconds, endSeconds, session: { ...first.session, rows },
-                    recordingId: first.recordingId ?? first.session.id, recordingName: first.recordingName ?? 'Test recording',
-                    sourceId: first.sourceId ?? first.session.id,
-                    telemetrySourceId: first.telemetrySourceId ?? first.session.id, clipLabel: first.clipLabel, clipOutcome: first.clipOutcome });
-                for (const frame of frames) {
-                    if (signal.aborted) return;
-                    await consumer.frame({ videoSampleTime: frame.videoSampleTime ?? frame.videoSeconds,
-                        image: new Blob(['frame'], { type: 'image/webp' }),
-                        vision: frame.vision && mockArchiveRecordedVisionFrame(frame.vision),
-                        visionError: frame.visionError ?? (!frame.vision ? 'Recorded test frame has no vision.' : undefined) });
-                    processedFrames++;
-                    report(index);
+                for (const frames of jobs[index].clips) {
+                    const first = frames[0];
+                    const last = frames[frames.length - 1];
+                    const startSeconds = first.clipStartSeconds ?? first.videoSeconds;
+                    // Most fixtures supply only the captured rows needed by the test's plan.
+                    const endSeconds = first.clipEndSeconds ?? Math.max(last.videoSeconds, startSeconds + 5.1);
+                    const clipId = `${first.clipId ?? first.session.id}/${startSeconds}/${endSeconds}`;
+                    const rows = first.session.rows.filter(row => row.timeSeconds >= first.videoSeconds && row.timeSeconds <= last.videoSeconds);
+                    await consumer.beginClip({ clipId, startSeconds, endSeconds, session: { ...first.session, rows },
+                        recordingId: first.recordingId ?? first.session.id, recordingName: first.recordingName ?? 'Test recording',
+                        sourceId: first.sourceId ?? first.session.id,
+                        telemetrySourceId: first.telemetrySourceId ?? first.session.id, clipLabel: first.clipLabel, clipOutcome: first.clipOutcome });
+                    for (const frame of frames) {
+                        if (signal.aborted) return;
+                        await consumer.frame({ videoSampleTime: frame.videoSampleTime ?? frame.videoSeconds,
+                            image: new Blob(['frame'], { type: 'image/webp' }),
+                            vision: frame.vision && mockArchiveRecordedVisionFrame(frame.vision),
+                            visionError: frame.visionError ?? (!frame.vision ? 'Recorded test frame has no vision.' : undefined) });
+                        processedFrames++;
+                        report(index);
+                    }
                 }
-                output.finishRecording(index, await consumer.finish());
+                if (signal.aborted) return;
+                await output.finishRecording(await consumer.finish());
                 report(index + 1);
             }
             await waitForCancel(signal);
@@ -124,13 +135,22 @@ jest.mock('./RecordedFrameViewer', () => {
         React.useImperativeHandle(ref, () => ({
             extract: mockExtract ?? extract,
             replay,
+            extractionSelection: () => ({
+                sessions: loaded.current && mockSelectedTrainingClips ? mockRecordingJobs().map(({ key }) => key) : [],
+                excluded: [],
+            }),
             countTrainingClips: () => mockSelectedTrainingClips,
             trainingClipLabels: () => Array.from(new Set(mockFrames.map(({ clipLabel }) => clipLabel ?? null))),
         }));
         return <>
-            <button disabled={props.disabled} onClick={() => props.onWorkingFolderChange?.(mockWorkingFolder)}>Pick test working folder</button>
+            <button disabled={props.disabled} onClick={() => {
+                loaded.current = false;
+                props.onReplayReadyChange(false);
+                props.onWorkingFolderChange?.(mockWorkingFolder);
+            }}>Pick test working folder</button>
             <button disabled={props.disabled} onClick={() => props.onAnnotationSaved?.()}>Save test annotation</button>
             <button disabled={props.disabled} onClick={() => {
+                loaded.current = true;
                 props.onFrame(mockFrames[0]); props.onReplayReadyChange(mockSelectedTrainingClips > 0);
                 props.onReplaySelectionChange?.();
             }}>Load test recording</button>
@@ -151,28 +171,29 @@ const extractionWorkersKey = 'acla-ai-driving-extraction-workers';
 function mockPreparedSampleStorage() {
     type Store = { metadata: unknown; batches: unknown[][] };
     let nextWriter = 0;
-    const pending = new Map<string, { folder: string; batches: unknown[][] }>();
-    const stores = new Map<string, Store>();
+    const pending = new Map<string, { folder: string; key?: string; batches: unknown[][] }>();
+    const stores = new Map<string, Store & { folder: string; key?: string }>();
+    const file = (folder: string, key?: string) => JSON.stringify([folder, key]);
     window.preparedDrivingSamples = {
         selectWorkingFolder: jest.fn(async () => workingFolder),
-        begin: jest.fn(async (folder) => {
+        listSessions: jest.fn(async folder => Array.from(stores.values())
+            .flatMap(store => store.folder === folder && store.key && store.key !== 'dataset' ? [store.key] : [])),
+        begin: jest.fn(async (folder, key) => {
             const token = `writer-${++nextWriter}`;
-            pending.set(token, { folder, batches: [] });
+            pending.set(token, { folder, key, batches: [] });
             return token;
         }),
         append: jest.fn(async (token, batch) => { pending.get(token)!.batches.push(batch); }),
-        merge: jest.fn(async (target, source, start, count) => {
-            pending.get(target)!.batches.push(...pending.get(source)!.batches.slice(start, start + count));
-        }),
         commit: jest.fn(async (token, metadata) => {
-            const { folder, batches } = pending.get(token)!;
-            stores.set(folder, { metadata, batches });
+            const { folder, key, batches } = pending.get(token)!;
+            stores.set(file(folder, key), { folder, key, metadata, batches });
             pending.delete(token);
         }),
         cancel: jest.fn(async (token) => { pending.delete(token); }),
-        open: jest.fn(async (folder) => {
-            const store = stores.get(folder);
-            return store ? { token: folder, metadata: store.metadata, batchCount: store.batches.length } : null;
+        open: jest.fn(async (folder, key) => {
+            const token = file(folder, key);
+            const store = stores.get(token);
+            return store ? { token, metadata: store.metadata, batchCount: store.batches.length } : null;
         }),
         read: jest.fn(async (token, batch) => stores.get(token)!.batches[batch]),
         close: jest.fn(async () => undefined),
@@ -181,7 +202,7 @@ function mockPreparedSampleStorage() {
 
 beforeEach(() => {
     jest.useFakeTimers(); mockDrivingGpu(); mockWaitForCancel = false;
-    mockDecodedReplays = 0; mockTrainingReplays = 0; mockExtract = undefined;
+    mockDecodedReplays = 0; mockWorkerLimits = []; mockTrainingReplays = 0; mockExtract = undefined;
     mockSelectedTrainingClips = 1; mockWorkingFolder = workingFolder;
     mockPreparedSampleStorage();
     const fixture = trainingFixture(1000);
@@ -218,7 +239,6 @@ async function loadRecording() {
     return view;
 }
 
-const prepareSamplesCheckbox = () => screen.getByRole<HTMLInputElement>('checkbox', { name: 'Prepare training samples' });
 const extractionWorkers = () => screen.getByRole('combobox', { name: 'Extraction workers' });
 const prepareSamplesButton = () => screen.getByRole('button', { name: 'Prepare samples' });
 const evaluateClipsButton = () => screen.getByRole('button', { name: 'Evaluate clips' });
@@ -251,22 +271,13 @@ async function evaluateClips(turns?: number) {
     expect(screen.getByText(/Clip evaluation complete/)).toBeInTheDocument();
 }
 
-function setPrepareSamples(checked: boolean) {
-    const checkbox = prepareSamplesCheckbox();
-    expect(checkbox).toBeEnabled();
-    if (checkbox.checked !== checked) fireEvent.click(checkbox);
-    expect(checkbox.checked).toBe(checked);
-}
-
 async function prepareRecording(turns?: number) {
-    setPrepareSamples(true);
     const start = prepareSamplesButton();
     expect(start).toBeEnabled();
     fireEvent.click(start);
     await flush(turns ?? 500);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByText(/Recorded clips prepared/)).toBeInTheDocument();
-    expect(prepareSamplesCheckbox()).not.toBeChecked();
 }
 
 async function loadPreparedRecording(turns?: number) {
@@ -340,10 +351,10 @@ it('prepares, trains with QR-SAC and evaluates a local recording after one Start
     expect(within(trainingMethod()).getByRole('option', { name: 'Combined plan and per-step IQL' })).toHaveValue('iql');
     const start = trainingSection.getByRole('button', { name: 'Start' });
     expect(start).toBeEnabled();
-    expect(prepareSamplesCheckbox()).toBeChecked();
+    expect(screen.queryByRole('checkbox', { name: 'Prepare training samples' })).not.toBeInTheDocument();
     const stages = trainingStages();
-    expect(stages).toHaveLength(5);
-    ['Extract telemetry and frames', 'Merge worker files', 'Prepare training data', 'Train model', 'Evaluate held-out clips'].forEach((title, index) => {
+    expect(stages).toHaveLength(4);
+    ['Extract telemetry and frames', 'Prepare training data', 'Train model', 'Evaluate held-out clips'].forEach((title, index) => {
         expect(stages[index]).toHaveTextContent(title);
         expect(stages[index]).toHaveTextContent('Waiting');
     });
@@ -355,11 +366,11 @@ it('prepares, trains with QR-SAC and evaluates a local recording after one Start
     expect(trainingSection.getByRole('progressbar', { name: 'Training sample preparation progress' }))
         .toHaveAttribute('aria-valuetext', 'Aligning recorded controls into training plans…');
     expect(stages[0]).toHaveTextContent('Complete · 100%');
-    expect(stages[1]).toHaveTextContent('2 worker files merged');
-    expect(stages[2]).toHaveAttribute('aria-current', 'step');
-    expect(stages[2]).toHaveTextContent('33%');
-    expect(stages[3]).toHaveTextContent('Waiting');
-    expect(storage.commit).toHaveBeenCalledTimes(1);
+    expect(stages[1]).toHaveAttribute('aria-current', 'step');
+    expect(stages[1]).toHaveTextContent('33%');
+    expect(stages[2]).toHaveTextContent('Waiting');
+    expect(stages[0]).toHaveTextContent('3 sessions extracted · 0 sessions reused');
+    expect(storage.commit).toHaveBeenCalledTimes(4);
     expect(trainQrSac).not.toHaveBeenCalled();
     expect(predict).not.toHaveBeenCalled();
 
@@ -368,7 +379,7 @@ it('prepares, trains with QR-SAC and evaluates a local recording after one Start
     expect(JSON.parse(savedJson)).toMatchObject({ algorithm: 'qr-sac', model: { steps: 2 } });
     expect(screen.getByText(/Checkpoint saved.*Clip evaluation complete/)).toBeInTheDocument();
     stages.forEach(stage => expect(stage).toHaveTextContent('Complete · 100%'));
-    expect(stages[4]).toHaveTextContent(/plans? compared/);
+    expect(stages[3]).toHaveTextContent(/plans? compared/);
     expect(trainQrSac).toHaveBeenCalledTimes(1);
     expect(write).toHaveBeenCalledTimes(1);
     expect(predict).toHaveBeenCalled();
@@ -385,8 +396,8 @@ it('prepares, trains with QR-SAC and evaluates a local recording after one Start
     write.mockClear();
     predict.mockClear();
     await evaluateClips();
-    stages.slice(0, 4).forEach(stage => expect(stage).toHaveTextContent('Skipped'));
-    expect(stages[4]).toHaveTextContent('Complete · 100%');
+    stages.slice(0, 3).forEach(stage => expect(stage).toHaveTextContent('Skipped'));
+    expect(stages[3]).toHaveTextContent('Complete · 100%');
     expect(mockDecodedReplays).toBe(1);
     expect(predict).toHaveBeenCalled();
     expect(write).not.toHaveBeenCalled();
@@ -415,17 +426,16 @@ it('archives recorded frames, telemetry, segmentation and depth without reading 
     await loadRecording();
     jest.mocked(loadRecordedDrivingReferences).mockClear();
     expect(mockDecodedReplays).toBe(0);
-    expect(prepareSamplesCheckbox()).toBeChecked();
     await prepareRecording();
     const stages = trainingStages();
-    expect(stages[0]).toHaveTextContent('20 frames · 2 clips');
-    expect(stages[1]).toHaveTextContent('2 worker files merged');
-    expect(stages[2]).toHaveTextContent('Clips and evaluation split saved');
-    stages.slice(3).forEach(stage => expect(stage).toHaveTextContent('Skipped'));
+    expect(stages[0]).toHaveTextContent('2 sessions extracted · 0 sessions reused');
+    expect(stages[1]).toHaveTextContent('Clips and evaluation split saved');
+    stages.slice(2).forEach(stage => expect(stage).toHaveTextContent('Skipped'));
 
-    expect(storage.begin).toHaveBeenCalledWith(workingFolder);
-    expect(storage.merge).toHaveBeenCalled();
-    expect(storage.commit).toHaveBeenCalledTimes(1);
+    const keys = mockRecordingJobs().map(({ key }) => key);
+    expect(jest.mocked(storage.begin).mock.calls).toEqual([...keys, 'dataset'].map(key => [workingFolder, key]));
+    expect(await storage.listSessions(workingFolder)).toEqual(keys);
+    expect(storage.commit).toHaveBeenCalledTimes(3);
     const imageEntries = jest.mocked(storage.append).mock.calls.flatMap(([, batch]) => batch)
         .filter((entry) => (entry as { type?: string }).type === 'image/webp');
     expect(imageEntries).toHaveLength(20);
@@ -469,15 +479,13 @@ it('saves the extraction limit locally and applies it without an open model', as
     await loadRecording();
     expect(extractionWorkers()).toHaveValue('3');
     await prepareRecording();
-    expect(trainingStages()[1]).toHaveTextContent('3 worker files merged');
-    expect(extractionWorkers()).toBeDisabled();
-    setPrepareSamples(true);
+    expect(mockWorkerLimits).toEqual([3]);
+    expect(extractionWorkers()).toBeEnabled();
     fireEvent.change(extractionWorkers(), { target: { value: '1' } });
-    const merge = jest.mocked(window.preparedDrivingSamples!.merge);
-    merge.mockClear();
+    mockFrames.push(...recordedManeuverClip('Warmup', 8, 0.15));
     await prepareRecording();
-    expect(merge).not.toHaveBeenCalled();
-    expect(trainingStages()[1]).toHaveTextContent('Used one worker file');
+    expect(mockWorkerLimits).toEqual([3, 1]);
+    expect(trainingStages()[0]).toHaveTextContent('1 session extracted · 4 sessions reused');
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
 });
 
@@ -520,54 +528,110 @@ it.each(['stop', 'failure'])('shows separate worker progress during extraction a
     expect(second).toHaveTextContent(reason === 'stop' ? 'Stopped · 75%' : 'Failed · 75%');
 });
 
-it('can stop a partial merge before splitting clips or publishing an archive', async () => {
+it('preserves a finished session when stopping the next file and resumes with only the unfinished session', async () => {
     mockFrames = [...mockFrames, ...recordedManeuverClip('Hairpin', 4, 0.5)];
+    const [first, second] = mockRecordingJobs();
     const storage = window.preparedDrivingSamples!;
-    const merge = jest.mocked(storage.merge);
+    const append = jest.mocked(storage.append);
+    const saveBatch = append.getMockImplementation()!;
     let release!: () => void;
     const paused = new Promise<void>(resolve => { release = resolve; });
-    merge.mockImplementationOnce(merge.getMockImplementation()!).mockImplementationOnce(() => paused);
+    append.mockImplementation(async (token, batch) => {
+        if ((batch[0] as RecordedDrivingFrame).recordingId === second.key) await paused;
+        await saveBatch(token, batch);
+    });
     await loadRecording();
     fireEvent.click(prepareSamplesButton()); await flush(500);
     const stages = trainingStages();
-    expect(stages[0]).toHaveTextContent('Complete · 100%');
-    expect(stages[1]).toHaveAttribute('aria-current', 'step');
-    expect(within(stages[1]).getByRole('progressbar', { name: 'Worker file merge progress' })).toHaveAttribute('value', '0.5');
-    expect(stages[2]).toHaveTextContent('Waiting');
+    expect(stages[0]).toHaveAttribute('aria-current', 'step');
+    expect(stages[0]).toHaveTextContent('1 / 2 recordings complete');
+    expect(stages[1]).toHaveTextContent('Waiting');
     expect(extractionWorkers()).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: 'Stop replay' }));
     release(); await flush();
-    expect(stages[1]).toHaveTextContent('Stopped · 50%');
-    stages.slice(2).forEach(stage => expect(stage).toHaveTextContent('Skipped'));
-    expect(storage.commit).not.toHaveBeenCalled();
-    expect(storage.cancel).toHaveBeenCalledTimes(3);
+    expect(stages[0]).toHaveTextContent('Stopped');
+    stages.slice(1).forEach(stage => expect(stage).toHaveTextContent('Skipped'));
+    expect(storage.commit).toHaveBeenCalledTimes(1);
+    expect(storage.cancel).toHaveBeenCalledTimes(1);
+    expect(await storage.listSessions(workingFolder)).toEqual([first.key]);
     expect(extractionWorkers()).toBeEnabled();
+
+    jest.mocked(storage.begin).mockClear();
+    await prepareRecording();
+    expect(jest.mocked(storage.begin).mock.calls).toEqual([[workingFolder, second.key], [workingFolder, 'dataset']]);
+    expect(stages[0]).toHaveTextContent('1 session extracted · 1 session reused');
+    expect(await storage.listSessions(workingFolder)).toEqual([first.key, second.key]);
 });
 
-it('attributes a failed merge to the worker files and starts splitting only after a successful retry', async () => {
+it('retries a failed split save without decoding completed recordings again', async () => {
     mockFrames = [...mockFrames, ...recordedManeuverClip('Hairpin', 4, 0.5)];
     const storage = window.preparedDrivingSamples!;
-    jest.mocked(storage.merge).mockRejectedValueOnce(new Error('Worker file unavailable'));
+    const commit = jest.mocked(storage.commit);
+    const save = commit.getMockImplementation()!;
+    commit.mockImplementationOnce(save).mockImplementationOnce(save).mockRejectedValueOnce(new Error('Split file unavailable'));
     await loadRecording();
     fireEvent.click(screen.getByRole('button', { name: 'Start' })); await finishRecordedRun();
-    expect(screen.getByRole('alert')).toHaveTextContent('Worker file unavailable');
+    expect(screen.getByRole('alert')).toHaveTextContent('Split file unavailable');
     const stages = trainingStages();
+    expect(stages[0]).toHaveTextContent('Complete · 100%');
     expect(stages[1]).toHaveTextContent('Failed');
     stages.slice(2).forEach(stage => expect(stage).toHaveTextContent('Skipped'));
-    expect(storage.commit).not.toHaveBeenCalled();
+    expect(await storage.listSessions(workingFolder)).toHaveLength(2);
+    expect(storage.cancel).toHaveBeenCalledWith(commit.mock.calls[2][0]);
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
 
     let release!: () => void;
     const paused = new Promise<void>(resolve => { release = resolve; });
-    const commit = jest.mocked(storage.commit);
-    const save = commit.getMockImplementation()!;
     commit.mockImplementationOnce(async (...args) => { await paused; await save(...args); });
     fireEvent.click(prepareSamplesButton()); await flush(500);
-    expect(stages[1]).toHaveTextContent('Complete · 100%');
-    expect(stages[2]).toHaveAttribute('aria-current', 'step');
-    expect(stages[2]).toHaveTextContent('Splitting recorded clips into training and evaluation data');
+    expect(stages[0]).toHaveTextContent('Using saved clips · 2 sessions reused');
+    expect(stages[1]).toHaveAttribute('aria-current', 'step');
+    expect(stages[1]).toHaveTextContent('Splitting recorded clips into training and evaluation data');
     release(); await flush();
-    expect(stages[2]).toHaveTextContent('Clips and evaluation split saved');
+    expect(stages[1]).toHaveTextContent('Clips and evaluation split saved');
+    expect(mockDecodedReplays).toBe(1);
+});
+
+it('extracts only sessions without saved files, even after an annotation is edited', async () => {
+    const storage = window.preparedDrivingSamples!;
+    const begin = jest.mocked(storage.begin);
+    const train = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedQrSacAsync');
+    await loadRecording();
+    const start = async () => {
+        train.mockClear();
+        begin.mockClear();
+        fireEvent.click(screen.getByRole('button', { name: 'Start' })); await finishRecordedRun();
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+        expect(train).toHaveBeenCalled();
+        return begin.mock.calls.map(([, key]) => key);
+    };
+    const first = mockFrames[0].session.id;
+    expect(await start()).toEqual([first, 'dataset']);
+    expect(trainingStages()[0]).toHaveTextContent('1 session extracted · 0 sessions reused');
+    expect(await start()).toEqual([]);
+    expect(trainingStages()[0]).toHaveTextContent('Using saved clips · 1 session reused');
+    expect(mockDecodedReplays).toBe(1);
+    expect(storage.commit).toHaveBeenCalledTimes(2);
+
+    const added = recordedManeuverClip('Hairpin', 4, 0.5);
+    const second = added[0].session.id;
+    mockFrames.push(...added);
+    fireEvent.click(screen.getByRole('button', { name: 'Load test recording' }));
+    expect(await start()).toEqual([second, 'dataset']);
+    expect(trainingStages()[0]).toHaveTextContent('1 session extracted · 1 session reused');
+    expect(screen.getByText('20 frames across 2 prepared clips.')).toBeInTheDocument();
+    expect(mockDecodedReplays).toBe(2);
+
+    // Only the newer source is still available. The first session should remain in the dataset.
+    mockFrames = added.map(frame => ({ ...frame, clipLabel: 'Chicane' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save test annotation' }));
+    expect(await start()).toEqual([]);
+    expect(trainingStages()[0]).toHaveTextContent('Using saved clips · 2 sessions reused');
+    expect(mockDecodedReplays).toBe(2);
+    expect(await storage.listSessions(workingFolder)).toEqual([first, second]);
+    const clips: [string, string | undefined][] = [];
+    await forEachPreparedRecordedClip(workingFolder, async clip => { clips.push([clip.recordingId, clip.clipLabel]); }, () => true);
+    expect(clips).toEqual([[first, undefined], [second, 'Hairpin']]);
 });
 
 it('rebuilds the split on request and reuses it after reopening', async () => {
@@ -576,24 +640,22 @@ it('rebuilds the split on request and reuses it after reopening', async () => {
     mockFrames = [...mockFrames, ...recordedManeuverClip('Hairpin', 4, 0.5)];
     const view = await loadPreparedRecording();
     await prepareRecording();
-    expect(mockDecodedReplays).toBe(2);
-    expect(storage.commit).toHaveBeenCalledTimes(2);
+    expect(mockDecodedReplays).toBe(1);
+    expect(storage.commit).toHaveBeenCalledTimes(4);
     expect(trainBatch).not.toHaveBeenCalled();
 
     view.unmount(); await flush();
     await openRecordedTraining();
     const reopenedTrain = screen.getByRole('button', { name: 'Start' });
-    expect(prepareSamplesCheckbox()).not.toBeChecked();
-    fireEvent.click(screen.getByRole('button', { name: 'Pick test working folder' })); await flush();
-    expect(prepareSamplesCheckbox()).not.toBeChecked();
     expect(reopenedTrain).toBeEnabled();
     fireEvent.click(reopenedTrain); await finishRecordedRun();
 
     expect(trainBatch).toHaveBeenCalled();
     expect(screen.getByText(/Recorded plan training complete/)).toBeInTheDocument();
-    expect(mockDecodedReplays).toBe(2);
-    expect(storage.commit).toHaveBeenCalledTimes(2);
-    expect(storage.open).toHaveBeenCalledWith(workingFolder);
+    expect(mockDecodedReplays).toBe(1);
+    expect(storage.commit).toHaveBeenCalledTimes(4);
+    expect(storage.open).toHaveBeenCalledWith(workingFolder, 'dataset');
+    expect(trainingStages()[0]).toHaveTextContent('Using saved clips · 2 sessions reused');
     expect(storage.read).toHaveBeenCalled();
 });
 
@@ -604,27 +666,23 @@ it('requires prepared clips in the selected folder and reuses them after changin
     mockWorkingFolder = 'C:/other-recordings';
     fireEvent.click(screen.getByRole('button', { name: 'Pick test working folder' }));
     await flush();
-    setPrepareSamples(false);
     const missingClipsStart = screen.getByRole('button', { name: 'Start' });
-    expect(missingClipsStart).toBeEnabled();
-    fireEvent.click(missingClipsStart); await flush();
-    expect(screen.getByRole('alert')).toHaveTextContent(/no prepared/i);
-    expect(window.preparedDrivingSamples!.open).toHaveBeenCalledWith(mockWorkingFolder);
+    expect(missingClipsStart).toBeDisabled();
+    expect(window.preparedDrivingSamples!.listSessions).toHaveBeenCalledWith(mockWorkingFolder);
     expect(trainBatch).not.toHaveBeenCalled();
 
     mockWorkingFolder = workingFolder;
     fireEvent.click(screen.getByRole('button', { name: 'Pick test working folder' }));
     await flush();
-    setPrepareSamples(false);
     const aggression = screen.getByRole<HTMLInputElement>('slider', { name: 'Driving aggression' });
     fireEvent.change(aggression, { target: { value: '73' } }); await flush();
     expect(JSON.parse(savedJson).configuration.aggression).toBe(73);
     fireEvent.click(screen.getByRole('button', { name: 'Start' })); await finishRecordedRun();
-    expect(window.preparedDrivingSamples!.open).toHaveBeenLastCalledWith(workingFolder);
+    expect(window.preparedDrivingSamples!.open).toHaveBeenCalledWith(workingFolder, 'dataset');
     expect(trainBatch).toHaveBeenCalled();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(mockDecodedReplays).toBe(1);
-    expect(window.preparedDrivingSamples!.commit).toHaveBeenCalledTimes(1);
+    expect(window.preparedDrivingSamples!.commit).toHaveBeenCalledTimes(3);
 });
 
 it('does not start QR-SAC training if saving prepared samples fails', async () => {
@@ -636,9 +694,9 @@ it('does not start QR-SAC training if saving prepared samples fails', async () =
     const train = screen.getByRole('button', { name: 'Start' });
     fireEvent.click(train); await finishRecordedRun();
     expect(screen.getByRole('alert')).toHaveTextContent('Test sample save failure');
-    expect(trainingStages()[1]).toHaveTextContent('Used one worker file');
-    expect(trainingStages()[2]).toHaveTextContent('Failed');
-    expect(trainingStages()[3]).toHaveTextContent('Skipped');
+    expect(trainingStages()[0]).toHaveTextContent('Failed');
+    expect(trainingStages()[1]).toHaveTextContent('Skipped');
+    expect(trainingStages()[2]).toHaveTextContent('Skipped');
     expect(storage.cancel).toHaveBeenCalledWith(jest.mocked(storage.commit).mock.calls[0][0]);
     expect(trainQrSac).not.toHaveBeenCalled();
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
@@ -675,7 +733,6 @@ it('trains measured steps at 100 ms origins and reuses them from prepared footag
 
     view.unmount(); await flush();
     await openRecordedTraining();
-    setPrepareSamples(false);
     trainQrSac.mockClear();
     predict.mockClear();
     fireEvent.click(screen.getByRole('button', { name: 'Start' })); await finishRecordedRun(400);
@@ -764,17 +821,16 @@ it('keeps the trained checkpoint if automatic evaluation is canceled and reuses 
     expect(JSON.parse(trained).model.steps).toBe(2);
     const stages = trainingStages();
     expect(stages[0]).toHaveTextContent('Using saved clips');
-    expect(stages[1]).toHaveTextContent('Skipped');
-    expect(stages[3]).toHaveTextContent('Complete · 100%');
-    expect(stages[4]).toHaveAttribute('aria-current', 'step');
-    expect(within(stages[4]).getByRole('progressbar', { name: 'Clip evaluation progress' })).toHaveAttribute('value', '0.5');
+    expect(stages[2]).toHaveTextContent('Complete · 100%');
+    expect(stages[3]).toHaveAttribute('aria-current', 'step');
+    expect(within(stages[3]).getByRole('progressbar', { name: 'Clip evaluation progress' })).toHaveAttribute('value', '0.5');
     write.mockClear();
     expect(evaluateClipsButton()).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Start' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: 'Stop replay' }));
     releasePrediction(); await flush();
-    expect(stages[4]).toHaveTextContent('Stopped · 50%');
-    expect(stages[4]).not.toHaveAttribute('aria-current');
+    expect(stages[3]).toHaveTextContent('Stopped · 50%');
+    expect(stages[3]).not.toHaveAttribute('aria-current');
     expect(screen.queryByText(/Clip evaluation complete/)).not.toBeInTheDocument();
     expect(screen.queryByRole('img', { name: 'Pedal (%)' })).not.toBeInTheDocument();
 
@@ -1046,7 +1102,7 @@ it('trains the measured prefix from one short clip and saves a 51-step head', as
     fireEvent.click(screen.getByRole('button', { name: 'Start' })); await finishRecordedRun();
 
     expect(screen.getByText(/Recorded plan training complete.*No separate held-out samples fit/)).toBeInTheDocument();
-    expect(trainingStages()[4]).toHaveTextContent(/Skipped.*No held-out plans available/);
+    expect(trainingStages()[3]).toHaveTextContent(/Skipped.*No held-out plans available/);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(trainQrSac.mock.calls.flatMap(([batch]) => batch.map(({ plan }) => plan.map(({ step }) => step)))).toEqual([[0, 1, 2, 3]]);
     expect(window.drivingModelFiles!.write).toHaveBeenCalledTimes(1);
@@ -1104,7 +1160,6 @@ it('reuses measured targets in a legacy prepared archive for QR-SAC training', a
     });
     const trainQrSac = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedQrSacAsync');
     await openRecordedTraining();
-    setPrepareSamples(false);
 
     fireEvent.click(screen.getByRole('button', { name: 'Start' })); await finishRecordedRun();
 
@@ -1155,13 +1210,14 @@ it('shows shared sample preparation progress and can stop collecting frames with
     expect(trainingSection.getByRole('progressbar', { name: 'Training sample preparation progress' })).toBeInTheDocument();
     expect(trainingSection.queryByRole('progressbar', { name: 'Recorded plan training progress' })).not.toBeInTheDocument();
     expect(train).toBeDisabled();
-    expect(prepareSamplesCheckbox()).toBeDisabled();
+    expect(extractionWorkers()).toBeDisabled();
     expect(screen.getByLabelText('AI observation input source')).toBeDisabled();
     fireEvent.click(trainingSection.getByRole('button', { name: 'Stop replay' })); await flush();
 
     expect(trainingSection.queryByRole('progressbar', { name: 'Training sample preparation progress' })).not.toBeInTheDocument();
     expect(train).toBeEnabled();
-    expect(window.preparedDrivingSamples!.commit).not.toHaveBeenCalled();
+    expect(window.preparedDrivingSamples!.commit).toHaveBeenCalledTimes(1);
+    expect(window.preparedDrivingSamples!.begin).not.toHaveBeenCalledWith(workingFolder, 'dataset');
     expect(trainQrSac).not.toHaveBeenCalled();
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
     expect(savedJson).toBe(originalJson);
@@ -1240,7 +1296,7 @@ it.each(['Stop replay', 'unmount'])('keeps the latest completed checkpoint after
     expect(trainBatch).toHaveBeenCalledTimes(4);
     expect(screen.getByRole('progressbar', { name: 'Recorded plan training progress' }))
         .toHaveAttribute('aria-valuetext', 'Training recorded plans with QR-SAC · Epoch 2 of 3 · 1 / 2 batches completed');
-    expect(trainingStages()[3]).toHaveTextContent('50%');
+    expect(trainingStages()[2]).toHaveTextContent('50%');
     const completedCheckpoint = savedJson;
     expect(JSON.parse(completedCheckpoint).model.steps).toBe(2);
     if (stop === 'unmount') view.unmount();
@@ -1251,7 +1307,7 @@ it.each(['Stop replay', 'unmount'])('keeps the latest completed checkpoint after
     expect(window.drivingModelFiles!.write).toHaveBeenCalledTimes(1);
     expect(savedJson).toBe(completedCheckpoint);
     if (stop === 'unmount') return;
-    expect(trainingStages()[3]).toHaveTextContent('Stopped · 50%');
+    expect(trainingStages()[2]).toHaveTextContent('Stopped · 50%');
     expect(screen.getByText(/^Stopped\..*Epoch 2 of 3.*1 \/ 2 batches completed/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Save model' })); await flush();
     expect(JSON.parse(savedJson).model).toEqual(JSON.parse(completedCheckpoint).model);
@@ -1270,14 +1326,13 @@ it('keeps the previously saved checkpoint and can retry when writing a completed
     const train = screen.getByRole('button', { name: 'Start' });
     fireEvent.click(train); await finishRecordedRun();
     expect(screen.getByRole('alert')).toHaveTextContent('Test checkpoint write failure');
-    expect(trainingStages()[3]).toHaveTextContent(/Failed.*Saving checkpoint/);
-    expect(trainingStages()[3]).not.toHaveTextContent('100%');
-    expect(trainingStages()[4]).toHaveTextContent('Skipped');
+    expect(trainingStages()[2]).toHaveTextContent(/Failed.*Saving checkpoint/);
+    expect(trainingStages()[2]).not.toHaveTextContent('100%');
+    expect(trainingStages()[3]).toHaveTextContent('Skipped');
     const stepsPerEpoch = JSON.parse(savedJson).model.steps;
     expect(stepsPerEpoch).toBeGreaterThan(0);
     expect(write).toHaveBeenCalledTimes(2);
 
-    setPrepareSamples(false);
     fireEvent.click(train); await finishRecordedRun();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByText(/Recorded plan training complete\. Checkpoint saved/)).toBeInTheDocument();
@@ -1477,7 +1532,6 @@ it('trains only successful plans with imitation, then reuses the prepared clips 
     view.unmount();
     await loadRecording();
     expect(trainingMethod()).toHaveValue('direct-imitation');
-    expect(prepareSamplesCheckbox()).not.toBeChecked();
     fireEvent.change(trainingMethod(), { target: { value: 'qr-sac' } });
     expect(success()).toHaveValue(50);
     fireEvent.click(start()); await finishRecordedRun(300);
@@ -1534,7 +1588,6 @@ it('trains with combined IQL on the saved outcome mix and restores the method af
     await loadRecording();
     expect(trainingMethod()).toHaveValue('iql');
     expect(screen.getByRole('spinbutton', { name: 'Failed clips (%)' })).toHaveValue(100);
-    expect(prepareSamplesCheckbox()).not.toBeChecked();
 });
 
 it.each(['actorRate', 'criticRate'])('blocks IQL before updating the model when %s is zero', async rate => {
@@ -1614,9 +1667,7 @@ it('trains QR-SAC on the saved outcome mix across batches, excluding unmarked cl
     expect(JSON.parse(savedJson)).toMatchObject({ algorithm: 'qr-sac', configuration: { recordedSuccessPercent: 75 }, model: { steps: 4 } });
     view.unmount(); await flush();
     await loadRecording();
-    expect(prepareSamplesCheckbox()).not.toBeChecked();
-    fireEvent.click(screen.getByRole('button', { name: 'Save test annotation' }));
-    expect(prepareSamplesCheckbox()).toBeChecked();
+    expect(screen.getByRole('spinbutton', { name: 'Success clips (%)' })).toHaveValue(75);
 });
 
 it.each(['success', 'failed'] as const)('requires a missing outcome to have zero share for an all-%s recording', async (clipOutcome) => {
@@ -1769,7 +1820,6 @@ it('keeps the saved holdout after reopening and uses a changed seed for the next
     await loadRecording();
     const reopenedSeed = screen.getByRole('spinbutton', { name: 'Training seed' });
     expect(reopenedSeed).toHaveValue(104729);
-    setPrepareSamples(false);
     expect(await runTrainingAndEvaluation()).toEqual(first);
     expect(mockDecodedReplays).toBe(1);
 
@@ -1783,7 +1833,7 @@ it('keeps the saved holdout after reopening and uses a changed seed for the next
     savedJson = startingCheckpoint;
     await prepareRecording();
     expect((await runTrainingAndEvaluation()).evaluationOrigins).not.toEqual(first.evaluationOrigins);
-    expect(mockDecodedReplays).toBe(2);
+    expect(mockDecodedReplays).toBe(1);
 });
 
 it('fits every training clip once per epoch and reopens the latest checkpoint with its settings', async () => {

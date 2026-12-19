@@ -21,6 +21,7 @@ const extension = (name) => path.extname(name).slice(1).toLowerCase();
 const videoType = (name) => Object.hasOwn(VIDEO_TYPES, extension(name)) && VIDEO_TYPES[extension(name)];
 const fileName = (value) => typeof value === 'string' && value.length > 0 && !/[/\\:\x00-\x1f]/.test(value);
 const inferredTelemetry = (video) => video.replace(/\.jsonl\.video-\d+-[a-f0-9-]+\.(mp4|webm)$|\.[^.]+$/i, '.jsonl');
+const digest = (value) => crypto.createHash('sha256').update(value).digest('hex');
 
 function trainingLabel(label) {
   if (label !== undefined && typeof label !== 'string') throw new Error('Training range labels must be text.');
@@ -206,6 +207,8 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     };
     return {
       id, name: path.basename(filePath), selection,
+      // Keep persisted identities stable across launches while renewing access grants.
+      sessionKey: digest(filePath), videoSourceId: digest(videoPath), telemetrySourceId: digest(telemetryPath),
       videoUrl: grant(videoPath, videoType(videoPath)),
       telemetryUrl: grant(telemetryPath, 'text/plain; charset=utf-8'),
     };

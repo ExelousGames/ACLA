@@ -102,8 +102,8 @@ type SavedFrame = Omit<PreparedRecordedFrame, 'observation' | 'history' | 'visio
 const VERSION = 7;
 const FRAME_BATCH_SIZE = 16;
 const SAMPLE_BATCH_SIZE = 128;
-const invalidSamples = () => new Error('The prepared training samples are incomplete or unsupported. Select Prepare training samples and click Start to rebuild them.');
-const incompatibleSamples = () => new Error('The prepared training samples were made with different settings. Select Prepare training samples and click Start to rebuild them.');
+const invalidSamples = () => new Error('The prepared training samples are incomplete or unsupported. Select the original annotations and click Start to rebuild them.');
+const incompatibleSamples = () => new Error('The prepared training samples were made with different settings. Select the original annotations and click Start to rebuild them.');
 
 /** Settings used to assemble and split the recorded examples. */
 export function recordedPreparationKey(config: DrivingModelConfig): string {

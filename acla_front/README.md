@@ -318,7 +318,8 @@ with the same model file. Input layout and encoding must match the saved configu
 Choose **New model** to retrain policies that used vision-only history or predate
 layered segmentation. Blank model files upgrade automatically. Prepared clips
 that contain the original telemetry can be reused. Rebuild older sample archives
-that lack telemetry for previous frames with **Prepare training samples**.
+that lack telemetry for previous frames by selecting the original annotations
+and choosing **Prepare samples**.
 
 Live driving uses the current Track Vision frame and the three immediately preceding
 frames in capture order, oldest first. AI controls stay neutral while this sequence fills.
@@ -473,18 +474,19 @@ All three local velocity and g-force components and yaw rate must be present in 
    own plan at every step.
    For QR-SAC or IQL, edit either outcome percentage and choose **Save outcome mix**.
    The other percentage adjusts automatically.
-3. With **Prepare training samples** checked, set **Extraction workers** to
-   choose how many recordings to process at once. The app remembers this
-   setting on this computer. The default is 2, with a range of 1 to 8.
+3. Set **Extraction workers** to choose how many recordings to process at once.
+   The app remembers this setting on this computer. The default is 2,
+   with a range of 1 to 8.
    Each worker loads its own segmentation and depth models. Use fewer workers
    to reduce GPU memory use.
-4. Click **Start**. Each worker saves frames, telemetry, segmentation and
-   depth to a separate temporary file. When extraction finishes,
-   **Merge worker files** combines them in selection order. **Prepare training data**
-   then splits the combined clips into training and held-out evaluation data.
-   Kestrel saves the archive and split in `prepared-driving-samples` under
-   the working folder. Clear the checkbox to reuse them. Prepare again after
-   editing annotations.
+4. Click **Start**. Kestrel checks the working folder for saved sessions and
+   extracts only sessions without a usable saved file. Each completed session has its own
+   file in `prepared-driving-samples` with telemetry, frames, segmentation and
+   depth. If you stop, the next run reuses completed sessions. Training includes
+   previously saved sessions even when their original files are no longer in
+   the folder. Uncheck an annotation to exclude it without deleting its file.
+   A small index stores the training and evaluation split across the included
+   sessions. Kestrel updates the split when the dataset changes.
 5. **Label balance** shows distinct clips and plan samples for every label in
    the training split. **Eligible** counts samples that pass the training method,
    outcome and sampling weight filters. A warning appears when an enabled label has
@@ -494,10 +496,13 @@ All three local velocity and g-force components and yaw rate must be present in 
    the full plans when separate held-out footage is available. Stopping during
    an epoch preserves the last completed checkpoint.
 
-Use **Prepare samples** to build the archive on its own, including before choosing a
-model. You can reuse the same clip archive after changing plan timing or sampling
-weights. Prepare again to change the selected footage or rebuild the split. The
-training seed controls each new split and the order of training batches.
+Use **Prepare samples** to extract missing sessions and rebuild the split without
+training, even before choosing a model. Both **Start** and **Prepare samples**
+reuse the saved data even if you edit the annotation, video or telemetry later.
+The training seed controls each new split and the order of training batches.
+Reselect the working folder to pick up new recordings.
+An older single-file archive remains usable on its own. The first run with its
+original annotations extracts them once to create the individual session files.
 
 Live Session pairs each saved video frame with one unique telemetry reading. It
 skips frames without a reading within 50 ms of capture and preserves elapsed time

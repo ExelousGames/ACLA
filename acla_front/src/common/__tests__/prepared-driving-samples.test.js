@@ -1,7 +1,6 @@
 /** @jest-environment node */
 
 const fs = require('fs/promises');
-const { randomBytes } = require('crypto');
 const os = require('os');
 const path = require('path');
 const { EventEmitter } = require('events');
@@ -57,8 +56,8 @@ async function committedFile() {
     return path.join(samplesFolder, generation);
 }
 
-async function writeDataset(call, samples, metadata) {
-    const token = await call('begin', workFolder);
+async function writeDataset(call, samples, metadata, sessionKey) {
+    const token = await call('begin', workFolder, sessionKey);
     await call('append', token, samples);
     await call('commit', token, metadata);
 }
@@ -114,92 +113,100 @@ it('publishes one shared dataset and lets a reader finish during replacement', a
     await committedFile();
 });
 
-it('merges worker ranges in requested order and queues file cleanup behind the copies', async () => {
+const firstKey = 'a'.repeat(64);
+const secondKey = 'b'.repeat(64);
+
+it('keeps committed sessions, the dataset index and legacy samples separate across restarts', async () => {
     const { call } = setup();
     await call('select-folder', pickedFile, pickedRelativePath);
-    const [first, second, output] = await Promise.all(Array.from({ length: 3 }, () => call('begin', workFolder)));
-    // Incompressible pixels span more than one copy buffer.
-    const pixels = randomBytes(4 * 1024 * 1024 + 123);
-    await Promise.all([
-        call('append', first, ['third clip']),
-        call('append', first, ['first clip']),
-        call('append', first, [pixels]),
-        call('append', second, ['second clip']),
-        call('merge', output, first, 1, 2),
-        call('merge', output, second, 0, 1),
-        call('merge', output, first, 0, 1),
-        call('cancel', first),
-        call('cancel', second),
-    ]);
-    expect(await call('open', workFolder)).toBeNull();
-    await call('commit', output, { clips: 3 });
-    await committedFile();
-    const saved = await call('open', workFolder);
-    try {
-        expect(saved.batchCount).toBe(4);
-        expect(await call('read', saved.token, 0)).toEqual(['first clip']);
-        const [image] = await call('read', saved.token, 1);
-        expect(pixels.equals(image)).toBe(true);
-        expect(await call('read', saved.token, 2)).toEqual(['second clip']);
-        expect(await call('read', saved.token, 3)).toEqual(['third clip']);
-    } finally {
-        await call('close', saved.token);
+    expect(await call('list-sessions', workFolder)).toEqual([]);
+    await writeDataset(call, ['legacy'], 'legacy');
+    await writeDataset(call, ['second'], 'second', secondKey);
+    const first = await call('begin', workFolder, firstKey);
+    await call('append', first, ['first']);
+    expect(await call('list-sessions', workFolder)).toEqual([secondKey]);
+    expect(await call('open', workFolder, firstKey)).toBeNull();
+    await call('commit', first, 'first');
+    await writeDataset(call, [firstKey, secondKey], 'index', 'dataset');
+
+    const restarted = setup().call;
+    await restarted('select-folder', pickedFile, pickedRelativePath);
+    expect(await restarted('list-sessions', workFolder)).toEqual([firstKey, secondKey]);
+    const files = await fs.readdir(path.join(workFolder, 'prepared-driving-samples'));
+    expect(files.filter(file => file.endsWith('.bin'))).toHaveLength(4);
+    for (const [key, value, batch] of [
+        [firstKey, 'first', ['first']], [secondKey, 'second', ['second']],
+        ['dataset', 'index', [firstKey, secondKey]], [undefined, 'legacy', ['legacy']],
+    ]) {
+        const saved = await restarted('open', workFolder, key);
+        expect(saved.metadata).toBe(value);
+        expect(await restarted('read', saved.token, 0)).toEqual(batch);
+        await restarted('close', saved.token);
     }
 });
 
-it('only merges valid ranges from another open writer in the same working folder', async () => {
+it('retains completed sessions when another session is cancelled or a replacement fails', async () => {
     const { call } = setup();
     await call('select-folder', pickedFile, pickedRelativePath);
-    const nested = await call('select-folder', pickedFile, 'stint/recording.mp4');
-    const worker = await call('begin', workFolder);
-    const other = await call('begin', nested);
-    const output = await call('begin', workFolder);
-    await call('append', worker, ['partial']);
-    await expect(call('merge', worker, worker, 0, 1)).rejects.toThrow(/separate/);
-    await expect(call('merge', other, worker, 0, 1)).rejects.toThrow(/same working folder/);
-    for (const [start, count] of [[-1, 1], [0.5, 1], [0, 0], [0, 1.5], [0, 2], [1, 1]]) {
-        await expect(call('merge', output, worker, start, count)).rejects.toThrow(/batch range/);
-    }
-    await call('cancel', worker);
-    await expect(call('merge', output, worker, 0, 1)).rejects.toThrow(/session is closed/);
-    await expect(call('commit', output, {})).rejects.toThrow(/no prepared training samples/);
-    await call('cancel', other);
-    await call('cancel', output);
-});
-
-it('keeps the previous preparation if a worker file is incomplete during merge', async () => {
-    const { call } = setup();
-    await call('select-folder', pickedFile, pickedRelativePath);
-    await writeDataset(call, ['ready'], 'ready');
-    const worker = await call('begin', workFolder);
-    const output = await call('begin', workFolder);
-    await call('append', worker, ['partial']);
-    await fs.truncate(path.join(workFolder, 'prepared-driving-samples', `samples.${worker}.bin`), 1);
-    await expect(call('merge', output, worker, 0, 1)).rejects.toThrow(/incomplete/);
-    await expect(call('commit', output, {})).rejects.toThrow(/no prepared training samples/);
-    await call('cancel', worker);
-    await call('cancel', output);
-    await committedFile();
-    const saved = await call('open', workFolder);
-    expect(saved.metadata).toBe('ready');
+    await writeDataset(call, ['first'], 'original', firstKey);
+    const partial = await call('begin', workFolder, secondKey);
+    await expect(call('commit', partial, {})).rejects.toThrow(/no prepared training samples/);
+    await call('append', partial, ['partial']);
+    await call('cancel', partial);
+    const replacement = await call('begin', workFolder, firstKey);
+    await call('append', replacement, ['replacement']);
+    jest.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('Disk unavailable'));
+    await expect(call('commit', replacement, {})).rejects.toThrow('Disk unavailable');
+    await call('cancel', replacement);
+    expect(await call('list-sessions', workFolder)).toEqual([firstKey]);
+    expect(await fs.readdir(path.join(workFolder, 'prepared-driving-samples'))).toHaveLength(2);
+    const saved = await call('open', workFolder, firstKey);
+    expect(saved.metadata).toBe('original');
     await call('close', saved.token);
 });
 
-it.each(['render-process-gone', 'did-start-navigation'])('releases files on %s while a merge is being published', async event => {
+it.each(['missing', 'truncated', 'invalid pointer'])('allows re-extraction after a %s session file', async failure => {
+    const { call } = setup();
+    await call('select-folder', pickedFile, pickedRelativePath);
+    await writeDataset(call, ['before'], 'before', firstKey);
+    const folder = path.join(workFolder, 'prepared-driving-samples');
+    const pointer = path.join(folder, `session.${firstKey}.current`);
+    const generation = path.join(folder, `session.${firstKey}.${await fs.readFile(pointer, 'utf8')}.bin`);
+    if (failure === 'missing') await fs.unlink(generation);
+    else if (failure === 'truncated') await fs.truncate(generation, 1);
+    else await fs.writeFile(pointer, '../bad');
+    expect(await call('open', workFolder, firstKey)).toBeNull();
+    await writeDataset(call, ['after'], 'after', firstKey);
+    const saved = await call('open', workFolder, firstKey);
+    expect(saved.metadata).toBe('after');
+    await call('close', saved.token);
+});
+
+it('rejects invalid session keys before accessing files', async () => {
+    const { call } = setup();
+    await call('select-folder', pickedFile, pickedRelativePath);
+    for (const key of ['', '../samples', 'dataset.current', 'A'.repeat(64), 'c'.repeat(63), null, [firstKey]]) {
+        await expect(call('begin', workFolder, key)).rejects.toThrow(/session key/);
+        await expect(call('open', workFolder, key)).rejects.toThrow(/session key/);
+    }
+    expect(await fs.readdir(workFolder)).toEqual(['stint']);
+});
+
+it.each(['render-process-gone', 'did-start-navigation'])('releases files on %s while a session is being published', async event => {
     const { call, webContents } = setup();
     await call('select-folder', pickedFile, pickedRelativePath);
     await writeDataset(call, ['retired'], 'retired');
     const reader = await call('open', workFolder);
     await writeDataset(call, ['ready'], 'ready');
-    const worker = await call('begin', workFolder);
-    const output = await call('begin', workFolder);
+    const worker = await call('begin', workFolder, firstKey);
+    const output = await call('begin', workFolder, secondKey);
     // Neither a nested frame navigating nor the app changing its own route should interrupt extraction.
     webContents.emit('did-start-navigation', {}, '', false, false);
     webContents.emit('did-start-navigation', {}, '', true, true);
     await call('append', worker, ['partial']);
-    await call('merge', output, worker, 0, 1);
+    await call('append', output, ['partial']);
 
-    // Wait for asynchronous cleanup of the retired reader, worker file and merged file.
+    // Wait for asynchronous cleanup of the retired reader and both pending sessions.
     const unlink = fs.unlink;
     const discarded = new Promise(resolve => {
         let count = 0;
@@ -249,8 +256,10 @@ it('scopes access to the main frame and the selected working folder', async () =
     await expect(call('select-folder', pickedFile, 'another/stint/recording.mp4')).rejects.toThrow(/does not match/);
     await expect(call('select-folder', pickedFile, 'weekend/../recording.mp4')).rejects.toThrow(/Choose a working folder/);
     await expect(call('begin', workFolder)).rejects.toThrow(/Choose a working folder/);
+    await expect(call('list-sessions', workFolder)).rejects.toThrow(/Choose a working folder/);
     await call('select-folder', pickedFile, pickedRelativePath);
     await expect(call('open', directory)).rejects.toThrow(/Choose a working folder/);
+    await expect(call('open', directory, firstKey)).rejects.toThrow(/Choose a working folder/);
     await expect(call('begin', directory)).rejects.toThrow(/Choose a working folder/);
     expect(await fs.readdir(workFolder)).toEqual(['stint']);
 });

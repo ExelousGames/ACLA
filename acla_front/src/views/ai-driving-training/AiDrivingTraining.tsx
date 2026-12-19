@@ -37,7 +37,7 @@ import { restoreRecordedVisionFrame } from './driving-recorded-input-archive';
 import type { DrivingHistoryCapture } from './driving-memory';
 import { loadPreparedRecordedSamples, preparedRecordedLabelsMatch, readPreparedRecordedInput, recordedPreparationKey,
     type PreparedRecordedFrame, type PreparedRecordedSample, type PreparedRecordedSamples } from './driving-prepared-samples';
-import { forEachPreparedRecordedClip, MAX_EXTRACTION_WORKERS, prepareRecordedClips, readPreparedRecordedClipsSummary,
+import { forEachPreparedRecordedClip, MAX_EXTRACTION_WORKERS, prepareRecordedClips, inspectPreparedRecordedClips,
     type PreparedRecordedClipsSummary } from './driving-prepared-clips';
 import { replayPreparedClip } from './driving-replay-prepared-clips';
 import { RecordedDrivingEvaluation, recordedEvaluationSummary, recordedTrajectoryVelocity, type RecordedClipEvaluation } from './driving-recorded-evaluation';
@@ -304,9 +304,8 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     const resetProgress = stages.reset;
     const [replayStatus, setReplayStatus] = useState('');
     const [workingFolder, setWorkingFolder] = useState<string | null>(null);
-    const [prepareTrainingSamples, setPrepareTrainingSamples] = useState(true);
     const [extractionWorkers, setExtractionWorkers] = useState(loadExtractionWorkers);
-    const [preparedSelection, setPreparedSelection] = useState<(PreparedRecordedClipsSummary & { folder: string }) | null>(null);
+    const [preparedSelection, setPreparedSelection] = useState<{ folder: string; summary: PreparedRecordedClipsSummary | null } | null>(null);
     const [labelBalance, setLabelBalance] = useState<RecordedLabelBalance | null>(null);
     const replayAbort = useRef<AbortController | null>(null);
     useEffect(() => {
@@ -314,13 +313,11 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         setReplayStatus('');
         setPreparedSelection(null);
         setLabelBalance(null);
-        setPrepareTrainingSamples(true);
         if (!workingFolder || !window.preparedDrivingSamples) return;
         let current = true;
-        void readPreparedRecordedClipsSummary(workingFolder).then((summary) => {
-            if (!current || !summary || replayAbort.current) return;
-            setPreparedSelection({ ...summary, folder: workingFolder });
-            setPrepareTrainingSamples(false);
+        void inspectPreparedRecordedClips(workingFolder).then(({ available, summary }) => {
+            if (!current || !available || replayAbort.current) return;
+            setPreparedSelection({ summary, folder: workingFolder });
         }).catch(() => undefined);
         return () => { current = false; };
     }, [workingFolder, resetProgress]);
@@ -796,7 +793,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         }
         const prepared: PreparedRecordedSamples = { frames, labels, clipLabels, partitions: frames.map(() => partition), samples };
         const consecutive = partition === 'train' ? consecutiveRecordedFrames(collected) : undefined;
-        setPreparedSelection({ ...summary, folder });
+        setPreparedSelection({ summary, folder });
         return { prepared, consecutive };
     };
 
@@ -874,40 +871,33 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         }
     };
 
-    const prepareRecordedSamples = async (viewer: RecordedFrameViewerHandle, folder: string, signal: AbortSignal, active: () => boolean) => {
+    const prepareRecordedSamples = async (viewer: RecordedFrameViewerHandle, folder: string, signal: AbortSignal,
+        active: () => boolean, rebuildSplit = false) => {
         setLabelBalance(null);
-        const extracting = 'Extracting frames, telemetry, segmentation and depth from recordings…';
-        setReplayStatus(extracting);
-        stages.update('extract', extracting);
-        let mergeSummary = '';
-        const summary = await prepareRecordedClips(folder, openWriter =>
-            viewer.extract(openWriter, signal, (position) => {
+        const checking = 'Checking for saved sessions…';
+        setReplayStatus(checking);
+        stages.update('extract', checking);
+        const summary = await prepareRecordedClips(folder, viewer.extractionSelection(), (openWriter, missing) => {
+            setReplayStatus('Extracting frames, telemetry, segmentation and depth from recordings…');
+            return viewer.extract(openWriter, signal, (position) => {
                 if (active()) stages.update('extract', extractionPositionText(position), position.fraction, position.workers);
-            }, extractionWorkers), recordedTrainingRandom(recordedSeed, 'split'), active, configuration.current, {
-            onMerge(completed, total, workerCount) {
+            }, extractionWorkers, missing);
+        }, recordedTrainingRandom(recordedSeed, 'split'), active, configuration.current, {
+            rebuildSplit,
+            onPrepare(extracted, reused, splitting) {
                 if (!active()) return;
-                if (completed === 0) {
-                    stages.finish('extract');
-                    mergeSummary = workerCount === 1 ? 'Used one worker file' : `${workerCount} worker files merged`;
-                    setReplayStatus('Merging worker files…');
-                }
-                stages.update('merge', batchProgressText(completed, total), completed / total);
-            },
-            onPrepare() {
-                if (!active()) return;
-                const splitting = 'Splitting recorded clips into training and evaluation data…';
-                stages.finish('merge', mergeSummary);
-                stages.update('prepare', splitting);
-                setReplayStatus(splitting);
+                const action = extracted ? `${progressCount(extracted, 'session')} extracted` : 'Using saved clips';
+                stages.finish('extract', extracted || reused ? `${action} · ${progressCount(reused, 'session')} reused` : action,
+                    extracted ? 'complete' : 'skipped');
+                if (!splitting) return;
+                const detail = 'Splitting recorded clips into training and evaluation data…';
+                stages.update('prepare', detail);
+                setReplayStatus(detail);
                 // Give the desktop renderer a turn to paint the new stage before computing the split.
                 return (window as Window & { scheduler?: { yield?(): Promise<void> } }).scheduler?.yield?.();
             },
         });
-        if (!summary || !active()) return false;
-        stages.finish('extract', `${progressCount(summary.frameCount, 'frame')} · ${progressCount(summary.clipCount, 'clip')}`);
-        setPreparedSelection({ ...summary, folder });
-        setPrepareTrainingSamples(false);
-        return true;
+        if (summary && active()) setPreparedSelection({ summary, folder });
     };
 
     const prepareRecorded = async () => {
@@ -916,7 +906,8 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         if (inputSourceRef.current !== 'recorded' || replayAbort.current || preparationDisabled || !folder || !viewer) return;
         await withRecordedRun('prepare', 'Preparing training samples…', () => 'Training sample preparation failed.',
             async (signal, active) => {
-                if (!await prepareRecordedSamples(viewer, folder, signal, active) || !active()) return;
+                await prepareRecordedSamples(viewer, folder, signal, active, true);
+                if (!active()) return;
                 setRecordedManeuvers(null);
                 setRecordedEvaluation(null);
                 stages.finish('prepare', 'Clips and evaluation split saved');
@@ -936,7 +927,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         const samples = collected?.prepared
             ?? (active() ? await loadPreparedRecordedSamples(folder, recordedPreparationKey(config), active, onProgress) : null);
         if (!active()) return null;
-        if (!samples) throw new Error('No prepared training samples were found in the working folder. Select Prepare training samples and choose Start.');
+        if (!samples) throw new Error('No prepared training samples were found in the working folder. Select an annotation and choose Start.');
         if (!preparedRecordedLabelsMatch(samples.labels, config.segmentationLabels)) {
             throw new Error('Prepared segmentation labels or their order differ from this model.');
         }
@@ -949,11 +940,10 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         const destination = modelPath.current;
         const folder = workingFolder;
         const viewer = recordedViewer.current;
-        const rebuildSamples = !evaluate && prepareTrainingSamples;
         if (inputSourceRef.current !== 'recorded' || replayAbort.current || !destination || !folder
-            || (rebuildSamples && !viewer) || (evaluate ? evaluationDisabled : trainingDisabled)) return;
+            || !viewer || (evaluate ? evaluationDisabled : trainingDisabled)) return;
         let failureStatus = evaluate ? 'Clip evaluation failed.' : 'Recorded training failed.';
-        await withRecordedRun(evaluate ? 'evaluate' : rebuildSamples ? 'train' : 'reuse', 'Opening model…', () => failureStatus,
+        await withRecordedRun(evaluate ? 'evaluate' : 'train', 'Opening model…', () => failureStatus,
             async (signal, active) => {
                 setRecordedEvaluation(null);
                 if (!evaluate) {
@@ -975,9 +965,8 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 const referencesByTrackSet = new Map<string, RecordedDrivingReferences>();
                 if (!evaluate) {
                     failureStatus = 'Training sample preparation failed.';
-                    if (rebuildSamples && viewer) {
-                        if (!await prepareRecordedSamples(viewer, folder, signal, active) || !active()) return;
-                    }
+                    await prepareRecordedSamples(viewer, folder, signal, active);
+                    if (!active()) return;
                     stages.update('prepare', 'Opening prepared training samples…');
                     setReplayStatus('Opening prepared training samples…');
                     const training = await loadRecordedPlans(folder, config, 'train', referencesByTrackSet, active);
@@ -1262,7 +1251,8 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         : policy.current ? 'Ready to run the loaded model.'
         : 'Random exploration will use a temporary, untrained model. Train on recorded clips to enable Run trained model.';
     const samplingWeightsChanged = RECORDED_SAMPLING_CATEGORIES.some((key) => samplingWeights[key] !== config.recordedSamplingWeights[key]);
-    const readySamples = preparedSelection?.folder === workingFolder ? preparedSelection : null;
+    const hasSavedSamples = preparedSelection?.folder === workingFolder;
+    const readySamples = hasSavedSamples ? preparedSelection.summary : null;
     const missingVisionFrames = readySamples ? readySamples.frameCount - readySamples.visionFrameCount : 0;
     const recordedTrainingSettingsChanged = RECORDED_TRAINING_FIELDS.some(({ key }) => recordedTrainingDrafts[key] !== undefined);
     const outcomeMixChanged = recordedTrainingDrafts.recordedSuccessPercent !== undefined;
@@ -1270,7 +1260,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         || !workingFolder || !window.preparedDrivingSamples;
     const preparationDisabled = recordedWorkspaceBusy || !replayReady || recordedSeedDraft !== undefined;
     const recordedRunUnavailable = recordedWorkspaceBusy || !filePath || !documentReady.current || saving;
-    const trainingDisabled = recordedRunUnavailable || (prepareTrainingSamples && !replayReady)
+    const trainingDisabled = recordedRunUnavailable || (!replayReady && !hasSavedSamples)
         || recordedSeedDraft !== undefined || recordedTrainingSettingsChanged || (usesRewards && outcomeMixChanged) || samplingWeightsChanged;
     const requiresRecordedPlanRetraining = policy.current?.requiresRecordedPlanRetraining;
     const evaluationDisabled = recordedRunUnavailable || !policy.current || requiresRecordedPlanRetraining;
@@ -1323,7 +1313,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             {inputSource === 'recorded' && <RecordedFrameViewer ref={recordedViewer} configuration={config}
                 disabled={replaying || initializingGpu || fileBusy} trainingPickerContainer={trainingPickerContainer}
                 onFrame={updateRecordedFrame} onBusyChange={setViewerBusy} onReplayReadyChange={setReplayReady}
-                onAnnotationSaved={() => { setPrepareTrainingSamples(true); clearReplaySelectionResults(); }}
+                onAnnotationSaved={clearReplaySelectionResults}
                 onReplaySelectionChange={clearReplaySelectionResults} onWorkingFolderChange={setWorkingFolder} />}
             {inputSource === 'live' && <ManualDrivingControls ref={manualControls} connected={connected} running={running} source={state.source}
                 testing={Boolean(testMode.current)} aiActive={aiActive}
@@ -1468,21 +1458,14 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                         </div>
                     </fieldset>
                     <div>
-                        <label className="driving-option">
-                            <input type="checkbox" checked={prepareTrainingSamples} aria-describedby="driving-preparation-description"
-                                disabled={running || replaying || viewerBusy || initializingGpu}
-                                onChange={(event) => setPrepareTrainingSamples(event.target.checked)} />
-                            <span>Prepare training samples</span>
-                        </label>
-                        <p id="driving-preparation-description" className="driving-note">{!window.preparedDrivingSamples
+                        <p className="driving-note">{!window.preparedDrivingSamples
                             ? 'Open the Kestrel desktop app to save or reuse prepared samples.'
                             : !workingFolder ? 'Choose a working folder above to save or reuse training samples.'
-                            : prepareTrainingSamples ? 'Start saves telemetry, segmentation and depth for each clip, reserving separate footage for each maneuver label when possible.'
-                            : 'Start reuses the saved clips and evaluation split. Prepare samples again to rebuild label coverage.'}</p>
+                            : 'Start extracts telemetry and frames only for sessions without a saved file. It reuses saved sessions in this folder and skips unchecked annotations.'}</p>
                         <div className="driving-output-options">
                             <label htmlFor="driving-extraction-workers">Extraction workers</label>
                             <select id="driving-extraction-workers" value={extractionWorkers} aria-describedby="driving-workers-description"
-                                disabled={!prepareTrainingSamples || running || replaying || viewerBusy || initializingGpu || fileBusy}
+                                disabled={running || replaying || viewerBusy || initializingGpu || fileBusy}
                                 onChange={({ target }) => {
                                     setExtractionWorkers(Number(target.value));
                                     try { localStorage.setItem(EXTRACTION_WORKERS_KEY, target.value); }
@@ -1503,8 +1486,8 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     <div className="driving-buttons" role="group" aria-label="Recorded training controls">
                         <button type="button" className="driving-primary" disabled={trainingDisabled}
                             onClick={() => runRecorded(() => startRecorded())}>Start</button>
-                        {prepareTrainingSamples && <button type="button" disabled={preparationDisabled}
-                            onClick={() => runRecorded(prepareRecorded)}>Prepare samples</button>}
+                        <button type="button" disabled={preparationDisabled}
+                            onClick={() => runRecorded(prepareRecorded)}>Prepare samples</button>
                         <button type="button" disabled={evaluationDisabled} aria-describedby="driving-clip-evaluation-description"
                             onClick={() => runRecorded(() => startRecorded(true))}>Evaluate clips</button>
                         <button type="button" disabled={replaying || viewerBusy}

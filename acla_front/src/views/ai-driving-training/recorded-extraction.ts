@@ -30,7 +30,8 @@ export type ExtractionEvent =
 /** Read the native video clock and full telemetry in the worker, retaining just one recording at a time. */
 export async function extractRecording(job: ExtractionJob, models: RecordedDrivingVision,
     append: PreparedClipOutput['append'], report: (position: ExtractionProgress) => void): Promise<PreparedRecording> {
-    const { id, name, telemetryUrl, videoUrl, selection, game } = job;
+    const { name, telemetryUrl, videoUrl, selection, game } = job;
+    const id = job.sessionKey ?? job.id;
     report({ clips: 0, frames: 0 });
     const response = await fetch(telemetryUrl);
     if (!response.ok || !response.body) throw new Error('The annotation’s telemetry file could not be read.');
@@ -54,8 +55,9 @@ export async function extractRecording(job: ExtractionJob, models: RecordedDrivi
             const endSeconds = Math.min(range.end, recordingEnd);
             if (endSeconds < startSeconds) continue;
             const rows = session.rows.filter(({ timeSeconds }) => timeSeconds >= startSeconds && timeSeconds <= endSeconds);
-            // The parser's session counter is local to each worker. Use the annotation ID across workers.
-            await writer.beginClip({ recordingId: id, recordingName: name, sourceId: videoUrl, telemetrySourceId: telemetryUrl,
+            // Media grants change on restart. Keep overlapping clips linked across extraction runs.
+            await writer.beginClip({ recordingId: id, recordingName: name,
+                sourceId: job.videoSourceId ?? videoUrl, telemetrySourceId: job.telemetrySourceId ?? telemetryUrl,
                 clipId: JSON.stringify([id, index]), clipLabel: range.label, clipOutcome: range.outcome, startSeconds, endSeconds,
                 session: { ...session, id, rows } });
             if (startSeconds > videoDuration) continue;

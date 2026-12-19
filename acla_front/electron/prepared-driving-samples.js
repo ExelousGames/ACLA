@@ -7,7 +7,6 @@ const { constants, deflateRaw, inflateRaw } = require('zlib');
 
 const PREPARED_FOLDER = 'prepared-driving-samples';
 const MAX_BATCH_BYTES = 32 * 1024 * 1024;
-const MERGE_BUFFER_BYTES = 4 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
 // Each versioned file stores batches, the batch-end index and metadata, then the index length.
 const MAGIC = Buffer.from('KDSP0001');
@@ -34,7 +33,7 @@ async function selectedRoot(filePath, relativePath) {
   return fs.realpath(folder);
 }
 
-async function pointerPath(owner, workFolder, create = false) {
+async function preparedFolder(owner, workFolder, create = false) {
   if (!owner.folders.has(workFolder)) throw new Error('Choose a working folder first.');
   if (await fs.realpath(workFolder) !== workFolder) throw new Error('Choose the working folder again.');
   const folder = path.join(workFolder, PREPARED_FOLDER);
@@ -42,7 +41,17 @@ async function pointerPath(owner, workFolder, create = false) {
   const info = await fileInfo(folder);
   if (info && !info.isDirectory()) throw new Error('The prepared samples location must be a directory in the working folder.');
   if (create && !info) throw new Error('The prepared samples directory is unavailable.');
-  return info ? path.join(folder, 'samples.current') : null;
+  return info ? folder : null;
+}
+
+async function pointerPath(owner, workFolder, sessionKey, create = false) {
+  if (sessionKey !== undefined && sessionKey !== 'dataset'
+    && (typeof sessionKey !== 'string' || !/^[a-f0-9]{64}$/.test(sessionKey))) {
+    throw new Error('Invalid prepared session key.');
+  }
+  const folder = await preparedFolder(owner, workFolder, create);
+  const name = sessionKey === undefined ? 'samples' : sessionKey === 'dataset' ? 'dataset' : `session.${sessionKey}`;
+  return folder && path.join(folder, `${name}.current`);
 }
 
 function generationPath(pointer, id) {
@@ -70,7 +79,7 @@ async function readBytes(file, length, position) {
   let offset = 0;
   while (offset < length) {
     const { bytesRead } = await file.read(bytes, offset, length - offset, position + offset);
-    if (!bytesRead) throw new Error('The prepared training samples file is incomplete.');
+    if (!bytesRead) throw invalidFile();
     offset += bytesRead;
   }
   return bytes;
@@ -162,41 +171,15 @@ async function openPreparedSamplesReader(folder) {
   }
 }
 
-function enqueue(sessions, tokens, operation) {
-  const selected = tokens.map(token => sessions.get(token));
-  if (selected.some(session => !session)) return Promise.reject(new Error('The prepared samples session is closed.'));
-  // Reserve both queues together for a merge so neither file can be closed mid-copy.
-  const next = Promise.all(selected.map(session => session.pending)).then(() => {
-    if (tokens.some(token => !sessions.has(token))) throw new Error('The prepared samples session is closed.');
-    return operation(...selected);
+function enqueue(sessions, token, operation) {
+  const session = sessions.get(token);
+  if (!session) return Promise.reject(new Error('The prepared samples session is closed.'));
+  const next = session.pending.then(() => {
+    if (!sessions.has(token)) throw new Error('The prepared samples session is closed.');
+    return operation(session);
   });
-  const pending = next.catch(() => {});
-  for (const session of selected) session.pending = pending;
+  session.pending = next.catch(() => {});
   return next;
-}
-
-async function mergeBatches(owner, target, source, startBatch, batchCount) {
-  const endBatch = startBatch + batchCount;
-  if (target === source || target.pointer !== source.pointer) {
-    throw new Error('Merging requires separate prepared samples files in the same working folder.');
-  }
-  if (!Number.isSafeInteger(startBatch) || startBatch < 0 || !Number.isSafeInteger(batchCount) || batchCount <= 0
-    || endBatch > source.batchEnds.length) throw new Error('Invalid prepared sample batch range.');
-
-  // Copy the encoded range directly. Only advance the target index once the entire copy succeeds.
-  const start = source.batchEnds[startBatch - 1] ?? 0;
-  const end = source.batchEnds[endBatch - 1];
-  const shift = target.position - start;
-  const buffer = Buffer.allocUnsafe(Math.min(MERGE_BUFFER_BYTES, end - start));
-  for (let position = start; position < end;) {
-    if (owner.destroyed) throw new Error('The prepared samples session is closed.');
-    const { bytesRead } = await source.file.read(buffer, 0, Math.min(buffer.length, end - position), position);
-    if (!bytesRead) throw new Error('The prepared training samples file is incomplete.');
-    await writeBytes(target.file, buffer.subarray(0, bytesRead), position + shift);
-    position += bytesRead;
-  }
-  for (let index = startBatch; index < endBatch; index++) target.batchEnds.push(source.batchEnds[index] + shift);
-  target.position = end + shift;
 }
 
 async function discardWriter(owner, token, writer) {
@@ -238,10 +221,10 @@ function registerPreparedDrivingSamples({ ipcMain, getMainWindow }) {
       sender.removeListener('render-process-gone', clear);
       sender.removeListener('did-start-navigation', navigate);
       for (const token of owner.writers.keys()) {
-        void enqueue(owner.writers, [token], (writer) => discardWriter(owner, token, writer)).catch(() => {});
+        void enqueue(owner.writers, token, (writer) => discardWriter(owner, token, writer)).catch(() => {});
       }
       for (const token of owner.readers.keys()) {
-        void enqueue(owner.readers, [token], (reader) => closeReader(owner, token, reader)).catch(() => {});
+        void enqueue(owner.readers, token, (reader) => closeReader(owner, token, reader)).catch(() => {});
       }
     };
     // A reload or renderer crash can leave WebContents alive after all workers have gone away.
@@ -268,8 +251,19 @@ function registerPreparedDrivingSamples({ ipcMain, getMainWindow }) {
     return folder;
   });
 
-  handle('begin', async (owner, workFolder) => {
-    const pointer = await pointerPath(owner, workFolder, true);
+  handle('list-sessions', async (owner, workFolder) => {
+    const folder = await preparedFolder(owner, workFolder);
+    if (!folder) return [];
+    // Only an atomic commit creates a pointer. Ignore in-progress batches and legacy files.
+    const entries = await fs.readdir(folder, { withFileTypes: true });
+    return entries.flatMap(entry => {
+      const match = entry.isFile() && /^session\.([a-f0-9]{64})\.current$/.exec(entry.name);
+      return match ? [match[1]] : [];
+    }).sort();
+  });
+
+  handle('begin', async (owner, workFolder, sessionKey) => {
+    const pointer = await pointerPath(owner, workFolder, sessionKey, true);
     const token = randomUUID();
     const generation = generationPath(pointer, token);
     const file = await fs.open(generation, 'wx+');
@@ -282,18 +276,14 @@ function registerPreparedDrivingSamples({ ipcMain, getMainWindow }) {
     return token;
   });
 
-  handle('append', (owner, token, samples) => enqueue(owner.writers, [token], async (writer) => {
+  handle('append', (owner, token, samples) => enqueue(owner.writers, token, async (writer) => {
     const bytes = await encodeBatch(samples);
     await writeBytes(writer.file, bytes, writer.position);
     writer.position += bytes.length;
     writer.batchEnds.push(writer.position);
   }));
 
-  handle('merge', (owner, targetToken, sourceToken, startBatch, batchCount) =>
-    enqueue(owner.writers, [targetToken, sourceToken], (target, source) =>
-      mergeBatches(owner, target, source, startBatch, batchCount)));
-
-  handle('commit', (owner, token, metadata) => enqueue(owner.writers, [token], async (writer) => {
+  handle('commit', (owner, token, metadata) => enqueue(owner.writers, token, async (writer) => {
     if (!writer.batchEnds.length) throw new Error('There are no prepared training samples to save.');
     const manifest = serialize({ batchEnds: writer.batchEnds, metadata });
     if (manifest.length > MAX_MANIFEST_BYTES) throw new Error('The prepared samples index is too large.');
@@ -326,11 +316,11 @@ function registerPreparedDrivingSamples({ ipcMain, getMainWindow }) {
   }));
 
   handle('cancel', (owner, token) => owner.writers.has(token)
-    ? enqueue(owner.writers, [token], (writer) => discardWriter(owner, token, writer))
+    ? enqueue(owner.writers, token, (writer) => discardWriter(owner, token, writer))
     : undefined);
 
-  handle('open', async (owner, workFolder) => {
-    const pointer = await pointerPath(owner, workFolder);
+  handle('open', async (owner, workFolder, sessionKey) => {
+    const pointer = await pointerPath(owner, workFolder, sessionKey);
     if (!pointer) return null;
     return queuePointer(pointer, async () => {
       const current = await currentGeneration(pointer);
@@ -350,14 +340,17 @@ function registerPreparedDrivingSamples({ ipcMain, getMainWindow }) {
         await file.close();
         throw error;
       }
+    }).catch(error => {
+      if (sessionKey && (error.code === 'INVALID_PREPARED_SAMPLES' || error.code === 'ENOENT')) return null;
+      throw error;
     });
   });
 
-  handle('read', (owner, token, index) => enqueue(owner.readers, [token], ({ file, batchEnds }) =>
+  handle('read', (owner, token, index) => enqueue(owner.readers, token, ({ file, batchEnds }) =>
     readBatch(file, batchEnds, index)));
 
   handle('close', (owner, token) => owner.readers.has(token)
-    ? enqueue(owner.readers, [token], (reader) => closeReader(owner, token, reader))
+    ? enqueue(owner.readers, token, (reader) => closeReader(owner, token, reader))
     : undefined);
 }
 

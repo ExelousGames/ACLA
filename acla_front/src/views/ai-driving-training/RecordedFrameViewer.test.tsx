@@ -621,7 +621,7 @@ it('passes the selected working folder to the training page even when it only co
     const folderChanged = jest.fn();
     const selectWorkingFolder = jest.fn(async () => 'C:/practice');
     window.preparedDrivingSamples = {
-        selectWorkingFolder, begin: jest.fn(), append: jest.fn(), merge: jest.fn(), commit: jest.fn(), cancel: jest.fn(),
+        selectWorkingFolder, begin: jest.fn(), append: jest.fn(), listSessions: jest.fn(), commit: jest.fn(), cancel: jest.fn(),
         open: jest.fn(), read: jest.fn(), close: jest.fn(),
     };
     render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()}
@@ -1500,7 +1500,7 @@ const extractionRows = () => recording.rows.map(row => ({ ...row,
     sample: { ...row.sample, Graphics_analyst_session_time: row.timeSeconds } }));
 const extractionOutput = () => ({
     append: jest.fn(async (_batch: unknown[]) => undefined),
-    finishRecording: jest.fn((_index: number, _recording: PreparedRecording) => undefined),
+    finishRecording: jest.fn(async (_recording: PreparedRecording) => undefined),
 });
 function setupExtraction() {
     convertToBlob.mockReset().mockResolvedValue(new Blob(['frame pixels'], { type: 'image/png' }));
@@ -1518,9 +1518,45 @@ function setupExtraction() {
         });
         return worker;
     });
-    return jest.fn(async () => extractionOutput());
+    return jest.fn(async (_index: number) => extractionOutput());
 }
 afterEach(() => { globalThis.OffscreenCanvas = originalCanvas; });
+
+it('reports selected sessions and extracts only missing ones with stable recording and media IDs', async () => {
+    const annotations = ['cached', 'new', 'unchecked', 'empty'].map(name => ({
+        ...savedAnnotation(name + '.json', name + '.mp4', name + '.jsonl', name === 'empty' ? [] : null),
+        sessionKey: name, videoSourceId: 'video-' + name, telemetrySourceId: 'telemetry-' + name,
+    }));
+    mockAnnotationPicker(annotations);
+    const open = setupExtraction();
+    parse.mockResolvedValue({ ...recording, rows: extractionRows() });
+    const ref = React.createRef<RecordedFrameViewerHandle>();
+    render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
+    fireEvent.change(screen.getByLabelText('Select annotation files for training'), { target: {
+        files: annotations.map(({ name }) => new File(['{}'], name)),
+    } });
+    fireEvent.click(await screen.findByRole('checkbox', { name: /^unchecked\.json/ }));
+    expect(ref.current!.extractionSelection()).toEqual({
+        sessions: ['cached', 'new'],
+        excluded: ['unchecked', 'empty'],
+    });
+    const signal = new AbortController().signal;
+    const progress = jest.fn();
+    await act(async () => ref.current!.extract(open, signal, progress, 3, new Set()));
+    expect(createWorker).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+    await act(async () => ref.current!.extract(open, signal, progress, 3, new Set(['new', 'unchecked'])));
+    expect(createWorker).toHaveBeenCalledTimes(1);
+    expect(open.mock.calls).toEqual([[0]]);
+    expect(window.fetch).toHaveBeenCalledTimes(1);
+    expect(window.fetch).toHaveBeenCalledWith(annotations[1].telemetryUrl);
+    expect(progress).toHaveBeenLastCalledWith(expect.objectContaining({ completedRecordings: 1, recordingCount: 1, workerCount: 1 }));
+    const output = await open.mock.results[0].value;
+    expect(output.append.mock.calls[0][0][0]).toMatchObject({
+        recordingId: 'new', session: { id: 'new' }, clipId: JSON.stringify(['new', 0]),
+        sourceId: 'video-new', telemetrySourceId: 'telemetry-new',
+    });
+});
 
 it('tracks extraction across clips and recordings even when a range has no video', async () => {
     const annotations = [
@@ -1589,7 +1625,7 @@ it('extracts every native frame and complete telemetry row in the clip, includin
     expect(frames.map((entry: any) => entry.videoSampleTime)).toEqual([0.1, 0.13, 0.3, 0.44, 0.45]);
     expect(frames.every((entry: any) => entry.vision instanceof ArrayBuffer)).toBe(true);
     expect(images).toHaveLength(5);
-    expect(finishRecording).toHaveBeenCalledWith(0, expect.objectContaining({ labels: classNames }));
+    expect(finishRecording).toHaveBeenCalledWith(expect.objectContaining({ labels: classNames }));
     expect(convertToBlob).toHaveBeenCalledTimes(5);
     expect(detect).toHaveBeenCalledTimes(5);
     expect(sampleAtTimestamps).not.toHaveBeenCalled();
@@ -1608,6 +1644,44 @@ async function selectExtractionJobs() {
     await screen.findByRole('group', { name: 'Annotations for training (3 selected)' });
     return ref.current!;
 }
+
+it('waits for each session to be saved before starting the next recording on the same worker', async () => {
+    const viewer = await selectExtractionJobs();
+    const open = setupExtraction();
+    parse.mockResolvedValue({ ...recording, rows: extractionRows() });
+    const first = extractionOutput();
+    let release!: () => void;
+    first.finishRecording.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(undefined); }));
+    open.mockResolvedValueOnce(first);
+    let task!: Promise<void>;
+    act(() => { task = viewer.extract(open, new AbortController().signal); });
+    await waitFor(() => expect(first.finishRecording).toHaveBeenCalledTimes(1));
+    expect(open.mock.calls).toEqual([[0]]);
+    expect(parse).toHaveBeenCalledTimes(1);
+    await act(async () => { release(); await task; });
+    expect(open.mock.calls).toEqual([[0], [1], [2]]);
+    expect(createWorker).toHaveBeenCalledTimes(1);
+});
+
+it('waits for a pending writer to open on cancellation so its partial file can be discarded', async () => {
+    const viewer = await selectExtractionJobs();
+    const open = setupExtraction();
+    const controller = new AbortController();
+    parse.mockResolvedValue({ ...recording, rows: extractionRows() });
+    let release!: () => void;
+    open.mockResolvedValueOnce(extractionOutput()).mockImplementationOnce(() =>
+        new Promise(resolve => { release = () => resolve(extractionOutput()); }));
+    let task!: Promise<void>;
+    act(() => { task = viewer.extract(open, controller.signal); });
+    await waitFor(() => expect(open).toHaveBeenCalledTimes(2));
+    const cancelled = expect(task).rejects.toThrow(/cancelled/);
+    controller.abort();
+    await waitFor(() => expect(createWorker.mock.results[0].value.terminate).toHaveBeenCalledTimes(1));
+    expect(screen.getByText('Extracting recordings')).toBeInTheDocument();
+    await act(async () => { release(); await cancelled; });
+    expect(parse).toHaveBeenCalledTimes(1);
+    expect(open.mock.calls).toEqual([[0], [1]]);
+});
 
 it('runs separate workers concurrently and reuses the free worker for the next session', async () => {
     const viewer = await selectExtractionJobs();
@@ -1642,11 +1716,12 @@ it('runs separate workers concurrently and reuses the free worker for the next s
     expect(createWorker).toHaveBeenCalledTimes(2);
     expect(createVision).toHaveBeenCalledTimes(2);
     expect(slow.dispose).toHaveBeenCalledTimes(1);
-    expect(open).toHaveBeenCalledTimes(2);
-    const [a, b] = await Promise.all(open.mock.results.map(r => r.value));
-    expect(a.finishRecording).toHaveBeenCalledWith(0, expect.any(Object));
-    expect(b.finishRecording).toHaveBeenNthCalledWith(1, 1, expect.any(Object));
-    expect(b.finishRecording).toHaveBeenNthCalledWith(2, 2, expect.any(Object));
+    expect(open.mock.calls).toEqual([[0], [1], [2]]);
+    const outputs = await Promise.all(open.mock.results.map(r => r.value));
+    outputs.forEach((output, index) => {
+        expect(output.finishRecording).toHaveBeenCalledTimes(1);
+        expect(output.append.mock.calls[0][0][0]).toMatchObject({ recordingName: [first, second, third][index].recordingName });
+    });
     // Earlier snapshots still describe the original assignment and an independent frame count.
     expect(progress).toHaveBeenNthCalledWith(1, expect.objectContaining({
         workers: [{ ...first, ...starting }, { ...second, ...starting }] }));

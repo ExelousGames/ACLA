@@ -5,14 +5,13 @@ import type { ExtractionWorkerProgress } from './recorded-extraction-pool';
 const preparationBar = 'Training sample preparation progress';
 const stages = [
     { id: 'extract', title: 'Extract telemetry and frames', active: 'Extracting clips', bar: preparationBar },
-    { id: 'merge', title: 'Merge worker files', active: 'Merging worker files', bar: 'Worker file merge progress' },
     { id: 'prepare', title: 'Prepare training data', active: 'Preparing samples', bar: preparationBar },
     { id: 'train', title: 'Train model', active: 'Recorded plan training', bar: 'Recorded plan training progress' },
     { id: 'evaluate', title: 'Evaluate held-out clips', active: 'Evaluating clips', bar: 'Clip evaluation progress' },
 ] as const;
 
 type Stage = typeof stages[number]['id'];
-export type RecordedRunMode = 'prepare' | 'train' | 'reuse' | 'evaluate';
+export type RecordedRunMode = 'prepare' | 'train' | 'evaluate';
 type StageProgress = {
     status: 'active' | 'complete' | 'skipped' | 'stopped' | 'failed';
     detail?: string;
@@ -28,9 +27,8 @@ export function useRecordedTrainingProgress() {
     const begin = (mode: RecordedRunMode, detail: string) => {
         const skipped = { status: 'skipped' } as const;
         const first = { status: 'active', detail } as const;
-        if (mode === 'evaluate') setProgress({ extract: skipped, merge: skipped, prepare: skipped, train: skipped, evaluate: first });
+        if (mode === 'evaluate') setProgress({ extract: skipped, prepare: skipped, train: skipped, evaluate: first });
         else if (mode === 'prepare') setProgress({ extract: first, train: skipped, evaluate: skipped });
-        else if (mode === 'reuse') setProgress({ extract: { ...skipped, detail: 'Using saved clips' }, merge: skipped, prepare: first });
         else setProgress({ extract: first });
     };
     const update = (stage: Stage, detail: string, fraction?: number, workers?: readonly ExtractionWorkerProgress[]) =>

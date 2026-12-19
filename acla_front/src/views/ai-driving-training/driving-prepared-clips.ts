@@ -123,8 +123,6 @@ function summary({ clips, labels }: Manifest): PreparedRecordedClipsSummary {
 }
 
 export const MAX_EXTRACTION_WORKERS = 8;
-// A merge call copies compressed data in Electron. Yield between groups for progress and cancellation.
-const MERGE_BATCHES = 8;
 
 export interface PreparedRecording {
     clips: ClipInfo[];
@@ -133,15 +131,10 @@ export interface PreparedRecording {
 
 export interface PreparedClipOutput {
     append(batch: unknown[]): Promise<void>;
-    finishRecording(index: number, recording: PreparedRecording): void;
+    finishRecording(recording: PreparedRecording): Promise<void>;
 }
 
-export type OpenPreparedClipWriter = () => Promise<PreparedClipOutput>;
-
-interface PreparationProgress {
-    onMerge(completed: number, total: number, workerCount: number): void;
-    onPrepare(): void | Promise<void>;
-}
+export type OpenPreparedClipWriter = (index: number) => Promise<PreparedClipOutput>;
 
 /** Batch one recording in the extraction worker. Only bounded batches and the split index leave the worker. */
 export function createPreparedClipWriter(append: PreparedClipOutput['append'], active: () => boolean):
@@ -242,103 +235,203 @@ export function createPreparedClipWriter(append: PreparedClipOutput['append'], a
 
 const clipBatches = (clip: Pick<ClipIndex, 'rowBatches' | 'frameBatches'>) => 1 + clip.rowBatches + clip.frameBatches * 2;
 
-export async function prepareRecordedClips(folder: string, extract: (openWriter: OpenPreparedClipWriter) => Promise<void>,
+const dataBatches = (clips: readonly Omit<ClipIndex, 'split'>[]) => clips.reduce((sum, clip) => sum + clipBatches(clip), 0);
+// Store the timing/vision rows separately from the bounded manifest. A new split never needs the source pixels.
+const SPLIT_BATCH_ROWS = 32768;
+const SESSION_FORMAT = 'recorded-driving-session';
+type SavedSession = { key: string; revision: string };
+type SessionClip = Omit<ClipInfo, 'rows' | 'lastFrame'>;
+type SessionManifest = SavedSession & { format: typeof SESSION_FORMAT; version: typeof VERSION; labels: string[]; clips: SessionClip[] };
+type SessionRef = SavedSession & { clipCount: number };
+type ArchiveFile = NonNullable<Awaited<ReturnType<PreparedDrivingSamplesBridge['open']>>>;
+
+function readSession(file: ArchiveFile, key: string): SessionManifest | null {
+    const saved = object(file.metadata);
+    if (!saved || saved.format !== SESSION_FORMAT || saved.version !== VERSION || saved.key !== key || !string(saved.revision)
+        || !validDrivingVisionLabels(saved.labels) || !Array.isArray(saved.clips) || !saved.clips.length) return null;
+    let batches = 0;
+    for (const value of saved.clips) {
+        const clip = object(value);
+        if (!validClipIndex(clip) || !string(clip.sourceId) || !string(clip.telemetrySourceId)
+            || !finite(clip.startSeconds) || !finite(clip.endSeconds) || clip.endSeconds < clip.startSeconds) return null;
+        batches += clipBatches(clip) + Math.ceil(clip.rowCount / SPLIT_BATCH_ROWS);
+    }
+    return batches === file.batchCount ? saved as SessionManifest : null;
+}
+
+async function readSplitClips(folder: string, session: SessionManifest, active: () => boolean) {
+    const api = bridge();
+    const file = await api.open(folder, session.key);
+    if (!file) throw invalid();
+    try {
+        if (readSession(file, session.key)?.revision !== session.revision) throw invalid();
+        const clips: ClipInfo[] = [];
+        let batch = dataBatches(session.clips);
+        for (const clip of session.clips) {
+            const rows: ClipInfo['rows'] = [];
+            while (rows.length < clip.rowCount) {
+                if (!active()) return [];
+                const values = await api.read(file.token, batch++);
+                if (values.length !== Math.min(SPLIT_BATCH_ROWS, clip.rowCount - rows.length)) throw invalid();
+                for (const value of values) {
+                    const row = object(value);
+                    if (!row || !count(row.index) || !finite(row.timeSeconds) || !count(row.segment)
+                        || typeof row.vision !== 'boolean' || !(row.normalizedPosition === null || finite(row.normalizedPosition))) throw invalid();
+                    rows.push(row as ClipInfo['rows'][number]);
+                }
+            }
+            clips.push({ ...clip, rows });
+        }
+        return clips;
+    } finally {
+        await api.close(file.token);
+    }
+}
+
+async function readDataset(folder: string) {
+    const api = bridge();
+    const file = await api.open(folder, 'dataset');
+    if (!file) return null;
+    try {
+        const manifest = readManifest(file.metadata);
+        if (!manifest || file.batchCount !== 1) throw invalid();
+        const sessions = await api.read(file.token, 0) as SessionRef[];
+        const keys = new Set<string>();
+        let clips = 0;
+        for (const session of sessions) {
+            if (!session || !string(session.key) || keys.has(session.key) || !string(session.revision)
+                || !count(session.clipCount) || !session.clipCount) throw invalid();
+            keys.add(session.key);
+            clips += session.clipCount;
+        }
+        if (clips !== manifest.clips.length) throw invalid();
+        return { manifest, sessions };
+    } finally {
+        await api.close(file.token);
+    }
+}
+
+export async function prepareRecordedClips(folder: string, selection: { sessions: string[]; excluded: string[] },
+    extract: (openWriter: OpenPreparedClipWriter, missing: ReadonlySet<string>) => Promise<void>,
     random: () => number, active: () => boolean, config: DrivingModelConfig = DEFAULT_DRIVING_CONFIG,
-    progress?: PreparationProgress): Promise<PreparedRecordedClipsSummary | null> {
+    options?: { rebuildSplit?: boolean; onPrepare(extracted: number, reused: number, splitting: boolean): void | Promise<void> }
+): Promise<PreparedRecordedClipsSummary | null> {
     if (!active()) return null;
     const api = bridge();
+    const previous = await readDataset(folder);
+    const selected = new Set(selection.sessions);
+    const excluded = new Set(selection.excluded);
+    const saved = new Map<string, SessionManifest>();
+    for (const key of await api.listSessions(folder)) {
+        if (!active()) return null;
+        if (excluded.has(key)) continue;
+        const file = await api.open(folder, key);
+        if (!file) continue;
+        try {
+            const session = readSession(file, key);
+            if (session) saved.set(key, session);
+        } finally {
+            await api.close(file.token);
+        }
+    }
+    const missing = Array.from(selected).filter(key => !saved.has(key));
+    // Keep the established order when the folder is reopened or only the new sources are present.
+    const keys = new Set(previous?.sessions.map(source => source.key));
+    selected.forEach(key => keys.add(key));
+    saved.forEach((_, key) => keys.add(key));
+    const order = Array.from(keys).filter(key => selected.has(key) || saved.has(key));
+    if (!order.length && (excluded.size || previous)) throw new Error('Select at least one training annotation with footage.');
+    const reused = saved.size;
     const pending = new Set<string>();
-    const recordings: { index: number; token: string; start: number; batches: number; clips: ClipInfo[] }[] = [];
-    const ids = new Set<string>();
-    let labels: string[] = [];
-    let total = 0;
-    const begin = async () => {
-        const token = await api.begin(folder);
+    const begin = async (key: string) => {
+        const token = await api.begin(folder, key);
         pending.add(token);
         return token;
     };
+    const extracted = new Map<string, ClipInfo[]>();
     try {
-        await extract(async () => {
-            const token = await begin();
-            let start = 0;
+        if (!active()) return null;
+        if (missing.length) await extract(async index => {
+            const key = missing[index];
+            const token = await begin(key);
             let written = 0;
             return {
                 async append(batch) {
                     await api.append(token, batch);
                     written++;
                 },
-                finishRecording(index, recording) {
+                async finishRecording({ clips, labels }) {
                     if (!active()) return;
-                    const { clips } = recording;
-                    if (!labels.length) labels = recording.labels;
-                    if (recording.labels.length && !sameDrivingVisionLabels(labels, recording.labels)) {
-                        throw new Error('Segmentation labels changed during clip preparation.');
+                    if (!clips.some(({ rowCount, frameCount }) => rowCount || frameCount)) {
+                        throw new Error('The selected clips did not contain video frames or telemetry.');
                     }
-                    for (const clip of clips) {
-                        if (ids.has(clip.id)) throw invalid();
-                        ids.add(clip.id);
+                    if (written !== dataBatches(clips)) throw invalid();
+                    const entries: SessionClip[] = [];
+                    for (const { rows, lastFrame: _, ...clip } of clips) {
+                        entries.push(clip);
+                        for (let start = 0; start < rows.length; start += SPLIT_BATCH_ROWS) {
+                            if (!active()) return;
+                            await api.append(token, rows.slice(start, start + SPLIT_BATCH_ROWS));
+                        }
                     }
-                    const batches = clips.reduce((sum, clip) => sum + clipBatches(clip), 0);
-                    if (written !== start + batches) throw invalid();
-                    recordings.push({ index, token, start, batches, clips });
-                    start = written;
-                    total += batches;
+                    if (!active()) return;
+                    // Bind the split to the saved file, independent of subsequent edits to the source.
+                    const session: SessionManifest = { key, revision: token, format: SESSION_FORMAT, version: VERSION, labels, clips: entries };
+                    await api.commit(token, session);
+                    pending.delete(token);
+                    saved.set(key, session);
+                    extracted.set(key, clips);
                 },
             };
-        });
+        }, new Set(missing));
         if (!active()) return null;
-        // Completion order can change between runs. Keep the same clip order for both the file and seeded split.
-        recordings.sort((a, b) => a.index - b.index);
-        if (recordings.some(({ index }, i) => index !== i)) throw invalid();
-        const clips = recordings.flatMap(recording => recording.clips);
-        if (!clips.some(({ rowCount, frameCount }) => rowCount || frameCount)) {
-            throw new Error('The selected clips did not contain video frames or telemetry.');
-        }
-        const workerCount = pending.size;
-        progress?.onMerge(0, total, workerCount);
-        if (!active()) return null;
-        let token: string;
-        if (workerCount === 1) {
-            // The only worker already wrote its file in selection order.
-            token = recordings[0].token;
-            progress?.onMerge(total, total, workerCount);
-        } else {
-            token = await begin();
-            let completed = 0;
-            const last = new Map(recordings.map(source => [source.token, source]));
-            for (const source of recordings) {
-                for (let offset = 0; offset < source.batches;) {
-                    if (!active()) return null;
-                    const batches = Math.min(MERGE_BATCHES, source.batches - offset);
-                    await api.merge(token, source.token, source.start + offset, batches);
-                    offset += batches;
-                    completed += batches;
-                    if (active()) progress?.onMerge(completed, total, workerCount);
-                }
-                // Free disk space as soon as the last range from each worker is copied.
-                if (source === last.get(source.token)) {
-                    await api.cancel(source.token);
-                    pending.delete(source.token);
-                }
+        if (extracted.size !== missing.length) throw invalid();
+        const unchanged = previous && !options?.rebuildSplit && !missing.length && previous.sessions.length === order.length
+            && previous.sessions.every(({ key, revision }, index) => key === order[index] && saved.get(key)?.revision === revision);
+        await options?.onPrepare(missing.length, reused, !unchanged && order.length > 0);
+        if (!active() || !order.length) return null; // No session files: the caller can still train from a legacy archive.
+        if (unchanged) return summary(previous.manifest);
+
+        const sessions: SessionRef[] = [];
+        const clips: ClipInfo[] = [];
+        let labels: string[] = [];
+        for (const key of order) {
+            const session = saved.get(key)!;
+            if (!labels.length) labels = session.labels;
+            if (session.labels.length && !sameDrivingVisionLabels(labels, session.labels)) {
+                throw new Error('Segmentation labels changed during clip preparation.');
             }
+            sessions.push({ key, revision: session.revision, clipCount: session.clips.length });
+            clips.push(...(extracted.get(key) ?? await readSplitClips(folder, session, active)));
+            if (!active()) return null;
         }
-        if (!active()) return null;
-        await progress?.onPrepare();
-        if (!active()) return null;
+        if (new Set(clips.map(clip => clip.id)).size !== clips.length) throw invalid();
         const splits = splitRecordedClips(clips, random, config);
         const manifest: Manifest = { format: FORMAT, version: VERSION, labels,
             clips: clips.map(({ id, label, outcome, rowCount, rowBatches, frameCount, visionFrameCount, frameBatches }, index) =>
                 ({ id, label, outcome, rowCount, rowBatches, frameCount, visionFrameCount, frameBatches, split: splits[index] })) };
+        const token = await begin('dataset');
+        await api.append(token, sessions);
+        if (!active()) return null;
         await api.commit(token, manifest);
         pending.delete(token);
         return summary(manifest);
     } finally {
-        // Only commit publishes a file. Discard every other writer, including a partial merge.
+        // Completed recordings survive a cancelled or failed run.
         await Promise.all(Array.from(pending, token => api.cancel(token).catch(() => undefined)));
     }
 }
 
-function readManifest(value: unknown, batchCount: number): Manifest | null {
+function validClipIndex(clip: Record<string, unknown> | undefined): clip is Record<string, unknown> & Omit<ClipIndex, 'split'> {
+    return !!clip && string(clip.id) && (clip.label === null || string(clip.label))
+        && (clip.outcome === undefined || isRecordedClipOutcome(clip.outcome))
+        && count(clip.rowBatches) && count(clip.frameBatches) && count(clip.rowCount) && count(clip.frameCount)
+        && count(clip.visionFrameCount) && clip.visionFrameCount <= clip.frameCount
+        && clip.rowBatches >= Math.ceil(clip.rowCount / BATCH_SIZE) && clip.rowBatches <= clip.rowCount
+        && clip.frameBatches >= Math.ceil(clip.frameCount / BATCH_SIZE) && clip.frameBatches <= clip.frameCount;
+}
+
+function readManifest(value: unknown, batchCount?: number): Manifest | null {
     const manifest = object(value);
     if (manifest?.format === undefined && count(manifest?.version)) return null;
     if (!manifest || manifest.format !== FORMAT || manifest.version !== VERSION || !validDrivingVisionLabels(manifest.labels)
@@ -349,28 +442,24 @@ function readManifest(value: unknown, batchCount: number): Manifest | null {
     for (const value of manifest.clips) {
         const clip = object(value);
         const split = object(clip?.split);
-        if (!clip || !string(clip.id) || ids.has(clip.id) || (clip.label !== null && !string(clip.label))
-            || (clip.outcome !== undefined && !isRecordedClipOutcome(clip.outcome))
-            || !count(clip.rowBatches) || !count(clip.frameBatches) || !count(clip.rowCount) || !count(clip.frameCount)
-            || !count(clip.visionFrameCount) || clip.visionFrameCount > clip.frameCount
-            || clip.rowBatches < Math.ceil(clip.rowCount / BATCH_SIZE) || clip.rowBatches > clip.rowCount
-            || clip.frameBatches < Math.ceil(clip.frameCount / BATCH_SIZE) || clip.frameBatches > clip.frameCount
+        if (!validClipIndex(clip) || ids.has(clip.id)
             || !split || !partitionName(split.prefix) || (split.cut !== undefined && (!finite(split.cut) || split.cut < 0))) throw invalid();
         ids.add(clip.id);
         hasEntries ||= clip.frameCount > 0 || clip.rowCount > 0;
         expectedBatches += 1 + clip.rowBatches + clip.frameBatches * 2;
     }
-    if (!hasEntries || expectedBatches !== batchCount) throw invalid();
+    if (!hasEntries || (batchCount !== undefined && expectedBatches !== batchCount)) throw invalid();
     return { format: FORMAT, version: VERSION, labels: manifest.labels, clips: manifest.clips };
 }
 
-export async function readPreparedRecordedClipsSummary(folder: string): Promise<PreparedRecordedClipsSummary | null> {
+export async function inspectPreparedRecordedClips(folder: string) {
     const api = bridge();
-    const file = await api.open(folder);
-    if (!file) return null;
+    const index = await api.open(folder, 'dataset');
+    const file = index ?? await api.open(folder);
+    if (!file) return { available: (await api.listSessions(folder)).length > 0, summary: null };
     try {
-        const manifest = readManifest(file.metadata, file.batchCount);
-        return manifest && summary(manifest);
+        const manifest = readManifest(file.metadata, index ? undefined : file.batchCount);
+        return { available: true, summary: manifest && summary(manifest) };
     } finally {
         await api.close(file.token);
     }
@@ -392,35 +481,31 @@ export async function forEachPreparedRecordedClip(folder: string,
     active: () => boolean, onProgress?: (completed: number, total: number) => void): Promise<PreparedRecordedClipsSummary | null> {
     if (!active()) return null;
     const api = bridge();
-    const file = await api.open(folder);
-    if (!file) return null;
-    const read = async (index: number, maxLength = BATCH_SIZE) => {
-        // The next batch offset includes skipped images and clips outside this partition.
-        onProgress?.(index, file.batchCount);
-        if (!active()) return;
-        const batch = await api.read(file.token, index);
-        if (!active()) return;
-        if (!Array.isArray(batch) || !batch.length || batch.length > maxLength) throw invalid();
-        return batch;
-    };
-    try {
-        const manifest = readManifest(file.metadata, file.batchCount);
-        if (!manifest) return null;
+    const consumeFile = async (file: ArchiveFile, entries: ClipIndex[], labels: string[], offset: number, total: number) => {
+        const read = async (index: number, maxLength = BATCH_SIZE) => {
+            // The next batch offset includes skipped images and clips outside this partition.
+            onProgress?.(offset + index, total);
+            if (!active()) return;
+            const batch = await api.read(file.token, index);
+            if (!active()) return;
+            if (!Array.isArray(batch) || !batch.length || batch.length > maxLength) throw invalid();
+            return batch;
+        };
         let batchIndex = 0;
-        for (const entry of manifest.clips) {
-            if (!active()) return null;
+        for (const entry of entries) {
+            if (!active()) return;
             const header = await read(batchIndex++, 1);
-            if (!header) return null;
+            if (!header) return;
             const [saved] = header;
             if (!validClip(saved) || saved.clipId !== entry.id || clipLabel(saved.clipLabel) !== entry.label
                 || saved.clipOutcome !== entry.outcome) throw invalid();
             const rows: RecordedDrivingRow[] = [];
             for (let index = 0; index < entry.rowBatches && active(); index++) {
                 const batch = await read(batchIndex++);
-                if (!batch) return null;
+                if (!batch) return;
                 for (const row of batch) rows.push(readRow(row, saved, rows[rows.length - 1]));
             }
-            if (!active()) return null;
+            if (!active()) return;
             if (rows.length !== entry.rowCount) throw invalid();
             const startBatch = batchIndex;
             batchIndex += entry.frameBatches * 2;
@@ -433,7 +518,7 @@ export async function forEachPreparedRecordedClip(folder: string,
                     if (!batch) return;
                     for (const value of batch) {
                         if (!active()) return;
-                        const frame = readFrame(value, saved, manifest.labels, previous);
+                        const frame = readFrame(value, saved, labels, previous);
                         previous = frame.videoSampleTime;
                         observed++;
                         if (frame.vision) visionFrames++;
@@ -447,9 +532,45 @@ export async function forEachPreparedRecordedClip(folder: string,
             await consume({ ...saved, session: { ...saved.session, rows } }, frames,
                 (seconds) => cut === undefined || seconds < cut ? prefix : suffix);
         }
-        if (active()) onProgress?.(file.batchCount, file.batchCount);
-        return active() ? summary(manifest) : null;
-    } finally {
-        await api.close(file.token);
+    };
+    const dataset = await readDataset(folder);
+    if (!dataset) {
+        // Existing single-file clip archives remain readable when there are no annotated sources.
+        const file = await api.open(folder);
+        if (!file) return null;
+        try {
+            const manifest = readManifest(file.metadata, file.batchCount);
+            if (!manifest) return null;
+            await consumeFile(file, manifest.clips, manifest.labels, 0, file.batchCount);
+            if (active()) onProgress?.(file.batchCount, file.batchCount);
+            return active() ? summary(manifest) : null;
+        } finally {
+            await api.close(file.token);
+        }
     }
+    const { manifest, sessions } = dataset;
+    const total = dataBatches(manifest.clips);
+    let offset = 0;
+    let firstClip = 0;
+    for (const { key, revision, clipCount } of sessions) {
+        if (!active()) return null;
+        const file = await api.open(folder, key);
+        if (!file) throw invalid();
+        try {
+            const session = readSession(file, key);
+            const entries = manifest.clips.slice(firstClip, firstClip + clipCount);
+            if (!session || session.revision !== revision || session.clips.length !== clipCount
+                || (session.labels.length && !sameDrivingVisionLabels(session.labels, manifest.labels))
+                || session.clips.some((clip, index) => clip.id !== entries[index].id || clipBatches(clip) !== clipBatches(entries[index]))) {
+                throw invalid();
+            }
+            await consumeFile(file, entries, manifest.labels, offset, total);
+            firstClip += clipCount;
+            offset += dataBatches(entries);
+        } finally {
+            await api.close(file.token);
+        }
+    }
+    if (active()) onProgress?.(total, total);
+    return active() ? summary(manifest) : null;
 }

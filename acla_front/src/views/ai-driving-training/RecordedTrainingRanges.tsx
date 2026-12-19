@@ -20,6 +20,9 @@ interface SavedTrainingSelection extends TrainingRangeDraft {
 export type TrainingSelection = (TrainingRangeDraft & { version: 1 }) | SavedTrainingSelection;
 export interface TrainingAnnotation {
     id: string;
+    sessionKey?: string;
+    videoSourceId?: string;
+    telemetrySourceId?: string;
     name: string;
     selection: SavedTrainingSelection;
     videoUrl: string;

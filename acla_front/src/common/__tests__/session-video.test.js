@@ -266,6 +266,36 @@ it('saves and reloads independent annotations with both filenames', async () => 
     await expect(handlers['session-video-training-write']({ ...event, senderFrame: {} }, first, telemetry, selected)).rejects.toThrow('main workspace');
 });
 
+it('keeps session keys across restarts and source edits while renewing media access', async () => {
+    const video = path.join(directory, 'camera.webm');
+    const annotation = video + '.training-ranges.json';
+    await fs.writeFile(video, 'video');
+    const first = await call('training-write', video, telemetry, { ranges: null, fullRecordingLabel: ' warmup ' });
+    const { sessionKey, videoSourceId, telemetrySourceId } = first;
+    const keys = { sessionKey, videoSourceId, telemetrySourceId };
+    for (const key of Object.values(keys)) expect(key).toMatch(/^[a-f0-9]{64}$/);
+
+    registerSessionVideo({ ipcMain: { handle: (name, callback) => { handlers[name] = callback; } },
+        getMainWindow: () => ({ isDestroyed: () => false, webContents: event.sender }) });
+    const [reopened] = await call('training-scan', [annotation]);
+    expect(reopened).toMatchObject(keys);
+    expect(reopened.id).not.toBe(first.id);
+    expect(reopened.videoUrl).not.toBe(first.videoUrl);
+    expect(reopened.telemetryUrl).not.toBe(first.telemetryUrl);
+    await expect(call('training-update', sessionKey, { ranges: null })).rejects.toThrow('Open the training annotation');
+
+    const other = path.join(directory, 'other.json');
+    await fs.copyFile(annotation, other);
+    const duplicate = await call('training-open', other);
+    expect(duplicate.sessionKey).not.toBe(sessionKey);
+    expect(duplicate).toMatchObject({ videoSourceId, telemetrySourceId });
+    const edited = await call('training-update', reopened.id, { ranges: [{ start: 1, end: 2 }] });
+    expect(edited).toMatchObject(keys);
+    await fs.appendFile(telemetry, '{}\n');
+    await fs.writeFile(video, 'updated video');
+    await expect(call('training-open', annotation)).resolves.toMatchObject(keys);
+});
+
 it('edits renamed annotations in place and streams byte ranges for video seeking', async () => {
     global.Headers = runInThisContext('Headers');
     global.Response = runInThisContext('Response');
