@@ -3,13 +3,11 @@ import React from 'react';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import AiDrivingTraining from './AiDrivingTraining';
 import { readDrivingTelemetry, type ObservationResult } from './driving-observation';
-import { DrivingDynamicsModel } from './driving-mpc';
 import { circuitMapFixture, referenceLapFixture, trainingFixture, withFixtureVision } from './training-fixtures';
 import { DrivingPolicy, emptyTrainingDocument, type PolicyCheckpoint } from './driving-policy';
-import { DrivingGpuModel } from './driving-gpu-model';
 import { DrivingTrainingLoop } from './driving-training-loop';
 import { cloneConfig, DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, drivingGearIndex } from './driving-model-config';
-import { drivingPlanOutputCount, drivingPlanStepOutputCount, encodeDrivingPlanState } from './driving-plan-state';
+import { drivingPlanStepOutputCount, encodeDrivingPlanState } from './driving-plan-state';
 import { liveTelemetryStore } from 'views/live-session/live-telemetry-store';
 import { LiveDrivingVisionReader } from './live-driving-vision';
 import type { TrackVisionDetection } from 'views/live-session/track-vision/track-vision-types';
@@ -39,6 +37,7 @@ const files = new Map<string, string>();
 let selectedFile: string | null;
 const renderTraining = async (onOpenLiveSession = () => undefined) => {
     const view = render(<AiDrivingTraining onOpenLiveSession={onOpenLiveSession} />);
+    fireEvent.change(screen.getByLabelText('AI observation input source'), { target: { value: 'live' } });
     await flush();
     return view;
 };
@@ -61,7 +60,14 @@ beforeEach(() => {
     jest.spyOn(DrivingPolicy.prototype, 'initializeGpu');
     localStorage.clear();
     files.clear();
-    files.set(MODEL_PATH, JSON.stringify(emptyTrainingDocument()));
+    const visionFixture = trainingFixture(Date.now());
+    const { observation } = visionFixture;
+    const config = withFixtureVision();
+    config.network.hiddenUnits = 3;
+    config.network.cameraProjectionUnits = 8;
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    checkpoint.model.steps = 15;
+    files.set(MODEL_PATH, JSON.stringify(checkpoint));
     selectedFile = MODEL_PATH;
     window.drivingModelFiles = {
         current: jest.fn(async () => selectedFile),
@@ -76,7 +82,6 @@ beforeEach(() => {
     };
     mockInput = { error: 'Waiting for live telemetry.' };
     const readVision = LiveDrivingVisionReader.prototype.read;
-    const visionFixture = trainingFixture(Date.now());
     const reader = jest.spyOn(LiveDrivingVisionReader.prototype, 'read').mockImplementation(function (this: LiveDrivingVisionReader, source) {
         const observation = mockInput.observation;
         if (source || !observation) return readVision.call(this, source);
@@ -120,7 +125,7 @@ it('forwards every fresh telemetry event between controller ticks without a came
     expect(mockInput.observation).toBeUndefined();
 });
 
-it('shows measured controls and vision history for a current frame without lap position', async () => {
+it('shows measured controls and paired history for a current frame without lap position', async () => {
     const { observation } = trainingFixture(Date.now());
     mockInput = { observation: { ...observation, normalizedPosition: null, speedTargets: null, centerlineAvailable: false,
         controls: { throttle: 0.3, brake: 0.125, steering: -0.4 } } };
@@ -129,8 +134,8 @@ it('shows measured controls and vision history for a current frame without lap p
     expect(getDefinition('Measured throttle')).toHaveTextContent('30.0%');
     expect(getDefinition('Measured brake')).toHaveTextContent('12.5%');
     expect(getDefinition('Measured steering')).toHaveTextContent('-40.0%');
-    expect(getDefinition('Vision history')).toHaveTextContent('3 consecutive previous frames required');
-    expect(screen.getByText(/Previous frames supply layered segmentation and relative depth only/)).toBeInTheDocument();
+    expect(getDefinition('Vision and telemetry history')).toHaveTextContent('3 consecutive previous frames required');
+    expect(screen.getByText(/Each frame pairs layered segmentation and relative depth with the telemetry/)).toBeInTheDocument();
     expect(getDefinition('Centerline')).toHaveTextContent('Unavailable');
     expect(screen.getByText('The model receives zero centerline offsets while the map centerline is unavailable.')).toBeInTheDocument();
     expect(screen.queryByRole('img', { name: 'Centerline input map (X/Y)' })).not.toBeInTheDocument();
@@ -164,7 +169,7 @@ it('passes the Live Map and boundaries to observations and displays centerline a
     expect(screen.getByLabelText('Off-track detection')).toHaveTextContent('Waiting for a scored transition.');
     expect(getDefinition('On-track reward').textContent).toBe('0');
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     act(() => { jest.advanceTimersByTime(200); }); await flush();
     fixture = trainingFixture(Date.now(), 50, referenceLap);
     ['front_left', 'front_right', 'rear_left', 'rear_right'].forEach((wheel, i) => {
@@ -200,16 +205,15 @@ it('shows a GPU startup failure without starting AI controls', async () => {
     jest.spyOn(DrivingPolicy.prototype, 'initializeGpu').mockRejectedValue(new Error('A hardware WebGPU device is required.'));
     await renderTraining();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(screen.getByRole('alert')).toHaveTextContent('A hardware WebGPU device is required.');
     expect(screen.getByLabelText('Current control owner')).toHaveTextContent('No driver');
-    expect(screen.getByRole('button', { name: 'Start training' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeEnabled();
     expect(window.virtualController!.apply).not.toHaveBeenCalled();
 });
 
-it('shows each control-change penalty and sends the combined reward to learning', async () => {
+it('shows control-change penalties without charging for a pending gear change', async () => {
     const { observation } = trainingFixture(Date.now()), config = cloneConfig();
-    config.learning.sequenceSeconds = 0.001;
     config.network.hiddenUnits = 2;
     config.network.cameraProjectionUnits = 2;
 
@@ -217,11 +221,15 @@ it('shows each control-change penalty and sends the combined reward to learning'
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation };
     const infer = DrivingPolicy.prototype.decideAsync;
+    const pedalValues = [0.8, -0.6, 0.4];
     jest.spyOn(DrivingPolicy.prototype, 'decideAsync').mockImplementation(async function (this: DrivingPolicy, ...args) {
         const decision = await infer.apply(this, args);
+        decision.explorationGearAt = undefined;
         decision.plan.forEach((point, step) => {
+            // Request reverse for the last 200 ms of the observation while third gear stays engaged.
+            point.action.gear = step < 2 ? 1 : -1;
             point.action.steering = step === 1 ? -0.4 : 0.4;
-            point.action.pedal = step === 1 ? -0.6 : 0.8;
+            point.action.pedal = pedalValues[step] ?? -0.2;
             point.latent[0] = Math.atanh(point.action.pedal);
             point.latent[1] = Math.atanh(point.action.steering);
         });
@@ -230,26 +238,24 @@ it('shows each control-change penalty and sends the combined reward to learning'
     const learn = jest.spyOn(DrivingPolicy.prototype, 'learnAsync');
     await renderTraining();
     expect(getDefinition('Steering-change penalty').textContent).toBe('0');
-    expect(getDefinition('Throttle-change penalty').textContent).toBe('0');
-    expect(getDefinition('Brake-change penalty').textContent).toBe('0');
+    expect(getDefinition('Pedal-change penalty').textContent).toBe('0');
+    expect(screen.queryByText('Direction mismatch penalty')).not.toBeInTheDocument();
+    expect(screen.queryByText('Throttle-change penalty')).not.toBeInTheDocument();
+    expect(screen.queryByText('Brake-change penalty')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
-    for (let i = 0; i < 3; i++) {
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
+    for (let i = 0; i < 4; i++) {
         act(() => { jest.advanceTimersByTime(100); }); await flush();
     }
     mockInput = { observation: { ...observation, capturedAt: Date.now(), measuredAt: Date.now() } };
     act(() => { jest.advanceTimersByTime(20); }); await flush();
     expect(getDefinition('Normalized position progress').textContent).toBe('0');
-    expect(Number(getDefinition('Acceleration / deceleration').textContent)).toBeCloseTo(-1.5);
-    expect(screen.getByText(/Scored speed gap 30\.00/)).toBeInTheDocument();
+    expect(Number(getDefinition('Acceleration / deceleration').textContent)).toBeCloseTo(-2);
+    expect(screen.getByText(/Scored speed gap 40\.00/)).toBeInTheDocument();
     expect(Number(getDefinition('Steering-change penalty').textContent)).toBeCloseTo(-0.032);
-    expect(Number(getDefinition('Throttle-change penalty').textContent)).toBeCloseTo(-0.032);
-    expect(Number(getDefinition('Brake-change penalty').textContent)).toBeCloseTo(-0.036);
-    expect(learn).toHaveBeenCalledTimes(3);
-    // Every replay proxy shares the same observed endpoints and full Bellman reward.
-    learn.mock.calls.forEach(([, reward]) => expect(reward).toBeCloseTo(-1.6));
-    const total = learn.mock.calls[0][1];
-    expect(screen.getByText('Episode reward').previousElementSibling?.textContent).toBe(String(total));
+    expect(Number(getDefinition('Pedal-change penalty').textContent)).toBeCloseTo(-0.05);
+    expect(learn).not.toHaveBeenCalled();
+    expect(Number(screen.getByText('Episode reward').previousElementSibling?.textContent)).toBeCloseTo(-2.082);
     expect(screen.getByText(/Turning the wheel in one direction costs zero/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
 });
@@ -263,7 +269,7 @@ it.each([[30, 0, 0, 0], [30, 23, 0, 0], [10 / 3.6, 0, 0, 0], [30, 24, -6, 0.4], 
     await renderTraining();
     expect(screen.getByLabelText('Impact estimate')).toHaveTextContent('Waiting for two fresh motion samples.');
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     act(() => { jest.advanceTimersByTime(200); }); await flush();
     mockInput = { observation: { ...observation, capturedAt: Date.now(), measuredAt: Date.now(),
         localVelocity: [right, forward, 0], speed: Math.hypot(right, forward) * 3.6 } };
@@ -302,7 +308,7 @@ it.each([20, 80])('shows a brief %s km/h impact from live telemetry between slow
     mockInput = { observation: initial };
     await renderTraining();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     act(() => { jest.advanceTimersByTime(100); publish(speed * 0.6, speed * 0.3); }); await flush();
     for (let i = 0; i < 7; i++) {
         act(() => { jest.advanceTimersByTime(100); publish(); }); await flush();
@@ -394,7 +400,7 @@ it.each([
     expect(getDefinition('Forward/backward blocking penalty')).toHaveTextContent('—');
     expect(getDefinition('Horizontal blocking penalty')).toHaveTextContent('0');
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     const sampleMotion = (index: number) => {
         jest.advanceTimersByTime(sampleIntervalMs);
         if (longitudinalForceCycle) force = longitudinalForceCycle[index % longitudinalForceCycle.length];
@@ -455,7 +461,7 @@ it('keeps the longitudinal blocking penalty through live and scored rebound moti
     act(() => publishMotion(0));
     await renderTraining();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     for (let i = 0; i < 4; i++) {
         await advance(100);
         act(() => publishMotion(0));
@@ -515,7 +521,7 @@ it.each([
     act(() => publishMotion(3 * direction, direction, 0.3));
     await renderTraining();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     await advance();
     await scoreMotion(2 * direction, direction, 0.3);
     if (throughNeutral) await scoreMotion(1.6 * direction, 0, 0);
@@ -544,12 +550,12 @@ it('honors Stop while preparing the GPU', async () => {
     jest.spyOn(DrivingPolicy.prototype, 'initializeGpu').mockImplementation(() => new Promise<void>((resolve) => { ready = resolve; }));
     await renderTraining();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(screen.getByText('Preparing GPU…')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
     ready(); await flush();
     expect(screen.getByLabelText('Current control owner')).toHaveTextContent('No driver');
-    expect(screen.getByRole('button', { name: 'Start training' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeEnabled();
 });
 
 it('enables a restored model with unchanged inputs even when its context keys were reordered', async () => {
@@ -564,13 +570,12 @@ it('enables a restored model with unchanged inputs even when its context keys we
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     act(() => { jest.advanceTimersByTime(250); });
     expect(screen.queryByText(/does not match|belongs to different inputs/)).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Start training' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'Run trained model' })).toBeEnabled();
     expect(JSON.parse(files.get(MODEL_PATH)!)).toEqual(checkpoint);
 });
 
-it.each(['Start training', 'Run trained model'])('waits for fresh telemetry after loading a model for %s', async (button) => {
-    let fixture = trainingFixture(Date.now());
+it('uses the paired capture after a slow model load for inference', async () => {
+    const fixture = trainingFixture(Date.now());
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
     config.network.cameraProjectionUnits = 8;
@@ -585,28 +590,25 @@ it.each(['Start training', 'Run trained model'])('waits for fresh telemetry afte
     mockRead.mockImplementation((...args) => jest.requireActual('./driving-observation').readDrivingObservation(...args));
     await renderTraining();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    expect(screen.getByRole('button', { name: button })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeEnabled();
 
     const restore = DrivingPolicy.restore;
     jest.spyOn(DrivingPolicy, 'restore').mockImplementation((document) => {
         const restored = restore(document);
         // Large JSON validation/copying blocks delivery of the next telemetry event.
-        jest.setSystemTime(Date.now() + config.runtime.telemetryMaxAgeMs + 1);
+        jest.setSystemTime(Date.now() + Math.max(config.runtime.telemetryMaxAgeMs, config.runtime.visionMaxAgeMs) + 1);
         return restored;
     });
-    fireEvent.click(screen.getByRole('button', { name: button })); await flush();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-    expect(screen.getByLabelText('Current control owner')).toHaveTextContent('No driver');
-    expect(window.virtualController!.apply).not.toHaveBeenCalled();
-    fixture = trainingFixture(Date.now());
-    act(() => { jest.advanceTimersByTime(100); }); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(screen.getByLabelText('Current control owner')).toHaveTextContent('AI');
+    const table = screen.getByRole('table', { name: 'Planned driving actions' });
+    expect(within(table).getAllByRole('rowheader')).toHaveLength(config.actions.planTimesSeconds.length);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
     expect(JSON.parse(files.get(MODEL_PATH)!)).toEqual(checkpoint);
 });
 
-it.each(['Start training', 'Run trained model'])('allows %s with a saved model from another game, car and map', async (button) => {
+it('runs a saved model from another game, car and map', async () => {
     const { observation } = trainingFixture(Date.now());
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
@@ -619,8 +621,8 @@ it.each(['Start training', 'Run trained model'])('allows %s with a saved model f
     const view = await renderTraining();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: button })).toBeEnabled();
-    fireEvent.click(screen.getByRole('button', { name: button })); await flush();
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(screen.getByLabelText('Current control owner')).toHaveTextContent('AI');
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
@@ -629,7 +631,7 @@ it.each(['Start training', 'Run trained model'])('allows %s with a saved model f
     mockInput = { observation };
     await renderTraining();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: button })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(screen.getByLabelText('Current control owner')).toHaveTextContent('AI');
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(window.drivingModelFiles!.choose).not.toHaveBeenCalled();
@@ -652,17 +654,15 @@ it('shows input layout mismatches and recovers on another combination without re
     expect(warning).not.toHaveTextContent('Track:');
     expect(warning).not.toHaveTextContent('Segmentation labels');
     expect(warning).toHaveTextContent(`Input count: saved ${observation.features.length}; live ${observation.features.length - 16}.`);
-    expect(screen.getByRole('button', { name: 'Start training' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Run trained model' })).toBeDisabled();
     mockInput = { observation: { ...mockInput.observation!, features: observation.features } };
     act(() => { jest.advanceTimersByTime(250); });
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Start training' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'Run trained model' })).toBeEnabled();
     expect(JSON.parse(files.get(MODEL_PATH)!)).toEqual(checkpoint);
 });
 
-it('displays the complete action plan in one table and clears it on Stop', async () => {
+it('displays the complete action plan in a focusable scroll region and clears it on Stop', async () => {
     const { observation } = trainingFixture(Date.now());
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
@@ -678,9 +678,11 @@ it('displays the complete action plan in one table and clears it on Stop', async
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation };
     await renderTraining();
-    const table = screen.getByRole('table', { name: 'Planned driving actions' });
+    const planRegion = screen.getByRole('region', { name: 'Scrollable action plan' });
+    expect(planRegion).toHaveAttribute('tabindex', '0');
+    const table = within(planRegion).getByRole('table', { name: 'Planned driving actions' });
     expect(table).toHaveAccessibleDescription(/The plan selects reverse \(-1\) or forward \(1\)/);
-    expect(within(table).getByText('Waiting for AI control and fresh inputs.')).toBeInTheDocument();
+    expect(within(table).getByText('Waiting for AI control and valid inputs.')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     act(() => { jest.advanceTimersByTime(250); });
     fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
@@ -696,7 +698,7 @@ it('displays the complete action plan in one table and clears it on Stop', async
     expect(within(table).getAllByRole('rowheader').map((cell) => cell.textContent))
         .toEqual(Array.from({ length: 51 }, (_, step) => `${(step / 10).toFixed(1)} s`));
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
-    expect(within(table).getByText('Waiting for AI control and fresh inputs.')).toBeInTheDocument();
+    expect(within(table).getByText('Waiting for AI control and valid inputs.')).toBeInTheDocument();
 });
 
 it('waits for same-frame live segmentation and depth and drops the observation when sharing stops', async () => {
@@ -769,7 +771,8 @@ it('runs live inference with the three immediately preceding publications even b
 
     for (const elapsed of [200, 405, 630, 845]) {
         const capturedAt = startedAt + elapsed;
-        capture = { ...capture, capturedAt, telemetry: { ...fixture.live, receivedAt: capturedAt } };
+        capture = { ...capture, capturedAt, telemetry: { ...fixture.live, receivedAt: capturedAt,
+            currentTelemetry: { ...fixture.live.currentTelemetry, Physics_gas: elapsed / 1000 } } };
         onDetection?.();
     }
     jest.setSystemTime(capture.capturedAt);
@@ -778,6 +781,8 @@ it('runs live inference with the three immediately preceding publications even b
     const [input] = decide.mock.calls[0];
     expect(input.recurrent?.capturedAt).toBe(startedAt + 845);
     expect(input.history.map(({ capturedAt }) => capturedAt - startedAt)).toEqual([200, 405, 630]);
+    expect(input.history.map(({ features }) => features[54])).toEqual([0.2, 0.405, 0.63]);
+    expect(input.features[54]).toBe(0.845);
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
 });
 
@@ -797,10 +802,10 @@ it('shows direct observation inputs without summary metadata', async () => {
     act(() => { jest.advanceTimersByTime(250); });
     expect(getDefinition('Driving vision')).toHaveTextContent('64 × 36 layered segmentation and relative depth · Waiting');
     expect(screen.getByText('Invalid segmentation and depth features.')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Start training' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeDisabled();
 });
 
-it.each([true, false])('displays the live consumer sample without independently polling while control is pending (training=%s)', async (train) => {
+it('displays the live consumer sample without independently polling while control is pending', async () => {
     const { observation } = trainingFixture(Date.now()), config = cloneConfig();
     config.network.hiddenUnits = 3;
     config.network.cameraProjectionUnits = 8;
@@ -812,7 +817,7 @@ it.each([true, false])('displays the live consumer sample without independently 
     mockInput = { observation: { ...observation, speed: 108 } };
     await renderTraining();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: train ? 'Start training' : 'Run trained model' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
 
     let release!: () => void;
     (window.virtualController!.apply as jest.Mock).mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
@@ -824,7 +829,7 @@ it.each([true, false])('displays the live consumer sample without independently 
     act(() => { jest.advanceTimersByTime(750); }); await flush();
     expect(mockRead).not.toHaveBeenCalled();
     expect(getDefinition('Speed')).toHaveTextContent('128.0 km/h');
-    expect(getDefinition('Vision history')).toHaveTextContent('3 of 3 consecutive previous frames');
+    expect(getDefinition('Vision and telemetry history')).toHaveTextContent('3 of 3 consecutive previous frames');
 
     const profiling = screen.getByRole('checkbox', { name: 'Enable profiling' });
     fireEvent.click(profiling);
@@ -858,48 +863,49 @@ it.each([true, false])('displays the live consumer sample without independently 
     expect(getDefinition('Speed')).toHaveTextContent('208.0 km/h');
 });
 
-it('keeps all input delays visible across stale frames and recovery using the saved freshness limits', async () => {
+it('reports input ages without expiring a paired frame at legacy model limits', async () => {
     const document = emptyTrainingDocument();
     document.configuration.runtime.visionMaxAgeMs = 1000;
     document.configuration.runtime.telemetryMaxAgeMs = 300;
     files.set(MODEL_PATH, JSON.stringify(document));
     let fixture = trainingFixture(Date.now() - 900);
-    jest.spyOn(liveTelemetryStore, 'getSnapshot').mockImplementation(() => ({ ...fixture.live, receivedAt: Date.now() - 40 }));
+    jest.spyOn(liveTelemetryStore, 'getSnapshot').mockImplementation(() => fixture.live);
+    const map = { getReferenceLap: () => fixture.referenceLap, getCircuitMap: () => fixture.circuitMap };
+    mockFindComponentRef.mockImplementation((name) => name === 'visualization:live-trajectory-map' ? { current: map } : null);
+    mockRead.mockImplementation((...args) => jest.requireActual('./driving-observation').readDrivingObservation(...args));
     const frame = screenFrame(fixture);
+    frame.telemetry = { ...frame.telemetry, receivedAt: frame.capturedAt - 400 };
     const reader = jest.spyOn(LiveDrivingVisionReader.prototype, 'read')
         .mockReturnValue({ ...frame, timing: { ...frame.timing, captureIntervalMs: 67 } });
-    mockInput = { observation: fixture.observation };
     await renderTraining();
     const profiling = screen.getByRole('checkbox', { name: 'Enable profiling' });
     expect(profiling).not.toBeChecked();
     expect(screen.queryByText('Live telemetry age')).not.toBeInTheDocument();
     fireEvent.click(profiling);
-    expect(getDefinition('Live telemetry age')).toHaveTextContent('40 ms / 300 ms limit · Fresh');
-    expect(getDefinition('Image age for AI')).toHaveTextContent('900 ms / 1000 ms limit · Fresh');
-    expect(getDefinition('Telemetry age at image capture')).toHaveTextContent('0 ms / 300 ms limit · Fresh');
+    expect(getDefinition('Live telemetry age')).toHaveTextContent(/^900 ms$/);
+    expect(getDefinition('Image age for AI')).toHaveTextContent(/^900 ms$/);
+    expect(getDefinition('Telemetry age at image capture')).toHaveTextContent(/^400 ms$/);
     expect(getDefinition('Screen frame copy')).toHaveTextContent('5 ms');
     expect(getDefinition('Track Vision processing')).toHaveTextContent('5 ms');
     expect(getDefinition('Capture interval')).toHaveTextContent('67 ms');
     expect(getDefinition('Time since frame published')).toHaveTextContent('895 ms');
 
-    mockInput = { error: 'Share the game screen from the Live Session recording bar. A fresh image is required.' };
     act(() => { jest.advanceTimersByTime(250); });
-    expect(getDefinition('Image age for AI')).toHaveTextContent('1150 ms / 1000 ms limit · Stale');
-    expect(getDefinition('Image age for AI')).toHaveAttribute('data-stale', 'true');
-    expect(getDefinition('Paired telemetry age now')).toHaveTextContent('1150 ms');
+    expect(getDefinition('Image age for AI')).toHaveTextContent(/^1150 ms$/);
+    expect(getDefinition('Paired telemetry age now')).toHaveTextContent(/^1550 ms$/);
     expect(getDefinition('Time since frame published')).toHaveTextContent('1145 ms');
-    expect(getDefinition('Observation validation / assembly')).toHaveTextContent('Inputs invalid');
+    expect(getDefinition('Observation validation / assembly')).not.toHaveTextContent('Inputs invalid');
+    expect(screen.getByText('Current frame ready')).toBeInTheDocument();
 
     fixture = trainingFixture(Date.now());
     reader.mockReturnValue(screenFrame(fixture));
-    mockInput = { observation: fixture.observation };
     act(() => { jest.advanceTimersByTime(250); });
-    expect(getDefinition('Image age for AI')).toHaveTextContent('250 ms / 1000 ms limit · Fresh');
-    expect(getDefinition('Image age for AI')).toHaveAttribute('data-stale', 'false');
+    expect(getDefinition('Image age for AI')).toHaveTextContent(/^250 ms$/);
     reader.mockReturnValue(null);
     act(() => { jest.advanceTimersByTime(250); });
     expect(getDefinition('Image age for AI')).toHaveTextContent('Unavailable');
     expect(getDefinition('Time since frame published')).toHaveTextContent('Unavailable');
+    expect(getDefinition('Observation validation / assembly')).toHaveTextContent('Inputs invalid');
 });
 
 it('shows completed driving model timings without running timers and retains the last cycle when inputs become invalid or driving stops', async () => {
@@ -932,8 +938,7 @@ it('shows completed driving model timings without running timers and retains the
     mockInput = { error: 'Waiting for a fresh image.' };
     act(() => { jest.advanceTimersByTime(250); }); await flush();
     expect(within(table).getByRole('row', { name: 'Driving policy inference 250 ms' })).toBeInTheDocument();
-    expect(within(table).getByRole('row', { name: 'Training CPU preparation / submission Not run' })).toBeInTheDocument();
-    expect(within(table).getByRole('row', { name: 'Training GPU completion wait Not run' })).toBeInTheDocument();
+    expect(within(table).queryByRole('row', { name: /Training (CPU|GPU)/ })).not.toBeInTheDocument();
     expect(getDefinition('History length')).toHaveTextContent('3');
     expect(within(table).getByRole('row', { name: 'Total driving model cycle 250 ms · Complete' })).toBeInTheDocument();
     expect(screen.getByText(/Latest model cycle · Evaluation · AI control/)).toHaveTextContent('Finished 250 ms ago.');
@@ -959,7 +964,7 @@ it('omits the AI driver overview while keeping the recorded-session guidance', a
     const training = within(screen.getByRole('region', { name: 'Training' }));
     expect(screen.queryByRole('checkbox', { name: 'Enable profiling' })).not.toBeInTheDocument();
     expect(training.queryByText(overview)).not.toBeInTheDocument();
-    expect(training.getByText(/Preparation aligns frames every 100 ms/)).toBeInTheDocument();
+    expect(training.getByText(/Training uses the observed steps in each clip.*one full 51-step plan/)).toBeInTheDocument();
 });
 
 it('shows motion inputs with axes and units, and clears them when observations are unavailable', async () => {
@@ -994,7 +999,7 @@ it('installs an ACC preset for the selected device and explains how to activate 
     expect(window.virtualController!.installAccPreset).toHaveBeenCalledWith(3);
     expect(screen.getByText(/Installed “ACLA AI Training - vJoy 3”/)).toHaveTextContent('load this preset');
     expect(window.virtualController!.connect).not.toHaveBeenCalled();
-    expect(screen.getByRole('button', { name: 'Start training' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeDisabled();
     fireEvent.change(screen.getByRole('combobox', { name: 'vJoy device' }), { target: { value: '2' } });
     expect(screen.queryByText(/Installed “/)).not.toBeInTheDocument();
 });
@@ -1012,34 +1017,34 @@ it('locks the device choice during installation and reports failures without cla
     expect(screen.getByRole('button', { name: 'Install ACC preset' })).toBeEnabled();
 });
 
-it.each(['Start training', 'Run trained model'])('enables %s on a new model once the controller and live inputs are ready', async (button) => {
+it('enables evaluation when a model, controller and live inputs are ready', async () => {
     const openLive = jest.fn();
     await renderTraining(openLive);
     expect(getDefinition('Centerline')).toHaveTextContent('Waiting');
-    expect(screen.getByRole('button', { name: button })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeDisabled();
     expect(screen.getByLabelText('AI start status')).toHaveTextContent('Connect the virtual wheel.');
     fireEvent.click(screen.getByRole('button', { name: 'Open Live Session' }));
     expect(openLive).toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    expect(screen.getByRole('button', { name: button })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeDisabled();
     expect(screen.getByLabelText('AI start status')).toHaveTextContent('Waiting for live telemetry.');
     mockInput = { observation: trainingFixture(Date.now()).observation };
     act(() => { jest.advanceTimersByTime(250); });
-    expect(screen.getByRole('button', { name: button })).toBeEnabled();
-    expect(screen.getByLabelText('AI start status')).toHaveTextContent('Ready to train or run the loaded model.');
-    fireEvent.click(screen.getByRole('button', { name: button })); await flush();
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeEnabled();
+    expect(screen.getByLabelText('AI start status')).toHaveTextContent('Ready to run the loaded model.');
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Install ACC preset' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: button })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Hold to test shift up' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Test shift down in 5 seconds' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled();
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
     expect(window.virtualController!.apply).toHaveBeenLastCalledWith({ throttle: 0, brake: 0, steering: 0 });
-    expect(JSON.parse(files.get(MODEL_PATH)!)).toMatchObject({ algorithm: 'soft-actor-critic', format: 'kestrel-self-driving-model' });
+    expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
 });
 
-it.each([true, false])('keeps the session active through invalid inputs and resumes automatically (training=%s)', async (train) => {
+it('keeps the session active through invalid inputs and resumes automatically', async () => {
     // Keep shift pulses out of this input-recovery test's short observation intervals.
     jest.spyOn(Math, 'random').mockReturnValue(0.1);
     const observation = trainingFixture(Date.now()).observation;
@@ -1055,13 +1060,12 @@ it.each([true, false])('keeps the session active through invalid inputs and resu
     await renderTraining();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     act(() => { jest.advanceTimersByTime(250); }); await flush();
-    fireEvent.click(screen.getByRole('button', { name: train ? 'Start training' : 'Run trained model' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     for (const error of ['Waiting for fresh, running live telemetry.', 'Invalid camera pixels.']) {
         mockInput = { error };
         act(() => { jest.advanceTimersByTime(250); }); await flush();
         expect(screen.getByText(`AI control • waiting for valid inputs; retrying: ${error}`)).toBeInTheDocument();
         expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled();
-        expect(screen.getByRole('button', { name: 'Start training' })).toBeDisabled();
         expect(screen.getByRole('button', { name: 'Run trained model' })).toBeDisabled();
         expect(screen.getByRole('button', { name: 'New model' })).toBeDisabled();
         expect(screen.getByLabelText('Current control owner')).toHaveTextContent('AI');
@@ -1075,7 +1079,7 @@ it.each([true, false])('keeps the session active through invalid inputs and resu
         await flush();
     };
     await recover();
-    expect(screen.getByText(train ? 'AI control • soft actor–critic' : 'AI control • fixed policy')).toBeInTheDocument();
+    expect(screen.getByText('AI control • fixed policy')).toBeInTheDocument();
     expect(within(screen.getByRole('region', { name: 'AI driver' })).getByText('10', { selector: 'strong' })).toBeInTheDocument();
     expect(window.virtualController!.apply).not.toHaveBeenLastCalledWith({ throttle: 0, brake: 0, steering: 0 });
     await recover();
@@ -1083,11 +1087,11 @@ it.each([true, false])('keeps the session active through invalid inputs and resu
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
     expect(screen.getByLabelText('Current control owner')).toHaveTextContent('No driver');
     const saved = JSON.parse(files.get(MODEL_PATH)!);
-    if (train) expect(saved.model.steps).toBe(11); // Stop trains the single observed interval after recovery.
-    else expect(saved).toEqual(checkpoint);
+    expect(saved).toEqual(checkpoint);
 });
 
-it('removes retired saves and starts a new JSON model', async () => {
+it('removes retired saves and leaves a new model empty until recorded training', async () => {
+    files.set(MODEL_PATH, JSON.stringify(emptyTrainingDocument()));
     const { observation } = trainingFixture(Date.now());
     const keys = ['acla.self-driving.policy.v1', 'acla.self-driving.policy.v13', 'acla.self-driving.policy.v987'];
     keys.forEach((key) => localStorage.setItem(key, '{"version":13}'));
@@ -1097,11 +1101,13 @@ it('removes retired saves and starts a new JSON model', async () => {
     keys.forEach((key) => expect(localStorage.getItem(key)).toBeNull());
     expect(screen.queryByRole('button', { name: 'Export previous model' })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeDisabled();
+    expect(screen.getByLabelText('AI start status')).toHaveTextContent('temporary, untrained model');
+    expect(screen.getByRole('button', { name: 'Run with random exploration' })).toBeEnabled();
     const document = JSON.parse(files.get(MODEL_PATH)!);
     expect(document.format).toBe('kestrel-self-driving-model');
     expect(document).not.toHaveProperty('version');
-    expect(document.model.steps).toBe(0);
+    expect(document.model).toBeNull();
     expect(localStorage.getItem('unrelated')).toBe('keep');
 });
 
@@ -1167,7 +1173,7 @@ it('arms takeover on detection and gives vJoy ownership to steering, throttle or
     device.axes.axis1 = 1;
     mockInput = { observation: trainingFixture(Date.now()).observation };
     act(() => { jest.advanceTimersByTime(250); }); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(screen.getByRole('combobox', { name: 'Steering' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Take over' })).not.toBeInTheDocument();
 
@@ -1222,7 +1228,7 @@ it('arms takeover on detection and gives vJoy ownership to steering, throttle or
     expect(window.virtualController!.apply).toHaveBeenLastCalledWith({ throttle: 0, brake: 0, steering: 0 });
 });
 
-it('arms a mapped controller detected during AI training and releases vJoy if it disconnects under human control', async () => {
+it('arms a mapped controller detected during AI driving and releases vJoy if it disconnects under human control', async () => {
     const device = { id: 'wheel', name: 'Test wheel', axes: { axis0: 0.5, axis1: 0, axis2: 0 }, buttons: [] };
     const readControls = jest.fn().mockResolvedValue([]);
     window.virtualController!.readPhysicalControls = readControls;
@@ -1236,7 +1242,7 @@ it('arms a mapped controller detected during AI training and releases vJoy if it
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     let finishDetection!: (devices: typeof device[]) => void;
     readControls.mockImplementationOnce(() => new Promise((resolve) => { finishDetection = resolve; }));
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     const owner = screen.getByLabelText('Current control owner');
     const enableTakeover = screen.getByRole('button', { name: 'Enable take over' });
     const tick = async () => { act(() => { jest.advanceTimersByTime(20); }); await flush(); };
@@ -1271,7 +1277,7 @@ it('arms a mapped controller detected during AI training and releases vJoy if it
     expect(window.virtualController!.apply).toHaveBeenLastCalledWith({ throttle: 0, brake: 0, steering: 0 });
 });
 
-it('starts human driving without AI inputs, arms training without stealing control, and explicitly hands off', async () => {
+it('starts human driving without AI inputs, arms a model without stealing control, and explicitly hands off', async () => {
     const device = { id: 'wheel', name: 'Test wheel', axes: { axis0: 0.5, axis1: 0.6, axis2: 0.1 }, buttons: [] };
     window.virtualController!.readPhysicalControls = jest.fn().mockResolvedValue([device]);
     localStorage.setItem('acla.self-driving.manual-mapping.v1', JSON.stringify({
@@ -1285,7 +1291,7 @@ it('starts human driving without AI inputs, arms training without stealing contr
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     const enableTakeover = screen.getByRole('button', { name: 'Enable take over' });
     expect(enableTakeover).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByRole('button', { name: 'Start training' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeDisabled();
     fireEvent.click(enableTakeover); // Disarming automatic takeover doesn't prevent standalone human driving.
     fireEvent.click(screen.getByRole('button', { name: 'Start human driving' })); await flush();
     expect(screen.getByLabelText('Current control owner')).toHaveTextContent('Human');
@@ -1296,10 +1302,10 @@ it('starts human driving without AI inputs, arms training without stealing contr
     const observation = trainingFixture(Date.now()).observation;
     mockInput = { observation };
     act(() => { jest.advanceTimersByTime(250); }); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(screen.getByLabelText('Current control owner')).toHaveTextContent('Human');
     expect(screen.getByText('Human control • learning off')).toBeInTheDocument();
-    expect(screen.getByText('Training armed')).toBeInTheDocument();
+    expect(screen.getByText('Evaluation · learning off')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Return to AI' })).toBeEnabled();
     device.axes.axis1 = 0.8;
     mockInput = { error: 'Capture disconnected.' };
@@ -1515,247 +1521,62 @@ it.each(['Stop', 'Escape', 'Disconnect', 'blur', 'pointerCancel', 'lostPointerCa
     expect(api.apply).toHaveBeenCalledTimes(count);
 });
 
-const explorationDurationLabels = ['Throttle/brake', 'Steering', 'Direction'].map((control) => `${control} exploration duration (s)`);
-const setSeconds = (input: HTMLElement, value: number) => {
-    fireEvent.change(input, { target: { value: String(value) } });
-    fireEvent.blur(input);
-};
-
-it('saves exploration with an untrained model, restores it on remount and resets its defaults', async () => {
-    const view = await renderTraining();
-    const panel = () => within(screen.getByRole('group', { name: 'Training exploration' }));
-    let settings = panel();
-    const mode = () => settings.getByRole('combobox', { name: 'Exploration mode' });
-    expect(mode()).toHaveValue('mpc');
-    expect(settings.queryByRole('button', { name: 'Random exploration' })).not.toBeInTheDocument();
-    fireEvent.change(mode(), { target: { value: 'random' } });
-    const labels = ['Throttle/brake exploration', 'Steering exploration'];
-    const sliders = labels.map((name) => settings.getByLabelText(name));
-    const gearSlider = () => settings.getByLabelText('Direction exploration');
-    const gears = gearSlider();
-    const speedLimit = () => settings.getByLabelText('Throttle exploration speed limit');
-    const durations = explorationDurationLabels.map((name) => settings.getByLabelText(name));
-    const defaultDurations = [0.5, 0.5, 0.1];
-    const planInterval = () => settings.getByLabelText('New plan interval (s)');
-    const randomToggle = () => settings.getByRole('button', { name: 'Random exploration' });
-    const reverseGroup = () => settings.getByRole('group', { name: 'Reverse exploration' });
-    const reverseToggle = () => within(reverseGroup()).getByRole('button', { name: 'Reverse exploration' });
-    const reverseDuration = () => within(reverseGroup()).getByLabelText('Reverse duration (s)');
-    const reverseSteering = () => within(reverseGroup()).getByLabelText('Reverse steering exploration');
-    expect(randomToggle()).toHaveAttribute('aria-pressed', 'true');
-    expect(reverseToggle()).toHaveAttribute('aria-pressed', 'false');
-    expect(reverseDuration()).toBeDisabled();
-    expect(reverseSteering()).toBeDisabled();
-    expect(settings.queryByRole('button', { name: 'Maneuver exploration' })).not.toBeInTheDocument();
-    expect(planInterval()).toHaveValue(2);
-    durations.forEach((input, i) => expect(input).toHaveValue(defaultDurations[i]));
-    sliders.forEach((slider) => expect(slider).toHaveValue('0.05'));
-    expect(gears).toHaveValue('0.25');
-    expect(speedLimit()).toHaveValue('400');
-    fireEvent.change(speedLimit(), { target: { value: '120' } });
-    expect(speedLimit()).toHaveAttribute('aria-valuetext', '120 km/h');
-    fireEvent.change(sliders[0], { target: { value: '0.15' } });
-    expect(sliders[1]).toHaveValue('0.05');
-    fireEvent.change(sliders[1], { target: { value: '0.35' } });
-    expect(sliders[0]).toHaveValue('0.15');
-    const durationValues = [0.4, 2, 0.2];
-    durations.forEach((input, i) => {
-        setSeconds(input, durationValues[i]);
-        durations.forEach((other, j) => expect(other).toHaveValue(j <= i ? durationValues[j] : defaultDurations[j]));
-    });
-    fireEvent.change(gears, { target: { value: '0.6' } });
-    setSeconds(planInterval(), 0.75);
-    fireEvent.click(randomToggle());
-    expect(randomToggle()).toHaveAttribute('aria-pressed', 'false');
-    expect(randomToggle()).toBeEnabled();
-    expect(gears).toBeDisabled();
-    expect(planInterval()).toBeEnabled();
-    fireEvent.click(reverseToggle());
-    expect(reverseToggle()).toHaveAttribute('aria-pressed', 'true');
-    expect(reverseDuration()).toBeEnabled();
-    expect(reverseSteering()).toBeEnabled();
-    setSeconds(reverseDuration(), 2.4);
-    fireEvent.change(reverseSteering(), { target: { value: '0.7' } });
-    expect(sliders[1]).toHaveValue('0.35');
-    fireEvent.click(randomToggle());
-    expect(randomToggle()).toHaveAttribute('aria-pressed', 'true');
-    expect(gears).toBeEnabled();
-    expect(gears).toHaveValue('0.6');
-    fireEvent.click(randomToggle());
-    expect(gearSlider()).toBeDisabled();
-    expect(reverseToggle()).toHaveAttribute('aria-pressed', 'true');
-    expect(reverseDuration()).toHaveValue(2.4);
-    expect(reverseSteering()).toHaveValue('0.7');
-    fireEvent.click(reverseToggle());
-    expect(reverseDuration()).toBeDisabled();
-    expect(reverseSteering()).toBeDisabled();
-    fireEvent.click(reverseToggle());
-    expect(reverseDuration()).toBeEnabled();
-    expect(reverseSteering()).toBeEnabled();
-    setSeconds(reverseDuration(), 3.2);
-    fireEvent.change(reverseSteering(), { target: { value: '0.45' } });
-    expect(gearSlider()).toBeDisabled();
-    expect(planInterval()).toBeEnabled();
-    expect(speedLimit()).toBeEnabled();
-    await flush();
-    expect(JSON.parse(files.get(MODEL_PATH)!)).toMatchObject({ model: null,
-        configuration: { learning: { explorationMode: 'random', randomExplorationEnabled: false, explorationPlanIntervalSeconds: 0.75,
-            pedalExplorationSigma: 0.15, throttleExplorationSpeedLimitKmh: 120,
-            steeringExplorationSigma: 0.35, shiftTemperature: 0.6, pedalExplorationUpdateHz: 2.5,
-            steeringExplorationUpdateHz: 0.5, gearExplorationUpdateHz: 5,
-            reverseExplorationEnabled: true, reverseExplorationDurationSeconds: 3.2, reverseSteeringExploration: 0.45 } } });
-    view.unmount();
-    await renderTraining();
-    settings = panel();
-    expect(mode()).toHaveValue('random');
-    expect(randomToggle()).toHaveAttribute('aria-pressed', 'false');
-    expect(reverseToggle()).toHaveAttribute('aria-pressed', 'true');
-    expect(reverseDuration()).toHaveValue(3.2);
-    expect(reverseSteering()).toHaveValue('0.45');
-    expect(planInterval()).toHaveValue(0.75);
-    labels.forEach((name, i) => expect(settings.getByLabelText(name)).toHaveValue(['0.15', '0.35'][i]));
-    expect(gearSlider()).toHaveValue('0.6');
-    expect(speedLimit()).toHaveValue('120');
-    explorationDurationLabels.forEach((name, i) => expect(settings.getByLabelText(name)).toHaveValue(durationValues[i]));
-    fireEvent.change(mode(), { target: { value: 'mpc' } });
-    await flush();
-    expect(settings.queryByRole('button', { name: 'Random exploration' })).not.toBeInTheDocument();
-    expect(JSON.parse(files.get(MODEL_PATH)!).configuration.learning).toMatchObject({ explorationMode: 'mpc', randomExplorationEnabled: false });
-    fireEvent.change(mode(), { target: { value: 'random' } });
-    expect(randomToggle()).toHaveAttribute('aria-pressed', 'false');
-    fireEvent.click(settings.getByRole('button', { name: 'Reset exploration' })); await flush();
-    expect(mode()).toHaveValue('mpc');
-    expect(settings.queryByRole('button', { name: 'Random exploration' })).not.toBeInTheDocument();
-    expect(reverseToggle()).toHaveAttribute('aria-pressed', 'false');
-    expect(reverseDuration()).toHaveValue(1.5);
-    expect(reverseSteering()).toHaveValue('0.5');
-    expect(planInterval()).toHaveValue(2);
-    expect(speedLimit()).toHaveValue('400');
-    expect(JSON.parse(files.get(MODEL_PATH)!).configuration.learning).toMatchObject({ pedalExplorationSigma: 0.05, throttleExplorationSpeedLimitKmh: 400,
-        explorationMode: 'mpc', randomExplorationEnabled: true, explorationPlanIntervalSeconds: 2,
-        steeringExplorationSigma: 0.05, shiftTemperature: 0.25,
-        pedalExplorationUpdateHz: 2, steeringExplorationUpdateHz: 2, gearExplorationUpdateHz: 10 });
-    fireEvent.change(screen.getByLabelText('AI observation input source'), { target: { value: 'recorded' } });
-    await flush();
-    expect(screen.queryByRole('group', { name: 'Training exploration' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('group', { name: 'Model predictive control (MPC)' })).not.toBeInTheDocument();
-});
-
-it.each([true, false])('loads exploration into the GPU and locks it for the run without changing weights (training=%s)', async (train) => {
-    const { observation } = trainingFixture(Date.now()), config = cloneConfig();
-    config.network.hiddenUnits = 2;
-    config.network.cameraProjectionUnits = 2;
-
-    config.learning.explorationMode = 'random';
-    config.learning.pedalExplorationSigma = 0.12;
-    config.learning.steeringExplorationSigma = 0.14;
-    config.learning.shiftTemperature = 0.4;
-    config.learning.pedalExplorationUpdateHz = 1;
-    config.learning.steeringExplorationUpdateHz = 2;
-    config.learning.gearExplorationUpdateHz = 3;
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
-    checkpoint.model.steps = 7;
-    files.set(MODEL_PATH, JSON.stringify(checkpoint));
-    mockInput = { observation };
-    const decide = jest.spyOn(DrivingPolicy.prototype, 'decideAsync');
-    await renderTraining();
-    const sliders = ['Throttle/brake exploration', 'Steering exploration']
-        .map((name) => screen.getByRole('slider', { name }));
-    const gears = screen.getByRole('slider', { name: 'Direction exploration' });
-    const mode = screen.getByRole('combobox', { name: 'Exploration mode' });
-    const durations = explorationDurationLabels.map((name) => screen.getByRole('spinbutton', { name }));
-    const planInterval = screen.getByRole('spinbutton', { name: 'New plan interval (s)' });
-    const randomToggle = screen.getByRole('button', { name: 'Random exploration' });
-    durations.forEach((input, i) => expect(input).toHaveValue([1, 0.5, 0.333333][i]));
-    sliders.forEach((slider, i) => expect(slider).toHaveValue(['0.12', '0.14'][i]));
-    expect(gears).toHaveValue('0.4');
-    sliders.forEach((slider, i) => fireEvent.change(slider, { target: { value: ['0.2', '0.4'][i] } }));
-    durations.forEach((input, i) => setSeconds(input, [0.25, 0.4, 0.5][i]));
-    setSeconds(planInterval, 0.8);
-    fireEvent.change(gears, { target: { value: '0.7' } }); await flush();
-    expect(JSON.parse(files.get(MODEL_PATH)!).model).toEqual(checkpoint.model);
-    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    const startLabel = train ? 'Start training' : 'Run trained model';
-    fireEvent.click(screen.getByRole('button', { name: startLabel }));
-    sliders.forEach((slider) => expect(slider).toBeDisabled());
-    expect(gears).toBeDisabled();
-    expect(mode).toBeDisabled();
-    [...durations, randomToggle, planInterval].forEach((control) => expect(control).toBeDisabled());
-    await flush();
-    expect(DrivingGpuModel.create).toHaveBeenLastCalledWith(expect.objectContaining({
-        learning: expect.objectContaining({ explorationMode: 'random', pedalExplorationSigma: 0.2,
-            steeringExplorationSigma: 0.4, shiftTemperature: 0.7, pedalExplorationUpdateHz: 4,
-            steeringExplorationUpdateHz: 2.5, gearExplorationUpdateHz: 2, explorationPlanIntervalSeconds: 0.8 }),
-    }), checkpoint.model);
-    expect(decide).toHaveBeenCalledWith(expect.anything(), train, { max: 1 },
-        { throttleLimited: false, currentGear: observation.gear });
-    sliders.forEach((slider) => expect(slider).toBeDisabled());
-    expect(gears).toBeDisabled();
-    [...durations, randomToggle, planInterval].forEach((control) => expect(control).toBeDisabled());
-    expect(screen.getByRole('button', { name: 'Reset exploration' })).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
-    sliders.forEach((slider) => expect(slider).toBeEnabled());
-    expect(gears).toBeEnabled();
-    [...durations, randomToggle, planInterval].forEach((control) => expect(control).toBeEnabled());
-    setSeconds(durations[2], 2);
-    fireEvent.change(sliders[0], { target: { value: '0.08' } });
-    fireEvent.click(randomToggle);
-    fireEvent.change(mode, { target: { value: 'mpc' } }); await flush();
-    fireEvent.click(screen.getByRole('button', { name: startLabel })); await flush();
-    expect(mode).toBeDisabled();
-    expect(screen.queryByRole('button', { name: 'Random exploration' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Reverse exploration' })).toBeDisabled();
-    expect(DrivingGpuModel.create).toHaveBeenCalledTimes(2);
-    expect(DrivingGpuModel.create).toHaveBeenLastCalledWith(expect.objectContaining({
-        learning: expect.objectContaining({ explorationMode: 'mpc', randomExplorationEnabled: false, pedalExplorationSigma: 0.08,
-            steeringExplorationSigma: 0.4, shiftTemperature: 0.7, pedalExplorationUpdateHz: 4,
-            steeringExplorationUpdateHz: 2.5, gearExplorationUpdateHz: 0.5, explorationPlanIntervalSeconds: 0.8 }),
-    }), checkpoint.model);
-    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
-});
-
-it('keeps exploration disabled until a model file is selected', async () => {
-    selectedFile = null;
-    await renderTraining();
-    expect(screen.getByRole('combobox', { name: 'Exploration mode' })).toBeDisabled();
-    expect(screen.getByRole('spinbutton', { name: 'New plan interval (s)' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Reverse exploration' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Reset exploration' })).toBeDisabled();
-    expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
-});
-
-it('plays later MPC training steps before the selected new-plan interval', async () => {
-    const { observation } = trainingFixture(Date.now());
+it('saves exploration settings with an empty model and discards temporary weights after driving', async () => {
     const config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
-
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
-    files.set(MODEL_PATH, JSON.stringify(checkpoint));
+    files.set(MODEL_PATH, JSON.stringify(emptyTrainingDocument(config)));
+    const { observation } = trainingFixture(Date.now());
     mockInput = { observation };
-    jest.spyOn(DrivingDynamicsModel.prototype, 'ready', 'get').mockReturnValue(true);
-    const plan = jest.spyOn(DrivingDynamicsModel.prototype, 'planTrainingAsync').mockImplementation(async (_input, steps) =>
-        steps.map(({ action }, index) => ({ ...action, steering: Math.min(index * 0.2, 1), gear: 1 })));
-
-    await renderTraining();
-    fireEvent.change(screen.getByRole('combobox', { name: 'Exploration mode' }), { target: { value: 'mpc' } });
-    setSeconds(screen.getByRole('spinbutton', { name: 'New plan interval (s)' }), 0.3); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
-    expect(plan).toHaveBeenCalledTimes(1);
-
-    const advance = async () => {
-        const next = Date.now() + 100;
-        mockInput = { observation: { ...observation, capturedAt: next, measuredAt: next } };
-        act(() => { jest.advanceTimersByTime(100); }); await flush();
+    const start = jest.spyOn(DrivingTrainingLoop.prototype, 'start');
+    const view = await renderTraining();
+    const openSettings = () => {
+        fireEvent.click(screen.getByText('Random exploration settings'));
+        return within(screen.getByRole('group', { name: 'Random exploration' }));
     };
-    await advance();
-    expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ steering: 0.2 }));
-    await advance();
-    expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ steering: 0.4 }));
-    expect(plan).toHaveBeenCalledTimes(1);
-    await advance();
-    expect(plan).toHaveBeenCalledTimes(2);
+    const settings = openSettings();
+    const setValue = (name: string, value: string) => {
+        const input = settings.getByLabelText(name);
+        fireEvent.change(input, { target: { value } });
+        fireEvent.blur(input);
+    };
+    setValue('Throttle/brake exploration', '0.15');
+    setValue('Steering exploration', '0.35');
+    setValue('Direction exploration', '0.6');
+    setValue('Steering exploration duration (s)', '2');
+    expect(settings.queryByLabelText(/new plan interval/i)).not.toBeInTheDocument();
+    setValue('Throttle exploration speed limit', '120');
+    expect(settings.getByLabelText('Reverse duration (s)')).toBeDisabled();
+    fireEvent.click(settings.getByRole('button', { name: 'Reverse exploration' }));
+    setValue('Reverse duration (s)', '2.4');
+    setValue('Reverse steering exploration', '0.45');
+    await flush();
+    const saved = files.get(MODEL_PATH)!;
+    expect(JSON.parse(saved)).toMatchObject({ model: null, configuration: { learning: {
+        pedalExplorationSigma: 0.15, steeringExplorationSigma: 0.35, shiftTemperature: 0.6,
+        steeringExplorationUpdateHz: 0.5,
+        throttleExplorationSpeedLimitKmh: 120, reverseExplorationEnabled: true,
+        reverseExplorationDurationSeconds: 2.4, reverseSteeringExploration: 0.45,
+    } } });
+    view.unmount();
+    await renderTraining();
+    const restored = openSettings();
+    expect(JSON.parse(saved).configuration.learning).not.toHaveProperty('explorationPlanIntervalSeconds');
+    expect(restored.getByLabelText('Steering exploration duration (s)')).toHaveValue(2);
+    expect(restored.getByLabelText('Reverse duration (s)')).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run with random exploration' })); await flush();
+    expect(screen.getByText('Random exploration · learning off')).toBeInTheDocument();
+    expect(restored.getByLabelText('Steering exploration')).toBeDisabled();
+    const [temporary, mode] = start.mock.calls[0];
+    expect(mode).toBe('random');
+    expect(temporary.configuration.learning.steeringExplorationSigma).toBe(0.35);
+    const dispose = jest.spyOn(temporary, 'dispose');
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeDisabled();
+    expect(files.get(MODEL_PATH)).toBe(saved);
+    fireEvent.click(restored.getByRole('button', { name: 'Reset exploration' })); await flush();
+    expect(JSON.parse(files.get(MODEL_PATH)!)).toMatchObject({ model: null, configuration: { learning: config.learning } });
 });
 
 it('saves the plan difference tolerance and uses it when running the trained model', async () => {
@@ -1784,7 +1605,7 @@ it('saves the plan difference tolerance and uses it when running the trained mod
     fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(start).toHaveBeenCalledWith(expect.objectContaining({ configuration: expect.objectContaining({
         runtime: expect.objectContaining({ inferencePlanTolerance: 0.25 }),
-    }) }), false, undefined);
+    }) }));
     expect(tolerance()).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
     expect(tolerance()).toBeEnabled();
@@ -1813,7 +1634,7 @@ it.each(['null', '"100"', '-1', '101', 'invalid'])('uses reference aggression wh
     expect(screen.getByRole('slider', { name: 'Driving aggression' })).toHaveValue('50');
 });
 
-it.each([true, false])('uses Live Map’s speed targets and applies slider changes during training=%s', async (train) => {
+it('uses Live Map’s speed targets and applies slider changes during evaluation', async () => {
     const referenceLap = referenceLapFixture();
     let fixture = trainingFixture(Date.now(), 50, referenceLap);
     const map = { getReferenceLap: () => referenceLap };
@@ -1832,7 +1653,7 @@ it.each([true, false])('uses Live Map’s speed targets and applies slider chang
     act(() => { jest.advanceTimersByTime(250); });
     const slider = screen.getByRole('slider', { name: 'Driving aggression' });
     fireEvent.change(slider, { target: { value: '0' } });
-    fireEvent.click(screen.getByRole('button', { name: train ? 'Start training' : 'Run trained model' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(slider).toBeEnabled();
     const sampledAtStart = mockRead.mock.calls.length;
     fireEvent.change(slider, { target: { value: '100' } });
@@ -1873,8 +1694,7 @@ it.each([true, false])('uses Live Map’s speed targets and applies slider chang
     expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled();
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
     const saved = JSON.parse(files.get(MODEL_PATH)!);
-    if (train) expect(saved.model.steps).toBeGreaterThan(10);
-    else expect(saved.model).toEqual(checkpoint.model);
+    expect(saved.model).toEqual(checkpoint.model);
 });
 
 it('restores a saved model after remount', async () => {
@@ -1897,6 +1717,7 @@ it('restores a saved model after remount', async () => {
 });
 
 it('opens a full model file and saves subsequent changes back to that file', async () => {
+    files.set(MODEL_PATH, JSON.stringify(emptyTrainingDocument()));
     const { observation } = trainingFixture();
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision()).checkpoint();
     checkpoint.model.steps = 44;
@@ -1956,14 +1777,14 @@ it('reloads JSON weights, aggression and plan timing every time evaluation start
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     for (const pedalBias of [1, -1]) {
         // Simulate an updated JSON between runs without remounting the page.
-        checkpoint.configuration.aggression = 50 + pedalBias * 30;
-        checkpoint.configuration.actions.planTimesSeconds = [0, 0.4];
-        checkpoint.model.outputWeights = checkpoint.model.outputWeights.slice(0, drivingPlanOutputCount(checkpoint.configuration));
-        checkpoint.model.sac.logStds = checkpoint.model.sac.logStds.slice(0, checkpoint.configuration.actions.planTimesSeconds.length * 2);
-        checkpoint.model.outputWeights.forEach((row) => row.fill(0));
-        setCheckpointTargetGear(checkpoint, 1);
-        checkpoint.model.outputWeights[0][checkpoint.configuration.network.hiddenUnits] = pedalBias;
-        files.set(MODEL_PATH, JSON.stringify(checkpoint));
+        const config = cloneConfig(checkpoint.configuration);
+        config.aggression = 50 + pedalBias * 30;
+        config.actions.planTimesSeconds = [0, 0.4];
+        const updated = new DrivingPolicy(observation.context, observation.features.length, () => 0.5, config).checkpoint();
+        updated.model.steps = checkpoint.model.steps;
+        setCheckpointTargetGear(updated, 1);
+        updated.model.outputWeights[0][config.network.hiddenUnits] = pedalBias;
+        files.set(MODEL_PATH, JSON.stringify(updated));
         fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
         expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({
             throttle: Math.max(0, Math.tanh(pedalBias)), brake: Math.max(0, -Math.tanh(pedalBias)),
@@ -1975,7 +1796,7 @@ it('reloads JSON weights, aggression and plan timing every time evaluation start
         expect(within(plan.getAllByRole('row')[1]).getAllByRole('cell').map((cell) => cell.textContent))
             .toEqual([Math.tanh(pedalBias).toFixed(3), '0.000', 'Forward (1)', '0.0', '0.00 / 0.00 / 0.00']);
         fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
-        expect(JSON.parse(files.get(MODEL_PATH)!)).toEqual(checkpoint);
+        expect(JSON.parse(files.get(MODEL_PATH)!)).toEqual(updated);
     }
 }, 15000);
 
@@ -2001,7 +1822,7 @@ it.each(['mount', 'start'])('does not overwrite corrupt saved JSON discovered at
     if (when === 'start') {
         fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
         files.set(MODEL_PATH, '{broken');
-        fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+        fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     }
     expect(screen.getByRole('alert')).toBeInTheDocument();
     view.unmount();
@@ -2017,15 +1838,14 @@ it('does not open or rewrite a single-layer model and directs the driver to retr
     mockInput = { observation };
 
     const view = await renderTraining();
-    expect(screen.getByRole('alert')).toHaveTextContent(/Choose New model to train with multilayer Track Vision/);
-    expect(screen.getByRole('button', { name: 'Start training' })).toBeDisabled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/Choose New model to train with multilayer segmentation and depth/);
     expect(screen.getByRole('button', { name: 'Run trained model' })).toBeDisabled();
     view.unmount();
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
     expect(files.get(MODEL_PATH)).toBe(oldModel);
 });
 
-it('discards browser models and requires a chosen file before training', async () => {
+it('discards browser models and requires recorded training before a new file can be run', async () => {
     selectedFile = null;
     files.clear();
     const { observation } = trainingFixture(Date.now());
@@ -2047,16 +1867,14 @@ it('discards browser models and requires a chosen file before training', async (
     expect(localStorage.getItem('unrelated')).toBe('keep');
     expect(screen.queryByText('321')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    expect(screen.getByRole('button', { name: 'Start training' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeDisabled();
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'New model' })); await flush();
     expect(window.drivingModelFiles!.choose).toHaveBeenCalledWith('new');
     expect(screen.getByText(MODEL_PATH)).toBeInTheDocument();
     expect(JSON.parse(files.get(MODEL_PATH)!)).toEqual(emptyTrainingDocument());
-    expect(screen.getByRole('button', { name: 'Start training' })).toBeEnabled();
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
-    expect(JSON.parse(files.get(MODEL_PATH)!).model.steps).toBe(0);
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeDisabled();
+    expect(window.virtualController!.apply).not.toHaveBeenCalled();
     expect(localStorage.getItem('acla.self-driving.model')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Export model' })).not.toBeInTheDocument();
     expect(screen.queryByLabelText('Import model checkpoint')).not.toBeInTheDocument();
@@ -2094,7 +1912,7 @@ it('reports a failed save, blocks stale reloads and permits retrying the in-memo
     expect(screen.getByRole('alert')).toHaveTextContent(`Could not save model to ${MODEL_PATH}. Disk full`);
     expect(screen.getByText(/Model not saved/)).toBeInTheDocument();
     expect(JSON.parse(files.get(MODEL_PATH)!).configuration.aggression).toBe(50);
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(screen.getByRole('alert')).toHaveTextContent('Save the model successfully before starting again.');
     expect(window.virtualController!.apply).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Save model' })); await flush();
@@ -2109,133 +1927,62 @@ it('honors Stop while reading the model before starting', async () => {
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     let finish!: (json: string) => void;
     (window.drivingModelFiles!.read as jest.Mock).mockImplementationOnce(() => new Promise<string>((resolve) => { finish = resolve; }));
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
     finish(files.get(MODEL_PATH)!); await flush();
     expect(DrivingPolicy.prototype.initializeGpu).not.toHaveBeenCalled();
     expect(screen.getByLabelText('Current control owner')).toHaveTextContent('No driver');
 });
 
-it.each([0, 49])('automatically saves when a completed consequence window reaches the save interval (initial steps=%s)', async (initialSteps) => {
-    jest.spyOn(Math, 'random').mockReturnValue(0.1);
-    const observation = trainingFixture(Date.now()).observation;
-    const config = cloneConfig();
-
-    config.network.cameraProjectionUnits = 8;
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
-    checkpoint.model.steps = initialSteps;
-    checkpoint.configuration.runtime.saveEverySteps = initialSteps ? 50 : 1;
-    checkpoint.configuration.learning.sequenceSeconds = 0.3;
-    files.set(MODEL_PATH, JSON.stringify(checkpoint));
-    mockInput = { observation };
-    await renderTraining();
-    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
-    (window.drivingModelFiles!.write as jest.Mock).mockClear();
-    const advance = async () => {
-        act(() => {
-            jest.advanceTimersByTime(100);
-            mockInput = { observation: { ...observation, capturedAt: Date.now(), measuredAt: Date.now() } };
-        });
-        await flush();
-    };
-    await advance(); await advance(); await advance(); await advance();
-    const saved = JSON.parse(files.get(MODEL_PATH)!);
-    expect(saved.model.steps).toBeGreaterThan(initialSteps);
-    expect(saved.model.steps).toBeGreaterThanOrEqual(checkpoint.configuration.runtime.saveEverySteps);
-    expect(saved.model.gruWeights).not.toEqual(checkpoint.model.gruWeights);
-    expect(window.drivingModelFiles!.write).toHaveBeenCalledWith(MODEL_PATH, expect.any(String));
-    expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled();
-    expect(localStorage.getItem('acla.self-driving.model')).toBeNull();
+it('defaults to recorded training and keeps live evaluation and exploration separate from learning', async () => {
+    render(<AiDrivingTraining onOpenLiveSession={() => undefined} />);
+    await flush();
+    const source = screen.getByLabelText('AI observation input source');
+    expect(source).toHaveValue('recorded');
+    expect(screen.getByRole('group', { name: 'Recorded training settings' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Run with random exploration' })).not.toBeInTheDocument();
+    fireEvent.change(source, { target: { value: 'live' } });
+    await flush();
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Start training|Train dynamics only/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Run with random exploration' })).toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: 'Recorded training settings' })).not.toBeInTheDocument();
 });
 
-it('autosaves live dynamics-only training with the SAC checkpoint frozen', async () => {
+it.each([
+    ['Run trained model', 'stop'],
+    ['Run trained model', 'unmount'],
+    ['Run with random exploration', 'stop'],
+    ['Run with random exploration', 'unmount'],
+])('keeps the loaded model unchanged during %s and on %s', async (run, end) => {
     const { observation } = trainingFixture(Date.now());
-    const config = cloneConfig();
-    config.network.hiddenUnits = 3;
-
-    config.network.cameraProjectionUnits = 2;
-    config.runtime.saveEverySteps = 1;
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
-    checkpoint.model.steps = 7;
-    files.set(MODEL_PATH, JSON.stringify(checkpoint));
     mockInput = { observation };
-    await renderTraining();
-    const mpc = within(screen.getByRole('group', { name: 'Model predictive control (MPC)' }));
-    expect(mpc.getByLabelText('MPC readiness')).toHaveTextContent('Warmup · 0 of 64 samples');
-    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(mpc.getByRole('button', { name: 'Train dynamics only' })); await flush();
-    (window.drivingModelFiles!.write as jest.Mock).mockClear();
-
-    for (let i = 0; i < 3; i++) {
-        const next = Date.now() + 100;
-        mockInput = { observation: { ...observation, capturedAt: next, measuredAt: next } };
-        act(() => { jest.advanceTimersByTime(100); }); await flush();
-    }
-
-    expect(window.drivingModelFiles!.write).toHaveBeenCalled();
-    const { dynamics, ...sacCheckpoint } = JSON.parse(files.get(MODEL_PATH)!).model;
-    expect(dynamics.steps).toBeGreaterThan(0);
-    expect(mpc.getByLabelText('MPC readiness')).toHaveTextContent(`Warmup · ${dynamics.steps} of 64 samples`);
-    expect(sacCheckpoint).toEqual(checkpoint.model);
-    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
-});
-
-it.each([false, true])('saves the final partial training window after Stop releases the wheel (remount=%s)', async (remount) => {
-    const { observation } = trainingFixture(Date.now());
-    const config = cloneConfig();
-    config.network.hiddenUnits = 3;
-
-    config.network.cameraProjectionUnits = 8;
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
-    files.set(MODEL_PATH, JSON.stringify(checkpoint));
-    mockInput = { observation };
+    const before = files.get(MODEL_PATH);
+    const train = jest.spyOn(DrivingPolicy.prototype, 'trainBatchAsync');
+    const learn = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedQrSacAsync');
+    const decide = jest.spyOn(DrivingPolicy.prototype, 'decideAsync');
+    const dynamics = jest.spyOn(DrivingPolicy.prototype, 'observeDynamicsSequence');
     const view = await renderTraining();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Start training' })); await flush();
-    const next = Date.now() + 100;
-    mockInput = { observation: { ...observation, capturedAt: next, measuredAt: next } };
-    act(() => { jest.advanceTimersByTime(100); }); await flush();
-    const gpu = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
-    let finishUpdate!: () => void;
-    jest.mocked(gpu.finishTraining).mockImplementationOnce(() => new Promise<void>((resolve) => { finishUpdate = resolve; }));
-    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
-    expect(window.virtualController!.apply).toHaveBeenLastCalledWith({ throttle: 0, brake: 0, steering: 0 });
-    expect(screen.getByText('Finishing training…')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Start training' })).toBeDisabled();
-    if (remount) {
-        view.unmount();
-        await renderTraining();
-        expect(screen.getByRole('button', { name: 'Open model' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: run })); await flush();
+    expect(screen.getByLabelText('Current control owner')).toHaveTextContent('AI');
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Run with random exploration' })).toBeDisabled();
+    expect(decide.mock.calls[0][1]).toBe(run === 'Run trained model' ? false : 'random');
+    for (let i = 0; i < 6; i++) {
+        act(() => { jest.advanceTimersByTime(1000); });
+        mockInput = { observation: { ...observation, capturedAt: Date.now(), measuredAt: Date.now() } };
+        act(() => { jest.advanceTimersByTime(20); }); await flush();
     }
-    expect(JSON.parse(files.get(MODEL_PATH)!).model.steps).toBe(0);
-    finishUpdate(); await flush();
-    const saved = JSON.parse(files.get(MODEL_PATH)!).model;
-    expect(saved.steps).toBeGreaterThan(0);
-    expect(saved.gruWeights).not.toEqual(checkpoint.model.gruWeights);
-    expect(screen.getByRole('button', { name: 'Open model' })).toBeEnabled();
-    expect(screen.getByLabelText('Current control owner')).toHaveTextContent('No driver');
-    if (!remount) expect(screen.getByText('Training finished. Controller released.')).toBeInTheDocument();
-});
-
-it('waits for a departing page’s GPU checkpoint before reopening the file', async () => {
-    const { observation } = trainingFixture();
-    const config = cloneConfig();
-    config.network.hiddenUnits = 3;
-
-    config.network.cameraProjectionUnits = 8;
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
-    checkpoint.model.steps = 10;
-    files.set(MODEL_PATH, JSON.stringify(checkpoint));
-    const view = await renderTraining();
-    const updated = { ...checkpoint, model: { ...checkpoint.model, steps: 25 } };
-    let finish!: (document: typeof checkpoint) => void;
-    jest.spyOn(DrivingPolicy.prototype, 'checkpointAsync').mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    expect(screen.getByText('Episode reward').previousElementSibling?.textContent).not.toBe('0');
+    if (end === 'stop') {
+        fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
+    }
     view.unmount(); await flush();
-    render(<AiDrivingTraining onOpenLiveSession={() => undefined} />); await flush();
-    expect(within(screen.getByRole('region', { name: 'AI driver' })).queryByText('10', { selector: 'strong' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Open model' })).toBeDisabled();
-    finish(updated); await flush();
-    expect(screen.getByText('25')).toBeInTheDocument();
-    expect(JSON.parse(files.get(MODEL_PATH)!).model.steps).toBe(25);
+    expect(window.virtualController!.apply).toHaveBeenLastCalledWith({ throttle: 0, brake: 0, steering: 0 });
+    expect(train).not.toHaveBeenCalled();
+    expect(learn).not.toHaveBeenCalled();
+    expect(dynamics).not.toHaveBeenCalled();
+    expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
+    expect(files.get(MODEL_PATH)).toEqual(before);
 });

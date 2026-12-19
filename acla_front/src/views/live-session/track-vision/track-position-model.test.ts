@@ -3,7 +3,7 @@ import { loadBackendPositionModel } from './backend-vision-model';
 import { TrackPositionModel } from './track-position-model';
 import { POSITION_MODEL_NAMES } from './vision-config';
 import { mockGpuDevice } from './vision-gpu-test-device';
-import { runWithVisionGpuQueue } from './vision-gpu-queue';
+import { runWithVisionGpuQueue } from 'common/vision/vision-gpu-queue';
 
 jest.mock('onnxruntime-web/webgpu', () => ({
     env: { wasm: {}, webgpu: {} }, InferenceSession: { create: jest.fn() }, Tensor: Object.assign(jest.fn(), { fromGpuBuffer: jest.fn() }),

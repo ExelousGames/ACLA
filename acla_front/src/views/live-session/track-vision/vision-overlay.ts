@@ -1,7 +1,7 @@
-import { letterboxRect } from './yolo-segmentation';
+import { letterboxRect } from 'common/vision/yolo-segmentation';
 import { VISION_INPUT_SIZE } from './vision-config';
 import { SegmentResult, TrackVisionFrame } from './track-vision-types';
-import { VISION_LABEL_COLORS } from './vision-colors';
+import { VISION_LABEL_COLORS } from 'common/vision/vision-colors';
 
 const COLORS = VISION_LABEL_COLORS.map((color) => [1, 3, 5].map((offset) => parseInt(color.slice(offset, offset + 2), 16)));
 

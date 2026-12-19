@@ -21,19 +21,13 @@ export interface ObservationDelaySnapshot {
 
 interface TimingDetailsProps {
     snapshot?: ObservationDelaySnapshot;
-    telemetryMaxAgeMs: number;
-    visionMaxAgeMs: number;
 }
 
 const milliseconds = (value?: number) => value !== undefined && Number.isFinite(value) && value >= 0
     ? `${Math.round(value)} ms` : 'Unavailable';
-const age = (now: number, timestamp?: number) => timestamp !== undefined && Number.isFinite(timestamp) ? now - timestamp : undefined;
-
-function Freshness({ value, limit }: { value?: number; limit: number }) {
-    const valid = value !== undefined && Number.isFinite(value);
-    const stale = valid && (value < 0 || value > limit);
-    return <dd data-stale={stale}>{valid && value < 0 ? 'Clock mismatch' : milliseconds(value)} / {limit} ms limit
-        {valid && ` · ${stale ? 'Stale' : 'Fresh'}`}</dd>;
+function age(now?: number, timestamp?: number) {
+    if (now === undefined || timestamp === undefined || !Number.isFinite(timestamp)) return 'Unavailable';
+    return now < timestamp ? 'Clock mismatch' : milliseconds(now - timestamp);
 }
 
 export default function ObservationInputDelays({ enabled, onEnabledChange, ...details }: TimingDetailsProps & {
@@ -54,21 +48,19 @@ export default function ObservationInputDelays({ enabled, onEnabledChange, ...de
     </section>;
 }
 
-function TimingDetails({ snapshot, telemetryMaxAgeMs, visionMaxAgeMs }: TimingDetailsProps) {
+function TimingDetails({ snapshot }: TimingDetailsProps) {
     const now = snapshot?.checkedAt ?? Date.now();
     const observation = snapshot?.observation;
     const model = snapshot?.modelTiming;
     return <>
         <dl className="driving-details">
-            <dt>Live telemetry age</dt><Freshness value={age(now, observation?.telemetryReceivedAt)} limit={telemetryMaxAgeMs} />
-            <dt>Telemetry age at image capture</dt><Freshness
-                value={observation?.capturedAt === undefined ? undefined : age(observation.capturedAt, observation.pairedTelemetryReceivedAt)}
-                limit={telemetryMaxAgeMs} />
-            <dt>Paired telemetry age now</dt><dd>{milliseconds(age(now, observation?.pairedTelemetryReceivedAt))}</dd>
-            <dt>Image age for AI</dt><Freshness value={age(now, observation?.capturedAt)} limit={visionMaxAgeMs} />
+            <dt>Live telemetry age</dt><dd>{age(now, observation?.telemetryReceivedAt)}</dd>
+            <dt>Telemetry age at image capture</dt><dd>{age(observation?.capturedAt, observation?.pairedTelemetryReceivedAt)}</dd>
+            <dt>Paired telemetry age now</dt><dd>{age(now, observation?.pairedTelemetryReceivedAt)}</dd>
+            <dt>Image age for AI</dt><dd>{age(now, observation?.capturedAt)}</dd>
             <dt>Screen frame copy</dt><dd>{milliseconds(observation?.captureMs)}</dd>
             <dt>Track Vision processing</dt><dd>{milliseconds(observation?.visionMs)}</dd>
-            <dt>Time since frame published</dt><dd>{milliseconds(age(now, observation?.publishedAt))}</dd>
+            <dt>Time since frame published</dt><dd>{age(now, observation?.publishedAt)}</dd>
             <dt>Capture interval</dt><dd>{milliseconds(observation?.captureIntervalMs)}</dd>
             <dt>Observation validation / assembly</dt><dd>{milliseconds(observation?.observationMs)}
                 {observation && !observation.observationReady && ' · Inputs invalid'}</dd>
@@ -89,13 +81,11 @@ function TimingDetails({ snapshot, telemetryMaxAgeMs, visionMaxAgeMs }: TimingDe
             <dt>History length</dt><dd>{model?.historyLength ?? 'Unavailable'}</dd>
         </dl>
         <p className="driving-note">{model
-            ? `Latest model cycle · ${model.training ? 'Training' : 'Evaluation'} · AI control.
-                Observation age ${milliseconds(age(now, model.capturedAt))}.${model.finishedAt === undefined ? ''
-                    : ` Finished ${milliseconds(age(now, model.finishedAt))} ago.`}`
-            : 'Waiting for a driving model cycle on fresh inputs.'}</p>
-        <p className="driving-note">Training CPU preparation / submission measures work through the last SAC learning submission.
-            GPU completion wait measures the subsequent wait for queued work, including scheduling delays.
-            Inference includes visual feature projection, policy evaluation and output readback.
-            History length counts consecutive frames before the current observation.</p>
+            ? `Latest model cycle · Evaluation · AI control.
+                Observation age ${age(now, model.capturedAt)}.${model.finishedAt === undefined ? ''
+                    : ` Finished ${age(now, model.finishedAt)} ago.`}`
+            : 'Waiting for a driving model cycle.'}</p>
+        <p className="driving-note">Inference includes visual feature projection, policy evaluation and output readback.
+            History length counts consecutive vision and telemetry pairs before the current observation.</p>
     </>;
 }

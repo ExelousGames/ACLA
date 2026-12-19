@@ -79,7 +79,7 @@ it('ignores map resolution and preserves offsets larger than the input scale', (
     expect(features?.[150]).toBeCloseTo(5, 10);
 });
 
-it('uses capture-time lap progress for the current model input with vision-only history', () => {
+it('uses each capture’s lap progress to encode its own centerline window', () => {
     const { live, vision, referenceLap, circuitMap } = trainingFixture();
     const config = cloneConfig();
     config.segmentationLabels = [...vision.vision!.classNames];
@@ -109,7 +109,7 @@ it('uses capture-time lap progress for the current model input with vision-only 
     const input = assembleDrivingInput(memory.encode(after), config);
     const offset = 2 + 63 + config.network.cameraProjectionUnits;
     expect(input.steps).toBe(2);
-    expect(input.features.slice(offset, offset + 300)).toEqual(new Array(300).fill(0));
+    expect(input.features.slice(offset, offset + 300)).toEqual(expectedBefore);
     expect(input.features.slice(drivingPolicyInputs(config) + offset, drivingPolicyInputs(config) + offset + 300)).toEqual(expectedAfter);
     expect(drivingFeatureSizes(config).centerline).toBe(300);
     expect(drivingObservationInputs(config)).toBe(366);

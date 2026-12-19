@@ -1,12 +1,14 @@
-import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import React, { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { VideoSample } from 'mediabunny';
 import { isDesktopGame, type DesktopGame } from 'contexts/DesktopGameContext';
-import { DRIVING_HISTORY_FRAMES, recordedReplayIntervalMs, type DrivingModelConfig } from './driving-model-config';
+import { recordedReplayIntervalMs, type DrivingModelConfig } from './driving-model-config';
+import type { OpenPreparedClipWriter } from './driving-prepared-clips';
+import { extractRecordings, type RecordedExtractionPosition } from './recorded-extraction-pool';
 import { DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH, RecordedDrivingVision,
     type DrivingVisionFrame } from './driving-vision';
-import { findRecordedFrameTelemetry, findRecordedGearShifts, findRecordedTelemetryAtTime, parseRecordedDrivingSessionStream,
-    type RecordedDrivingRow, type RecordedDrivingSession } from './recorded-driving-session';
+import { findRecordedFrameTelemetry, findRecordedGearShifts, parseRecordedDrivingSessionStream, recordedFrameRequests,
+    type RecordedClipOutcome, type RecordedDrivingRow, type RecordedDrivingSession, type RecordedReplayRole } from './recorded-driving-session';
 import RecordedTimeline from './RecordedTimeline';
 import RecordedTrainingRanges, { timestamp, TrainingAnnotation, TrainingRange, TrainingRangeDraft, TrainingSelection } from './RecordedTrainingRanges';
 import './RecordedFrameViewer.css';
@@ -15,12 +17,8 @@ const MIN_PLAYBACK_SPEED = 0.25;
 const MAX_PLAYBACK_SPEED = 2;
 const PLAYBACK_SPEED_STEP = 0.25;
 const RECENT_REPLAY_FRAMES = 64;
-const RECORDED_FRAME_SECONDS = 0.1;
-const REPLAY_TIME_TOLERANCE_SECONDS = 1e-7;
-const PAIRED_FRAME_SEEK_TOLERANCE_SECONDS = 1e-6;
 
-export type RecordedReplayRole = 'history' | 'origin';
-type ReplayFrameRequest = { time: number; replayRole: RecordedReplayRole; rowIndex: number; sampleSeconds?: number };
+export type { RecordedReplayRole } from './recorded-driving-session';
 type ScheduledReplayFrame = {
     count: number;
     rowIndex: number;
@@ -39,6 +37,7 @@ export interface RecordedReplayFrame {
     telemetrySourceId?: string;
     startsRange?: boolean;
     clipLabel?: string;
+    clipOutcome?: RecordedClipOutcome;
     /** Identifies the original video interval, including across replay gaps. */
     clipId?: string;
     /** Scheduled origin time before matching to the video and telemetry clocks. */
@@ -58,11 +57,14 @@ export interface RecordedReplayPosition {
     processedFrames: number;
     totalFrames: number;
 }
+export type { RecordedExtractionPosition } from './recorded-extraction-pool';
 export interface RecordedFrameViewerHandle {
     countTrainingClips(): number;
     trainingClipLabels(): (string | null)[];
     replay(consume: (frame: RecordedDrivingFrame) => Promise<void>, signal: AbortSignal,
         onProgress?: (position: RecordedReplayPosition) => void): Promise<void>;
+    extract(openWriter: OpenPreparedClipWriter, signal: AbortSignal,
+        onProgress?: (position: RecordedExtractionPosition) => void, workerLimit?: number): Promise<void>;
 }
 interface Props {
     configuration: DrivingModelConfig;
@@ -72,6 +74,7 @@ interface Props {
     onBusyChange?: (busy: boolean) => void;
     onReplayReadyChange?: (ready: boolean) => void;
     onReplaySelectionChange?: () => void;
+    onAnnotationSaved?: () => void;
     onWorkingFolderChange?: (folder: string | null) => void;
 }
 interface SelectionState {
@@ -93,6 +96,11 @@ const inferRecordedGame = (name?: string): DesktopGame => {
 const fileLabel = (file: File) => file.webkitRelativePath || file.name;
 const folderRelativePath = (file: File) => fileLabel(file).replace(/^[^/]+\//, '');
 const annotationLabel = (item: ListedAnnotation) => item.folderPath ?? item.name;
+function outcomeSummary({ ranges, fullRecordingOutcome }: TrainingSelection) {
+    const counts = { success: 0, failed: 0, unspecified: 0 };
+    for (const { outcome } of ranges ?? [{ outcome: fullRecordingOutcome }]) counts[outcome ?? 'unspecified']++;
+    return Object.entries(counts).filter(([, count]) => count > 0).map(([outcome, count]) => `${count} ${outcome}`).join(' · ');
+}
 const sameFile = (a: File, b: File) => fileLabel(a) === fileLabel(b) && a.size === b.size && a.lastModified === b.lastModified;
 const appendFiles = (existing: File[], added: File[]) => [...existing, ...added.filter((file) => !existing.some((other) => sameFile(file, other)))];
 const folderVideosWithoutAnnotations = (files: File[], annotations: ListedAnnotation[]) => {
@@ -127,37 +135,15 @@ const alignedRange = (duration: number, session: RecordedDrivingSession): Traini
     return Number.isFinite(duration) && end >= 0 ? { start: 0, end } : null;
 };
 
-function pairedFrameRequests(recording: RecordedDrivingSession, times: readonly number[]): ReplayFrameRequest[] {
-    const { rows } = recording;
-    const sampleTimes = new Map<number, number | null>();
-    for (const time of times) {
-        const row = findRecordedTelemetryAtTime(recording, time);
-        if (!row) continue;
-        if (typeof sampleTimes.get(row.index) !== 'number') sampleTimes.set(row.index, time);
-        for (let back = 1; back <= DRIVING_HISTORY_FRAMES && row.index >= back; back++) {
-            const previous = rows[row.index - back];
-            if (previous.segment !== row.segment) break;
-            if (!sampleTimes.has(previous.index)) sampleTimes.set(previous.index, null);
-        }
-    }
-    return Array.from(sampleTimes).sort(([first], [second]) => first - second).map(([rowIndex, sampleSeconds]) => {
-        const { timeSeconds } = rows[rowIndex];
-        const nextTime = rows[rowIndex + 1]?.timeSeconds ?? Infinity;
-        // The decoder seeks at or before the request. Account for telemetry rounding without reaching the next frame.
-        const time = timeSeconds + Math.min(PAIRED_FRAME_SEEK_TOLERANCE_SECONDS, (nextTime - timeSeconds) / 2);
-        return sampleSeconds === null ? { time, rowIndex, replayRole: 'history' }
-            : { time, rowIndex, replayRole: 'origin', sampleSeconds };
-    });
-}
-
 function watchPresentedVideoFrames(player: HTMLVideoElement, onFrame: () => void) {
-    let frame: { position: number; mediaTime: number } | undefined;
+    let origin: number | undefined;
+    let frame: { pausedAt?: number; mediaTime: number } | undefined;
     let callback: number | undefined;
     if (typeof player.requestVideoFrameCallback === 'function' && typeof player.cancelVideoFrameCallback === 'function') {
         const trackFrame: VideoFrameRequestCallback = (_, { mediaTime }) => {
             callback = player.requestVideoFrameCallback(trackFrame);
             if (!player.seeking) {
-                frame = { position: player.currentTime, mediaTime };
+                frame = { pausedAt: player.paused ? player.currentTime : undefined, mediaTime };
                 onFrame();
             }
         };
@@ -165,10 +151,21 @@ function watchPresentedVideoFrames(player: HTMLVideoElement, onFrame: () => void
     }
     return {
         player,
+        // Chromium can shift every presentation timestamp in a fragmented MP4.
+        // At loadeddata the paused player is at the first frame, paired with row zero.
+        loaded: () => { origin ??= player.currentTime; },
+        position: () => origin === undefined ? 0 : Math.max(0, player.currentTime - origin),
+        seek: (seconds: number) => {
+            if (origin === undefined) return;
+            frame = undefined;
+            player.currentTime = origin + seconds;
+        },
         clear: () => { frame = undefined; },
         read: () => {
-            const position = player.currentTime;
-            return frame && (!player.paused || Math.abs(frame.position - position) < 0.0001) ? frame.mediaTime : undefined;
+            if (origin === undefined || !frame) return;
+            // Pausing between frames keeps the last presented image. A paused seek needs a new one.
+            if (frame.pausedAt !== undefined && player.paused && Math.abs(frame.pausedAt - player.currentTime) >= 0.0001) return;
+            return frame.mediaTime - origin;
         },
         stop: () => { if (callback !== undefined) player.cancelVideoFrameCallback(callback); },
     };
@@ -206,6 +203,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
     const visionQueue = useRef<Promise<unknown>>(Promise.resolve());
     const previewVision = useRef<{ player: HTMLVideoElement; videoSeconds: number; vision: DrivingVisionFrame } | undefined>(undefined);
     const previewRevision = useRef(0);
+    const suppressedPreviewRevision = useRef(-1);
     const previewPending = useRef(false);
     const publishLatestFrame = useRef<() => void>(() => undefined);
     const operation = useRef<AbortController | null>(null);
@@ -256,6 +254,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
     const sessionRef = useRef(session); sessionRef.current = session;
     const presentedFrames = useRef<ReturnType<typeof watchPresentedVideoFrames> | null>(null);
     const [time, setTime] = useState(0);
+    const [previewFrameTime, setPreviewFrameTime] = useState<number | null>(null);
     const [duration, setDuration] = useState(0);
     const [playbackSpeed, setPlaybackSpeed] = useState(1);
     const [error, setError] = useState('');
@@ -268,6 +267,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
     const channelLabel = isDepthChannel ? 'Relative depth' : visionLabels[channel];
     const locked = props.disabled || Boolean(busy) || loadingTelemetry;
     const queued = useMemo(() => annotations.filter((item) => included.includes(item.id)), [annotations, included]);
+    const countTrainingClips = () => queued.reduce((count, { selection }) => count + (selection.ranges?.length ?? 1), 0);
     const replayReady = queued.length > 0;
     const folderPairCount = annotations.filter((item) => item.folderPath).length;
     const folderError = workingFolder && ((!pickedVideos.length && !folderVideoCount) || !telemetryFiles.length)
@@ -294,13 +294,15 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
     };
     const clearPreviewFrame = () => {
         previewRevision.current++;
+        setPreviewFrameTime(null);
         current.current.onFrame(null);
     };
+    const playhead = () => presentedFrames.current?.position() ?? 0;
     const publishFrame = () => {
         if (busyRef.current) return;
         const player = video.current;
         const recording = sessionRef.current;
-        if (player) setTime(player.currentTime);
+        if (player) setTime(playhead());
         if (!recording || !player || player.readyState < 2 || player.seeking || player.error) {
             clearPreviewFrame(); return;
         }
@@ -309,6 +311,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         const telemetry = mediaTime === undefined ? null : findRecordedFrameTelemetry(recording, mediaTime);
         if (!telemetry) { clearPreviewFrame(); return; }
         const videoSeconds = telemetry.timeSeconds;
+        setPreviewFrameTime(videoSeconds);
         const frame = { session: recording, telemetry, videoSeconds };
         const revision = ++previewRevision.current;
         const cached = previewVision.current;
@@ -332,7 +335,8 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                 if (isCurrent()) setPreviewVisionError(message(reason));
             } finally {
                 previewPending.current = false;
-                if (mounted.current && previewRevision.current !== revision) publishLatestFrame.current();
+                if (mounted.current && previewRevision.current !== revision
+                    && previewRevision.current !== suppressedPreviewRevision.current) publishLatestFrame.current();
             }
         })();
     };
@@ -362,7 +366,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         // File identity owns the video URL and the matching inspection results.
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [previewVideo]);
-    useEffect(() => {
+    useLayoutEffect(() => {
         const player = video.current;
         if (!player) return;
         const frames = watchPresentedVideoFrames(player, () => publishLatestFrame.current());
@@ -415,7 +419,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    const runOperation = async (label: string, work: (signal: AbortSignal) => Promise<void>, external?: AbortSignal) => {
+    const runOperation = async (label: string, work: (signal: AbortSignal) => Promise<void>, external?: AbortSignal, refreshPreview = true) => {
         if (busyRef.current) throw new Error('Wait for the current recording operation to finish.');
         const controller = new AbortController();
         const abort = () => controller.abort();
@@ -423,13 +427,29 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         external?.addEventListener('abort', abort, { once: true });
         operation.current = controller; changeBusy(label); setError('');
         previewRevision.current++;
+        if (!refreshPreview) suppressedPreviewRevision.current = previewRevision.current;
         video.current?.pause();
         try { await work(controller.signal); }
         catch (reason) { if (controller.signal.aborted) throw abortError(); throw reason; }
         finally {
             external?.removeEventListener('abort', abort);
-            if (operation.current === controller) { operation.current = null; changeBusy(''); if (mounted.current) publishLatestFrame.current(); }
+            if (operation.current === controller) {
+                operation.current = null;
+                changeBusy('');
+                if (mounted.current && refreshPreview) publishLatestFrame.current();
+            }
         }
+    };
+    const extract: RecordedFrameViewerHandle['extract'] = async (openWriter, signal, onProgress, workerLimit) => {
+        const jobs = queued.map(item => ({ ...item, name: annotationLabel(item),
+            game: item.selection.game ?? inferRecordedGame(item.selection.telemetryFileName) }));
+        await runOperation('Extracting recordings', async active => {
+            // Leave GPU memory for the requested workers while preview is paused.
+            const preview = models.current;
+            models.current = undefined;
+            if (preview) await preview.then(model => model.dispose()).catch(() => undefined);
+            await extractRecordings(jobs, openWriter, active, onProgress, workerLimit);
+        }, signal, false);
     };
     const replay: RecordedFrameViewerHandle['replay'] = async (consume, signal, onProgress) => {
         if (!replayReady) throw new Error('Select at least one training annotation with footage.');
@@ -441,7 +461,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                 checkAbort(active);
                 const item = queued[recordingIndex];
                 const { telemetryUrl, videoUrl, selection } = item;
-                const { ranges, fullRecordingLabel } = selection;
+                const { ranges, fullRecordingLabel, fullRecordingOutcome } = selection;
                 const replayGame = selection.game ?? inferRecordedGame(selection.telemetryFileName);
                 const name = annotationLabel(item);
                 try {
@@ -461,24 +481,19 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                         if (!overlap) throw new Error('The video and telemetry timelines do not overlap.');
                         const scheduled = new Map<number, ScheduledReplayFrame>();
                         const inclusiveEnd = Math.min(videoDuration, recording.durationSeconds);
-                        const clips = (ranges ?? [{ start: overlap.start, end: inclusiveEnd, label: fullRecordingLabel }]).map((range) => {
+                        const clips = (ranges ?? [{ start: overlap.start, end: inclusiveEnd, label: fullRecordingLabel,
+                            outcome: fullRecordingOutcome }]).map((range) => {
                             const start = Math.max(range.start, overlap.start), end = Math.min(range.end, inclusiveEnd);
-                            const duration = end - start;
                             const clipId = JSON.stringify([videoUrl, telemetryUrl,
                                 ranges === null ? null : [range.start, range.end]]);
                             const bounds = { clipStartSeconds: start, clipEndSeconds: end };
-                            if (duration < RECORDED_FRAME_SECONDS - REPLAY_TIME_TOLERANCE_SECONDS) {
-                                return { requests: [], clipLabel: range.label, clipId, ...bounds };
-                            }
-                            const frameCount = Math.floor((duration + REPLAY_TIME_TOLERANCE_SECONDS) / RECORDED_FRAME_SECONDS) + 1;
-                            const times = Array.from({ length: frameCount }, (_, index) => Math.min(start + index * RECORDED_FRAME_SECONDS, end));
-                            const requests = pairedFrameRequests(recording, times);
+                            const requests = recordedFrameRequests(recording, start, end);
                             for (const { time, rowIndex } of requests) {
                                 const target = scheduled.get(time);
                                 if (target) target.count++;
                                 else scheduled.set(time, { count: 1, rowIndex });
                             }
-                            return { requests, clipLabel: range.label, clipId, ...bounds };
+                            return { requests, clipLabel: range.label, clipOutcome: range.outcome, clipId, ...bounds };
                         });
                         const totalFrames = clips.reduce((total, clip) => total + clip.requests.length, 0);
                         let processedFrames = 0;
@@ -569,10 +584,11 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         }, signal);
     };
     useImperativeHandle(ref, () => ({
-        countTrainingClips: () => queued.reduce((count, { selection }) => count + (selection.ranges?.length ?? 1), 0),
+        countTrainingClips,
         trainingClipLabels: () => Array.from(new Set(queued.flatMap(({ selection }) =>
             (selection.ranges ?? [{ label: selection.fullRecordingLabel }]).map(({ label }) => label?.trim() || null)))),
         replay,
+        extract,
     }));
 
     const reportError = (reason: unknown) => { if (mounted.current && !(reason instanceof Error && reason.name === 'AbortError')) setError(message(reason)); };
@@ -593,7 +609,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                 checkAbort(signal);
                 if (pairedTime !== undefined) previewVision.current = { player, videoSeconds: pairedTime, vision };
                 setPreviewVisionError('');
-                setInspection({ vision, image: source.toDataURL('image/jpeg', 0.9), time: mediaTime ?? player.currentTime });
+                setInspection({ vision, image: source.toDataURL('image/jpeg', 0.9), time: pairedTime ?? mediaTime ?? playhead() });
             });
         } catch (reason) { reportError(reason); }
     };
@@ -628,7 +644,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         }
         setPickedTelemetry(appendFiles(pickedTelemetry, selected));
     };
-    const editSelection = (changes: Partial<Pick<TrainingRangeDraft, 'ranges' | 'fullRecordingLabel' | 'game'>>) => {
+    const editSelection = (changes: Partial<TrainingRangeDraft>) => {
         if (!selectionKey || !draft || selectedSettings?.error) return;
         setSavedName('');
         setSelections((previous) => {
@@ -717,7 +733,9 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         const bridge = window.recordedTrainingRanges;
         if (!canSave || !bridge || !selectionKey || !draft) return;
         const fullRecordingLabel = draft.ranges === null ? draft.fullRecordingLabel?.trim() : undefined;
+        const fullRecordingOutcome = draft.ranges === null ? draft.fullRecordingOutcome : undefined;
         const changes: TrainingRangeDraft = { ranges: draft.ranges, ...(fullRecordingLabel ? { fullRecordingLabel } : {}),
+            ...(fullRecordingOutcome && { fullRecordingOutcome }),
             ...(draft.game !== undefined ? { game: draft.game } : {}) };
         const persist = annotation ? () => bridge.update(annotation.id, changes)
             : selectedVideo && selectedTelemetry ? () => bridge.write(selectedVideo, selectedTelemetry, changes) : null;
@@ -733,6 +751,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                     return next;
                 });
                 setSavedName(saved.name);
+                current.current.onAnnotationSaved?.();
                 if (annotation) {
                     setAnnotations((previous) => previous.map((item) => item.id === saved.id ? { ...item, ...saved } : item));
                     if (saved.selection.ranges?.length === 0) setIncluded((previous) => previous.filter((id) => id !== saved.id));
@@ -751,9 +770,9 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
     const seek = (seconds: number) => {
         if (!video.current) return;
         video.current.pause();
-        presentedFrames.current?.clear();
-        video.current.currentTime = Math.min(seconds, Math.max(0, duration - 0.001));
-        setTime(video.current.currentTime);
+        clearPreviewFrame();
+        presentedFrames.current?.seek(Math.min(seconds, Math.max(0, duration - 0.001)));
+        setTime(playhead());
     };
     const trainingPicker = <div className="recorded-training-picker">
         <label className="recorded-setting">Select annotation files for training
@@ -774,7 +793,8 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                     onChange={(event) => setIncluded(event.target.checked ? [...included, item.id] : included.filter((id) => id !== item.id))} />
                 <span>{annotationLabel(item)}<small>{item.selection.videoFileName} · {item.selection.telemetryFileName}</small>
                     <small>{item.selection.ranges === null ? 'Full aligned recording'
-                        : item.selection.ranges.length ? `${item.selection.ranges.length} selected ranges` : 'No footage selected'}</small></span>
+                        : item.selection.ranges.length ? `${item.selection.ranges.length} selected ranges` : 'No footage selected'}</small>
+                    {item.selection.ranges?.length !== 0 && <small>Outcomes · {outcomeSummary(item.selection)}</small>}</span>
             </label>)}
         </fieldset>}
     </div>;
@@ -856,13 +876,17 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         {busy && <p role="status">{busy}</p>}
         {url && <>
             <video key={`video:${url}`} ref={video} className="recorded-video" crossOrigin={annotation ? 'anonymous' : undefined}
-                src={url} controls={!locked} preload="auto" aria-label="Original recorded video"
-                onLoadedMetadata={({ currentTarget: player }) => setDuration(Number.isFinite(player.duration) ? player.duration : 0)}
+                src={url} controls={!locked && duration > 0} preload="auto" aria-label="Original recorded video"
+                onLoadedData={({ currentTarget: player }) => {
+                    presentedFrames.current?.loaded();
+                    setDuration(Number.isFinite(player.duration) ? player.duration : 0);
+                    publishFrame();
+                }}
                 onRateChange={(event) => {
                     const rate = event.currentTarget.playbackRate;
                     if (rate >= MIN_PLAYBACK_SPEED && rate <= MAX_PLAYBACK_SPEED && rate % PLAYBACK_SPEED_STEP === 0) setPlaybackSpeed(rate);
                 }}
-                onLoadedData={publishFrame} onTimeUpdate={publishFrame} onSeeked={publishFrame}
+                onTimeUpdate={publishFrame} onSeeked={publishFrame}
                 onSeeking={() => {
                     presentedFrames.current?.clear();
                     if (!busyRef.current) clearPreviewFrame();
@@ -871,7 +895,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                     setError('The recorded video could not be decoded. Try an MP4 or WebM recording.'); clearPreviewFrame();
                 }} />
             <RecordedTimeline key={url} time={time} duration={duration} disabled={locked || duration <= 0.001} seek={seek}
-                session={session} />
+                session={session} pairedTime={previewFrameTime} />
             <label className="recorded-playback-speed">
                 <span>Playback speed <span aria-hidden="true">· {playbackSpeed}×</span></span>
                 <input type="range" min={MIN_PLAYBACK_SPEED} max={MAX_PLAYBACK_SPEED} step={PLAYBACK_SPEED_STEP}
@@ -882,8 +906,8 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                 duration={duration} time={time} step={recordedReplayIntervalMs(props.configuration.runtime.controlIntervalMs) / 1000}
                 overlap={session ? alignedRange(duration, session) : null} gearShifts={gearShifts}
                 disabled={locked || !duration} dirty={dirty} canSave={canSave}
-                playhead={() => video.current?.currentTime ?? time} seek={seek}
-                change={({ ranges, fullRecordingLabel }) => editSelection({ ranges, fullRecordingLabel })}
+                playhead={playhead} seek={seek}
+                change={({ ranges, fullRecordingLabel, fullRecordingOutcome }) => editSelection({ ranges, fullRecordingLabel, fullRecordingOutcome })}
                 save={() => { void saveSelection(); }} />}
             <h3>Driving vision inspection</h3>
             <div className="recorded-settings">

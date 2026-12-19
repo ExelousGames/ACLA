@@ -1,12 +1,14 @@
 import * as gpuRuntime from 'onnxruntime-web/webgpu';
 import * as cpuRuntime from 'onnxruntime-web/wasm';
-import { readVisionModel } from './vision-assets';
+import { readVisionModel } from 'common/vision/vision-assets';
 import { GpuInferenceError, TrackVisionModel } from './track-vision-model';
 import * as worldMask from './world-mask';
-import { loadBackendSegmentationModel } from './backend-vision-model';
+import { loadBackendSegmentationModel } from 'common/vision/model-catalogue';
+import { VisionModel } from 'common/vision/vision-model';
+import { readDepthWeights } from 'common/vision/vision-weights';
 import { mockGpuDevice } from './vision-gpu-test-device';
-import { readDepthValues } from './vision-gpu-depth';
-import { runWithVisionGpuQueue } from './vision-gpu-queue';
+import { readDepthValues } from 'common/vision/vision-gpu-depth';
+import { runWithVisionGpuQueue } from 'common/vision/vision-gpu-queue';
 
 jest.mock('onnxruntime-web/webgpu', () => ({
     env: { wasm: {}, webgpu: {} }, InferenceSession: { create: jest.fn() }, Tensor: Object.assign(jest.fn(), { fromGpuBuffer: jest.fn() }),
@@ -14,8 +16,8 @@ jest.mock('onnxruntime-web/webgpu', () => ({
 jest.mock('onnxruntime-web/wasm', () => ({
     env: { wasm: {}, webgpu: {} }, InferenceSession: { create: jest.fn() }, Tensor: jest.fn(),
 }), { virtual: true });
-jest.mock('./vision-assets', () => ({ ...jest.requireActual('./vision-assets'), readVisionModel: jest.fn() }));
-jest.mock('./backend-vision-model', () => ({ loadBackendSegmentationModel: jest.fn() }));
+jest.mock('common/vision/vision-assets', () => ({ ...jest.requireActual('common/vision/vision-assets'), readVisionModel: jest.fn() }));
+jest.mock('common/vision/model-catalogue', () => ({ loadBackendSegmentationModel: jest.fn() }));
 
 const tensor = (dims: number[], data: Float32Array | Uint8Array) => ({ dims, data, type: data instanceof Float32Array ? 'float32' : 'uint8',
     location: 'gpu-buffer', gpuBuffer: {}, getData: jest.fn().mockResolvedValue(data), dispose: jest.fn() });
@@ -169,6 +171,25 @@ it('requires WebGPU and never initializes CPU inference when it is unavailable',
     await expect(TrackVisionModel.loadBuiltin('depth')).rejects.toBeInstanceOf(GpuInferenceError);
     expect(cpuRuntime.InferenceSession.create).not.toHaveBeenCalled();
     expect(gpuRuntime.InferenceSession.create).not.toHaveBeenCalled();
+});
+
+it('uses the renderer runtime URL and cloned weights for offscreen worker inference', async () => {
+    const weights = await readDepthWeights('depth');
+    expect(weights.wasmPaths).toBe('http://localhost/vision-runtime/');
+    expect(gpuRuntime.InferenceSession.create).not.toHaveBeenCalled();
+
+    const wasmPaths = 'file:///app/build/vision-runtime/';
+    const bytes = new Blob([weights.graphs[0].bytes]);
+    // jsdom does not implement Blob.arrayBuffer.
+    bytes.arrayBuffer = jest.fn(async () => weights.graphs[0].bytes.slice(0));
+    const model = await VisionModel.load({ ...weights, wasmPaths, graphs: [{ ...weights.graphs[0], bytes }] });
+    expect(bytes.arrayBuffer).toHaveBeenCalledTimes(1);
+    expect(gpuRuntime.env.wasm.wasmPaths).toBe(wasmPaths);
+    expect(readVisionModel).toHaveBeenCalledTimes(1);
+    const frame = { width: 640, height: 360 } as OffscreenCanvas;
+    await model.detect(frame, 0.5);
+    expect(device.calls.queue.copyExternalImageToTexture).toHaveBeenCalledWith({ source: frame }, expect.anything(), [640, 360]);
+    await model.dispose();
 });
 
 it('preserves unlabelled depth input and output while excluding the interior', async () => {

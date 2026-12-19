@@ -1,10 +1,10 @@
 import type { InferenceSession, Tensor } from 'onnxruntime-web';
 import { loadBackendPositionModel } from './backend-vision-model';
 import { GpuInferenceError } from './track-vision-model';
-import { runWithVisionGpuQueue } from './vision-gpu-queue';
-import { visionAssetUrl } from './vision-assets';
+import { runWithVisionGpuQueue } from 'common/vision/vision-gpu-queue';
+import { visionAssetUrl } from 'common/vision/vision-assets';
 import { POSITION_MODEL_NAMES, PositionModelVersion } from './vision-config';
-import { VisionGpuInput } from './vision-gpu-input';
+import { VisionGpuInput } from 'common/vision/vision-gpu-input';
 import type { PositionReferences, TrackPositionResult } from './track-vision-types';
 
 // Python/Pillow training uses ties-to-even rounding for the letterboxed image.

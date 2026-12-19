@@ -1,5 +1,5 @@
 import type { SegmentResult } from './track-vision-types';
-import { isCarInteriorLabel, isTrackLabel, normalizeVisionLabel } from './vision-labels';
+import { isCarInteriorLabel, isTrackLabel, normalizeVisionLabel } from 'common/vision/vision-labels';
 
 const CAR_LABELS = ['car', 'cars', 'vehicle', 'vehicles', 'race car', 'racecar', 'opponent', 'opponent car'];
 const ROADSIDE_LABELS = ['curb', 'grass', 'sand', 'outfield asphalt road'];

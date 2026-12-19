@@ -22,11 +22,14 @@ const velocityMetrics: readonly Metric[] = [
 ];
 const metrics = [...controlMetrics, ...velocityMetrics];
 const chart = { width: 360, height: 173, left: 52, right: 342, top: 13, bottom: 130 };
+const trajectoryChart = { width: 360, height: 320, left: 64, right: 310, top: 16, bottom: 262 };
+const forecastSeries = ['predicted', 'recorded'] as const;
 const numberFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
 const formatNumber = (value: number) => numberFormat.format(Math.abs(value) < 0.0005 ? 0 : value);
 const metricLabel = (metric: Metric) => `${metric.label} (${metric.unit})`;
 
 type Point = { timeSeconds: number; predicted: number | null; recorded: number | null };
+type ChartPoint = readonly [x: number, y: number];
 
 function metricValue(metric: Metric, step: RecordedClipPlanValue | null) {
     const value = step ? metric.value(step) : null;
@@ -53,17 +56,15 @@ function valueAxis(points: readonly Point[], metric: Metric) {
     return { min, max, interval };
 }
 
-function plotPath(points: readonly Point[], series: 'predicted' | 'recorded',
-    x: (time: number) => number, y: (value: number) => number) {
+function plotPath(points: readonly (ChartPoint | null)[]) {
     let command = 'M';
     let path = '';
     for (const point of points) {
-        const value = point[series];
-        if (value === null) {
+        if (point === null) {
             command = 'M';
             continue;
         }
-        path += `${command}${x(point.timeSeconds)},${y(value)} `;
+        path += `${command}${point[0]},${point[1]} `;
         command = 'L';
     }
     return path;
@@ -101,17 +102,113 @@ function ForecastChart({ metric, steps, horizon }: {
                 <text textAnchor="middle" x={x(time)} y={chart.bottom + 17}>{formatNumber(time)}</text>
             </g>)}
             <text textAnchor="middle" x={(chart.left + chart.right) / 2} y={chart.height - 7}>Forecast time (s)</text>
-            {(['predicted', 'recorded'] as const).map(series => <g key={series} data-series={series}>
-                <path d={plotPath(points, series, x, y)} />
-                {points.map((point, index) => {
-                    const value = point[series];
-                    if (value === null) return null;
-                    const label = series === 'predicted' ? 'Kestrel' : 'Recorded';
-                    return <circle key={index} cx={x(point.timeSeconds)} cy={y(value)} r={series === 'predicted' ? 2.5 : 1.8}>
-                        <title>{label} {formatNumber(value)} {metric.unit} at {formatNumber(point.timeSeconds)} s</title>
-                    </circle>;
-                })}
-            </g>)}
+            {forecastSeries.map(series => {
+                const projected = points.map(({ timeSeconds, [series]: value }) =>
+                    value === null ? null : [x(timeSeconds), y(value)] as const);
+                const label = series === 'predicted' ? 'Kestrel' : 'Recorded';
+                return <g key={series} data-series={series}>
+                    <path d={plotPath(projected)} />
+                    {points.map(({ timeSeconds, [series]: value }, index) => {
+                        const position = projected[index];
+                        if (value === null || !position) return null;
+                        return <circle key={index} cx={position[0]} cy={position[1]} r={series === 'predicted' ? 2.5 : 1.8}>
+                            <title>{`${label} ${formatNumber(value)} ${metric.unit} at ${formatNumber(timeSeconds)} s`}</title>
+                        </circle>;
+                    })}
+                </g>;
+            })}
+        </svg>
+    </figure>;
+}
+
+function velocityPoint(value: RecordedClipPlanValue | null): ChartPoint | null {
+    const velocity = value?.localVelocityMps;
+    if (!velocity) return null;
+    const [x, y] = velocity;
+    return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
+}
+
+function trajectoryScale(points: readonly ChartPoint[]) {
+    const ranges = ([0, 1] as const).map(axis => {
+        const values = points.map(point => point[axis]);
+        return { min: Math.min(...values), max: Math.max(...values) };
+    });
+    const spread = Math.max(...ranges.map(({ min, max }) => max - min));
+    // Keep both axes at the same scale so the trajectory's direction is preserved.
+    const interval = tickStep(Math.max(0.3, spread * 1.12), 3);
+    const minima = ranges.map(({ min, max }) => (Math.round((min + max) / (2 * interval)) - 2) * interval);
+    return { minima, interval, span: 4 * interval };
+}
+
+function integrateTrajectory(steps: readonly RecordedClipPlanStep[], series: typeof forecastSeries[number]) {
+    const points: { timeSeconds: number; position: ChartPoint }[] = [{ timeSeconds: 0, position: [0, 0] }];
+    for (const step of steps) {
+        const previous = points[points.length - 1];
+        const elapsed = step.timeSeconds - previous.timeSeconds;
+        if (elapsed === 0) continue;
+        const velocity = velocityPoint(step[series]);
+        // A missing interval leaves subsequent positions from this start unknown.
+        if (!velocity || !Number.isFinite(elapsed) || elapsed < 0) break;
+        const [x, y] = previous.position;
+        const [vx, vy] = velocity;
+        points.push({ timeSeconds: step.timeSeconds, position: [x + vx * elapsed, y + vy * elapsed] });
+    }
+    return points;
+}
+
+function VelocityTrajectory({ steps }: { steps: readonly RecordedClipPlanStep[] }) {
+    const titleId = useId();
+    const headingNoteId = useId();
+    const trajectories = {
+        predicted: integrateTrajectory(steps, 'predicted'),
+        recorded: integrateTrajectory(steps, 'recorded').slice(1),
+    };
+    const positions = [...trajectories.predicted, ...trajectories.recorded].map(({ position }) => position);
+    const { minima: [minX, minY], interval, span } = trajectoryScale(positions);
+    const { width, height, left, right, top, bottom } = trajectoryChart;
+    const x = (value: number) => left + ((value - minX) / span) * (right - left);
+    const y = (value: number) => bottom - ((value - minY) / span) * (bottom - top);
+    const midpointY = (top + bottom) / 2;
+
+    return <figure className="recorded-clip-evaluation-graph recorded-clip-evaluation-trajectory">
+        <figcaption>
+            <div className="recorded-clip-evaluation-trajectory-title">
+                <span id={titleId}>Local XY trajectory (m)</span>
+                <small id={headingNoteId}>Fixed-heading estimate</small>
+            </div>
+            {trajectories.recorded.length ? <ul className="recorded-clip-evaluation-legend" aria-label="Trajectory legend">
+                <li data-series="predicted">Kestrel prediction</li>
+                <li data-series="recorded">Recorded path points</li>
+            </ul> : <small>Recorded path unavailable from start</small>}
+        </figcaption>
+        <svg role="img" aria-labelledby={titleId} aria-describedby={headingNoteId} viewBox={`0 0 ${width} ${height}`}>
+            {Array.from({ length: 5 }, (_, index) => {
+                const xTick = minX + index * interval, yTick = minY + index * interval;
+                return <g key={index}>
+                    <line className="recorded-clip-evaluation-gridline" x1={x(xTick)} x2={x(xTick)} y1={top} y2={bottom} />
+                    <line className="recorded-clip-evaluation-gridline" x1={left} x2={right} y1={y(yTick)} y2={y(yTick)} />
+                    <text x={x(xTick)} y={bottom + 18} textAnchor="middle">{formatNumber(xTick)}</text>
+                    <text x={left - 8} y={y(yTick)} dy=".35em" textAnchor="end">{formatNumber(yTick)}</text>
+                </g>;
+            })}
+            <text x={(left + right) / 2} y={bottom + 40} textAnchor="middle">X · Lateral displacement (m)</text>
+            <text x={16} y={midpointY} transform={`rotate(-90 16 ${midpointY})`} textAnchor="middle">Y · Forward displacement (m)</text>
+            {forecastSeries.map(series => {
+                const points = trajectories[series];
+                const projected = points.map(({ position: [px, py] }) => [x(px), y(py)] as const);
+                const label = series === 'predicted' ? 'Kestrel' : 'Recorded';
+                return <g key={series} data-series={series}>
+                    {series === 'predicted' && <path d={plotPath(projected)} />}
+                    {points.map(({ timeSeconds, position: [px, py] }, index) => {
+                        const [cx, cy] = projected[index];
+                        const pointLabel = timeSeconds === 0 ? 'Start' : label;
+                        return <circle key={timeSeconds} cx={cx} cy={cy} r={series === 'predicted' ? 2.5 : 3.7}>
+                            <title>{`${pointLabel} X ${formatNumber(px)} · Y ${formatNumber(py)} m at ${formatNumber(timeSeconds)} s`}</title>
+                        </circle>;
+                    })}
+                </g>;
+            })}
+            <text x={x(0) + 8} y={y(0) + 13}>Start</text>
         </svg>
     </figure>;
 }
@@ -159,7 +256,7 @@ export default function RecordedClipEvaluationPanel({ evaluation }: { evaluation
     const steps = plan?.steps ?? [];
     const horizon = Math.max(...steps.map(({ timeSeconds }) => timeSeconds), 0) || 1;
     const referenceSteps = steps.filter(({ recorded }) => recorded !== null).length;
-    const trajectorySteps = steps.filter(({ recorded }) => recorded?.localVelocityMps != null).length;
+    const trajectorySteps = steps.filter(({ recorded }) => velocityPoint(recorded) !== null).length;
 
     return <section className="driving-card recorded-clip-evaluation" aria-labelledby={titleId}>
         <h2 id={titleId}>Clip evaluation</h2>
@@ -192,13 +289,7 @@ export default function RecordedClipEvaluationPanel({ evaluation }: { evaluation
                 {controlMetrics.map(metric => <ForecastChart key={metric.label} metric={metric} steps={steps} horizon={horizon} />)}
             </div>
             <p className="recorded-clip-evaluation-context">Negative pedal values mean braking. Negative steering values mean left steering.</p>
-            <h3>Local velocity</h3>
-            <p className="recorded-clip-evaluation-context">
-                Recorded local velocity comes from the clip trajectory. Gaps indicate missing reference data.
-            </p>
-            <div className="recorded-clip-evaluation-graphs">
-                {velocityMetrics.map(metric => <ForecastChart key={metric.label} metric={metric} steps={steps} horizon={horizon} />)}
-            </div>
+            <VelocityTrajectory steps={steps} />
             <ActionPlanValues steps={steps} />
         </> : <p className="recorded-clip-evaluation-context">
             {clip ? 'This clip has no evaluable forecasts.' : 'No clip forecasts are available.'}

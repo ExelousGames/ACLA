@@ -4,7 +4,7 @@ import { assembleDrivingInput } from './driving-policy-input';
 import { DrivingPolicy, emptyTrainingDocument, readTrainingDocument } from './driving-policy';
 import { trainingFixture, withFixtureVision } from './training-fixtures';
 
-it('processes earlier vision frames in chronological order and uses telemetry at the current step', () => {
+it('processes each vision frame with its own telemetry in chronological order', () => {
     const config = withFixtureVision();
     const { observation } = trainingFixture();
     const memory = new DrivingMemory(config);
@@ -18,19 +18,18 @@ it('processes earlier vision frames in chronological order and uses telemetry at
     memory.encode(frame(1000, 0.1));
     memory.encode(frame(1400, 0.2));
     const sample = memory.encode(frame(1600, 0.3));
-    const input = assembleDrivingInput({ ...sample, history: sample.history.map((historyFrame) => ({
-        ...historyFrame, features: observation.features,
-    })) }, config);
+    const input = assembleDrivingInput(sample, config);
     const width = drivingPolicyInputs(config);
     expect(input.steps).toBe(3);
-    expect([input.features[5], input.features[width + 5], input.features[2 * width + 5]]).toEqual([0, 0, 0.3]);
+    expect([input.features[5], input.features[width + 5], input.features[2 * width + 5]]).toEqual([0.1, 0.2, 0.3]);
     expect(Array.from({ length: input.steps }, (_, i) => input.features.slice(i * width + 62, i * width + 65)))
-        .toEqual([[0, 0, 0], [0, 0, 0], [0.3, -0.3, 0.6]]);
+        .toEqual([[0.1, -0.1, 0.2], [0.2, -0.2, 0.4], [0.3, -0.3, 0.6]]);
     expect(Array.from({ length: input.steps }, (_, index) => input.features.slice(index * width, index * width + 2)))
         .toEqual([[1, 0], [1, 0], [1, 0]]);
-    expect(input.features.slice(2, width)).toEqual(new Array(width - 2).fill(0));
-    expect(input.features.slice(width + 2, 2 * width)).toEqual(new Array(width - 2).fill(0));
-    expect(input.features.slice(2 * width + 2, 2 * width + 5)).toEqual(observation.features.slice(0, 3));
+    [...sample.history, sample].forEach(({ features }, i) => {
+        const step = input.features.slice(i * width + 2, (i + 1) * width);
+        expect(step).toEqual([...features.slice(0, 63), ...new Array(drivingCameraInputs(config)).fill(0), ...features.slice(63)]);
+    });
     expect(input.visionFrames.map(({ offset }) => offset)).toEqual([65, width + 65, 2 * width + 65]);
     expect(input.visionFrames.map(({ frame }) => frame.features[0])).toEqual([0.1, 0.2, 0.3].map(Math.fround));
     memory.reset();
@@ -48,7 +47,7 @@ it('assembles three earlier captures and the current observation into four chron
     expect(input.visionFrames.map(({ offset }) => offset)).toEqual([65, width + 65, 2 * width + 65, 3 * width + 65]);
 });
 
-it('passes current lap progress, speed targets, and centerline through custom feature layouts', () => {
+it('passes each capture’s lap progress, speed targets, and centerline through custom feature layouts', () => {
     const config = withFixtureVision(), { observation } = trainingFixture();
     config.observation.features = ['position', 'speed', 'vision', 'centerline', 'targetSpeed', 'gear', 'referenceSpeed'];
     const memory = new DrivingMemory(config);
@@ -61,7 +60,8 @@ it('passes current lap progress, speed targets, and centerline through custom fe
     const assembled = assembleDrivingInput(input, config);
     const width = drivingPolicyInputs(config);
     expect(assembled.steps).toBe(2);
-    expect(assembled.features).toEqual([1, 0, ...new Array(width - 2).fill(0),
+    expect(assembled.features).toEqual([
+        1, 0, 0.8, -0.8, 0.3, ...new Array(cameraInputs).fill(0), ...new Array(centerlineWidth).fill(0.8), 0.6, 0.2, 0.4,
         1, 0, -0.9, 0.9, 0.5, ...new Array(cameraInputs).fill(0), ...new Array(centerlineWidth).fill(-0.9), 0.6, 0.2, 0.4]);
     expect(assembled.visionFrames.map(({ offset }) => offset)).toEqual([5, width + 5]);
 });
@@ -81,7 +81,7 @@ it('rejects old configurations and missing or malformed projection or GRU weight
     const cnn: any = emptyTrainingDocument();
     cnn.configuration.network.type = 'cnn-gru';
     expect(() => readTrainingDocument(cnn)).toThrow(/retired camera CNN/);
-    expect(() => DrivingPolicy.restore({ ...saved, configuration: cnn.configuration })).toThrow(/Track Vision/);
+    expect(() => DrivingPolicy.restore({ ...saved, configuration: cnn.configuration })).toThrow(/segmentation and depth/);
     const old: any = emptyTrainingDocument();
     old.configuration.network.type = 'cnn-lstm';
     expect(() => readTrainingDocument(old)).toThrow(/configuration/);
@@ -98,6 +98,16 @@ it.each(['length', 'nonfinite vision', 'range', 'nonfinite telemetry'])('rejects
     if (fault === 'nonfinite telemetry') input.features[0] = NaN;
     else if (fault === 'length') frame.features = new Float32Array(3);
     else frame.features[0] = fault === 'range' ? 1.1 : NaN;
+    expect(() => assembleDrivingInput(input, config)).toThrow(/observation/);
+});
+
+it.each(['missing', 'length', 'nonfinite'])('rejects %s historical telemetry', (fault) => {
+    const { observation } = trainingFixture(), config = withFixtureVision();
+    const input = new DrivingMemory(config).encode({ ...observation, capturedAt: 1200 }, [observation]);
+    const features = observation.features.slice();
+    if (fault === 'length') features.pop();
+    if (fault === 'nonfinite') features[0] = NaN;
+    Object.assign(input.history[0], { features: fault === 'missing' ? undefined : features });
     expect(() => assembleDrivingInput(input, config)).toThrow(/observation/);
 });
 

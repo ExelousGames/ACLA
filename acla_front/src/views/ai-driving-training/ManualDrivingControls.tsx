@@ -28,8 +28,8 @@ export interface ManualDrivingControlsHandle { read(owner: ControlSource): Promi
 
 const ManualDrivingControls = forwardRef<ManualDrivingControlsHandle, {
     connected: boolean; running: boolean; source: ControlSource | null; onSourceChange(source: ControlSource): void;
-    testing?: boolean; aiActive?: boolean; aiReady?: boolean; finishing?: boolean;
-}>(function ManualDrivingControls({ connected, running, source, onSourceChange, testing = false, aiActive = running, aiReady = true, finishing = false }, ref) {
+    testing?: boolean; aiActive?: boolean; aiReady?: boolean;
+}>(function ManualDrivingControls({ connected, running, source, onSourceChange, testing = false, aiActive = running, aiReady = true }, ref) {
     const [mapping, setMapping] = useState(savedMapping);
     const [disarmed, setDisarmed] = useState(false);
     const disarmedRef = useRef(false);
@@ -164,14 +164,14 @@ const ManualDrivingControls = forwardRef<ManualDrivingControlsHandle, {
         }}>{detecting === key ? 'Detecting…' : 'Detect'}</button>;
     const armed = controlsDetected && !disarmed && detecting === null;
     const humanDriving = source === 'manual';
-    const liveDevices = !testing && (!running || (hasAxisBindings && !finishing));
+    const liveDevices = !testing && (!running || hasAxisBindings);
 
     return <section className="driving-card driving-manual" aria-label="Human takeover">
-        <div className="driving-card-title"><h2>Human takeover</h2><span>{finishing ? 'Control released' : running ? humanDriving ? 'You are driving' : 'AI is driving' : controlsDetected ? 'Controls detected' : 'Set up your controls'}</span></div>
+        <div className="driving-card-title"><h2>Human takeover</h2><span>{running ? humanDriving ? 'You are driving' : 'AI is driving' : controlsDetected ? 'Controls detected' : 'Set up your controls'}</span></div>
         <p>Drive through the same vJoy wheel as the AI. Human driving works without a model, telemetry or screen capture.</p>
         <div className="driving-buttons">
             <button type="button" className="driving-primary" aria-pressed={armed}
-                disabled={humanDriving || finishing || testing || !connected || detecting !== null || !controlsDetected}
+                disabled={humanDriving || testing || !connected || detecting !== null || !controlsDetected}
                 onClick={() => setTakeoverDisarmed(!disarmedRef.current)}>
                 {armed && <span aria-hidden="true">✓&nbsp;</span>}Enable take over</button>
             {humanDriving && <button type="button" className="driving-primary" disabled={!connected || !running || testing || !aiActive || !aiReady}
@@ -242,7 +242,7 @@ const ManualDrivingControls = forwardRef<ManualDrivingControlsHandle, {
         {(error || (devices.length > 0 && !detecting && mappingError)) && <p className="driving-error">{error || mappingError}</p>}
         <p className="driving-note">Takeover arms automatically when your mapped controls are detected. While AI is driving, steer or press either pedal to take control. Enable take over only arms or disarms this feature; it does not switch drivers.</p>
         <p className="driving-note">You stay in control until you return it to AI. Use Return to AI here or map a controller button to return while the simulator has focus. Returning requires an active AI session with ready inputs. An axis held during the return must go back to rest before it can trigger another takeover. Keep the simulator bound to vJoy. Invert pedals if their preview is 1 at rest, and calibrate axis ranges in Windows controller settings.</p>
-        <p className="driving-note">Live learning is off while you drive. A mapped controller disconnect releases controls. Manual shifts use one press per paddle pull with no cooldown. Steering passes through without a dead zone.</p>
+        <p className="driving-note">Live driving uses fixed model weights. A mapped controller disconnect releases controls. Manual shifts use one press per paddle pull with no cooldown. Steering passes through without a dead zone.</p>
     </section>;
 });
 

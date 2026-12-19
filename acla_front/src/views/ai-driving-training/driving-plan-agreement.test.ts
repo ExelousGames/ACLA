@@ -17,6 +17,15 @@ it('ignores steps already executed and aligns the remaining steps with the inter
     expect(drivingPlanControlsDiffer(current, 0, next, tolerance)).toBe(true);
 });
 
+it('compares the controls and gear targets remaining in both aged plans', () => {
+    const current = plan([[0], [0.1], [0.2, 0.4], [0.3, 0.6]]);
+    const next = plan([[0, -0.9, 0, -1], [0.1], [0.2, 0.4], [0.3, 0.6]]);
+    expect(drivingPlanControlsDiffer(current, 0.15, next, 0.05, 1, 0.15)).toBe(false);
+    expect(drivingPlanControlsDiffer(current, 0.15, next, 0.05, 1, 0)).toBe(true);
+    next[3].action.pedal = 0;
+    expect(drivingPlanControlsDiffer(current, 0.15, next, 0.05, 1, 0.15)).toBe(true);
+});
+
 it.each([[0.399, 0.399, false], [0.4, 0, true], [0, -0.4, true], [0.6, 0, true]] as const)
 ('requires at least 0.40 on either axis independently (pedal=%s, steering=%s)', (pedal, steering, differs) => {
     const current = plan([[0], [1], [2], [3]]);

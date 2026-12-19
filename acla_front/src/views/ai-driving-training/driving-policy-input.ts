@@ -2,19 +2,19 @@ import type { DrivingPolicyInput } from './driving-memory';
 import { DRIVING_HISTORY_FRAMES, DrivingModelConfig, drivingCameraInputs, drivingFeatureSizes, drivingObservationInputs } from './driving-model-config';
 import { isDrivingVisionFrame, sameDrivingVisionLabels, type DrivingVisionFrame } from './driving-vision-frame';
 
-/** Assemble earlier vision frames oldest first, followed by the full current observation. */
+/** Assemble each capture's telemetry and vision in the same GRU layout, oldest first. */
 export function assembleDrivingInput(input: DrivingPolicyInput, config: DrivingModelConfig) {
     if (!Array.isArray(input?.history) || input.history.length > DRIVING_HISTORY_FRAMES) {
         throw new Error('Invalid policy observation history.');
     }
-    const values = input.features;
-    if (!Array.isArray(values) || values.length !== drivingObservationInputs(config) || !values.every(Number.isFinite)) {
-        throw new Error('Invalid policy observation.');
-    }
+    const observationInputs = drivingObservationInputs(config);
     const sizes = drivingFeatureSizes(config), features: number[] = [];
     const cameraInputs = drivingCameraInputs(config);
     const visionFrames: { offset: number; frame: DrivingVisionFrame }[] = [];
-    const append = (vision: DrivingVisionFrame, currentValues?: readonly number[]) => {
+    const append = (vision: DrivingVisionFrame, values: readonly number[]) => {
+        if (!Array.isArray(values) || values.length !== observationInputs || !values.every(Number.isFinite)) {
+            throw new Error('Invalid policy observation.');
+        }
         if (!isDrivingVisionFrame(vision)) throw new Error('Invalid policy vision observation.');
         if (!sameDrivingVisionLabels(config.segmentationLabels, vision.classNames)) {
             throw new Error('Policy vision labels or their order differ from this Kestrel checkpoint.');
@@ -27,8 +27,7 @@ export function assembleDrivingInput(input: DrivingPolicyInput, config: DrivingM
                 features.push(...new Array(cameraInputs).fill(0));
             } else {
                 const size = sizes[name];
-                // Every recurrent step has the same width. Earlier steps only supply the vision projection.
-                features.push(...(currentValues ? currentValues.slice(cursor, cursor + size) : new Array(size).fill(0)));
+                features.push(...values.slice(cursor, cursor + size));
                 cursor += size;
             }
         }
@@ -39,9 +38,9 @@ export function assembleDrivingInput(input: DrivingPolicyInput, config: DrivingM
         if (!frame || !Number.isFinite(frame.capturedAt) || frame.capturedAt <= previous || frame.capturedAt >= current) {
             throw new Error('Invalid policy observation history.');
         }
-        append(frame.vision);
+        append(frame.vision, frame.features);
         previous = frame.capturedAt;
     }
-    append(input.vision, values);
+    append(input.vision, input.features);
     return { features, visionFrames, steps: input.history.length + 1 };
 }

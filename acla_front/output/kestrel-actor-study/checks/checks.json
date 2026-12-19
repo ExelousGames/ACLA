@@ -1,0 +1,154 @@
+{
+  "archive": {
+    "generation": "9dda858f-0bf0-43d3-bb40-f5b7068594c7",
+    "sha256": "f0f82847fb139ed8571d1979e44daedaf4494376d610c4c2a92685ffa919a057",
+    "bytes": 124225021997,
+    "manifest_sha256": "3e3002ea2e857539fe8a6128681bea00ce7083bdce69afba972efb8edf2ac159",
+    "clips": 714,
+    "reference_sha256": "3ee98842d095226b6fbab622a78e33894becf4e954c0bd12c17259704b8d967d",
+    "maps": [
+      [
+        "monza",
+        "6ac552e0d5b0c68ad8490b31",
+        "2026-11-12T15:25:23.850Z"
+      ],
+      [
+        "brands_hatch",
+        "6a3ec80af8caad712b99f74c",
+        "2026-10-12T17:34:06.471Z"
+      ]
+    ],
+    "map_sha256": [
+      "bbf25b7739f358336e373bbbf395794e5d647c279dc064a0645019a54a2f7ad0",
+      "4efa4274c37da836a8c23d18c584830946a2985e52ef567370c6d1e1ff2d1358"
+    ],
+    "actor_fit_acceleration_medians_m_s2": [
+      -13.422698126116424,
+      -1.9727057211870873,
+      3.404149866770366
+    ],
+    "scheduled_observations": 53086,
+    "max_abs_calibration_error": 8.958167541095463e-12
+  },
+  "native_camera_origins": 24,
+  "native_camera_frames": 96,
+  "actor_split": {
+    "fit": {
+      "origins": 5371,
+      "clips": 202,
+      "sources": 5,
+      "telemetry_sources": 5
+    },
+    "extra_test": {
+      "origins": 4907,
+      "clips": 129,
+      "sources": 2,
+      "telemetry_sources": 2
+    },
+    "original_validation": {
+      "origins": 3645,
+      "clips": 87,
+      "sources": 1,
+      "telemetry_sources": 1
+    }
+  },
+  "max_abs_camera_projection_error": 0.0,
+  "actor_states": {
+    "train": {
+      "origins": 10278,
+      "clips": 331,
+      "sources": 7,
+      "telemetry_sources": 7,
+      "checked_origins": 16320,
+      "checked_dataset": "prepared both splits",
+      "max_abs_input_error": 0.0,
+      "max_abs_time_error_s": 2.2737367544323206e-13,
+      "max_abs_hidden_error": 1.519918441772461e-06
+    },
+    "validation": {
+      "origins": 3645,
+      "clips": 87,
+      "sources": 1,
+      "telemetry_sources": 1,
+      "checked_origins": 9215,
+      "checked_dataset": "scheduled validation",
+      "max_abs_input_error": 0.0,
+      "max_abs_time_error_s": 1.1368683772161603e-13,
+      "max_abs_hidden_error": 2.086162567138672e-07
+    }
+  },
+  "source_overlap": 0,
+  "telemetry_overlap": 0,
+  "logged": {
+    "measured_intervals": 818501,
+    "full_plan_intervals": 773772,
+    "max_abs_reward_error": 0.0,
+    "max_abs_control_and_motion_error": 0.0,
+    "max_abs_step_discount_error": 1.1102230246251565e-16,
+    "max_abs_discount_error": 3.3306690738754696e-16,
+    "max_abs_finite_return_error": 5.684341886080802e-14
+  },
+  "full_plans": {
+    "max_abs_q_error": 0.00012057495376893712,
+    "max_abs_v_error": 0.00013059468679443853,
+    "train": {
+      "origins": 14121,
+      "clips": 356,
+      "sources": 10,
+      "telemetry_sources": 10,
+      "total_origins": 14910,
+      "negative": 6379,
+      "zero": 0,
+      "positive": 7742,
+      "range": [
+        -82.69481335316445,
+        5.165475606702276
+      ],
+      "mean": -12.033419692000733,
+      "fraction_at_weight_bound": 0.2401624058730496,
+      "bound_fraction_by_third": [
+        0.23662296871159766,
+        0.22660451476107757,
+        0.2572597341464736
+      ],
+      "floor_all_51": 1006,
+      "ceiling_all_51": 126,
+      "negative_rates_improving": 3122,
+      "negative_rates_improving_uniform_bound": 482,
+      "rising_positive_rates": 4277,
+      "negative_to_positive_rate": 2217
+    },
+    "validation": {
+      "origins": 1051,
+      "clips": 41,
+      "sources": 1,
+      "telemetry_sources": 1,
+      "total_origins": 1410,
+      "negative": 1051,
+      "zero": 0,
+      "positive": 0,
+      "range": [
+        -93.1691060584498,
+        -4.541771333146611
+      ],
+      "mean": -36.23161294823816,
+      "fraction_at_weight_bound": 0.7687729706535326,
+      "bound_fraction_by_third": [
+        0.7636984384619689,
+        0.7647618514579951,
+        0.7778586220406336
+      ],
+      "floor_all_51": 443,
+      "ceiling_all_51": 87,
+      "negative_rates_improving": 486,
+      "negative_rates_improving_uniform_bound": 279,
+      "rising_positive_rates": 0,
+      "negative_to_positive_rate": 0
+    }
+  },
+  "code_sha256": {
+    "driving-observation.ts": "bf2e49ae436e8fff7390aac9a8559f9319b08189bdae7643bd60c34cb1b87745",
+    "driving-prepare-recorded-training.ts": "c682d08af1072b3b25628f770a49d70d8a7d95188865a68d14afefa7816674bc",
+    "driving-iql-shaders.ts": "0b85be0751677a0e376eedc0d2dc47837819a45e1538fbcb82eb34e8923539f9"
+  }
+}

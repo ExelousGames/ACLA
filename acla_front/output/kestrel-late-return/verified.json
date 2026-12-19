@@ -1,0 +1,27 @@
+{
+  "sha256": "f0f82847fb139ed8571d1979e44daedaf4494376d610c4c2a92685ffa919a057",
+  "generation": "9dda858f-0bf0-43d3-bb40-f5b7068594c7",
+  "clips": 714,
+  "verified_plan_intervals": 773772,
+  "largest_reward_error": 0.0,
+  "largest_control_error": 0.0,
+  "calibration": [
+    -13.272386122384976,
+    -1.9841286563054914,
+    3.7858751085017794
+  ],
+  "weights": {
+    "train": {
+      "n": 14121,
+      "entire_plan_floor": 1006,
+      "entire_plan_ceiling": 126,
+      "fraction_control_weights_at_bound": 0.24020822832355093
+    },
+    "validation": {
+      "n": 1051,
+      "entire_plan_floor": 443,
+      "entire_plan_ceiling": 87,
+      "fraction_control_weights_at_bound": 0.7688102833902353
+    }
+  }
+}

@@ -209,7 +209,7 @@ it('scores the preceding interpolated span before changing a later knot', () => 
     expect(model.plan(input, firstTwo, { ...drivingLimits, interpolate: true })).toBeUndefined();
 });
 
-it('forecasts a final held training command until a late plan refresh', () => {
+it('scores a final command for one MPC step without assuming a delayed plan refresh', () => {
     const checkpoint = readyCheckpoint();
     const motionSize = checkpoint.outputWeights.length - 1;
     const yaw = 9;
@@ -220,7 +220,7 @@ it('forecasts a final held training command until a late plan refresh', () => {
     const model = new DrivingDynamicsModel(config, checkpoint);
 
     expect(model.plan(input, singleton, drivingLimits)).toBeUndefined();
-    expect(model.plan(input, singleton, { ...drivingLimits, interpolate: true })?.[0].steering).toBeGreaterThan(0);
+    expect(model.plan(input, singleton, { ...drivingLimits, interpolate: true })).toBeUndefined();
 });
 
 it('yields during training forecasts and cancels a stale search', async () => {

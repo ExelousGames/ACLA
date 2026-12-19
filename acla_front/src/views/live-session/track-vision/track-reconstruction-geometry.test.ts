@@ -3,7 +3,7 @@ import { reconstructTrack } from './track-reconstruction';
 import { MODEL_LABELS, vision } from './test-fixtures';
 import { evaluateRoad } from './road-polynomial';
 import { createCameraProjection } from './camera-projection';
-import { letterbox } from './yolo-segmentation';
+import { letterbox } from 'common/vision/yolo-segmentation';
 
 describe('segmentation and depth geometry reconstruction', () => {
     it.each([[1600, 900], [900, 1600], [1000, 1000], [3440, 1440]])

@@ -13,7 +13,7 @@ export interface SessionVideoClip {
 declare global {
     interface Window {
         sessionVideo?: {
-            create(telemetryPath: string, paired?: boolean): Promise<{ filePath: string; startedAt: number; captureClockUs?: number }>;
+            create(telemetryPath: string): Promise<{ filePath: string; startedAt: number; captureClockUs: number }>;
             append(filePath: string, bytes: Uint8Array): Promise<void>;
             recordFrame?(filePath: string, timestamp: number, sample: StandardTelemetrySample): Promise<void>;
             finish(filePath: string, keep?: boolean): Promise<void>;
@@ -27,6 +27,7 @@ declare global {
 
 const CHUNK_BYTES = 512 * 1024;
 const MP4_VIDEO_TIMESCALE = 57_600;
+const MAX_PENDING_PAIRS = 120;
 const MATCH_WAIT_MS = 150;
 const MAX_PAIR_SKEW_US = 50_000;
 const TELEMETRY_HISTORY_US = 500_000;
@@ -45,7 +46,7 @@ function subscribeCaptureTelemetry(signal: AbortSignal) {
             return;
         }
         const { capturedAtUs } = event.update;
-        if (capturedAtUs === undefined || capturedAtUs <= latestUs) return;
+        if (capturedAtUs === undefined || !Number.isSafeInteger(capturedAtUs) || capturedAtUs <= latestUs) return;
         if (event.update.game === 'acc') {
             const packetId = event.sample.Physics_packed_id;
             if (typeof packetId === 'number' && packetId === lastAccPhysicsId) return;
@@ -125,10 +126,10 @@ export function recordSessionVideo(stream: MediaStream, telemetryPath: string, o
             const { AppendOnlyStreamTarget, Mp4OutputFormat, Output, VideoSample, VideoSampleSource } = await import('mediabunny');
             if (signal.aborted) return;
             const clockRequestedAt = performance.now();
-            const { filePath: videoPath, captureClockUs } = await bridge.create(telemetryPath, true);
+            const { filePath: videoPath, captureClockUs } = await bridge.create(telemetryPath);
             filePath = videoPath;
             if (signal.aborted) return;
-            if (captureClockUs === undefined || !Number.isSafeInteger(captureClockUs) || captureClockUs < 0) {
+            if (!Number.isSafeInteger(captureClockUs) || captureClockUs < 0) {
                 throw new Error('The desktop capture clock is unavailable.');
             }
 
@@ -139,14 +140,35 @@ export function recordSessionVideo(stream: MediaStream, telemetryPath: string, o
                     }
                 },
             }));
-            const source = new VideoSampleSource({ codec: 'avc', bitrate: 2500000, keyFrameInterval: 1,
-                sizeChangeBehavior: 'contain', latencyMode: 'quality' });
+            // An encoder can buffer frames and emit them in decode order. Only commit a
+            // reading once its packet exists, keeping the JSONL in presentation order.
+            const pendingPairs = new Map<number, { time: number; reading: StandardTelemetrySample; encoded: boolean }>();
+            const saveEncodedPairs = async () => {
+                while (pendingPairs.size) {
+                    const ticks = pendingPairs.keys().next().value;
+                    const pair = pendingPairs.get(ticks);
+                    if (!pair?.encoded) break;
+                    await recordFrame(videoPath, pair.time, pair.reading);
+                    pendingPairs.delete(ticks);
+                }
+            };
+            const source = new VideoSampleSource({
+                codec: 'avc', bitrate: 2500000,
+                sizeChangeBehavior: 'contain', latencyMode: 'quality',
+                onEncodedPacket({ timestamp }) {
+                    const pair = pendingPairs.get(Math.round(timestamp * MP4_VIDEO_TIMESCALE));
+                    if (!pair || pair.encoded) throw new Error('Encoded video frame has no unique telemetry match.');
+                    pair.encoded = true;
+                },
+            });
             output = new Output({ format: new Mp4OutputFormat({ fastStart: 'fragmented', minimumFragmentDuration: 1 }), target });
             output.addVideoTrack(source);
             reader = new MediaStreamTrackProcessor({ track, maxBufferSize: 1 }).readable.getReader();
 
             let firstTimestamp: number | undefined;
-            let lastPresentationTime: number | undefined;
+            let previousTicks: number | undefined;
+            let previousStep = 0;
+            let nextKeyFrameTicks = 0;
             const fallbackDuration = 1 / (track.getSettings().frameRate || 30);
             while (!signal.aborted) {
                 const next = await reader.read();
@@ -168,8 +190,8 @@ export function recordSessionVideo(stream: MediaStream, telemetryPath: string, o
                     // Match MediaBunny's MP4 track clock. Round down to a whole microsecond so a
                     // decoder that truncates the MP4 timestamp can still select the paired row.
                     const ticks = Math.round(elapsed * MP4_VIDEO_TIMESCALE / 1e6);
+                    if (previousTicks !== undefined && ticks <= previousTicks) continue;
                     const presentationTime = Math.floor(ticks * 1e6 / MP4_VIDEO_TIMESCALE) / 1e6;
-                    if (lastPresentationTime !== undefined && presentationTime <= lastPresentationTime) continue;
                     const reading = await telemetry.takeNearest(timestamp);
                     if (!reading || signal.aborted) continue;
                     if (firstTimestamp === undefined) {
@@ -178,18 +200,30 @@ export function recordSessionVideo(stream: MediaStream, telemetryPath: string, o
                     }
                     const duration = frame.duration && frame.duration > 0 ? frame.duration / 1e6 : fallbackDuration;
                     sample = new VideoSample(frame, { timestamp: presentationTime, duration });
-                    await source.add(sample);
-                    await recordFrame(videoPath, presentationTime, reading);
-                    lastPresentationTime = presentationTime;
+                    pendingPairs.set(ticks, { time: presentationTime, reading, encoded: false });
+                    // At a keyframe Mediabunny uses at least the previous decode step.
+                    // Wait for a non-shrinking interval so a capture gap cannot shift
+                    // the entire playback clock in Chromium. Keep every matched frame.
+                    const step = ticks - (previousTicks ?? 0);
+                    const keyFrame = ticks >= nextKeyFrameTicks && step >= previousStep;
+                    await source.add(sample, { keyFrame });
+                    if (keyFrame) nextKeyFrameTicks = ticks + MP4_VIDEO_TIMESCALE;
+                    previousStep = step;
+                    previousTicks = ticks;
+                    await saveEncodedPairs();
+                    // A missing packet must not retain the rest of a long session in memory.
+                    if (pendingPairs.size >= MAX_PENDING_PAIRS) throw new Error('Video encoder fell behind paired telemetry.');
                 } finally {
                     if (sample) sample.close();
                     else frame.close();
                 }
             }
 
-            if (lastPresentationTime !== undefined) {
+            if (previousTicks !== undefined) {
                 await output.finalize();
                 finalized = true;
+                await saveEncodedPairs();
+                if (pendingPairs.size) throw new Error('Video encoder did not return every paired frame.');
             }
         } catch (error) {
             fail(error);

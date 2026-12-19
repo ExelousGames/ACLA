@@ -1,7 +1,7 @@
 import { VISION_INPUT_SIZE } from './vision-config';
 import type { DepthResult, TrackVisionFrame } from './track-vision-types';
-import { VISION_DEPTH_COLORS } from './vision-colors';
-import { letterbox } from './yolo-segmentation';
+import { VISION_DEPTH_COLORS } from 'common/vision/vision-colors';
+import { letterbox } from 'common/vision/yolo-segmentation';
 
 const COLORS = VISION_DEPTH_COLORS.map((color) => [1, 3, 5].map((offset) => parseInt(color.slice(offset, offset + 2), 16)));
 const validDepth = (value: number) => Number.isFinite(value) && value > 0;

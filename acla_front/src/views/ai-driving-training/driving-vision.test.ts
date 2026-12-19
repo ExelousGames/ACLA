@@ -1,12 +1,12 @@
-import { TrackVisionModel } from 'views/live-session/track-vision/track-vision-model';
-import type { SegmentResult, VisionResult } from 'views/live-session/track-vision/track-vision-types';
+import { VisionModel } from 'common/vision/vision-model';
+import { readDepthWeights, readSegmentationWeights } from 'common/vision/vision-weights';
+import type { SegmentResult, VisionResult } from 'common/vision/vision-types';
 import { DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH, drivingVisionInputs, encodeDrivingVisionFrame,
-    isDrivingVisionFrame, RecordedDrivingVision } from './driving-vision';
+    isDrivingVisionFrame, loadRecordedVisionWeights, RecordedDrivingVision } from './driving-vision';
 import { archiveRecordedVisionFrame, restoreRecordedVisionFrame } from './driving-recorded-input-archive';
 
-jest.mock('views/live-session/track-vision/track-vision-model', () => ({
-    TrackVisionModel: { loadBackend: jest.fn(), loadBuiltin: jest.fn() },
-}));
+jest.mock('common/vision/vision-model', () => ({ VisionModel: { load: jest.fn() } }));
+jest.mock('common/vision/vision-weights', () => ({ readDepthWeights: jest.fn(), readSegmentationWeights: jest.fn() }));
 
 const capture = (segment: VisionResult, depth: VisionResult) => ({ width: 640, height: 320, detections: { segment, depth } });
 const surfaceLabels = ['Car pack', 'ASPHALT', 'Fence'];
@@ -22,7 +22,12 @@ const withLabels = (surface: string[], companion = drivingUseLabels) => ({
 const depth: VisionResult & { values: Float32Array } = { task: 'depth', width: 12, height: 12, scale: 'relative', classNames: [], inferenceMs: 0,
     values: new Float32Array(144).fill(0.5) };
 
-beforeEach(() => jest.resetAllMocks());
+beforeEach(() => {
+    jest.resetAllMocks();
+    (readSegmentationWeights as jest.Mock).mockResolvedValue({ task: 'segment',
+        graphs: [{ bytes: new ArrayBuffer(16) }, { bytes: new ArrayBuffer(24) }] });
+    (readDepthWeights as jest.Mock).mockResolvedValue({ task: 'depth', graphs: [{ bytes: new ArrayBuffer(8) }] });
+});
 
 it('aligns segmentation and depth to the capture and preserves overlapping classes from different layers', () => {
     const instance = (classId: number, pixels: number[]): SegmentResult['instances'][number] => {
@@ -122,7 +127,7 @@ it('requires declared model labels even when the capture has no detections', () 
 it('rejects old unlayered results, partial layer sets, and class names out of layer order', () => {
     for (const segmentationLayers of [undefined, segment.segmentationLayers!.slice(0, 1), [...segment.segmentationLayers!].reverse(),
         segment.segmentationLayers!.map((layer) => ({ ...layer, name: 'road-surface' }))]) {
-        expect(() => encodeDrivingVisionFrame(capture({ ...segment, segmentationLayers }, depth))).toThrow('complete Track Vision segmentation layer set');
+        expect(() => encodeDrivingVisionFrame(capture({ ...segment, segmentationLayers }, depth))).toThrow('complete segmentation layer set');
     }
 });
 
@@ -133,15 +138,44 @@ it('archives the literal model labels and feature planes together', async () => 
     await expect(restoreRecordedVisionFrame(archive)).resolves.toEqual(frame);
 });
 
+const mockLoadedModel = (result: VisionResult) => ({ detect: jest.fn().mockResolvedValue(result), dispose: jest.fn().mockResolvedValue(undefined) });
+
+it('creates fresh segmentation and depth sessions for every worker from the same snapshot', async () => {
+    const first = [mockLoadedModel(segment), mockLoadedModel(depth)];
+    const second = [mockLoadedModel(segment), mockLoadedModel(depth)];
+    for (const model of [...first, ...second]) (VisionModel.load as jest.Mock).mockResolvedValueOnce(model);
+    const snapshot = await loadRecordedVisionWeights();
+    expect(snapshot.segmentation.graphs.map(graph => graph.bytes.size)).toEqual([16, 24]);
+    expect(snapshot.depth.graphs[0].bytes).toBeInstanceOf(Blob);
+    const [a, b] = await Promise.all([RecordedDrivingVision.create(snapshot), RecordedDrivingVision.create(snapshot)]);
+    expect(readSegmentationWeights).toHaveBeenCalledTimes(1);
+    expect(readDepthWeights).toHaveBeenCalledTimes(1);
+    expect(jest.mocked(VisionModel.load).mock.calls.map(([model]) => model.task))
+        .toEqual(['segment', 'depth', 'segment', 'depth']);
+
+    await a.dispose();
+    const source = { width: 640, height: 320 } as OffscreenCanvas;
+    await b.detect(source);
+    for (const model of first) {
+        expect(model.dispose).toHaveBeenCalledTimes(1);
+        expect(model.detect).not.toHaveBeenCalled();
+    }
+    for (const model of second) {
+        expect(model.dispose).not.toHaveBeenCalled();
+        expect(model.detect).toHaveBeenCalledWith(source, 0.5);
+    }
+    await b.dispose();
+    for (const model of second) expect(model.dispose).toHaveBeenCalledTimes(1);
+});
+
 it('runs independent recorded model sessions on the same source and releases their results', async () => {
-    const mockLoadedModel = (result: VisionResult) => ({ detect: jest.fn().mockResolvedValue(result), dispose: jest.fn().mockResolvedValue(undefined) });
     const frameReleased = jest.fn().mockResolvedValue(undefined);
     const segmentModel = mockLoadedModel({ ...segment, gpu: { dispose: frameReleased } as unknown as SegmentResult['gpu'], readbackMs: 0 });
     const depthModel = mockLoadedModel(depth);
     const secondSegmentModel = mockLoadedModel(segment);
     const secondDepthModel = mockLoadedModel(depth);
-    (TrackVisionModel.loadBackend as jest.Mock).mockResolvedValueOnce(segmentModel).mockResolvedValueOnce(secondSegmentModel);
-    (TrackVisionModel.loadBuiltin as jest.Mock).mockResolvedValueOnce(depthModel).mockResolvedValueOnce(secondDepthModel);
+    (VisionModel.load as jest.Mock).mockResolvedValueOnce(segmentModel).mockResolvedValueOnce(depthModel)
+        .mockResolvedValueOnce(secondSegmentModel).mockResolvedValueOnce(secondDepthModel);
     const first = await RecordedDrivingVision.create();
     const second = await RecordedDrivingVision.create();
     const source = document.createElement('canvas');
@@ -149,8 +183,8 @@ it('runs independent recorded model sessions on the same source and releases the
     source.height = 320;
 
     await expect(first.detect(source)).resolves.toMatchObject({ classNames: segment.classNames, features: expect.any(Float32Array) });
-    expect(TrackVisionModel.loadBackend).toHaveBeenCalledTimes(2);
-    expect(TrackVisionModel.loadBuiltin).toHaveBeenNthCalledWith(2, 'depth');
+    expect(readSegmentationWeights).toHaveBeenCalledTimes(2);
+    expect(readDepthWeights).toHaveBeenNthCalledWith(2, 'depth');
     expect(segmentModel.detect).toHaveBeenCalledWith(source, 0.5);
     expect(depthModel.detect).toHaveBeenCalledWith(source, 0.5);
     expect(secondSegmentModel.detect).not.toHaveBeenCalled();

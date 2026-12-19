@@ -1,10 +1,10 @@
 import type { Tensor } from 'onnxruntime-web';
-import { GpuDepth, readDepthValues } from './vision-gpu-depth';
+import { GpuDepth, readDepthValues } from 'common/vision/vision-gpu-depth';
 import { mockGpuDevice } from './vision-gpu-test-device';
 import { createDepthMap, drawDepthMap } from './depth-map';
 import type { DepthResult } from './track-vision-types';
-import { runWithVisionGpuQueue } from './vision-gpu-queue';
-import * as decoding from './vision-decoding';
+import { runWithVisionGpuQueue } from 'common/vision/vision-gpu-queue';
+import * as decoding from 'common/vision/vision-decoding';
 
 const makeDepth = () => {
     const gpu = mockGpuDevice();

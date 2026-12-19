@@ -12,7 +12,7 @@ import { drivingCenterlineInput } from './driving-centerline';
 import type { ControllerAction } from './virtual-controller';
 import type { BlockedMotionPenalties } from './driving-blocked-motion';
 import type { DrivingHistoryCapture } from './driving-memory';
-import { ControlChanges, DrivingControlChanges } from './driving-control-changes';
+import { ControlChanges, NO_CONTROL_CHANGES, signedPedalValue } from './driving-control-changes';
 
 export { PEDAL_CHANGE_REFERENCE_MS } from './driving-control-changes';
 
@@ -30,9 +30,8 @@ export function drivingControllerAction({ pedal, steering }: Pick<DrivingAction,
     return { steering, throttle: Math.max(0, pedal), brake: Math.max(0, -pedal) };
 }
 
-/** Encode human controls with brake priority when both pedals are pressed. */
-export function encodeDrivingAction({ throttle, brake, steering }: ControllerAction, gear: number): DrivingAction {
-    return { steering, pedal: brake > 0 ? -brake : throttle, gear };
+export function encodeDrivingAction(controls: ControllerAction, gear: number): DrivingAction {
+    return { steering: controls.steering, pedal: signedPedalValue(controls), gear };
 }
 export const clamp = (value: number, low = -1, high = 1) => Math.max(low, Math.min(high, value));
 export interface DrivingObservation {
@@ -83,7 +82,7 @@ type ObservationReading<T> = ({
     waitingForFreshInputs?: boolean;
 };
 export type ObservationResult = ObservationReading<DrivingObservation> & {
-    /** Preceding vision captures with metadata for checking continuity. An unusable capture breaks the sequence. */
+    /** Preceding vision and telemetry pairs. An unusable capture breaks the sequence. */
     historicalObservations?: readonly (LiveDrivingHistoryCapture | null)[];
 };
 export type LiveDrivingHistoryCapture = DrivingHistoryCapture & Pick<DrivingObservation, 'normalizedPosition'>;
@@ -109,7 +108,7 @@ export function readDrivingObservation(live: LiveTelemetrySnapshot, frame: Drivi
         waitingForFreshInputs: true, telemetry: result.telemetry };
     if (!isDrivingVisionFrame(frame.vision)) return { error: 'Invalid segmentation and depth features.', telemetry: result.telemetry };
     if (config.segmentationLabels.length && !sameDrivingVisionLabels(config.segmentationLabels, frame.vision.classNames)) {
-        return { error: 'Track Vision segmentation labels or their order differ from this Kestrel checkpoint.', telemetry: result.telemetry };
+        return { error: 'Segmentation labels or their order differ from this Kestrel checkpoint.', telemetry: result.telemetry };
     }
     return { ...result, observation: { ...result.observation, vision: frame.vision } };
 }
@@ -118,14 +117,13 @@ export function readDrivingObservation(live: LiveTelemetrySnapshot, frame: Drivi
 export function readDrivingObservationMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisionObservationFrame, 'capturedAt' | 'telemetry'> | null,
     referenceLap: TopLapReferenceEntry | null, aggression = DEFAULT_DRIVING_CONFIG.aggression, now = Date.now(), config = DEFAULT_DRIVING_CONFIG,
     circuitMap: CircuitMapDto | null = null): ObservationMetadataResult {
-    const telemetry = readDrivingTelemetry(live, now, config);
+    const telemetry = readDrivingTelemetry(live, now);
     return { ...readPairedMetadata(live, frame, referenceLap, aggression, now, config, circuitMap),
         ...(telemetry && { telemetry }) };
 }
 
-export function readDrivingTelemetry(live: LiveTelemetrySnapshot, now = Date.now(), config = DEFAULT_DRIVING_CONFIG): DrivingTelemetrySample | undefined {
-    if (live.telemetryStatus !== ACC_STATUS.ACC_LIVE || !finite(live.receivedAt)
-        || now - live.receivedAt > config.runtime.telemetryMaxAgeMs || now < live.receivedAt) return;
+export function readDrivingTelemetry(live: LiveTelemetrySnapshot, now = Date.now()): DrivingTelemetrySample | undefined {
+    if (live.telemetryStatus !== ACC_STATUS.ACC_LIVE || !finite(live.receivedAt) || now < live.receivedAt) return;
     const sample = live.currentTelemetry;
     const game = live.game, car = sample.Static_car_model, map = sample.Static_track;
     const localVelocity = [sample.Physics_local_velocity_x, sample.Physics_local_velocity_y, sample.Physics_local_velocity_z];
@@ -150,15 +148,17 @@ function readPairedMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisi
     circuitMap: CircuitMapDto | null): ObservationMetadataResult {
     const o = config.observation;
     if (live.telemetryStatus !== ACC_STATUS.ACC_LIVE) return { error: 'Waiting for fresh, running live telemetry.' };
-    if (!finite(live.receivedAt) || now - live.receivedAt > config.runtime.telemetryMaxAgeMs || now < live.receivedAt) {
+    if (!finite(live.receivedAt) || now < live.receivedAt) {
         return { error: 'Waiting for fresh, running live telemetry.', waitingForFreshInputs: true };
     }
-    if (!frame || !finite(frame.capturedAt) || now - frame.capturedAt > config.runtime.visionMaxAgeMs || now < frame.capturedAt) {
+    if (!frame || !finite(frame.capturedAt) || now < frame.capturedAt) {
         return { error: 'Waiting for fresh Track Vision. Add Track Vision in Live Session, enable segmentation and depth, and share the game screen.', waitingForFreshInputs: true };
     }
+    // Track Vision takes this snapshot with the RGB frame. Processing time determines
+    // where the controller joins the plan, so only timestamp order matters here.
     const paired = frame.telemetry;
     if (!paired || paired.telemetryStatus !== ACC_STATUS.ACC_LIVE || !finite(paired.receivedAt)
-        || frame.capturedAt - paired.receivedAt > config.runtime.telemetryMaxAgeMs || frame.capturedAt < paired.receivedAt
+        || frame.capturedAt < paired.receivedAt
         || paired.sessionGeneration !== live.sessionGeneration || paired.streamGeneration !== live.streamGeneration
         || paired.game !== live.game || paired.currentTelemetry.Static_track !== live.currentTelemetry.Static_track
         || paired.currentTelemetry.Static_car_model !== live.currentTelemetry.Static_car_model) {
@@ -230,7 +230,7 @@ function readPairedMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisi
 
 export interface DrivingReward {
     timing: number; progress: number; impact: number; blockedMotion: BlockedMotionPenalties; onTrack: number; offTrack: number;
-    steeringChange: number; throttleChange: number; brakeChange: number; total: number;
+    steeringChange: number; pedalChange: number; total: number;
     offTrackDetected: boolean | null;
     impactEstimate: DrivingImpact;
     speedComparison: ReferenceSpeedTargets & { aggression: number;
@@ -274,7 +274,7 @@ function compareReferenceSpeeds(previous: DrivingObservationMetadata, current: D
 
 export function drivingReward(previous: DrivingObservationMetadata, current: DrivingObservationMetadata,
     config = DEFAULT_DRIVING_CONFIG, telemetryImpact?: DrivingImpact,
-    controlChanges?: ControlChanges, blockedMotion: BlockedMotionPenalties = { vertical: 0, horizontal: 0 }): DrivingReward {
+    controlChanges: ControlChanges = NO_CONTROL_CHANGES, blockedMotion: BlockedMotionPenalties = { vertical: 0, horizontal: 0 }): DrivingReward {
     const r = config.reward;
     const dt = (current.capturedAt - previous.capturedAt) / 1000;
     if (dt <= 0 || dt > config.runtime.maxTransitionSeconds || previous.session !== current.session) throw new Error('Training transition crossed a session boundary or data gap.');
@@ -309,16 +309,14 @@ export function drivingReward(previous: DrivingObservationMetadata, current: Dri
     const offTrack = current.offTrack === true ? -OFF_TRACK_PENALTY_PER_SECOND * measuredSeconds : 0;
     // Reward confirmed on-track driving without paying the policy to park or reverse.
     const onTrack = current.offTrack === false && forwardProgress > 0 ? ON_TRACK_REWARD_PER_SECOND * measuredSeconds : 0;
-    const changes = controlChanges ?? new DrivingControlChanges().record(previous.controls, current.controls, measuredSeconds * 1000);
     const penalty = (weight: number, change: number) => weight > 0 && change > 0 ? -weight * change : 0;
-    const steeringChange = penalty(r.steeringChangeWeight, changes.steering);
-    const throttleChange = penalty(r.throttleChangeWeight, changes.throttle);
-    const brakeChange = penalty(r.brakeChangeWeight, changes.brake);
+    const steeringChange = penalty(r.steeringChangeWeight, controlChanges.steering);
+    const pedalChange = penalty(r.pedalChangeWeight, controlChanges.pedal);
     return { timing, progress, impact, impactEstimate, blockedMotion, onTrack, offTrack,
-        steeringChange, throttleChange, brakeChange,
+        steeringChange, pedalChange,
         offTrackDetected: current.offTrack,
         speedComparison,
         total: clamp(timing + progress + impact + blockedMotion.vertical + blockedMotion.horizontal
-            + onTrack + offTrack + steeringChange + throttleChange + brakeChange,
+            + onTrack + offTrack + steeringChange + pedalChange,
             -r.totalLimit, r.totalLimit) };
 }

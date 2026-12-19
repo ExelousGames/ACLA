@@ -12,8 +12,8 @@ import { PhraseEngine } from '../live-phrases/phrase-engine';
 import { circuitMap } from '../live-phrases/test-fixtures';
 import { liveTelemetryStore } from '../live-telemetry-store';
 import { TRACK_VISION_SETTINGS_KEY } from './track-vision-settings';
-import type { GpuDepth } from './vision-gpu-depth';
-import type { GpuSegments } from './vision-gpu-segments';
+import type { GpuDepth } from 'common/vision/vision-gpu-depth';
+import type { GpuSegments } from 'common/vision/vision-gpu-segments';
 import { SessionScreenCaptureControls, SessionScreenCaptureProvider } from '../live-session-recording/SessionScreenCapture';
 
 jest.mock('./vision-overlay', () => ({ drawVisionOverlay: jest.fn() }));
@@ -158,6 +158,25 @@ it('downloads for an external CPU consumer and releases replaced frames without 
     expect(second.gpu.dispose).not.toHaveBeenCalled();
     view.unmount();
     expect(second.gpu.dispose).toHaveBeenCalledTimes(1);
+});
+
+it('publishes CPU depth with its original capture after a slow GPU result', async () => {
+    const slow = gpuDepthFixture(), pending = deferred<typeof slow.result>();
+    const ref = React.createRef<TrackVisionHandle>();
+    render(<LiveTrackVision ref={ref} name="vision" />);
+    await flush(); await startCapture();
+    const first = ref.current!.getLatestDetection()!;
+    await act(async () => { await ref.current!.requestDepthValues(); });
+    depthModel.detect.mockReturnValueOnce(pending.promise);
+    await act(async () => { jest.advanceTimersByTime(200); });
+    const capturedAt = Date.now();
+    await act(async () => { jest.advanceTimersByTime(1800); });
+    expect(ref.current!.getLatestDetection()).toBe(first);
+    await act(async () => { pending.resolve(slow.result); });
+    const frame = ref.current!.getLatestDetection()!;
+    expect(frame.capturedAt).toBe(capturedAt);
+    expect(frame.detections.depth).toHaveProperty('values', new Float32Array([1, 0.5, 0.25, 0.125]));
+    expect(slow.gpu.read).toHaveBeenCalledTimes(1);
 });
 
 it('releases GPU depth arriving after capture was stopped', async () => {

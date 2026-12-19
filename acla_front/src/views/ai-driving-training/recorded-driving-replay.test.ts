@@ -7,7 +7,7 @@ import { isConsecutiveRecordedObservation, recordedSampleWindows, trainRecordedE
 import { parseRecordedDrivingSession, readRecordedDrivingObservation } from './recorded-driving-session';
 import { trainingFixture } from './training-fixtures';
 
-type Sac = Parameters<typeof trainRecordedEpochs>[1];
+type Trainer = Parameters<typeof trainRecordedEpochs>[1];
 type ReplayFrame = Parameters<typeof recordedSampleWindows>[0][number];
 type ReplayOrigin = Extract<ReplayFrame, { replayRole: 'origin' }>;
 
@@ -17,14 +17,14 @@ function setupEpochs() {
     configuration.recordedEpochCount = 3;
     const policy = { configuration, steps: 0, predictRecordedPlanAsync: jest.fn() };
     const trainingSamples = 5;
-    const trainSacEpoch = jest.fn<ReturnType<Sac['trainSacEpoch']>, Parameters<Sac['trainSacEpoch']>>(async (active, report) => {
+    const trainEpoch = jest.fn<ReturnType<Trainer['trainEpoch']>, Parameters<Trainer['trainEpoch']>>(async (active, report) => {
         for (let batch = 1; batch <= 3 && active(); batch++) await report(batch);
     });
-    return { policy, sac: { trainingSamples, trainSacEpoch } };
+    return { policy, trainer: { trainingSamples, trainEpoch } };
 }
 
-it('saves each complete training epoch in order and waits for its checkpoint before continuing', async () => {
-    const { policy, sac } = setupEpochs();
+it('waits for each recorded checkpoint before starting another epoch', async () => {
+    const { policy, trainer } = setupEpochs();
     let signalFirstCheckpoint!: () => void;
     let releaseFirstCheckpoint!: () => void;
     const checkpointStarted = new Promise<void>(resolve => { signalFirstCheckpoint = resolve; });
@@ -36,56 +36,69 @@ it('saves each complete training epoch in order and waits for its checkpoint bef
         }
     });
     const onProgress = jest.fn();
-    const training = trainRecordedEpochs(policy, sac, undefined, { onProgress, onCheckpoint });
+    const training = trainRecordedEpochs(policy, trainer, undefined, { onProgress, onCheckpoint });
 
     await checkpointStarted;
-    expect(sac.trainSacEpoch).toHaveBeenCalledTimes(1);
+    expect(trainer.trainEpoch).toHaveBeenCalledTimes(1);
     releaseFirstCheckpoint();
     await training;
 
-    expect(sac.trainSacEpoch).toHaveBeenCalledTimes(3);
+    expect(trainer.trainEpoch).toHaveBeenCalledTimes(3);
     expect(policy.predictRecordedPlanAsync).not.toHaveBeenCalled();
     expect(onCheckpoint.mock.calls.map(([checkpoint]) => checkpoint)).toEqual([1, 2, 3].map(epoch => ({
         epoch, totalEpochs: 3, totalBatches: 3, completedBatches: 3, phase: 'complete',
     })));
     expect(onProgress.mock.calls.map(([status]) => [status.epoch, status.completedBatches, status.phase])).toEqual(
         [1, 2, 3].flatMap(epoch => [
-            [epoch, 0, 'training'], [epoch, 1, 'training'], [epoch, 2, 'training'], [epoch, 3, 'training'], [epoch, 3, 'complete'],
+            [epoch, 0, 'training'], [epoch, 1, 'training'], [epoch, 2, 'training'],
+            [epoch, 3, 'training'], [epoch, 3, 'complete'],
         ]),
     );
 });
 
 it('keeps the previous checkpoint when training is cancelled during a later epoch', async () => {
-    const { policy, sac } = setupEpochs();
+    const { policy, trainer } = setupEpochs();
     let active = true;
     const onProgress = jest.fn((status: RecordedEpochProgress) => {
         if (status.epoch === 2 && status.completedBatches === 1) active = false;
     });
     const onCheckpoint = jest.fn();
 
-    await trainRecordedEpochs(policy, sac, () => active, { onProgress, onCheckpoint });
+    await trainRecordedEpochs(policy, trainer, () => active, { onProgress, onCheckpoint });
 
-    expect(sac.trainSacEpoch).toHaveBeenCalledTimes(2);
+    expect(trainer.trainEpoch).toHaveBeenCalledTimes(2);
     expect(onCheckpoint).toHaveBeenCalledTimes(1);
     expect(onCheckpoint).toHaveBeenCalledWith(expect.objectContaining({ epoch: 1, phase: 'complete' }));
     expect(onProgress).toHaveBeenLastCalledWith(expect.objectContaining({ epoch: 2, completedBatches: 1, phase: 'training' }));
 });
 
 it('checks for usable training samples and bounds the learning update count before a training run', async () => {
-    const { policy, sac } = setupEpochs();
-    await expect(trainRecordedEpochs(policy, { ...sac, trainingSamples: 0 })).rejects.toThrow(/consecutive aligned samples/);
+    const { policy, trainer } = setupEpochs();
+    await expect(trainRecordedEpochs(policy, { ...trainer, trainingSamples: 0 })).rejects.toThrow(/consecutive aligned controls/);
     policy.steps = Number.MAX_SAFE_INTEGER - 1;
-    await expect(trainRecordedEpochs(policy, sac)).rejects.toThrow(/maximum learning step count/);
-    expect(sac.trainSacEpoch).not.toHaveBeenCalled();
+    await expect(trainRecordedEpochs(policy, trainer)).rejects.toThrow(/maximum learning step count/);
+    expect(trainer.trainEpoch).not.toHaveBeenCalled();
 });
 
 it('skips a cancelled run and refuses to checkpoint an incomplete active epoch', async () => {
-    const { policy, sac } = setupEpochs();
+    const { policy, trainer } = setupEpochs();
     const onCheckpoint = jest.fn();
-    await trainRecordedEpochs(policy, sac, () => false, { onCheckpoint });
-    expect(sac.trainSacEpoch).not.toHaveBeenCalled();
-    sac.trainSacEpoch.mockImplementationOnce(async (_active, report) => { await report(1); });
-    await expect(trainRecordedEpochs(policy, sac, undefined, { onCheckpoint })).rejects.toThrow(/Could not finish/);
+    await trainRecordedEpochs(policy, trainer, () => false, { onCheckpoint });
+    expect(trainer.trainEpoch).not.toHaveBeenCalled();
+    trainer.trainEpoch.mockImplementationOnce(async (_active, report) => { await report(1); });
+    await expect(trainRecordedEpochs(policy, trainer, undefined, { onCheckpoint })).rejects.toThrow(/Could not finish/);
+    expect(onCheckpoint).not.toHaveBeenCalled();
+});
+
+it('stops during the first epoch without checkpointing', async () => {
+    const { policy, trainer } = setupEpochs();
+    let active = true;
+    const onCheckpoint = jest.fn();
+    await trainRecordedEpochs(policy, trainer, () => active, {
+        onProgress: ({ completedBatches }) => { if (completedBatches === 1) active = false; },
+        onCheckpoint,
+    });
+    expect(trainer.trainEpoch).toHaveBeenCalledTimes(1);
     expect(onCheckpoint).not.toHaveBeenCalled();
 });
 
@@ -103,7 +116,7 @@ function replayOrigins() {
     });
 }
 
-it('prepares five-second windows at half-second scheduled starts despite frame timestamp jitter', () => {
+it('starts plans every 100 ms and aligns all measured steps despite frame timestamp jitter', () => {
     const observationAt = timedObservations();
     const clipStartSeconds = 0.25;
     const clipEndSeconds = 6.35;
@@ -119,15 +132,16 @@ it('prepares five-second windows at half-second scheduled starts despite frame t
 
     const windows = recordedSampleWindows(frames, cloneConfig());
 
-    expect(windows.map(({ index, startSeconds, endSeconds }) => [index, startSeconds, endSeconds])).toEqual([
-        [3, 0.25, 5.25],
-        [8, 0.75, 5.75],
-        [13, 1.25, 6.25],
-    ]);
-    for (const { index, historyStart, targets } of windows) {
+    expect(windows).toHaveLength(12);
+    windows.forEach(({ index, startSeconds, endSeconds, historyStart, targets }, tick) => {
+        expect(index).toBe(3 + tick);
+        expect(startSeconds).toBeCloseTo(clipStartSeconds + tick / 10);
+        expect(endSeconds - startSeconds).toBeCloseTo(5);
         expect(historyStart).toBe(index - 3);
-        expect(targets).toEqual(Array.from({ length: 51 }, (_, step) => ({ step, index: index + step + 1 })));
-    }
+        // The last window ends at the clip boundary, one measurement before the +5.1 s target.
+        const length = tick === 11 ? 50 : 51;
+        expect(targets).toEqual(Array.from({ length }, (_, step) => ({ step, index: index + step + 1 })));
+    });
 });
 
 it('prepares one shorter window from the first usable history and stops at recording gaps', () => {

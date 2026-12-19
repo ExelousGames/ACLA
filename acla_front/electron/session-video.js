@@ -3,7 +3,8 @@ const path = require('path');
 const crypto = require('crypto');
 const { Readable } = require('stream');
 const trainingLabels = require('../src/data/recorded-training-labels.json');
-const { DESKTOP_GAME_SET } = require('./recording/recording-protocol');
+const { DESKTOP_GAME_SET, isNextVideoTimestamp } = require('./recording/recording-protocol');
+const { verifyVideoPairs } = require('./recording/verify-video-pairs');
 
 const CHUNK_BYTES = 512 * 1024;
 const MAX_TRAINING_RANGES = 2000;
@@ -27,6 +28,13 @@ function trainingLabel(label) {
   return TRAINING_LABELS.get(label?.trim().toLowerCase());
 }
 
+function trainingOutcome(outcome) {
+  if (outcome !== undefined && outcome !== 'success' && outcome !== 'failed') {
+    throw new Error('Training clip outcome must be "success" or "failed".');
+  }
+  return outcome;
+}
+
 function trainingSelection(document) {
   const { version, ranges, videoFileName, telemetryFileName, game } = document ?? {};
   if ((version !== 1 && version !== 2)
@@ -45,10 +53,12 @@ function trainingSelection(document) {
     if (start < previousStart) throw new Error('Training ranges must be sorted by start time.');
     previousStart = start;
     const trimmedLabel = trainingLabel(label);
-    return trimmedLabel ? { start, end, label: trimmedLabel } : { start, end };
+    const outcome = trainingOutcome(range.outcome);
+    return { start, end, ...(trimmedLabel && { label: trimmedLabel }), ...(outcome && { outcome }) };
   }) ?? null;
   const fullRecordingLabel = ranges === null ? trainingLabel(document.fullRecordingLabel) : undefined;
-  const fullRecording = fullRecordingLabel ? { fullRecordingLabel } : {};
+  const fullRecordingOutcome = ranges === null ? trainingOutcome(document.fullRecordingOutcome) : undefined;
+  const fullRecording = { ...(fullRecordingLabel && { fullRecordingLabel }), ...(fullRecordingOutcome && { fullRecordingOutcome }) };
   const metadata = game === undefined ? {} : { game };
   return version === 1 ? { version, ...metadata, ranges: validated, ...fullRecording }
     : { version, videoFileName, telemetryFileName, ...metadata, ranges: validated, ...fullRecording };
@@ -154,10 +164,8 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
       for (const [file, writer] of writers) {
         if (writer.sender !== sender) continue;
         writers.delete(file);
-        if (writer.paired) {
-          void Promise.resolve(writer.pendingAppend).catch(() => undefined)
-            .then(() => fs.unlink(writer.storagePath)).catch(() => undefined);
-        }
+        void Promise.resolve(writer.pendingAppend).catch(() => undefined)
+          .then(() => fs.unlink(writer.storagePath)).catch(() => undefined);
       }
       if (!inPlace) {
         for (const [key, source] of media) if (source.sender === sender) media.delete(key);
@@ -259,8 +267,8 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     const source = annotations.get(id);
     if (source?.sender !== event.sender) throw new Error('Open the training annotation before editing it.');
     const { selection, video, telemetry } = await readAnnotation(source.filePath);
-    const { ranges, fullRecordingLabel, game = selection.game } = draft ?? {};
-    const updated = trainingSelection({ ...selection, ranges, fullRecordingLabel, game: game ?? undefined });
+    const { ranges, fullRecordingLabel, fullRecordingOutcome, game = selection.game } = draft ?? {};
+    const updated = trainingSelection({ ...selection, ranges, fullRecordingLabel, fullRecordingOutcome, game: game ?? undefined });
     await writeTrainingSelection(source.filePath, updated);
     return describeAnnotation(event, source.filePath, updated, video, telemetry);
   });
@@ -280,17 +288,18 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     const sameVideo = previous?.version === 1 || previous?.videoFileName === videoFileName;
     const samePair = sameVideo && (previous.version === 1 ? inferredTelemetry(videoFileName) === telemetryFileName
       : previous.telemetryFileName === telemetryFileName);
-    const { ranges, fullRecordingLabel, game = samePair ? previous.game : undefined } = draft ?? {};
-    const selection = trainingSelection({ version: 2, videoFileName, telemetryFileName, ranges, fullRecordingLabel, game: game ?? undefined });
+    const { ranges, fullRecordingLabel, fullRecordingOutcome, game = samePair ? previous.game : undefined } = draft ?? {};
+    const selection = trainingSelection({ version: 2, videoFileName, telemetryFileName, ranges,
+      fullRecordingLabel, fullRecordingOutcome, game: game ?? undefined });
     await writeTrainingSelection(sidecar, selection);
     return describeAnnotation(event, sidecar, selection, video, telemetry);
   });
-  ipcMain.handle('session-video-create', async (event, telemetryPath, paired = false) => {
+  ipcMain.handle('session-video-create', async (event, telemetryPath) => {
     owner(event);
     watchOwner(event.sender);
     const source = await authorized(telemetryPath);
     if (!source.endsWith('.jsonl')) throw new Error('Invalid telemetry file.');
-    if (paired && (typeof recordVideoFrame !== 'function' || typeof waitForVideoFrames !== 'function')) {
+    if (typeof recordVideoFrame !== 'function' || typeof waitForVideoFrames !== 'function') {
       throw new Error('Paired video recording is unavailable.');
     }
     if (creating.has(source) || [...writers.values()].some(writer => writer.source === source)) {
@@ -302,22 +311,21 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
       if (files.some(name => belongsToSession(name, source))) throw new Error('Only one video is allowed per session.');
       const startedAt = Date.now();
       const filePath = `${source}.video-${startedAt}-${crypto.randomUUID()}.mp4`;
-      const storagePath = paired ? `${filePath}.partial` : filePath;
+      const storagePath = `${filePath}.partial`;
       await fs.writeFile(storagePath, Buffer.alloc(0), { flag: 'wx' });
-      writers.set(filePath, { sender: event.sender, source, telemetryPath, storagePath, paired, frameCount: 0, finishing: false });
-      const captureClockUs = paired ? Number(process.hrtime.bigint() / 1000n) : undefined;
-      return { filePath, startedAt, ...(paired ? { captureClockUs } : {}) };
+      writers.set(filePath, { sender: event.sender, source, telemetryPath, storagePath, committedTimes: [], finishing: false });
+      return { filePath, startedAt, captureClockUs: Number(process.hrtime.bigint() / 1000n) };
     } finally { creating.delete(source); }
   });
   ipcMain.handle('session-video-append', async (event, filePath, bytes) => {
     owner(event);
     const writer = writers.get(filePath);
-    if (writer?.sender !== event.sender || writer.finishing || (writer.paired && (writer.pendingAppend || writer.failed))
+    if (writer?.sender !== event.sender || writer.finishing || writer.pendingAppend || writer.failed
       || !(bytes instanceof Uint8Array) || bytes.byteLength > CHUNK_BYTES) {
       throw new Error('Invalid video write.');
     }
     const pendingAppend = authorized(writer.storagePath).then(resolved => fs.appendFile(resolved, bytes));
-    if (writer.paired) writer.pendingAppend = pendingAppend;
+    writer.pendingAppend = pendingAppend;
     try { await pendingAppend; }
     catch (error) { writer.failed = true; throw error; }
     finally { writer.pendingAppend = undefined; }
@@ -325,15 +333,14 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
   ipcMain.handle('session-video-frame', async (event, filePath, timestamp, sample) => {
     owner(event);
     const writer = writers.get(filePath);
-    if (writer?.sender !== event.sender || !writer.paired || writer.finishing || writer.framePending || writer.failed
-      || !Number.isFinite(timestamp) || (writer.lastTimestamp === undefined ? timestamp !== 0 : timestamp <= writer.lastTimestamp)) {
+    if (writer?.sender !== event.sender || writer.finishing || writer.framePending || writer.failed
+      || !isNextVideoTimestamp(timestamp, writer.committedTimes.at(-1) ?? null)) {
       throw new Error('Invalid recorded video frame.');
     }
     writer.framePending = true;
     try {
       await recordVideoFrame({ ownerWebContentsId: event.sender.id, filePath: writer.telemetryPath, timestamp, sample });
-      writer.lastTimestamp = timestamp;
-      writer.frameCount++;
+      writer.committedTimes.push(timestamp);
     } catch (error) {
       writer.failed = true;
       throw error;
@@ -348,18 +355,20 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     writer.finishing = true;
     try {
       const resolved = await authorized(writer.storagePath);
-      if (keep === false || (writer.paired && (writer.failed || writer.lastTimestamp === undefined))
-        || !(await fs.stat(resolved)).size) {
+      if (keep === false) {
         await fs.unlink(resolved);
-      } else if (writer.paired) {
-        await waitForVideoFrames({
-          ownerWebContentsId: event.sender.id, filePath: writer.telemetryPath, frameCount: writer.frameCount,
-        });
-        if (writers.get(filePath) !== writer) throw new Error('The video recording workspace closed.');
-        await fs.rename(resolved, filePath);
+        return;
       }
+      const frameCount = writer.committedTimes.length;
+      if (writer.failed || !frameCount || !(await fs.stat(resolved)).size) {
+        throw new Error('The video recording is missing frames or paired telemetry.');
+      }
+      await waitForVideoFrames({ ownerWebContentsId: event.sender.id, filePath: writer.telemetryPath, frameCount });
+      await verifyVideoPairs(resolved, writer.committedTimes);
+      if (writers.get(filePath) !== writer) throw new Error('The video recording workspace closed.');
+      await fs.rename(resolved, filePath);
     } catch (error) {
-      if (writer.paired) await fs.unlink(writer.storagePath).catch(() => undefined);
+      await fs.unlink(writer.storagePath).catch(() => undefined);
       throw error;
     } finally { writers.delete(filePath); }
   });

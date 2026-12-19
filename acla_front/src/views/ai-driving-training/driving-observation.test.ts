@@ -70,7 +70,7 @@ describe('steering-change reward', () => {
     it('includes intermediate command reversals even when telemetry endpoints match, and honors weight and total limits', () => {
         const { observation: before } = trainingFixture();
         const after = { ...before, capturedAt: 1200, measuredAt: 1200 };
-        const changes = { steering: 0.8 ** 2 + 0.8 ** 2, throttle: 0, brake: 0 };
+        const changes = { steering: 0.8 ** 2 + 0.8 ** 2, pedal: 0 };
         const config = cloneConfig();
         const reward = drivingReward(before, after, config, undefined, changes);
         expect(drivingReward(before, after).steeringChange).toBe(0);
@@ -84,22 +84,19 @@ describe('steering-change reward', () => {
     });
 });
 
-it.each(['throttle', 'brake'] as const)('scales the %s penalty by movement speed and configured weight', (pedal) => {
+it.each(['throttle', 'brake'] as const)('scales repeated pedal reversals on %s by movement speed and configured weight', (pedal) => {
     const { observation } = trainingFixture();
-    const before = { ...observation, controls: NEUTRAL };
-    const key = `${pedal}Change` as const;
+    const before = { ...observation, controls: { ...NEUTRAL, [pedal]: 0.1 } };
     const config = cloneConfig();
     const cost = (steps: number, elapsedMs: number) => {
         const movement = new DrivingControlChanges();
         let previous = before, total = 0;
-        // The throttle movement is scored on reversal. Brake is scored as it moves.
-        const positions = Array.from({ length: steps }, (_, i) => (i + 1) / steps);
-        if (pedal === 'throttle') positions.push(0.9);
+        const positions = [0, ...Array.from({ length: steps }, (_, i) => (i + 1) / steps), 0.9];
         for (const position of positions) {
             const at = previous.measuredAt + elapsedMs / steps;
             const current = { ...previous, capturedAt: at, measuredAt: at, controls: { ...NEUTRAL, [pedal]: position } };
             const changes = movement.record(previous.controls, current.controls, at - previous.measuredAt);
-            total += drivingReward(previous, current, config, undefined, changes)[key];
+            total += drivingReward(previous, current, config, undefined, changes).pedalChange;
             previous = current;
         }
         return total;
@@ -107,8 +104,30 @@ it.each(['throttle', 'brake'] as const)('scales the %s penalty by movement speed
     expect(cost(1, 200)).toBeCloseTo(-0.025);
     expect(cost(2, 200)).toBeCloseTo(-0.025);
     expect(cost(1, 100)).toBeCloseTo(-0.05);
-    config.reward[`${pedal}ChangeWeight`] = 0;
+    config.reward.pedalChangeWeight = 0;
     expect(cost(1, 100)).toBe(0);
+});
+
+it.each([1, -1])('only charges rapid repeat reversals of signed pedal movement (direction=%s)', (direction) => {
+    const movement = new DrivingControlChanges();
+    const controls = [-0.5, -0.25, 0, 0, 0.25, 0.5, 0.5, 0.4, 0.2, 0.3, 0]
+        .map((value) => drivingControllerAction({ pedal: value * direction, steering: 0 }));
+    const costs = controls.slice(1).map((current, i) => movement.record(controls[i], current, 100).pedal);
+
+    expect(costs.slice(0, 8)).toEqual(Array(8).fill(0));
+    expect(costs[8]).toBeCloseTo(0.1 ** 2 + 0.2 ** 2);
+    expect(costs[9]).toBeCloseTo(0.1 ** 2);
+});
+
+it.each([19, 20, 21])('compares elapsed time through a hold against the configured reversal window (+%s ms)', (elapsedMs) => {
+    const movement = new DrivingControlChanges();
+    const throttle = { ...NEUTRAL, throttle: 0.5 };
+
+    expect(movement.record(NEUTRAL, throttle, 20, 200).pedal).toBe(0);
+    expect(movement.record(throttle, NEUTRAL, 20, 200).pedal).toBe(0);
+    expect(movement.record(NEUTRAL, NEUTRAL, 180, 200).pedal).toBe(0);
+    expect(movement.record(NEUTRAL, throttle, elapsedMs, 200).pedal).toBeCloseTo(elapsedMs < 20 ? 1.25 : 0);
+    expect(movement.record(throttle, NEUTRAL, 20, 200).pedal).toBeCloseTo(0.5 ** 2 * 100 / elapsedMs);
 });
 
 it.each([0, 0.01])('includes both telemetry blocking penalties at %f km/h', (speed) => {
@@ -229,13 +248,13 @@ it('uses telemetry and the encoded segmentation and depth from the capture time'
     expect(latest.observation?.speed).toBe(108);
 });
 
-it.each(['missing', 'stale', 'invalid', 'unpaired'])(
+it.each(['missing', 'older than its paired telemetry', 'invalid', 'unpaired'])(
     'keeps current timestamped telemetry available when the vision frame is %s', (fault) => {
         const { live, vision, referenceLap } = trainingFixture();
         live.receivedAt = 2000;
         live.currentTelemetry.Physics_gas = 0.7;
         live.currentTelemetry.Physics_speed_kmh = 180;
-        if (fault === 'stale') vision.capturedAt = 0;
+        if (fault === 'older than its paired telemetry') vision.capturedAt = 999;
         if (fault === 'invalid') delete vision.vision;
         if (fault === 'unpaired') delete vision.telemetry;
         const result = readDrivingObservation(live, fault === 'missing' ? null : vision,
@@ -252,13 +271,16 @@ it.each(['missing', 'stale', 'invalid', 'unpaired'])(
         expect(result.telemetry?.localVelocity).toEqual([1, 30, 0]);
     });
 
-it('reports live telemetry separately from the older sample paired with a valid image', () => {
-    const { live, vision, referenceLap, observation } = trainingFixture();
-    const latest = { ...live, receivedAt: 1200, currentTelemetry: { ...live.currentTelemetry,
+it.each([
+    { capturedAt: 1000, receivedAt: 1200, now: 4000 },
+    { capturedAt: 1900, receivedAt: 1950, now: 2000 },
+])('retains the capture-time sample across vision and telemetry delays %j', ({ capturedAt, receivedAt, now }) => {
+    const { live, vision, referenceLap, circuitMap, observation } = trainingFixture(1000);
+    const latest = { ...live, receivedAt, currentTelemetry: { ...live.currentTelemetry,
         Physics_speed_kmh: 200, Physics_steer_angle: -0.3, Physics_gear: 5 } };
-    const result = readDrivingObservation(latest, vision, referenceLap, 50, 1200, undefined, circuitMapFixture(referenceLap));
-    expect(result.observation).toEqual(observation);
-    expect(result.telemetry).toMatchObject({ measuredAt: 1200, speed: 200, gear: 4, controls: { steering: -0.3 } });
+    const result = readDrivingObservation(latest, { ...vision, capturedAt }, referenceLap, 50, now, undefined, circuitMap);
+    expect(result.observation).toEqual({ ...observation, capturedAt });
+    expect(result.telemetry).toMatchObject({ measuredAt: receivedAt, speed: 200, gear: 4, controls: { steering: -0.3 } });
 });
 
 it('does not pass simulator car coordinates or Track Vision position predictions into history', () => {
@@ -273,8 +295,8 @@ it('does not pass simulator car coordinates or Track Vision position predictions
     const encode = (first: typeof changed) => {
         const memory = new DrivingMemory();
         memory.encode(first);
-        const { features, vision } = memory.encode({ ...first, capturedAt: 1300, measuredAt: 1300 });
-        return { features, vision };
+        const { features, vision, history } = memory.encode({ ...first, capturedAt: 1300, measuredAt: 1300 });
+        return { features, vision, history };
     };
     expect(encode(changed)).toEqual(encode(observation));
 });
@@ -287,10 +309,10 @@ it('reports reference errors alongside current telemetry', () => {
     expect(result.telemetry).toBeDefined();
 });
 
-it.each(['stale', 'future', 'paused', 'missing-context', 'invalid-control'])(
+it.each(['invalid-time', 'future', 'paused', 'missing-context', 'invalid-control'])(
     'does not collect %s telemetry independently of the vision frame', (fault) => {
         const { live, referenceLap } = trainingFixture();
-        if (fault === 'stale') live.receivedAt = 0;
+        if (fault === 'invalid-time') live.receivedAt = NaN;
         if (fault === 'future') live.receivedAt = 1001;
         if (fault === 'paused') live.telemetryStatus = 3;
         if (fault === 'missing-context') delete live.currentTelemetry.Static_car_model;
@@ -301,8 +323,8 @@ it.each(['stale', 'future', 'paused', 'missing-context', 'invalid-control'])(
 it.each(['telemetry', 'capture', 'pair', 'paused', 'pending-vision', 'invalid-vision', 'reference'])(
     'only retries delayed input delivery during startup (%s)', (fault) => {
         const { live, vision, referenceLap, circuitMap } = trainingFixture();
-        if (fault === 'telemetry') live.receivedAt = 0;
-        if (fault === 'capture') vision.capturedAt = -1000;
+        if (fault === 'telemetry') live.receivedAt = 1001;
+        if (fault === 'capture') vision.capturedAt = 1001;
         if (fault === 'pair') delete vision.telemetry;
         if (fault === 'paused') live.telemetryStatus = 3;
         if (fault === 'pending-vision') delete vision.vision;
@@ -344,7 +366,7 @@ it('preserves adapted ACC axes and signs in the current capture-time policy inpu
     const memory = new DrivingMemory();
     memory.encode(observation);
     const encoded = memory.encode({ ...observation, capturedAt: 1200, measuredAt: 1200 });
-    expect(encoded.history).toEqual([{ capturedAt: observation.capturedAt, vision: observation.vision }]);
+    expect(encoded.history).toEqual([{ capturedAt: observation.capturedAt, features: observation.features, vision: observation.vision }]);
     expect(encoded.features).toEqual(observation.features);
 });
 
@@ -449,8 +471,8 @@ describe.each(['acc', 'iracing'] as const)('%s yaw-only rotation inputs', (game)
 it.each(['telemetry', 'capture', 'session', 'velocity', 'nonfinite'])(
     'rejects unusable %s instead of training on fabricated defaults', (fault) => {
         const { live, vision, referenceLap } = trainingFixture();
-        if (fault === 'telemetry') live.receivedAt = 0;
-        if (fault === 'capture') vision.capturedAt = -1000;
+        if (fault === 'telemetry') live.receivedAt = NaN;
+        if (fault === 'capture') vision.capturedAt = NaN;
         if (fault === 'session') live.streamGeneration++;
         if (fault === 'velocity') delete live.currentTelemetry.Physics_local_velocity_x;
         if (fault === 'nonfinite') live.currentTelemetry.Physics_speed_kmh = NaN;
@@ -666,19 +688,16 @@ it.each(['throttle', 'brake', 'steering'] as const)('retains progress reward for
     }
 });
 
-it.each([
-    { heading: 0, pitch: 0, roll: 0 },
-    { heading: 1, pitch: 0.2, roll: 0.4 },
-])('charges separate pedal changes when throttle and brake overlap at orientation %j', (orientation) => {
-    const { observation: before } = trainingFixture();
-    const after = { ...before, capturedAt: 1200, measuredAt: 1200, ...orientation };
-    const throttleOnly = drivingReward(before, { ...after, controls: { ...NEUTRAL, throttle: 1 } });
-    const overlap = drivingReward(before, { ...after, controls: { ...NEUTRAL, throttle: 1, brake: 1 } });
-    expect(overlap.timing).toBe(throttleOnly.timing);
-    expect(overlap.throttleChange).toBe(throttleOnly.throttleChange);
-    expect(throttleOnly.brakeChange).toBe(0);
-    expect(overlap.brakeChange).toBeCloseTo(-0.025);
-    expect(overlap.total).toBeCloseTo(throttleOnly.total + overlap.brakeChange);
+it('uses the brake as the signed pedal value during overlapping inputs', () => {
+    const movement = new DrivingControlChanges();
+    const pressingBrake = { ...NEUTRAL, throttle: 0.5, brake: 0.5 };
+    const holdingBrake = { ...pressingBrake, throttle: 1 };
+    const releasingBrake = { ...holdingBrake, brake: 0.25 };
+
+    expect(movement.record(NEUTRAL, pressingBrake, 100).pedal).toBe(0);
+    expect(movement.record(pressingBrake, holdingBrake, 100).pedal).toBe(0);
+    expect(movement.record(holdingBrake, releasingBrake, 100).pedal).toBe(0);
+    expect(movement.record(releasingBrake, holdingBrake, 100).pedal).toBeCloseTo(0.25 ** 2);
 });
 
 it.each([
@@ -696,8 +715,7 @@ it.each([
         if (speed === 99.2) expect(reward.timing).toBeCloseTo(0);
         else expect(reward.timing).toBeLessThan(0);
         expect(reward.steeringChange).toBe(0);
-        expect(reward.throttleChange).toBe(0);
-        expect(reward.brakeChange).toBe(0);
+        expect(reward.pedalChange).toBe(0);
     }
 });
 
@@ -872,7 +890,7 @@ it('does not reward parking or reverse progress and handles the lap boundary', (
     expect(reverseWrapped.timing).toBeLessThan(0);
     expect(wrapped.progress).toBeGreaterThan(0);
     expect(reverseWrapped.progress).toBeCloseTo(-wrapped.progress);
-    expect(reverseWrapped.total).toBeCloseTo(reverseWrapped.progress + reverseWrapped.timing + reverseWrapped.throttleChange);
+    expect(reverseWrapped.total).toBeCloseTo(reverseWrapped.progress + reverseWrapped.timing + reverseWrapped.pedalChange);
     expect(() => drivingReward(before, { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.7 })).toThrow(/jumped/);
 });
 

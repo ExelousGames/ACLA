@@ -13,6 +13,8 @@ contextBridge.exposeInMainWorld('preparedDrivingSamples', {
         ipcRenderer.invoke('prepared-driving-samples-select-folder', webUtils.getPathForFile(file), relativePath),
     begin: (folder) => ipcRenderer.invoke('prepared-driving-samples-begin', folder),
     append: (token, samples) => ipcRenderer.invoke('prepared-driving-samples-append', token, samples),
+    merge: (targetToken, sourceToken, startBatch, batchCount) =>
+        ipcRenderer.invoke('prepared-driving-samples-merge', targetToken, sourceToken, startBatch, batchCount),
     commit: (token, metadata) => ipcRenderer.invoke('prepared-driving-samples-commit', token, metadata),
     cancel: (token) => ipcRenderer.invoke('prepared-driving-samples-cancel', token),
     open: (folder) => ipcRenderer.invoke('prepared-driving-samples-open', folder),
@@ -26,7 +28,7 @@ contextBridge.exposeInMainWorld('virtualController', {
     disconnect: () => ipcRenderer.invoke('virtual-controller-disconnect'),
     installAccPreset: (deviceId) => ipcRenderer.invoke('virtual-controller-install-acc-preset', deviceId),
 });
-contextBridge.exposeInMainWorld('trackVisionModels', {
+contextBridge.exposeInMainWorld('visionModelCache', {
     prepare: (model, bytes) => ipcRenderer.invoke('track-vision-model-prepare', model, bytes),
 });
 contextBridge.exposeInMainWorld('screenCapture', {
@@ -34,7 +36,7 @@ contextBridge.exposeInMainWorld('screenCapture', {
     selectSource: (id) => ipcRenderer.invoke('screen-capture-select', id),
 });
 contextBridge.exposeInMainWorld('sessionVideo', {
-    create: (filePath, paired) => ipcRenderer.invoke('session-video-create', filePath, paired),
+    create: (filePath) => ipcRenderer.invoke('session-video-create', filePath),
     append: (filePath, bytes) => ipcRenderer.invoke('session-video-append', filePath, bytes),
     recordFrame: (filePath, timestamp, sample) => ipcRenderer.invoke('session-video-frame', filePath, timestamp, sample),
     finish: (filePath, keep) => ipcRenderer.invoke('session-video-finish', filePath, keep),

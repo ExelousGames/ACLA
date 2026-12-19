@@ -1,4 +1,4 @@
-import { decodeDepth, decodeSegments } from './vision-decoding';
+import { decodeDepth, decodeSegments } from 'common/vision/vision-decoding';
 
 it('keeps same-position objects of different classes separate and suppresses duplicate same-class boxes', () => {
     const size = 32;

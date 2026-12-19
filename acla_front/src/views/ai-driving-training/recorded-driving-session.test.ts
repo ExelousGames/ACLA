@@ -1,7 +1,7 @@
 import { ReadableStream as NodeReadableStream } from 'stream/web';
 import { liveTelemetryStore } from 'views/live-session/live-telemetry-store';
 import { findRecordedFrameTelemetry, findRecordedGearShifts, findRecordedTelemetryAtTime, parseRecordedDrivingSession,
-    parseRecordedDrivingSessionStream, readRecordedDrivingObservation } from './recorded-driving-session';
+    parseRecordedDrivingSessionStream, projectRecordedReplayRow, readRecordedDrivingHistory, readRecordedDrivingObservation } from './recorded-driving-session';
 import { cloneConfig } from './driving-model-config';
 import { trainingFixture } from './training-fixtures';
 
@@ -65,6 +65,9 @@ it('keeps replay telemetry and stores only the player’s trajectory point separ
     const replay = await parseRecordedDrivingSessionStream(byteStream(text), 'acc');
     expect(replay.rows[0].sample).toEqual({ Graphics_session_time_left: 64000, Graphics_status: 2, Physics_gear: 3 });
     expect(replay.rows[0].trajectory).toEqual({ playerId: 3, position: { x: 1, y: 2, z: 3 }, heading: 0.1, pitch: 0, roll: -0.1 });
+    const source = await parseRecordedDrivingSessionStream(byteStream(text), 'acc', undefined, { fullRows: true });
+    expect(source.rows[0].sample).toEqual(JSON.parse(text));
+    expect(projectRecordedReplayRow(source.rows[0], source.game)).toEqual(replay.rows[0]);
 });
 
 it.each([
@@ -162,6 +165,21 @@ it('builds an observation at the paired presentation timestamp and leaves live d
     expect(result.observation?.session).toContain(session.id);
     expect(liveTelemetryStore.getSnapshot()).toBe(before);
     expect(readRecordedDrivingObservation(session, null, fixture.observation.vision, fixture.referenceLap).error).toMatch(/No telemetry is paired/);
+});
+
+it('encodes recorded predecessors like plan origins and rejects incomplete paired telemetry', () => {
+    const { observation, referenceLap, circuitMap } = trainingFixture();
+    const config = cloneConfig();
+    config.aggression = 75;
+    config.observation.features.reverse();
+    const session = parseRecordedDrivingSession(jsonl(sample(0, { Physics_speed_kmh: 64, Physics_gas: 0.8 }),
+        sample(0.025, { Physics_speed_kmh: undefined })), 'acc');
+    const read = (index: number) => readRecordedDrivingHistory(session, session.rows[index], observation.vision,
+        referenceLap, config, circuitMap);
+    const origin = readRecordedDrivingObservation(session, session.rows[0], observation.vision,
+        referenceLap, config.aggression, config, circuitMap).observation!;
+    expect(read(0).observation?.features).toEqual(origin.features);
+    expect(read(1).error).toMatch(/speed/);
 });
 
 it('collects aligned telemetry metadata without needing segmentation or depth', () => {

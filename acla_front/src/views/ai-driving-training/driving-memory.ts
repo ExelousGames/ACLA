@@ -6,16 +6,17 @@ export const DRIVING_SEQUENCE_STEPS = DRIVING_HISTORY_FRAMES + 1;
 
 interface DrivingHistoryFrame {
     readonly capturedAt: number;
+    readonly features: readonly number[];
     readonly vision: DrivingVisionFrame;
 }
 
 type DrivingCaptureBoundary = Pick<DrivingObservation, 'capturedAt' | 'measuredAt' | 'session' | 'reference' | 'context'>;
-export type DrivingHistoryCapture = DrivingCaptureBoundary & Pick<DrivingObservation, 'vision'>;
+export type DrivingHistoryCapture = DrivingCaptureBoundary & Pick<DrivingObservation, 'features' | 'vision'>;
 
 export interface DrivingPolicyInput {
     features: number[];
     vision: DrivingVisionFrame;
-    /** Consecutive vision frames before the current capture, oldest first. */
+    /** Consecutive vision and telemetry pairs before the current capture, oldest first. */
     history: readonly DrivingHistoryFrame[];
     /** Current capture time and episode identity for diagnostics and exploration. */
     recurrent?: {
@@ -24,7 +25,7 @@ export interface DrivingPolicyInput {
     };
 }
 
-/** Keep consecutive vision frames for live inference and training. */
+/** Keep consecutive observations for live inference and training. */
 export class DrivingMemory {
     private frames: DrivingHistoryFrame[] = [];
     private visionCopies = new WeakMap<DrivingVisionFrame, DrivingVisionFrame>();
@@ -44,7 +45,7 @@ export class DrivingMemory {
     encode(observation: DrivingObservation, preceding?: readonly (DrivingHistoryCapture | null)[],
         { historyByFrame = false } = {}): DrivingPolicyInput {
         const previous = this.last;
-        if (previous && this.crossesBoundary(previous, observation)) this.reset();
+        if (previous && this.crossesBoundary(previous, observation, historyByFrame)) this.reset();
 
         const { capturedAt, measuredAt, session, reference, context } = observation;
         // The caller can supply exact predecessors when the source has them.
@@ -53,14 +54,14 @@ export class DrivingMemory {
             : this.frames.filter((frame) => frame.capturedAt < capturedAt).slice(-DRIVING_HISTORY_FRAMES);
         const vision = this.copyVision(observation.vision);
         if (preceding || this.last?.capturedAt !== capturedAt) {
-            this.frames = [...history, { capturedAt, vision }];
+            this.frames = [...history, { capturedAt, features: observation.features.slice(), vision }];
             this.last = { capturedAt, measuredAt, session, reference, context };
         }
         return { features: observation.features.slice(), vision, history,
             recurrent: { episode: this.episode, capturedAt } };
     }
 
-    private crossesBoundary(previous: DrivingCaptureBoundary, next: DrivingCaptureBoundary, historyByFrame = false) {
+    private crossesBoundary(previous: DrivingCaptureBoundary, next: DrivingCaptureBoundary, historyByFrame: boolean) {
         const captureGap = next.capturedAt - previous.capturedAt;
         const telemetryGap = next.measuredAt - previous.measuredAt;
         const maxGap = this.config.runtime.maxTransitionSeconds * 1000;
@@ -77,7 +78,7 @@ export class DrivingMemory {
         for (let i = preceding.length - 1; i >= 0 && history.length < DRIVING_HISTORY_FRAMES; i--) {
             const frame = preceding[i];
             if (!frame || frame.capturedAt >= next.capturedAt || this.crossesBoundary(frame, next, historyByFrame)) break;
-            history.push({ capturedAt: frame.capturedAt, vision: this.copyVision(frame.vision) });
+            history.push({ capturedAt: frame.capturedAt, features: frame.features.slice(), vision: this.copyVision(frame.vision) });
             next = frame;
         }
         return history.reverse();

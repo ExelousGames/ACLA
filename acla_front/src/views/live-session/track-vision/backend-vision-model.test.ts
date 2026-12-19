@@ -1,5 +1,6 @@
 import apiService from 'services/api.service';
-import { BackendVisionModel, loadBackendPositionModel, loadBackendSegmentationModel } from './backend-vision-model';
+import { loadBackendPositionModel } from './backend-vision-model';
+import { BackendVisionModel, loadBackendSegmentationModel } from 'common/vision/model-catalogue';
 
 jest.mock('services/api.service', () => ({ __esModule: true, default: { get: jest.fn(), getBinary: jest.fn() } }));
 const metadata: BackendVisionModel = {
@@ -24,11 +25,11 @@ const positionCatalogueModel = { ...catalogueModel, ...positionMetadata,
 const prepare = jest.fn();
 
 beforeEach(() => {
-    window.trackVisionModels = { prepare };
+    window.visionModelCache = { prepare };
     (apiService.get as jest.Mock).mockResolvedValue({ data: [positionCatalogueModel] });
     (apiService.getBinary as jest.Mock).mockResolvedValue(new ArrayBuffer(4));
 });
-afterEach(() => { delete window.trackVisionModels; });
+afterEach(() => { delete window.visionModelCache; });
 
 it('checks the backend version and reuses local weights without downloading', async () => {
     prepare.mockResolvedValue(new Uint8Array([1, 2]));
@@ -57,7 +58,7 @@ it('coalesces simultaneous panel loads into one ONNX download', async () => {
 
 it('rejects invalid model IDs without fetching any weights', async () => {
     (apiService.get as jest.Mock).mockResolvedValue({ data: [{ ...positionCatalogueModel, _id: '../model' }] });
-    await expect(loadBackendPositionModel()).rejects.toThrow('invalid Track Vision model metadata');
+    await expect(loadBackendPositionModel()).rejects.toThrow('invalid vision model metadata');
     expect(prepare).not.toHaveBeenCalled();
     expect(apiService.getBinary).not.toHaveBeenCalled();
 });
@@ -294,7 +295,7 @@ describe.each([
 
     it.each([undefined, 'invalid-date'])('rejects an unverifiable upload date (%s)', async (createdAt) => {
         (apiService.get as jest.Mock).mockResolvedValue({ data: [{ ...model, createdAt }] });
-        await expect(load()).rejects.toThrow('Invalid Track Vision model upload date');
+        await expect(load()).rejects.toThrow('Invalid vision model upload date');
         expect(prepare).not.toHaveBeenCalled();
     });
 });

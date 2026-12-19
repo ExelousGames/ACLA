@@ -1,6 +1,6 @@
 import { VISION_INPUT_SIZE } from './vision-config';
 import { createCameraProjection, validCalibration } from './camera-projection';
-import { letterboxRect } from './yolo-segmentation';
+import { letterboxRect } from 'common/vision/yolo-segmentation';
 import type { CameraCalibration, GroundPoint, TrackVisionFrame } from './track-vision-types';
 import { createWorldMask } from './world-mask';
 

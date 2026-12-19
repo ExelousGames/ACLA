@@ -15,9 +15,9 @@ export function loadRecordedTrainingSeed(): number {
     return DEFAULT_RECORDED_TRAINING_SEED;
 }
 
-const streamOffsets = { split: 0, batches: 1, weights: 2, sac: 3 } as const;
+const streamOffsets = { split: 0, batches: 1, weights: 2, gpu: 3 } as const;
 
-/** Mulberry32 streams keep sampling independent of weight initialization and SAC noise. */
+/** Mulberry32 streams keep sampling independent of model initialization. */
 export function recordedTrainingRandom(seed: number, stream: keyof typeof streamOffsets): () => number {
     let state = (seed + Math.imul(streamOffsets[stream], 0x9e3779b9)) >>> 0;
     return () => {

@@ -1,12 +1,10 @@
-import { DrivingAction, drivingControllerAction, DrivingObservation, DrivingReward, DrivingTelemetrySample, drivingReward,
+import { drivingControllerAction, DrivingObservation, DrivingReward, DrivingTelemetrySample, drivingReward,
     NEUTRAL, ObservationResult } from './driving-observation';
-import { ControlChanges, DrivingControlChanges } from './driving-control-changes';
-import { DrivingPolicy, PlannedAction, PlanStepCredit, PolicyDecision, type DrivingPlanStateTarget,
-    type DrivingTrainingTarget } from './driving-policy';
+import { ControlChanges, DrivingControlChanges, NO_CONTROL_CHANGES } from './driving-control-changes';
+import { DrivingPolicy, PlannedAction, PolicyDecision } from './driving-policy';
 import { ControlSource, DrivingControlSelector, ManualControls } from './driving-control';
 import { ControlLease, DrivingControlOutput } from './driving-control-output';
 import { DrivingMemory, DrivingPolicyInput } from './driving-memory';
-import { DrivingConsequenceBatch, DrivingConsequenceBuffer } from './driving-consequence-buffer';
 import { DrivingModelTimer } from './driving-model-timing';
 import { DRIVING_PLAN_REFRESH_SECONDS, drivingPlanControlsDiffer } from './driving-plan-agreement';
 import { DRIVING_MPC_STEP_SECONDS } from './driving-mpc';
@@ -20,45 +18,42 @@ const PLAN_CONTROL_INTERVAL_MS = 20;
 const AUTOMATIC_DIRECTIONS = { max: 1 };
 
 export interface TrainingState {
-    mode: 'idle' | 'manual' | 'training' | 'evaluation' | 'finishing';
+    mode: 'idle' | 'manual' | 'evaluation' | 'exploration';
     status: string;
     action: ControllerAction;
     plan: PlannedAction[] | null;
-    /** Null while stopped or finishing a stopped training session. */
     source: ControlSource | null;
-    finishingHandoff: boolean;
     steps: number;
     episodeReward: number;
     reward: DrivingReward | null;
 }
 export const initialTrainingState: TrainingState = {
     mode: 'idle', status: 'Connect vJoy, then choose human driving or prepare the AI inputs.', action: NEUTRAL,
-    source: null, finishingHandoff: false, steps: 0, episodeReward: 0, reward: null, plan: null,
+    source: null, steps: 0, episodeReward: 0, reward: null, plan: null,
 };
 
-interface TrainingSample {
+interface LiveSample {
     observation: DrivingObservation;
     input: DrivingPolicyInput;
 }
 
 interface ExecutedPlan {
-    decision: PolicyDecision;
+    steps: PolicyDecision['plan'];
+    mpcPlan?: boolean;
+    explorationGearAt?: PolicyDecision['explorationGearAt'];
     reverseIntervalSeconds?: number;
+    /** When the first forecast action is due on the paired observation's clock. */
+    forecastAt: number;
+    /** When the controller acknowledged the first command. */
     startedAt: number;
-    endedAt?: number;
-    nextStateStep: number;
-    executions: (Omit<PlanStepCredit, 'weight'> & { appliedAt: number; action: DrivingAction; nextWeight: number;
-        gearWeight: number; controlChanges: ControlChanges })[];
+    lastStep?: number;
 }
 
 export class DrivingTrainingLoop {
     state = { ...initialTrainingState };
     private get config() { return this.policy?.configuration ?? DEFAULT_DRIVING_CONFIG; }
-    private previous?: TrainingSample;
+    private previous?: LiveSample;
     private activePlan?: ExecutedPlan;
-    private plans: ExecutedPlan[] = [];
-    private consequences = new DrivingConsequenceBuffer(DEFAULT_DRIVING_CONFIG.learning.sequenceSeconds);
-    private learningDecisions = new Set<PolicyDecision>();
     private installingPlan = false;
     private planWrite?: Promise<boolean>;
     private boundary?: DrivingObservation;
@@ -70,17 +65,12 @@ export class DrivingTrainingLoop {
     private controlBusy = false;
     private physicalBusy = false;
     private modelLease?: ControlLease;
-    private modelWork?: Promise<void>;
-    private handoffWork?: Promise<void>;
-    private finishing?: Promise<void>;
     private modelRevision = 0;
-    private learningRevision = 0;
     private starting = false;
     private timer?: ReturnType<typeof setInterval>;
     private shiftReleaseAt = 0;
     private lease?: ControlLease;
     private policy?: DrivingPolicy;
-    private trainingTarget: DrivingTrainingTarget = 'standard';
     private memory = new DrivingMemory();
     private profilingEnabled = false;
     private modelTiming?: DrivingModelTimer;
@@ -92,6 +82,8 @@ export class DrivingTrainingLoop {
     private blockedMotion = new DrivingBlockedMotionMonitor();
     private forwardBlockHandled = false;
     private controlChanges = new DrivingControlChanges();
+    private lastCommand?: { at: number; controls: ControllerAction };
+    private pendingChanges: (ControlChanges & { at: number })[] = [];
 
     constructor(private output: DrivingControlOutput, private read: () => ObservationResult,
         private publish: (state: TrainingState) => void, private now = Date.now,
@@ -132,9 +124,9 @@ export class DrivingTrainingLoop {
     }
 
     setControlSource(source: ControlSource) {
-        if (!this.state.source || (source === 'ai' && this.state.finishingHandoff)) return;
+        if (!this.state.source) return;
         if (source === 'ai') {
-            if (!this.policy) throw new Error('Start training or run a trained model before handing control to AI.');
+            if (!this.policy) throw new Error('Run a trained model before handing control to AI.');
             const input = this.read();
             const error = this.observationError(input);
             if (error) throw new Error(error);
@@ -142,7 +134,9 @@ export class DrivingTrainingLoop {
         this.changeSource(source);
     }
 
-    async start(policy: DrivingPolicy, train: boolean, trainingTarget: DrivingTrainingTarget = 'standard') {
+    async start(policy: DrivingPolicy, mode: false | 'random' = false) {
+        // Reject obsolete callers before touching the GPU or taking control.
+        if (mode !== false && mode !== 'random') throw new Error('Training is available only for recorded sessions.');
         if (this.starting || (this.state.mode !== 'idle' && this.state.mode !== 'manual')) throw new Error('Stop the current session before starting another.');
         this.starting = true;
         const generation = this.generation;
@@ -150,9 +144,7 @@ export class DrivingTrainingLoop {
             await policy.initializeGpu();
             if (generation !== this.generation) return;
             let input = this.read();
-            // Loading/copying weights and GPU preparation can block renderer event delivery
-            // longer than the freshness limit. Yield until new inputs arrive, without
-            // accepting stale observations or taking control while startup is pending.
+            // Allow the first complete camera/telemetry pair to arrive after GPU startup.
             const deadline = performance.now() + 5000;
             while (!input.observation && input.waitingForFreshInputs && performance.now() < deadline) {
                 await new Promise<void>((resolve) => setTimeout(resolve, 50));
@@ -161,25 +153,23 @@ export class DrivingTrainingLoop {
             }
             if (!input.observation) throw new Error(input.error);
             if (!policy.matches(input.observation)) throw new Error('Live input layout or encoding differs from the model configuration.');
-            this.begin(policy, train, input.observation, trainingTarget);
+            this.begin(policy, input.observation, mode);
         } finally { this.starting = false; }
     }
 
     startManual() { this.begin(); }
 
-    private begin(policy?: DrivingPolicy, train = false, boundary?: DrivingObservation, trainingTarget: DrivingTrainingTarget = 'standard') {
+    private begin(policy?: DrivingPolicy, boundary?: DrivingObservation, mode: false | 'random' = false) {
         const humanDriving = this.state.mode === 'manual';
-        if ((!humanDriving && (this.state.mode !== 'idle' || this.controlBusy || this.physicalBusy || this.modelLease || this.handoffWork))
+        if ((!humanDriving && (this.state.mode !== 'idle' || this.controlBusy || this.physicalBusy || this.modelLease))
             || (humanDriving && !policy)) {
             throw new Error('Stop the current session before starting another.');
         }
         clearInterval(this.timer);
         this.discardPrevious();
         this.policy = policy;
-        this.trainingTarget = trainingTarget;
         policy?.resetExploration();
         this.memory = new DrivingMemory(this.config);
-        this.consequences = new DrivingConsequenceBuffer(this.config.learning.sequenceSeconds);
         this.modelTiming = undefined;
         this.boundary = boundary;
         if (!humanDriving) this.selector = new DrivingControlSelector();
@@ -189,7 +179,7 @@ export class DrivingTrainingLoop {
         this.lastFrame = -Infinity;
         this.shiftReleaseAt = 0;
         this.generation++;
-        this.state = { ...initialTrainingState, mode: policy ? train ? 'training' : 'evaluation' : 'manual',
+        this.state = { ...initialTrainingState, mode: !policy ? 'manual' : mode === 'random' ? 'exploration' : 'evaluation',
             source: this.selector.source, steps: policy?.steps ?? this.state.steps };
         this.state.status = this.driverStatus();
         this.publish(this.state);
@@ -199,48 +189,17 @@ export class DrivingTrainingLoop {
         void this.tick(policy);
     }
 
-    /** The Stop button releases the wheel while the captured training segment finishes. */
-    finishTraining(): Promise<void> {
-        if (this.finishing) return this.finishing;
-        if (this.state.mode !== 'training' || !this.policy) return this.stop();
-        const generation = this.generation;
-        const policy = this.policy;
-        clearInterval(this.timer);
-        this.lease = undefined;
-        this.activePlan = undefined;
-        this.modelRevision++;
-        this.modelTiming?.finish(false);
-        this.state = { ...this.state, mode: 'finishing', status: 'Finishing training…', action: NEUTRAL, source: null,
-            finishingHandoff: false, plan: null };
-        this.finishing = this.output.release().then(async () => {
-            if (generation !== this.generation) return;
-            await this.finishBufferedTraining(policy);
-            if (generation === this.generation) this.endSession('Training finished. Controller released.', policy.steps);
-        }).catch(async (error) => {
-            if (generation === this.generation) await this.stop(error instanceof Error ? error.message : 'Controller failed.');
-        });
-        this.publish(this.state);
-        return this.finishing;
-    }
-
-    private endSession(status: string, steps = this.state.steps) {
+    async stop(status = 'Stopped. Controller released.'): Promise<void> {
         this.generation++;
-        this.finishing = undefined;
         this.modelRevision++;
-        this.learningRevision++;
         clearInterval(this.timer);
         this.modelTiming?.finish(false);
         this.discardPrevious();
         this.lease = undefined;
         this.memory.reset();
-        this.state = { ...this.state, mode: 'idle', status, steps, action: NEUTRAL, source: null,
-            finishingHandoff: false, plan: null };
+        this.state = { ...this.state, mode: 'idle', status, action: NEUTRAL, source: null, plan: null };
         this.policy = undefined;
         this.publish(this.state);
-    }
-
-    async stop(status = 'Stopped. Controller released.'): Promise<void> {
-        this.endSession(status);
         const generation = this.generation;
         try { await this.output.release(); }
         catch (error) {
@@ -251,10 +210,8 @@ export class DrivingTrainingLoop {
     }
 
     private driverStatus() {
-        if (this.state.source === 'manual') return this.state.finishingHandoff
-            ? 'Human control • finishing earlier AI learning' : 'Human control • learning off';
-        if (this.state.mode === 'training' && this.trainingTarget === 'dynamics-only') return 'AI control • dynamics training';
-        return this.state.mode === 'training' ? 'AI control • soft actor–critic' : 'AI control • fixed policy';
+        if (this.state.source === 'ai' && this.state.mode === 'exploration') return 'AI control • random exploration • learning off';
+        return this.state.source === 'manual' ? 'Human control • learning off' : 'AI control • fixed policy';
     }
 
     private discardPrevious() {
@@ -272,11 +229,8 @@ export class DrivingTrainingLoop {
     private discardPlans() {
         this.forwardBlockHandled = false;
         this.controlChanges = new DrivingControlChanges();
-        this.consequences.reset();
-        for (const plan of this.plans) {
-            if (!this.learningDecisions.has(plan.decision)) this.policy?.releaseDecision(plan.decision);
-        }
-        this.plans = [];
+        this.pendingChanges = [];
+        this.lastCommand = undefined;
         this.activePlan = undefined;
     }
 
@@ -284,29 +238,12 @@ export class DrivingTrainingLoop {
         if (source === this.state.source) return;
         const lease = this.output.acquire(source);
         const firstWrite = firstAction && lease.apply(firstAction);
-        const learning = source === 'manual' && this.policy && this.state.mode === 'training'
-            ? this.finishBufferedTraining(this.policy, firstWrite) : undefined;
         this.modelRevision++;
         this.modelTiming?.finish(false);
         this.selector.source = source;
         this.discardPrevious();
         this.memory.reset();
         this.shiftReleaseAt = 0;
-        // Drain captured AI training independently of the human's controller lease.
-        this.grantControl(source, lease, Boolean(learning));
-        if (learning) {
-            const generation = this.generation;
-            void learning.then(() => {
-                if (generation !== this.generation || !this.state.finishingHandoff) return;
-                this.state = { ...this.state, finishingHandoff: false };
-                this.state.status = this.driverStatus();
-                this.publish(this.state);
-            });
-        }
-        return firstWrite;
-    }
-
-    private grantControl(source: ControlSource, lease: ControlLease, finishingHandoff: boolean) {
         const returningToAI = this.state.source === 'manual' && source === 'ai';
         this.lease = lease;
         this.controlChangedAt = this.now();
@@ -320,41 +257,10 @@ export class DrivingTrainingLoop {
                 if (lease === this.lease) return this.stop(error instanceof Error ? error.message : 'Controller failed.');
             });
         }
-        this.state = { ...this.state, source, finishingHandoff, action: NEUTRAL, plan: null, reward: null };
+        this.state = { ...this.state, source, action: NEUTRAL, plan: null, reward: null };
         this.state.status = this.driverStatus();
         this.publish(this.state);
-    }
-
-    private finishBufferedTraining(policy: DrivingPolicy, firstManualWrite?: Promise<boolean>) {
-        const pending = this.handoffWork ?? (this.modelLease && this.modelWork);
-        const batches = this.consequences.finish();
-        if (!pending && !batches.length) return;
-        const generation = this.generation, revision = this.learningRevision;
-        const active = () => generation === this.generation && revision === this.learningRevision;
-        let work!: Promise<void>;
-        work = (async () => {
-            try {
-                // Give vJoy the triggering input before submitting any buffered training.
-                // The control path handles write errors and cancels this work if necessary.
-                if (firstManualWrite) await firstManualWrite.catch(() => undefined);
-                await pending;
-                if (!active()) return;
-                for (const batch of batches) {
-                    if (!active()) return;
-                    await this.trainConsequences(policy, batch, active);
-                }
-                if (active()) {
-                    this.state = { ...this.state, steps: policy.steps };
-                    this.publish(this.state);
-                }
-            } catch (error) {
-                if (active()) await this.stop(error instanceof Error ? error.message : 'Training failed.');
-            } finally {
-                if (this.handoffWork === work) this.handoffWork = undefined;
-            }
-        })();
-        this.handoffWork = work;
-        return work;
+        return firstWrite;
     }
 
     private observationError(input: ObservationResult): string | undefined {
@@ -396,7 +302,7 @@ export class DrivingTrainingLoop {
         try {
             const manual = this.readManual ? await this.readManual(this.selector.source) : null;
             if (generation !== this.generation || lease !== this.lease) return false;
-            const selected = this.selector.select(manual, () => Boolean(policy && !this.state.finishingHandoff && !readInputError()));
+            const selected = this.selector.select(manual, () => Boolean(policy && !readInputError()));
             const firstWrite = this.changeSource(selected.source, selected.action);
             lease = this.lease;
             if (!lease || !selected.action) return Boolean(lease);
@@ -457,7 +363,6 @@ export class DrivingTrainingLoop {
             if (inputError || !input.observation) {
                 // Keep polling with the same policy, but discard the interrupted transition.
                 this.modelRevision++;
-                this.learningRevision++;
                 this.modelTiming?.finish(false);
                 this.discardPrevious();
                 this.memory.reset();
@@ -471,9 +376,9 @@ export class DrivingTrainingLoop {
             }
             const observation = { ...input.observation };
             const telemetry = input.telemetry && input.telemetry.measuredAt > this.controlChangedAt ? input.telemetry : undefined;
-            this.measuredSpeedKmh = telemetry?.speed ?? observation.speed;
             const gearReading = telemetry && telemetry.measuredAt >= observation.measuredAt ? telemetry : observation;
             if (gearReading.measuredAt > this.controlChangedAt && (!this.measuredGear || gearReading.measuredAt >= this.measuredGear.measuredAt)) {
+                this.measuredSpeedKmh = gearReading.speed;
                 if (gearReading.gear !== 0 || gearReading.gearAvailable === false) {
                     this.uncommandedNeutralAt = undefined;
                 } else if (this.measuredGear && this.measuredGear.gearAvailable !== false && this.measuredGear.gear > 0) {
@@ -490,9 +395,8 @@ export class DrivingTrainingLoop {
                 && observation.measuredAt > this.controlChangedAt
                 && (!previous || (observation.capturedAt > previous.observation.measuredAt
                     && observation.measuredAt > previous.observation.measuredAt));
-            // Consequences and history advance on every fresh observation, even
-            // while the model is waiting for training or inference to finish.
-            if (fresh && policy) this.collectConsequences(policy, observation, input.historicalObservations);
+            // Score fresh observations and keep history current during pending inference.
+            if (fresh && policy) this.collectObservation(policy, observation, input.historicalObservations);
             if (this.previous && this.previous.input.history.length < DRIVING_HISTORY_FRAMES) {
                 if (!await lease.apply(NEUTRAL) || generation !== this.generation || lease !== this.lease) return;
                 this.state = { ...this.state, action: NEUTRAL, plan: null,
@@ -506,68 +410,60 @@ export class DrivingTrainingLoop {
                 if (!await this.planWrite) return;
             }
             // An old owner's model work may still be finishing.
-            if (this.modelLease || this.handoffWork) {
+            if (this.modelLease) {
                 if (this.modelLease !== lease) await lease.apply(this.state.action);
                 return;
             }
-            const training = this.state.mode === 'training';
             const sample = this.previous;
-            // A reverse plan can start or expire between camera frames. Reuse the
-            // last sample for those changes only while the input accepts its frame.
-            const frameStillValid = sample?.observation.capturedAt === observation.capturedAt;
-            const reversing = this.activePlan?.reverseIntervalSeconds !== undefined;
-            const startReverse = frameStillValid && !reversing && this.shouldExploreReverse(this.now());
-            const infer = sample !== undefined && (startReverse || ((sample.observation.capturedAt > this.lastInferenceFrame
-                || (frameStillValid && reversing)) && this.planRefreshDue(sample, training)));
-            // Learning stays on its own schedule even when no new plan is due.
-            if (!sample || (!infer && !(training && this.consequences.hasReady))) {
+            if (!sample || !this.planRefreshDue(sample, observation)) {
                 if (!this.activePlan && !await lease.apply(this.state.action)) return;
                 if (generation === this.generation) this.publish(this.state);
                 return;
             }
             if (!policy) return;
-            this.modelWork = this.updateModel(policy, sample, lease, infer);
+            void this.runInference(policy, sample, lease);
         } catch (error) {
             if (generation === this.generation && lease === this.lease) await this.stop(error instanceof Error ? error.message : 'Controller failed.');
         } finally { this.controlBusy = false; this.planWrite = undefined; }
     }
 
-    private planRefreshDue(sample: TrainingSample, training: boolean) {
+    private planRefreshDue(sample: LiveSample, observation: DrivingObservation) {
         const plan = this.activePlan;
-        if (!plan) return true;
-        if (!training) {
-            if (!plan.decision.mpcPlan) return true;
-            const firstStepSeconds = Math.min(plan.decision.plan[1]?.timeSeconds ?? Infinity, DRIVING_MPC_STEP_SECONDS);
-            return sample.observation.measuredAt - plan.startedAt >= firstStepSeconds * 1000;
+        const unused = sample.observation.capturedAt > this.lastInferenceFrame;
+        if (this.state.mode === 'exploration' && plan) {
+            // A blocked car can start or finish its reverse interval between camera frames.
+            const validFrame = sample.observation.capturedAt === observation.capturedAt;
+            if (plan.reverseIntervalSeconds !== undefined) {
+                return (unused || validFrame) && this.now() - plan.startedAt >= plan.reverseIntervalSeconds * 1000;
+            }
+            return unused || (validFrame && this.shouldExploreReverse(this.now()));
         }
-        const interval = plan.reverseIntervalSeconds ?? this.config.learning.explorationPlanIntervalSeconds;
-        return this.now() - plan.startedAt >= interval * 1000;
+        if (!unused) return false;
+        if (!plan?.mpcPlan) return true;
+        const firstStepSeconds = Math.min(plan.steps[1]?.timeSeconds ?? Infinity, DRIVING_MPC_STEP_SECONDS);
+        return sample.observation.measuredAt - plan.startedAt >= firstStepSeconds * 1000;
     }
 
     private shouldExploreReverse(now: number) {
-        if (this.state.mode !== 'training' || !this.config.learning.reverseExplorationEnabled
+        if (this.state.mode !== 'exploration' || !this.config.learning.reverseExplorationEnabled
             || this.forwardBlockHandled || !this.blockedMotion.isForwardBlocked(now)) return false;
-        const reading = this.freshMeasuredGear(now);
-        return reading !== undefined && reading.gear > 0;
+        const reading = this.availableGear();
+        return reading !== undefined && reading.gear > 0 && now - reading.measuredAt <= this.config.runtime.telemetryMaxAgeMs;
     }
 
-    private scoreReward(previous: DrivingObservation, current: DrivingObservation,
-        controlChanges?: ControlChanges) {
-        return drivingReward(previous, current, this.config, this.readImpact?.(previous, current), controlChanges,
-            this.blockedMotion.penaltyBetween(previous.measuredAt, current.measuredAt));
+    private throttleExplorationLimited() {
+        return this.state.mode === 'exploration' && this.measuredSpeedKmh >= this.config.learning.throttleExplorationSpeedLimitKmh;
     }
 
-    private freshMeasuredGear(now: number) {
-        const reading = this.measuredGear;
-        if (reading && reading.gearAvailable !== false && isDrivingGear(reading.gear)
-            && now - reading.measuredAt <= this.config.runtime.telemetryMaxAgeMs) return reading;
+    private availableGear(reading = this.measuredGear) {
+        if (reading && reading.gearAvailable !== false && isDrivingGear(reading.gear)) return reading;
     }
 
     private shiftRetryDelay() { return Math.max(250, 2 * this.config.actions.shiftPulseMs); }
 
     private gearForNextPulse(target: number) {
         const now = this.now();
-        const reading = this.freshMeasuredGear(now);
+        const reading = this.availableGear();
         // Let the automatic gearbox reach first before requesting reverse.
         if (!reading || reading.gear > 1 || drivingTargetGear(reading.gear) === target
             || this.state.action.shiftUp || this.state.action.shiftDown || now < this.gearShiftReadyAt) return;
@@ -580,32 +476,26 @@ export class DrivingTrainingLoop {
         return reading.gear;
     }
 
-    private throttleExplorationLimited() {
-        return this.state.mode === 'training' && this.measuredSpeedKmh >= this.config.learning.throttleExplorationSpeedLimitKmh;
-    }
-
     private async applyPlan(plan: ExecutedPlan, lease: ControlLease) {
         const now = this.now();
-        const elapsed = Math.max(0, (now - plan.startedAt) / 1000);
-        const receding = this.state.mode === 'evaluation' && plan.decision.mpcPlan;
-        let step = 0;
-        if (!receding) {
-            while (step + 1 < plan.decision.plan.length && plan.decision.plan[step + 1].timeSeconds <= elapsed) step++;
+        const elapsed = Math.max(0, (now - plan.forecastAt) / 1000);
+        const receding = this.state.mode === 'evaluation' && plan.mpcPlan;
+        let step = receding ? plan.lastStep ?? 0 : 0;
+        // Receding-horizon evaluation holds the first command it actually selected until replanning.
+        if (!receding || plan.lastStep === undefined) {
+            while (step + 1 < plan.steps.length && plan.steps[step + 1].timeSeconds <= elapsed) step++;
         }
-        const previous = plan.executions[plan.executions.length - 1];
-        const sameStep = step === previous?.step;
-        const selected = plan.decision.plan[step];
-        const next = receding ? undefined : plan.decision.plan[step + 1];
+        const selected = plan.steps[step];
+        const next = receding ? undefined : plan.steps[step + 1];
         const nextWeight = next ? (elapsed - selected.timeSeconds) / (next.timeSeconds - selected.timeSeconds) : 0;
-        const outgoing = this.plans[this.plans.length - 1];
-        const previousCommand = previous ?? outgoing?.executions[outgoing.executions.length - 1];
-        const gear = plan.decision.explorationGearAt?.(elapsed) ?? selected.action.gear;
+        const gear = plan.explorationGearAt?.(elapsed) ?? selected.action.gear;
         const action = {
             pedal: next ? selected.action.pedal + (next.action.pedal - selected.action.pedal) * nextWeight : selected.action.pedal,
             steering: next ? selected.action.steering + (next.action.steering - selected.action.steering) * nextWeight : selected.action.steering,
             gear,
         };
         if (action.pedal > 0 && this.throttleExplorationLimited()) {
+            // Cap the extra throttle from sampling, preserving the policy's own command.
             const preferred = Math.tanh(selected.means[0]);
             const nextPreferred = next ? Math.tanh(next.means[0]) : preferred;
             action.pedal = Math.min(action.pedal, Math.max(0, preferred + (nextPreferred - preferred) * nextWeight));
@@ -616,16 +506,14 @@ export class DrivingTrainingLoop {
             shiftDown: Boolean(this.state.action.shiftDown || (fromGear !== undefined && gear < fromGear)) };
         if (!await lease.apply(controls) || plan !== this.activePlan) return false;
         const appliedAt = this.now();
-        const controlChanges = previousCommand ? this.controlChanges.record(drivingControllerAction(previousCommand.action),
-            controls, appliedAt - previousCommand.appliedAt) : NEUTRAL;
-        if (previousCommand?.appliedAt === appliedAt) {
-            // Only the final command acknowledged in a tick receives duration credit.
-            controlChanges.steering += previousCommand.controlChanges.steering;
-            controlChanges.throttle += previousCommand.controlChanges.throttle;
+        if (this.lastCommand) {
+            const changes = this.controlChanges.record(this.lastCommand.controls, controls,
+                appliedAt - this.lastCommand.at, this.config.reward.pedalReversalWindowMs);
+            if (changes.steering || changes.pedal) this.pendingChanges.push({ at: appliedAt, ...changes });
         }
-        if (!plan.executions.length) plan.startedAt = appliedAt;
-        const gearWeight = sameStep && previous?.gear === gear ? 0 : 1;
-        plan.executions.push({ step, appliedAt, gear, gears: selected.gears, action, nextWeight, controlChanges, gearWeight });
+        this.lastCommand = { at: appliedAt, controls };
+        if (plan.lastStep === undefined) plan.startedAt = appliedAt;
+        plan.lastStep = step;
         if (fromGear !== undefined) {
             this.lastShift = { gear: fromGear, appliedAt };
             this.shiftReleaseAt = appliedAt + this.config.actions.shiftPulseMs;
@@ -635,153 +523,78 @@ export class DrivingTrainingLoop {
         return true;
     }
 
-    /** Attribute each observed interval to acknowledged controls, including an old
-     * plan's tail while its replacement was being computed. */
-    private planCredits(from: number, until: number) {
-        return this.plans.flatMap((plan) => {
-            const intervals = plan.executions.map((execution, i) => {
-                const end = plan.executions[i + 1]?.appliedAt ?? plan.endedAt ?? until;
-                const startedAt = Math.max(from, execution.appliedAt);
-                const duration = Math.max(0, Math.min(end, until) - startedAt);
-                return { execution, startedAt, duration };
-            }).filter(({ duration }) => duration > 0);
-            return intervals.map(({ execution, startedAt, duration }) => {
-                const { step, gear, gears, action, appliedAt, nextWeight, gearWeight } = execution;
-                const changed = appliedAt >= from;
-                // Each acknowledged command has its own consequence clock.
-                const credits: PlanStepCredit[] = [{ step, gear, gears, action, appliedAt, weight: 1 - nextWeight,
-                    gearWeight: changed ? gearWeight : 0 },
-                    ...(nextWeight > 0 ? [{ step: step + 1, gear, gears,
-                        action, appliedAt, weight: nextWeight, gearWeight: 0 }] : [])];
-                return { plan, startedAt, duration, credits, action, controlChanges: changed ? execution.controlChanges : NEUTRAL };
-            });
-        });
-    }
-
-    private async refreshPlan(policy: DrivingPolicy, sample: TrainingSample, lease: ControlLease,
+    private async refreshPlan(policy: DrivingPolicy, sample: LiveSample, lease: ControlLease,
         active: () => boolean, timing?: DrivingModelTimer) {
         this.lastInferenceFrame = sample.observation.capturedAt;
-        const training = this.state.mode === 'training';
         timing?.start('inference');
-        const decision = await policy.decideAsync(sample.input, training, AUTOMATIC_DIRECTIONS,
-            { throttleLimited: this.throttleExplorationLimited(), currentGear: this.freshMeasuredGear(this.now())?.gear });
-        if (!active()) { policy.releaseDecision(decision); return false; }
+        const exploring = this.state.mode === 'exploration';
+        const decision = await policy.decideAsync(sample.input, exploring ? 'random' : false, AUTOMATIC_DIRECTIONS,
+            { throttleLimited: this.throttleExplorationLimited(), currentGear: this.availableGear(sample.observation)?.gear });
+        // The plan is already on the CPU. Live driving never needs a backward pass.
+        policy.releaseDecision(decision);
+        if (!active()) return false;
         this.installingPlan = true;
         timing?.start('control');
         try {
             // Finish an acknowledged plan step before checking its remaining tail.
             await this.planWrite;
-            if (!active()) { policy.releaseDecision(decision); return false; }
+            if (!active()) return false;
+            const now = this.now();
+            // The capture clock includes Track Vision and policy latency. applyPlan
+            // selects the due controls, holding the final step beyond the horizon.
+            const forecastAt = sample.observation.capturedAt + (decision.forecastLeadMs ?? 0);
             const outgoing = this.activePlan;
             const tolerance = this.config.runtime.inferencePlanTolerance;
-            if (!training && outgoing && tolerance > 0 && !outgoing.decision.mpcPlan && !decision.mpcPlan) {
-                const elapsed = Math.max(0, (this.now() - outgoing.startedAt) / 1000);
-                if (elapsed < DRIVING_PLAN_REFRESH_SECONDS && !drivingPlanControlsDiffer(outgoing.decision.plan, elapsed,
-                    decision.plan, tolerance, outgoing.executions[outgoing.executions.length - 1]?.step)) {
-                    policy.releaseDecision(decision);
+            if (!exploring && outgoing && tolerance > 0 && !outgoing.mpcPlan && !decision.mpcPlan) {
+                const elapsed = (now - forecastAt) / 1000;
+                const outgoingElapsed = (now - outgoing.forecastAt) / 1000;
+                if (now - outgoing.startedAt < DRIVING_PLAN_REFRESH_SECONDS * 1000 && !drivingPlanControlsDiffer(
+                    outgoing.steps, outgoingElapsed, decision.plan, tolerance,
+                    outgoing.lastStep, elapsed)) {
                     return true;
                 }
             }
-            const now = this.now();
-            const plan: ExecutedPlan = { decision, startedAt: now, nextStateStep: 0, executions: [] };
+            const plan: ExecutedPlan = { steps: decision.plan, mpcPlan: decision.mpcPlan, forecastAt, startedAt: now };
             if (outgoing?.reverseIntervalSeconds === undefined && this.shouldExploreReverse(now)) {
                 const { reverseExplorationDurationSeconds, reverseSteeringExploration } = this.config.learning;
                 const steering = (2 * Math.random() - 1) * reverseSteeringExploration;
-                decision.plan = decision.plan.map((step) => ({ ...step, action: { pedal: 0.35, steering, gear: DRIVING_MIN_GEAR } }));
-                // Use the gear in each plan knot instead of the general sampler's gear buckets.
-                decision.explorationGearAt = undefined;
-                decision.mpcPlan = undefined;
+                plan.steps = decision.plan.map((step) => ({ ...step, action: { pedal: 0.35, steering, gear: DRIVING_MIN_GEAR } }));
                 plan.reverseIntervalSeconds = reverseExplorationDurationSeconds;
                 this.forwardBlockHandled = true;
+            } else if (exploring) {
+                plan.explorationGearAt = decision.explorationGearAt;
             }
             this.activePlan = plan;
-            if (!await this.applyPlan(plan, lease) || !active()) { policy.releaseDecision(decision); return false; }
-            if (outgoing) outgoing.endedAt = plan.startedAt;
-            this.plans.push(plan);
+            if (!await this.applyPlan(plan, lease) || !active()) return false;
             this.state = { ...this.state,
-                plan: decision.plan.map(({ timeSeconds, action, speedKmh, localVelocity }) => ({
+                plan: plan.steps.map(({ timeSeconds, action, speedKmh, localVelocity }) => ({
                     timeSeconds, action: { ...action }, speedKmh, localVelocity: [...localVelocity],
                 })) };
             return true;
-        } catch (error) { policy.releaseDecision(decision); throw error; }
-        finally { this.installingPlan = false; }
+        } finally { this.installingPlan = false; }
     }
 
-    /** Only one model operation runs at a time; controller polling never awaits it. */
-    private async updateModel(policy: DrivingPolicy, sample: TrainingSample, lease: ControlLease, infer: boolean) {
+    /** Controller polling continues while the next plan is computed. */
+    private async runInference(policy: DrivingPolicy, sample: LiveSample, lease: ControlLease) {
         this.modelLease = lease;
         const generation = this.generation, revision = this.modelRevision;
         const active = () => generation === this.generation && lease === this.lease && revision === this.modelRevision;
-        const learningRevision = this.learningRevision;
-        const learningActive = () => generation === this.generation && learningRevision === this.learningRevision;
         const timing = this.profilingEnabled
-            ? new DrivingModelTimer(sample.observation.capturedAt, 'ai', this.state.mode === 'training') : undefined;
+            ? new DrivingModelTimer(sample.observation.capturedAt, 'ai') : undefined;
         this.modelTiming = timing;
         try {
             if (timing) timing.historyLength = sample.input.history.length;
-            if (!active()) return;
-            // Refresh control before learning from earlier executed actions.
-            if (infer) {
-                if (!await this.refreshPlan(policy, sample, lease, active, timing) || !active()) return;
-                timing?.end();
-                this.state = { ...this.state, status: this.driverStatus() };
-                this.publish(this.state);
-            }
-            // The controller continues advancing the selected plan while this
-            // bounded update consumes a previous action's rolling consequences.
-            const batch = this.state.mode === 'training' ? this.consequences.take() : undefined;
-            if (batch) {
-                timing?.start('learning');
-                await this.trainConsequences(policy, batch, learningActive, timing && (() => timing.start('learningWait')));
-                timing?.end();
-            }
+            if (!await this.refreshPlan(policy, sample, lease, active, timing) || !active()) return;
+            timing?.end();
+            this.state = { ...this.state, status: this.driverStatus() };
+            this.publish(this.state);
             if (active()) timing?.finish(true);
         } catch (error) {
-            if (active() || (learningActive() && (this.handoffWork || this.state.mode === 'finishing'))) {
-                await this.stop(error instanceof Error ? error.message : 'Training failed.');
-            }
-        } finally { timing?.finish(false); this.modelLease = undefined; this.installingPlan = false; }
+            if (active()) await this.stop(error instanceof Error ? error.message : 'Inference failed.');
+        } finally { timing?.finish(false); this.modelLease = undefined; }
     }
 
-    private async trainConsequences(policy: DrivingPolicy, batch: DrivingConsequenceBatch, active: () => boolean, onSubmitted?: () => void) {
-        const decisions = new Set(batch.sequence.flatMap(({ samples }) => samples.map(({ decision }) => decision)));
-        decisions.forEach((decision) => this.learningDecisions.add(decision));
-        try {
-            await policy.trainBatchAsync(() => policy.learnSequenceAsync(batch.sequence, batch.input, active), onSubmitted);
-            if (active()) {
-                this.state = { ...this.state, steps: policy.steps };
-                this.publish(this.state);
-            }
-        } finally {
-            decisions.forEach((decision) => {
-                this.learningDecisions.delete(decision);
-                policy.releaseDecision(decision);
-            });
-        }
-    }
-
-    /** Sample actual motion at knots reached while this plan was in control. */
-    private collectPlanStates(plan: ExecutedPlan, previous: DrivingObservation, current: DrivingObservation): DrivingPlanStateTarget[] {
-        const targets: DrivingPlanStateTarget[] = [];
-        const until = Math.min(current.measuredAt, plan.endedAt ?? Infinity);
-        const interval = current.measuredAt - previous.measuredAt;
-        while (plan.nextStateStep < plan.decision.plan.length) {
-            const step = plan.nextStateStep;
-            const due = plan.startedAt + plan.decision.plan[step].timeSeconds * 1000;
-            if (due > until) break;
-            plan.nextStateStep++;
-            if (due < previous.measuredAt) continue;
-            const fraction = (due - previous.measuredAt) / interval;
-            const interpolate = (from: number, to: number) => from + (to - from) * fraction;
-            const [x, y, z] = previous.localVelocity;
-            const [nextX, nextY, nextZ] = current.localVelocity;
-            targets.push({ step, speedKmh: interpolate(previous.speed, current.speed),
-                localVelocity: [interpolate(x, nextX), interpolate(y, nextY), interpolate(z, nextZ)] });
-        }
-        return targets;
-    }
-
-    private collectConsequences(policy: DrivingPolicy, observation: DrivingObservation,
+    private collectObservation(policy: DrivingPolicy, observation: DrivingObservation,
         history?: ObservationResult['historicalObservations']) {
         const previous = this.previous;
         const preceding = history?.map((frame, index) => {
@@ -789,16 +602,13 @@ export class DrivingTrainingLoop {
             return frame && next && frame.capturedAt > this.controlChangedAt && frame.measuredAt > this.controlChangedAt
                 && !this.positionJumped(frame.normalizedPosition, next.normalizedPosition) ? frame : null;
         });
-        const input = this.memory.encode(observation, preceding);
+        const input = this.memory.encode(observation, preceding, { historyByFrame: true });
         this.previous = { observation, input };
         this.lastFrame = observation.capturedAt;
         if (!previous) return;
         const elapsed = observation.measuredAt - previous.observation.measuredAt;
-        if ((previous.input.history.length === DRIVING_HISTORY_FRAMES && input.history.length < DRIVING_HISTORY_FRAMES)
-            || elapsed > this.config.runtime.maxTransitionSeconds * 1000
-            || observation.capturedAt - previous.observation.capturedAt > this.config.runtime.maxTransitionSeconds * 1000) {
+        if (previous.input.history.length === DRIVING_HISTORY_FRAMES && input.history.length < DRIVING_HISTORY_FRAMES) {
             this.modelRevision++;
-            this.learningRevision++;
             this.modelTiming?.finish(false);
             this.discardPlans();
             policy.resetExploration();
@@ -806,43 +616,28 @@ export class DrivingTrainingLoop {
             return;
         }
         if (previous.input.history.length < DRIVING_HISTORY_FRAMES) return;
-        const samples = this.planCredits(previous.observation.measuredAt, observation.measuredAt);
-        const duration = samples.reduce((sum, sample) => sum + sample.duration, 0);
-        const controlChanges = samples.reduce((sum, { controlChanges }) => ({
-            steering: sum.steering + controlChanges.steering, throttle: sum.throttle + controlChanges.throttle,
-            brake: sum.brake + controlChanges.brake,
-        }), { steering: 0, throttle: 0, brake: 0 });
-        const reward = this.scoreReward(previous.observation, observation, controlChanges);
-        // Keep the requested gear in each acknowledged command and the actual
-        // gear in the observation, including while the simulator is shifting.
-        if (this.state.mode === 'training' && duration >= elapsed * 0.9 && previous.observation.gearAvailable !== false
-            && observation.gearAvailable !== false && isDrivingGear(previous.observation.gear) && isDrivingGear(observation.gear)) {
-            const spans = samples.map(({ action, duration }) => ({ action, durationSeconds: duration / 1000 }));
-            policy.observeDynamicsSequence({ input: previous.input, next: input, reward: reward.total, elapsedSeconds: elapsed / 1000,
-                spans, currentGear: previous.observation.gear, nextGear: observation.gear });
+        // A long unobserved interval cannot supply a reliable reward.
+        const maxTransitionMs = this.config.runtime.maxTransitionSeconds * 1000;
+        if (elapsed > maxTransitionMs || observation.capturedAt - previous.observation.capturedAt > maxTransitionMs) {
+            this.controlChanges = new DrivingControlChanges();
+            this.pendingChanges = this.pendingChanges.filter(({ at }) => at >= observation.measuredAt);
+            this.state = { ...this.state, reward: null };
+            return;
         }
-        if (samples.length && this.state.mode === 'training' && this.trainingTarget === 'standard') this.consequences.add({
-            startedAt: previous.observation.measuredAt, endedAt: observation.measuredAt, reward: reward.total,
-            input: previous.input, next: input, nextGears: AUTOMATIC_DIRECTIONS, terminal: false,
-            samples: samples.map(({ plan, startedAt, credits, duration: held }) => {
-                const planStates = this.collectPlanStates(plan, previous.observation, observation);
-                return { decision: plan.decision, startedAt, credits, rewardShare: held / duration,
-                    ...(planStates.length ? { planStates } : {}) };
-            }),
-        }, input);
+        // An acknowledged change belongs to the first telemetry interval that spans it.
+        const controlChanges = { ...NO_CONTROL_CHANGES };
+        this.pendingChanges = this.pendingChanges.filter(({ at, steering, pedal }) => {
+            if (at >= observation.measuredAt) return true;
+            if (at >= previous.observation.measuredAt) {
+                controlChanges.steering += steering;
+                controlChanges.pedal += pedal;
+            }
+            return false;
+        });
+        const reward = drivingReward(previous.observation, observation, this.config,
+            this.readImpact?.(previous.observation, observation), controlChanges,
+            this.blockedMotion.penaltyBetween(previous.observation.measuredAt, observation.measuredAt));
         this.state = { ...this.state, reward, episodeReward: this.state.episodeReward + reward.total };
         this.publish(this.state);
-        this.plans = this.plans.filter((plan) => {
-            if (plan.endedAt !== undefined && plan.endedAt <= observation.measuredAt) {
-                if (!this.learningDecisions.has(plan.decision)) policy.releaseDecision(plan.decision);
-                return false;
-            }
-            // Retain the last acknowledged command at the boundary for its held
-            // duration, plus newer commands if the observation arrived late.
-            const next = plan.executions.findIndex(({ appliedAt }) => appliedAt > observation.measuredAt);
-            const keep = next < 0 ? plan.executions.length - 1 : Math.max(0, next - 1);
-            plan.executions = plan.executions.slice(keep);
-            return true;
-        });
     }
 }

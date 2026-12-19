@@ -1,4 +1,4 @@
-import { DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, DrivingModelConfig, drivingExplorationSigmas } from './driving-model-config';
+import { DRIVING_ANALOG_AXES, DRIVING_CRITIC_RETURN_SCALE, DRIVING_GEAR_COUNT, DrivingModelConfig, drivingExplorationSigmas } from './driving-model-config';
 import { drivingLearningRate } from './driving-update-shaders';
 import { drivingPlanStepOutputCount } from './driving-plan-state';
 
@@ -20,11 +20,11 @@ const BEHAVIOR_ACTION = 9u;
 const NOISE = BEHAVIOR_ACTION + AXES + 1u;
 const QCOLS = H + ACTIONS + 1u;
 const QSIZE = H * QCOLS + H + 1u;
+const RETURN_SCALE = ${DRIVING_CRITIC_RETURN_SCALE.toExponential()}f;
 const ALPHA = ${learning.entropyTemperature.toExponential()}f;
 const ACTOR_RATE = ${(learning.actorRate / rate).toExponential()}f;
 const CRITIC_RATE = ${(learning.criticRate / rate).toExponential()}f;
 const POLICY_LIMIT = ${learning.policyGradientLimit.toExponential()}f;
-const CRITIC_LIMIT = ${learning.criticGradientLimit.toExponential()}f;
 const TEMPERATURE = ${learning.shiftTemperature.toExponential()}f;
 // Retain the user-facing exploration controls as multipliers on learned spread.
 const STD_OFFSETS = vec2f(${drivingExplorationSigmas(config).map((sigma) => `${Math.log(sigma / 0.05).toExponential()}f`).join(', ')});
@@ -195,7 +195,7 @@ fn main() {
         let probability = samples[0].gearProbabilities[gear];
         let evaluation = 1u + gear;
         let q = min(values[evaluation * 2u], values[evaluation * 2u + 1u]);
-        let objective = (q - referenceQ) - ALPHA * log(max(probability, 1e-30));
+        let objective = (q - referenceQ) / RETURN_SCALE - ALPHA * log(max(probability, 1e-30));
         gearObjectives[gear] = objective; currentValue += probability * objective;
         if (probability > 0.0 && transition[4] > 0.0) {
             actionGradient += probability * criticActionGradient(evaluation);
@@ -205,20 +205,22 @@ fn main() {
     // Fit the critics once at the execution state. Future-slot passes consume
     // the same critics for policy improvement and need no bootstrap evaluation.
     if (slot == 0u) {
-        var bellmanTarget = transition[0];
+        var bellmanTarget = RETURN_SCALE * transition[0];
         if (transition[2] == 0.0 && ${learning.discount.toExponential()}f > 0.0) {
+            let scaledAlpha = RETURN_SCALE * ALPHA;
             var nextValue = 0.0;
             for (var gear = 0u; gear < GEARS; gear++) {
                 let p = samples[1].gearProbabilities[gear];
                 let pair = (NEXT_EVALUATION + gear) * 2u;
-                nextValue += p * (min(values[pair], values[pair + 1u]) - ALPHA * log(max(p, 1e-30)));
+                nextValue += p * (min(values[pair], values[pair + 1u]) - scaledAlpha * log(max(p, 1e-30)));
             }
-            bellmanTarget += pow(${learning.discount.toExponential()}f, transition[1] / ${learning.discountIntervalSeconds.toExponential()}f) * (nextValue - ALPHA * samples[1].logProbability);
+            bellmanTarget += pow(${learning.discount.toExponential()}f, transition[1] / ${learning.discountIntervalSeconds.toExponential()}f) * (nextValue - scaledAlpha * samples[1].logProbability);
         }
-        errors[0] = transition[6] * CRITIC_RATE * clamp(bellmanTarget - values[0], -CRITIC_LIMIT, CRITIC_LIMIT);
-        errors[1] = transition[6] * CRITIC_RATE * clamp(bellmanTarget - values[1], -CRITIC_LIMIT, CRITIC_LIMIT);
+        errors[0] = transition[6] * CRITIC_RATE * (bellmanTarget - values[0]);
+        errors[1] = transition[6] * CRITIC_RATE * (bellmanTarget - values[1]);
     }
-    // Ascend Q minus alpha * log(pi) through the fixed-noise action sample.
+    // Ascend Q minus alpha * log(pi) in reward units through the fixed-noise sample.
+    actionGradient /= RETURN_SCALE;
     for (var axis = 0u; axis < AXES; axis++) {
         let meanGradient = actionGradient[axis] * samples[0].actionMeanDerivative[axis] - ALPHA * samples[0].logProbabilityMeanGradient[axis];
         let logStdGradient = actionGradient[axis] * samples[0].actionLogStdDerivative[axis] - ALPHA * samples[0].logProbabilityLogStdGradient[axis];
@@ -288,7 +290,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 @group(0) @binding(2) var<storage, read> stats: array<f32>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-    if (id.x >= arrayLength(&weights) || stats[5] == 0.0 || stats[3] == 0.0) { return; }
+    if (id.x >= arrayLength(&targetWeights) || stats[5] == 0.0 || stats[3] == 0.0) { return; }
     targetWeights[id.x] += ${learning.targetTau.toExponential()}f * (weights[id.x] - targetWeights[id.x]);
 }`,
     };

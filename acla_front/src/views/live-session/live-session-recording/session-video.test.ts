@@ -15,6 +15,7 @@ const mockAdd = jest.fn();
 const mockAddVideoTrack = jest.fn();
 const mockMp4Format = jest.fn();
 let mockTarget: WritableStream<Uint8Array>;
+let mockEmitPacket: (packet: { timestamp: number }) => void;
 
 jest.mock('mediabunny', () => ({
     AppendOnlyStreamTarget: class {
@@ -29,7 +30,10 @@ jest.mock('mediabunny', () => ({
         cancel = mockCancel;
         addVideoTrack = mockAddVideoTrack;
     },
-    VideoSampleSource: class { add = mockAdd; },
+    VideoSampleSource: class {
+        constructor(options: { onEncodedPacket: typeof mockEmitPacket }) { mockEmitPacket = options.onEncodedPacket; }
+        add = mockAdd;
+    },
     VideoSample: class {
         constructor(frame: VideoFrame, timing: { timestamp: number; duration: number }) {
             Object.assign(this, { close: () => frame.close(), ...timing });
@@ -71,7 +75,7 @@ beforeEach(() => {
     mockStart.mockResolvedValue(undefined);
     mockFinalize.mockResolvedValue(undefined);
     mockCancel.mockResolvedValue(undefined);
-    mockAdd.mockResolvedValue(undefined);
+    mockAdd.mockImplementation(async sample => mockEmitPacket(sample));
     window.sessionVideo = {
         create: jest.fn().mockResolvedValue({ filePath: 'video.mp4', startedAt: 1, captureClockUs: CAPTURE_CLOCK_US }),
         append: jest.fn().mockResolvedValue(undefined), finish: jest.fn().mockResolvedValue(undefined),
@@ -103,7 +107,7 @@ it('records one telemetry snapshot at each encoded frame time on the MP4 clock',
     const invalid = frame(NaN);
     const adding = deferred();
     const encoded = deferred();
-    mockAdd.mockImplementationOnce(() => { adding.resolve(); return encoded.promise; });
+    mockAdd.mockImplementationOnce(async sample => { adding.resolve(); await encoded.promise; mockEmitPacket(sample); });
     const pending = capture();
     await sourceReady.promise;
     const firstTelemetry = publishTelemetry(1);
@@ -121,9 +125,9 @@ it('records one telemetry snapshot at each encoded frame time on the MP4 clock',
 
     expect(MediaStreamTrackProcessor).toHaveBeenCalledWith({ track: mockTrack, maxBufferSize: 1 });
     expect(mockMp4Format).toHaveBeenCalledWith({ fastStart: 'fragmented', minimumFragmentDuration: 1 });
-    expect(window.sessionVideo!.create).toHaveBeenCalledWith('telemetry.jsonl', true);
-    expect(mockAdd).toHaveBeenNthCalledWith(1, expect.objectContaining({ timestamp: 0, duration: 0.05 }));
-    expect(mockAdd).toHaveBeenNthCalledWith(2, expect.objectContaining({ timestamp: 0.065017, duration: 0.042 }));
+    expect(window.sessionVideo!.create).toHaveBeenCalledWith('telemetry.jsonl');
+    expect(mockAdd).toHaveBeenNthCalledWith(1, expect.objectContaining({ timestamp: 0, duration: 0.05 }), { keyFrame: true });
+    expect(mockAdd).toHaveBeenNthCalledWith(2, expect.objectContaining({ timestamp: 0.065017, duration: 0.042 }), { keyFrame: false });
     expect(mockAdd).toHaveBeenCalledTimes(2);
     expect(window.sessionVideo!.recordFrame).toHaveBeenNthCalledWith(1, 'video.mp4', 0, firstTelemetry);
     expect(window.sessionVideo!.recordFrame).toHaveBeenNthCalledWith(2, 'video.mp4', 0.065017, nextTelemetry);
@@ -155,6 +159,86 @@ it('starts the video clock with the first frame that has a nearby telemetry samp
     expect(mockAdd).toHaveBeenCalledTimes(1);
     expect(window.sessionVideo!.recordFrame).toHaveBeenCalledTimes(1);
     expect(window.sessionVideo!.recordFrame).toHaveBeenCalledWith('video.mp4', 0, telemetry);
+});
+
+it('omits unpaired frames in the middle without reusing telemetry, padding, or compressing time', async () => {
+    const pending = capture();
+    await sourceReady.promise;
+    const first = publishTelemetry(1, FIRST_FRAME_US, 17);
+    publishTelemetry(2, FIRST_FRAME_US + 30_000, 17);
+    const last = publishTelemetry(3, FIRST_FRAME_US + 150_000, 18);
+    const frames = [0, 30_000, 80_000, 150_000].map(delta => frame(FIRST_FRAME_US + delta));
+    const closed = deferred();
+    (frames[3].close as jest.Mock).mockImplementation(closed.resolve);
+    frames.forEach(value => sourceController.enqueue(value));
+    await closed.promise;
+    await pending.stop();
+
+    expect(mockAdd.mock.calls.map(([sample]) => sample.timestamp)).toEqual([0, 0.15]);
+    expect((window.sessionVideo!.recordFrame as jest.Mock).mock.calls).toEqual([
+        ['video.mp4', 0, first], ['video.mp4', 0.15, last],
+    ]);
+    frames.forEach(value => expect(value.close).toHaveBeenCalledTimes(1));
+    expect(window.sessionVideo!.finish).toHaveBeenCalledWith('video.mp4', true);
+});
+
+it('keeps a shrinking interval after a gap out of the MP4 keyframe boundary', async () => {
+    const now = jest.spyOn(performance, 'now').mockReturnValue(0);
+    const pending = capture();
+    await sourceReady.promise;
+    now.mockReturnValue(4000);
+    const offsets = [0, 2_020_000, 2_620_000, 3_040_000, 3_140_000, 3_270_000];
+    for (let i = 0; i < offsets.length; i++) {
+        const current = frame(FIRST_FRAME_US + offsets[i]);
+        const closed = deferred();
+        (current.close as jest.Mock).mockImplementation(closed.resolve);
+        publishTelemetry(i + 1, current.timestamp);
+        sourceController.enqueue(current);
+        await closed.promise;
+    }
+    await pending.stop();
+    expect(mockAdd.mock.calls.map(([, options]) => options.keyFrame)).toEqual([true, true, false, false, false, true]);
+    expect(mockAdd.mock.calls.map(([sample]) => sample.timestamp)).toEqual(offsets.map(delta => delta / 1e6));
+});
+
+it('writes telemetry in presentation order even if the first packet arrives last during finalization', async () => {
+    mockAdd.mockResolvedValueOnce(undefined);
+    const pending = capture();
+    await sourceReady.promise;
+    const first = publishTelemetry(1);
+    const second = publishTelemetry(2, FIRST_FRAME_US + 50_000);
+    const closed = deferred();
+    const next = frame(FIRST_FRAME_US + 50_000);
+    (next.close as jest.Mock).mockImplementation(closed.resolve);
+    sourceController.enqueue(frame(FIRST_FRAME_US));
+    sourceController.enqueue(next);
+    await closed.promise;
+    expect(window.sessionVideo!.recordFrame).not.toHaveBeenCalled();
+    mockFinalize.mockImplementationOnce(async () => mockEmitPacket({ timestamp: 0 }));
+    await pending.stop();
+    expect((window.sessionVideo!.recordFrame as jest.Mock).mock.calls).toEqual([
+        ['video.mp4', 0, first], ['video.mp4', 0.05, second],
+    ]);
+    expect(window.sessionVideo!.finish).toHaveBeenCalledWith('video.mp4', true);
+});
+
+it.each([
+    { packets: [], error: 'did not return every paired frame' },
+    { packets: [0, 0], error: 'no unique telemetry match' },
+    { packets: [0.05], error: 'no unique telemetry match' },
+])('does not publish missing, repeated, or unpaired encoder packets $packets', async ({ packets, error }) => {
+    mockAdd.mockImplementationOnce(async () => { packets.forEach(timestamp => mockEmitPacket({ timestamp })); });
+    const pending = capture();
+    await sourceReady.promise;
+    const current = frame(FIRST_FRAME_US);
+    const closed = deferred();
+    (current.close as jest.Mock).mockImplementation(closed.resolve);
+    publishTelemetry(1);
+    sourceController.enqueue(current);
+    await closed.promise;
+    await expect(pending.stop()).rejects.toThrow(error);
+    expect(window.sessionVideo!.recordFrame).not.toHaveBeenCalled();
+    expect(window.sessionVideo!.finish).toHaveBeenCalledWith('video.mp4', false);
 });
 
 it.each([
@@ -282,7 +366,7 @@ it('waits for pending MP4 bytes before finishing and splits writes at the bridge
     const append = window.sessionVideo!.append as jest.Mock;
     append.mockImplementationOnce(() => { writing.resolve(); return appending.promise; });
     const appending = deferred();
-    mockAdd.mockImplementationOnce(() => { adding.resolve(); return Promise.resolve(); });
+    mockAdd.mockImplementationOnce(async sample => { mockEmitPacket(sample); adding.resolve(); });
     mockFinalize.mockImplementationOnce(async () => {
         const writer = mockTarget.getWriter();
         await writer.write(new Uint8Array(512 * 1024 + 5));

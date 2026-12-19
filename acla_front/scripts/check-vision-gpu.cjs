@@ -6,15 +6,24 @@ const path = require('path');
 const http = require('http');
 const ts = require('typescript');
 const root = path.resolve(__dirname, '..');
-const source = path.join(root, 'src/views/live-session/track-vision');
-const files = ['vision-gpu-input', 'vision-gpu-depth', 'vision-gpu-segments', 'vision-gpu-queue', 'vision-decoding', 'vision-config', 'vision-colors', 'yolo-segmentation', 'track-position-model'];
-const modules = files.map((name) => `${JSON.stringify('./' + name)}: function(require, exports) {\n${ts.transpileModule(
-    fs.readFileSync(path.join(source, name + '.ts'), 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } },
+const live = 'views/live-session/track-vision/';
+const shared = ['vision-gpu-input', 'vision-gpu-depth', 'vision-gpu-segments', 'vision-gpu-queue',
+    'vision-decoding', 'vision-config', 'vision-colors', 'yolo-segmentation'];
+const files = [...shared.map(name => 'common/vision/' + name), live + 'vision-config', live + 'track-position-model'];
+const modules = files.map((id) => `${JSON.stringify(id)}: function(require, exports) {\n${ts.transpileModule(
+    fs.readFileSync(path.join(root, 'src', id + '.ts'), 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } },
 ).outputText}\n}`).join(',');
 // Position checks construct the model with an inspecting session, without fetching backend weights.
-const bundle = `const modules = {${modules}, './backend-vision-model': () => {}, './vision-assets': () => {},
-    './track-vision-model': (_require, exports) => { exports.GpuInferenceError = Error; }}, cache = {}; function require(id) {
-    if (!cache[id]) { cache[id] = {}; modules[id](require, cache[id]); } return cache[id]; }`;
+const bundle = `const modules = {${modules}, '${live}backend-vision-model': () => {}, 'common/vision/vision-assets': () => {},
+    '${live}track-vision-model': (_require, exports) => { exports.GpuInferenceError = Error; }}, cache = {};
+    function require(id) {
+        if (!cache[id]) {
+            const base = id.slice(0, id.lastIndexOf('/') + 1);
+            cache[id] = {};
+            modules[id](name => require(name.startsWith('./') ? base + name.slice(2) : name), cache[id]);
+        }
+        return cache[id];
+    }`;
 const server = http.createServer((req, res) => {
     const relative = decodeURIComponent(new URL(req.url, 'http://localhost').pathname).slice(1);
     const filename = path.resolve(root, relative);
@@ -25,11 +34,11 @@ const server = http.createServer((req, res) => {
     stream.on('error', () => res.writeHead(404).end()); stream.pipe(res);
 });
 async function checks() {
-    const { VisionGpuInput, imageGeometry } = require('./vision-gpu-input');
-    const { GpuDepth, readDepthValues } = require('./vision-gpu-depth');
-    const { GpuSegments, GpuLayeredSegments, readSegmentInstances } = require('./vision-gpu-segments');
-    const { decodeSegments } = require('./vision-decoding');
-    const { TrackPositionModel } = require('./track-position-model');
+    const { VisionGpuInput, imageGeometry } = require('common/vision/vision-gpu-input');
+    const { GpuDepth, readDepthValues } = require('common/vision/vision-gpu-depth');
+    const { GpuSegments, GpuLayeredSegments, readSegmentInstances } = require('common/vision/vision-gpu-segments');
+    const { decodeSegments } = require('common/vision/vision-decoding');
+    const { TrackPositionModel } = require('views/live-session/track-vision/track-position-model');
     const assert = (condition, text) => { if (!condition) throw new Error(text); };
     const close = (actual, expected, label) => assert(Math.abs(actual - expected) < 0.00001, `${label}: ${actual} != ${expected}`);
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
@@ -191,6 +200,11 @@ async function checks() {
     const geometry = imageGeometry(frame, 8, true);
     preprocessor.prepare(frame, geometry, true);
     const input = await download(preprocessor.tensor.gpuBuffer, 192);
+    const offscreen = new OffscreenCanvas(frame.width, frame.height);
+    offscreen.getContext('2d').drawImage(frame, 0, 0);
+    preprocessor.prepare(offscreen, imageGeometry(offscreen, 8, true), true);
+    const workerInput = await download(preprocessor.tensor.gpuBuffer, 192);
+    workerInput.forEach((value, index) => close(value, input[index], 'Offscreen recorded frame preprocessing'));
     const mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225];
     [1, 128 / 255, 64 / 255].forEach((channel, i) => {
         close(input[i * 64 + 24], (channel - mean[i]) / std[i], 'RGB/CHW normalization');

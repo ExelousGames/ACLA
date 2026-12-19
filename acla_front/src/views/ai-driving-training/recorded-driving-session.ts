@@ -6,10 +6,15 @@ import type { CircuitMapDto } from 'views/circuit-maps/circuit-map-types';
 import type { LiveTelemetrySnapshot } from 'views/live-session/live-telemetry-store';
 import type { StandardTelemetrySample } from 'views/live-session/live-session-types';
 import type { DrivingHistoryCapture } from './driving-memory';
-import { DEFAULT_DRIVING_CONFIG, type DrivingModelConfig } from './driving-model-config';
+import { DEFAULT_DRIVING_CONFIG, DRIVING_HISTORY_FRAMES, type DrivingModelConfig } from './driving-model-config';
 import { readDrivingObservation, readDrivingObservationMetadata, type ObservationMetadataResult, type ObservationResult } from './driving-observation';
-import { inspectDrivingReference } from './driving-reference';
-import { isDrivingVisionFrame, sameDrivingVisionLabels, type DrivingVisionFrame } from './driving-vision-frame';
+import type { DrivingVisionFrame } from './driving-vision-frame';
+
+/** A human judgment about the clip, kept separate from the model's observations. */
+export type RecordedClipOutcome = 'success' | 'failed';
+export function isRecordedClipOutcome(value: unknown): value is RecordedClipOutcome {
+    return value === 'success' || value === 'failed';
+}
 
 export interface RecordedDrivingRow {
     sample: StandardTelemetrySample;
@@ -81,6 +86,17 @@ function selectReplayTelemetry(sample: StandardTelemetrySample): StandardTelemet
         .map((field) => [field, sample[field]]));
 }
 
+/** Keep source XYZ in the evaluation reference and out of replay observation fields. */
+export function projectRecordedReplayRow(row: RecordedDrivingRow, game: DesktopGame): RecordedDrivingRow {
+    const trajectory = game === 'acc' ? recordedPlayerTrajectory(row) : undefined;
+    return { ...row, sample: selectReplayTelemetry(row.sample), trajectory };
+}
+
+/** A clip starts at an arbitrary source row index. */
+export function previousRecordedDrivingRow({ rows }: RecordedDrivingSession, { index }: RecordedDrivingRow) {
+    return rows[index - (rows[0]?.index ?? 0) - 1];
+}
+
 function createRecordedDrivingParser(fallbackGame: DesktopGame, projectSample?: typeof selectReplayTelemetry) {
     if (!isDesktopGame(fallbackGame)) throw new Error('Choose the simulator used for this recording.');
     const rows: RecordedDrivingRow[] = [];
@@ -136,14 +152,14 @@ export function parseRecordedDrivingSession(text: string, fallbackGame: DesktopG
     return parser.finish();
 }
 
-/** Imports buffered UTF-8 telemetry and retains the fields used for seeking and training. */
+/** Imports buffered UTF-8 telemetry, optionally retaining complete source rows. */
 export async function parseRecordedDrivingSessionStream(stream: ReadableStream<Uint8Array>, fallbackGame: DesktopGame,
-    signal?: AbortSignal): Promise<RecordedDrivingSession> {
+    signal?: AbortSignal, { fullRows = false }: { fullRows?: boolean } = {}): Promise<RecordedDrivingSession> {
     const checkAbort = () => {
         if (signal?.aborted) throw new DOMException('Recording operation cancelled.', 'AbortError');
     };
     checkAbort();
-    const parser = createRecordedDrivingParser(fallbackGame, selectReplayTelemetry);
+    const parser = createRecordedDrivingParser(fallbackGame, fullRows ? undefined : selectReplayTelemetry);
     // Keep BOM handling in the shared line parser.
     const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
     const reader = stream.getReader();
@@ -195,7 +211,7 @@ export function findRecordedGearShifts({ rows }: RecordedDrivingSession, maxSeco
     return shifts;
 }
 
-function firstFrameAfter(rows: RecordedDrivingRow[], seconds: number) {
+function firstFrameAfter(rows: readonly { timeSeconds: number }[], seconds: number) {
     let low = 0, high = rows.length;
     while (low < high) {
         const middle = Math.floor((low + high) / 2);
@@ -206,7 +222,7 @@ function firstFrameAfter(rows: RecordedDrivingRow[], seconds: number) {
 }
 
 /** Finds the pair for a decoded media timestamp, allowing one microsecond of clock rounding. */
-export function findRecordedFrameTelemetry({ rows }: RecordedDrivingSession, videoSeconds: number): RecordedDrivingRow | null {
+export function findRecordedFrameTelemetry<T extends { timeSeconds: number }>({ rows }: { rows: readonly T[] }, videoSeconds: number): T | null {
     if (!finite(videoSeconds) || videoSeconds < 0) return null;
     const next = firstFrameAfter(rows, videoSeconds);
     const before = rows[next - 1], after = rows[next];
@@ -218,33 +234,54 @@ export function findRecordedFrameTelemetry({ rows }: RecordedDrivingSession, vid
 }
 
 /** Finds the paired frame covering a playhead position inside the video. */
-export function findRecordedTelemetryAtTime({ rows }: RecordedDrivingSession, videoSeconds: number): RecordedDrivingRow | null {
+export function findRecordedTelemetryAtTime<T extends { timeSeconds: number }>({ rows }: { rows: readonly T[] }, videoSeconds: number): T | null {
     if (!finite(videoSeconds) || videoSeconds < 0) return null;
     return rows[firstFrameAfter(rows, videoSeconds + 1e-9) - 1] ?? null;
+}
+
+export type RecordedReplayRole = 'history' | 'origin';
+type RecordedFrameRequest = { time: number; rowIndex: number; replayRole: RecordedReplayRole; sampleSeconds?: number };
+const REPLAY_FRAME_SECONDS = 0.1;
+const REPLAY_TIME_TOLERANCE_SECONDS = 1e-7;
+const PAIRED_FRAME_SEEK_TOLERANCE_SECONDS = 1e-6;
+
+/** Schedule 100 ms origins and the native telemetry predecessors needed by those origins. */
+export function recordedFrameRequests(session: { rows: readonly Pick<RecordedDrivingRow, 'index' | 'timeSeconds' | 'segment'>[] },
+    start: number, end: number): RecordedFrameRequest[] {
+    if (end - start < REPLAY_FRAME_SECONDS - REPLAY_TIME_TOLERANCE_SECONDS) return [];
+    const { rows } = session;
+    const first = rows[0]?.index ?? 0;
+    const scheduled = new Map<number, number | null>();
+    const lastTick = Math.floor((end - start + REPLAY_TIME_TOLERANCE_SECONDS) / REPLAY_FRAME_SECONDS);
+    for (let tick = 0; tick <= lastTick; tick++) {
+        const time = Math.min(start + tick * REPLAY_FRAME_SECONDS, end);
+        const row = findRecordedTelemetryAtTime(session, time);
+        if (!row) continue;
+        if (typeof scheduled.get(row.index) !== 'number') scheduled.set(row.index, time);
+        for (let back = 1; back <= DRIVING_HISTORY_FRAMES; back++) {
+            const previous = rows[row.index - first - back];
+            if (!previous || previous.segment !== row.segment) break;
+            if (!scheduled.has(previous.index)) scheduled.set(previous.index, null);
+        }
+    }
+    return Array.from(scheduled).sort(([a], [b]) => a - b).map(([rowIndex, sampleSeconds]) => {
+        const { timeSeconds } = rows[rowIndex - first];
+        const nextTime = rows[rowIndex - first + 1]?.timeSeconds ?? Infinity;
+        // Seeking uses the sample at or before the request. Allow for rounding without reaching the next frame.
+        const time = timeSeconds + Math.min(PAIRED_FRAME_SEEK_TOLERANCE_SECONDS, (nextTime - timeSeconds) / 2);
+        return sampleSeconds === null ? { time, rowIndex, replayRole: 'history' }
+            : { time, rowIndex, replayRole: 'origin', sampleSeconds };
+    });
 }
 
 const recordedSessionKey = (session: RecordedDrivingSession, row: RecordedDrivingRow): string =>
     JSON.stringify([session.id, row.segment, session.game, row.sample.Static_car_model, row.sample.Static_track]);
 const recordedError = (error: string): string => error.replace(/Live Map/g, 'Reference map').replace(/in Live Session/g, 'for this recording');
 
-/** Read a paired video predecessor with the metadata needed to detect sequence boundaries. */
+/** Replay tools that request an individual predecessor use the same encoder as plan origins. */
 export function readRecordedDrivingHistory(session: RecordedDrivingSession, row: RecordedDrivingRow | null, vision: DrivingVisionFrame | undefined,
     referenceLap: TopLapReferenceEntry | null, config: DrivingModelConfig, circuitMap: CircuitMapDto | null): RecordedHistoryResult {
-    if (!row) return { error: 'No telemetry is paired with this recorded frame. Choose another frame.' };
-    const { Static_car_model: car, Static_track: map, Graphics_status: status } = row.sample;
-    if (status !== ACC_STATUS.ACC_LIVE) {
-        return { error: 'This recorded telemetry sample is not marked as running (Graphics_status = 2).' };
-    }
-    if (!car || !map) return { error: 'Game, car and map are required.' };
-    if (!isDrivingVisionFrame(vision)) return { error: 'Invalid segmentation and depth features.' };
-    if (config.segmentationLabels.length && !sameDrivingVisionLabels(config.segmentationLabels, vision.classNames)) {
-        return { error: 'Track Vision segmentation labels or their order differ from this Kestrel checkpoint.' };
-    }
-    const { reference, error } = inspectDrivingReference(referenceLap, circuitMap);
-    if (!reference) return { error: recordedError(error) };
-    const capturedAt = row.timeSeconds * 1000;
-    return { observation: { capturedAt, measuredAt: capturedAt, session: recordedSessionKey(session, row), reference,
-        context: { game: session.game, car, map }, vision } };
+    return readRecordedDrivingObservation(session, row, vision, referenceLap, config.aggression, config, circuitMap);
 }
 
 /** Uses the recording's clock and vision features without touching the live telemetry store. */

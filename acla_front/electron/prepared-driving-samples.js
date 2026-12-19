@@ -7,6 +7,7 @@ const { constants, deflateRaw, inflateRaw } = require('zlib');
 
 const PREPARED_FOLDER = 'prepared-driving-samples';
 const MAX_BATCH_BYTES = 32 * 1024 * 1024;
+const MERGE_BUFFER_BYTES = 4 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
 // Each versioned file stores batches, the batch-end index and metadata, then the index length.
 const MAGIC = Buffer.from('KDSP0001');
@@ -136,15 +137,66 @@ async function readManifest(file) {
   return manifest;
 }
 
-function enqueue(sessions, token, operation) {
-  const session = sessions.get(token);
-  if (!session) return Promise.reject(new Error('The prepared samples session is closed.'));
-  const next = session.pending.then(() => {
-    if (!sessions.has(token)) throw new Error('The prepared samples session is closed.');
-    return operation(session);
+async function readBatch(file, batchEnds, index) {
+  if (!Number.isSafeInteger(index) || index < 0 || index >= batchEnds.length) throw new Error('Invalid prepared sample batch.');
+  const start = batchEnds[index - 1] ?? 0;
+  return decodeBatch(await readBytes(file, batchEnds[index] - start, start));
+}
+
+// Local offline tools only. The renderer always goes through the authorized IPC sessions below.
+async function openPreparedSamplesReader(folder) {
+  const filename = await currentGeneration(path.join(folder, 'samples.current'));
+  if (!filename || !(await fileInfo(filename))?.isFile()) throw invalidFile();
+  const file = await fs.open(filename, 'r');
+  try {
+    const { batchEnds, metadata } = await readManifest(file);
+    return {
+      generation: path.basename(filename, '.bin').slice('samples.'.length),
+      metadata, batchCount: batchEnds.length,
+      read: index => readBatch(file, batchEnds, index),
+      close: () => file.close(),
+    };
+  } catch (error) {
+    await file.close();
+    throw error;
+  }
+}
+
+function enqueue(sessions, tokens, operation) {
+  const selected = tokens.map(token => sessions.get(token));
+  if (selected.some(session => !session)) return Promise.reject(new Error('The prepared samples session is closed.'));
+  // Reserve both queues together for a merge so neither file can be closed mid-copy.
+  const next = Promise.all(selected.map(session => session.pending)).then(() => {
+    if (tokens.some(token => !sessions.has(token))) throw new Error('The prepared samples session is closed.');
+    return operation(...selected);
   });
-  session.pending = next.catch(() => {});
+  const pending = next.catch(() => {});
+  for (const session of selected) session.pending = pending;
   return next;
+}
+
+async function mergeBatches(owner, target, source, startBatch, batchCount) {
+  const endBatch = startBatch + batchCount;
+  if (target === source || target.pointer !== source.pointer) {
+    throw new Error('Merging requires separate prepared samples files in the same working folder.');
+  }
+  if (!Number.isSafeInteger(startBatch) || startBatch < 0 || !Number.isSafeInteger(batchCount) || batchCount <= 0
+    || endBatch > source.batchEnds.length) throw new Error('Invalid prepared sample batch range.');
+
+  // Copy the encoded range directly. Only advance the target index once the entire copy succeeds.
+  const start = source.batchEnds[startBatch - 1] ?? 0;
+  const end = source.batchEnds[endBatch - 1];
+  const shift = target.position - start;
+  const buffer = Buffer.allocUnsafe(Math.min(MERGE_BUFFER_BYTES, end - start));
+  for (let position = start; position < end;) {
+    if (owner.destroyed) throw new Error('The prepared samples session is closed.');
+    const { bytesRead } = await source.file.read(buffer, 0, Math.min(buffer.length, end - position), position);
+    if (!bytesRead) throw new Error('The prepared training samples file is incomplete.');
+    await writeBytes(target.file, buffer.subarray(0, bytesRead), position + shift);
+    position += bytesRead;
+  }
+  for (let index = startBatch; index < endBatch; index++) target.batchEnds.push(source.batchEnds[index] + shift);
+  target.position = end + shift;
 }
 
 async function discardWriter(owner, token, writer) {
@@ -177,26 +229,36 @@ function registerPreparedDrivingSamples({ ipcMain, getMainWindow }) {
       if (reader.generation.retired) await retire(reader.generation.path);
     }
   };
+  const createOwner = (sender) => {
+    const owner = { folders: new Set(), readers: new Map(), writers: new Map(), destroyed: false };
+    const clear = () => {
+      owner.destroyed = true;
+      owners.delete(sender);
+      sender.removeListener('destroyed', clear);
+      sender.removeListener('render-process-gone', clear);
+      sender.removeListener('did-start-navigation', navigate);
+      for (const token of owner.writers.keys()) {
+        void enqueue(owner.writers, [token], (writer) => discardWriter(owner, token, writer)).catch(() => {});
+      }
+      for (const token of owner.readers.keys()) {
+        void enqueue(owner.readers, [token], (reader) => closeReader(owner, token, reader)).catch(() => {});
+      }
+    };
+    // A reload or renderer crash can leave WebContents alive after all workers have gone away.
+    const navigate = (_event, _url, inPlace, isMainFrame) => { if (isMainFrame && !inPlace) clear(); };
+    sender.on('destroyed', clear);
+    sender.on('render-process-gone', clear);
+    sender.on('did-start-navigation', navigate);
+    owners.set(sender, owner);
+    return owner;
+  };
   const handle = (name, operation) => ipcMain.handle(`prepared-driving-samples-${name}`, async (event, ...args) => {
     const window = getMainWindow();
     if (!window || window.isDestroyed() || event.sender !== window.webContents
       || event.senderFrame !== window.webContents.mainFrame) {
       throw new Error('Prepared samples are available only in the main workspace.');
     }
-    let owner = owners.get(event.sender);
-    if (!owner) {
-      owner = { folders: new Set(), readers: new Map(), writers: new Map(), destroyed: false };
-      owners.set(event.sender, owner);
-      event.sender.once('destroyed', () => {
-        owner.destroyed = true;
-        for (const token of owner.writers.keys()) {
-          void enqueue(owner.writers, token, (writer) => discardWriter(owner, token, writer)).catch(() => {});
-        }
-        for (const token of owner.readers.keys()) {
-          void enqueue(owner.readers, token, (reader) => closeReader(owner, token, reader)).catch(() => {});
-        }
-      });
-    }
+    const owner = owners.get(event.sender) ?? createOwner(event.sender);
     return operation(owner, ...args);
   });
 
@@ -210,7 +272,7 @@ function registerPreparedDrivingSamples({ ipcMain, getMainWindow }) {
     const pointer = await pointerPath(owner, workFolder, true);
     const token = randomUUID();
     const generation = generationPath(pointer, token);
-    const file = await fs.open(generation, 'wx');
+    const file = await fs.open(generation, 'wx+');
     const writer = { pointer, generation, file, batchEnds: [], position: 0, pending: Promise.resolve() };
     if (owner.destroyed) {
       await discardWriter(owner, token, writer);
@@ -220,14 +282,18 @@ function registerPreparedDrivingSamples({ ipcMain, getMainWindow }) {
     return token;
   });
 
-  handle('append', (owner, token, samples) => enqueue(owner.writers, token, async (writer) => {
+  handle('append', (owner, token, samples) => enqueue(owner.writers, [token], async (writer) => {
     const bytes = await encodeBatch(samples);
     await writeBytes(writer.file, bytes, writer.position);
     writer.position += bytes.length;
     writer.batchEnds.push(writer.position);
   }));
 
-  handle('commit', (owner, token, metadata) => enqueue(owner.writers, token, async (writer) => {
+  handle('merge', (owner, targetToken, sourceToken, startBatch, batchCount) =>
+    enqueue(owner.writers, [targetToken, sourceToken], (target, source) =>
+      mergeBatches(owner, target, source, startBatch, batchCount)));
+
+  handle('commit', (owner, token, metadata) => enqueue(owner.writers, [token], async (writer) => {
     if (!writer.batchEnds.length) throw new Error('There are no prepared training samples to save.');
     const manifest = serialize({ batchEnds: writer.batchEnds, metadata });
     if (manifest.length > MAX_MANIFEST_BYTES) throw new Error('The prepared samples index is too large.');
@@ -250,6 +316,7 @@ function registerPreparedDrivingSamples({ ipcMain, getMainWindow }) {
         try { await pointer.writeFile(token, 'utf8'); await pointer.sync(); }
         finally { await pointer.close(); }
         // Replace the pointer while existing readers keep their original batch file open.
+        if (owner.destroyed) throw new Error('The prepared samples session is closed.');
         await fs.rename(temporary, writer.pointer);
       } finally { await fs.unlink(temporary).catch(() => {}); }
       owner.writers.delete(token);
@@ -259,7 +326,7 @@ function registerPreparedDrivingSamples({ ipcMain, getMainWindow }) {
   }));
 
   handle('cancel', (owner, token) => owner.writers.has(token)
-    ? enqueue(owner.writers, token, (writer) => discardWriter(owner, token, writer))
+    ? enqueue(owner.writers, [token], (writer) => discardWriter(owner, token, writer))
     : undefined);
 
   handle('open', async (owner, workFolder) => {
@@ -286,17 +353,12 @@ function registerPreparedDrivingSamples({ ipcMain, getMainWindow }) {
     });
   });
 
-  handle('read', (owner, token, index) => enqueue(owner.readers, token, async ({ file, batchEnds }) => {
-    if (!Number.isSafeInteger(index) || index < 0 || index >= batchEnds.length) {
-      throw new Error('Invalid prepared sample batch.');
-    }
-    const start = index === 0 ? 0 : batchEnds[index - 1];
-    return decodeBatch(await readBytes(file, batchEnds[index] - start, start));
-  }));
+  handle('read', (owner, token, index) => enqueue(owner.readers, [token], ({ file, batchEnds }) =>
+    readBatch(file, batchEnds, index)));
 
   handle('close', (owner, token) => owner.readers.has(token)
-    ? enqueue(owner.readers, token, (reader) => closeReader(owner, token, reader))
+    ? enqueue(owner.readers, [token], (reader) => closeReader(owner, token, reader))
     : undefined);
 }
 
-module.exports = { registerPreparedDrivingSamples };
+module.exports = { registerPreparedDrivingSamples, openPreparedSamplesReader };

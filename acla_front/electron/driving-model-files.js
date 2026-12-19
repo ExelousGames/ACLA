@@ -2,7 +2,7 @@ const fs = require('fs/promises');
 const path = require('path');
 const { randomUUID } = require('crypto');
 
-// SAC checkpoints include a target encoder and both online/target critics.
+// Checkpoints can include twin quantile critics, a target encoder and the full motion plan.
 const MAX_MODEL_BYTES = 96 * 1024 * 1024;
 
 function validateDocument(json) {
@@ -10,7 +10,8 @@ function validateDocument(json) {
     throw new Error('The model file is too large.');
   }
   const document = JSON.parse(json);
-  if (!document || document.format !== 'kestrel-self-driving-model' || document.algorithm !== 'soft-actor-critic'
+  if (!document || document.format !== 'kestrel-self-driving-model'
+    || !['qr-sac', 'iql', 'soft-actor-critic', 'direct-imitation'].includes(document.algorithm)
     || !document.configuration || typeof document.configuration !== 'object'
     || !(document.model === null || (document.model && typeof document.model === 'object'))) {
     throw new Error('Invalid self-driving model file.');

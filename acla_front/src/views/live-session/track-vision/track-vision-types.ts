@@ -1,57 +1,14 @@
+import { DEPTH_MODEL_FILE } from 'common/vision/vision-config';
+import type { VisionResult } from 'common/vision/vision-types';
+export type { DepthResult, SegmentationLayer, SegmentResult, VisionImageRect, VisionResult } from 'common/vision/vision-types';
+
 export const DETECTION_TASKS = [
     { id: 'segment', label: 'Segmentation' },
-    { id: 'depth', label: 'Depth', file: 'depth-anything-v2-small.onnx' },
+    { id: 'depth', label: 'Depth', file: DEPTH_MODEL_FILE },
 ] as const;
 
 export type DetectionTask = typeof DETECTION_TASKS[number]['id'];
-export type VisionImageRect = readonly [number, number, number, number];
 
-export interface SegmentationLayer {
-    readonly name: string;
-    readonly classNames: readonly string[];
-}
-
-export interface DepthResult {
-    task: 'depth';
-    width: number;
-    height: number;
-    /** Relative depth is unitless. Omitted scale denotes legacy optical-axis meters. */
-    scale?: 'metric' | 'relative';
-    /** CPU cache, populated only by readDepthValues. Excluded pixels are zero. */
-    values?: Float32Array;
-    /** Elapsed readback time, including queue waits and CPU conversion. */
-    readbackMs?: number;
-    readbackTiming?: import('./vision-timing').DepthReadbackTiming;
-    /** Owned by the captured frame; release when that frame is replaced or discarded. */
-    gpu?: import('./vision-gpu-depth').GpuDepth;
-}
-
-export interface SegmentResult {
-    task: 'segment';
-    width: number;
-    height: number;
-    /** Published layer order; class IDs index the concatenated label lists. */
-    segmentationLayers?: readonly SegmentationLayer[];
-    /** Owned by the captured frame; CPU instances are populated by readSegmentInstances. */
-    gpu?: import('./vision-gpu-segments').GpuSegmentReadback;
-    readbackMs?: number;
-    readbackTiming?: import('./vision-timing').SegmentReadbackTiming;
-    instances: Array<{
-        classId: number;
-        confidence: number;
-        /** Box coordinates in the square model input, normalized to 0–1. */
-        box: [number, number, number, number];
-        mask: Uint8Array;
-    }>;
-}
-
-export type VisionResult = (SegmentResult | DepthResult) & {
-    inferenceMs: number;
-    inferenceTiming?: import('./vision-timing').VisionModelTiming;
-    classNames: string[];
-    /** Non-padding area of the model output in normalized letterbox coordinates. */
-    imageRect?: VisionImageRect;
-};
 export interface CameraParameters {
     heightM: number;
     /** Positive pitch looks down; positive yaw looks right. Roll is assumed zero. */

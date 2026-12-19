@@ -3,10 +3,11 @@ import { mockDrivingGpu } from './driving-gpu-test-model';
 import { cloneConfig, DEFAULT_DRIVING_CONFIG, DRIVING_ANALOG_AXES, DRIVING_MAX_GEAR, drivingCameraInputs,
     drivingGearIndex, drivingObservationInputs, drivingPolicyInputs, emptyRecordedSamplingWeights,
     RECORDED_SAMPLING_CATEGORIES, validateDrivingConfig } from './driving-model-config';
-import { drivingPlanStepOutputCount } from './driving-plan-state';
+import { DRIVING_PLAN_STATE_OUTPUTS, drivingPlanOutputCount, drivingPlanStepOutputCount } from './driving-plan-state';
 import { DrivingMemory } from './driving-memory';
+import { DrivingGpuModel } from './driving-gpu-model';
 import { DRIVING_CAMERA_CONV_OUTPUTS, drivingCameraConvInputs, DRIVING_CAMERA_FILTERS, DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH } from './driving-vision-frame';
-import { DrivingPolicy, emptyTrainingDocument, readTrainingDocument } from './driving-policy';
+import { DrivingPolicy, emptyTrainingDocument, readTrainingDocument, RECORDED_PLAN_RETRAINING_REQUIRED, type PolicyCheckpoint } from './driving-policy';
 import { drivingReward, readDrivingObservation, NEUTRAL } from './driving-observation';
 import { RecordedPlanAlignment } from './driving-plan-training';
 import { DrivingTrainingLoop } from './driving-training-loop';
@@ -19,6 +20,26 @@ afterEach(() => { jest.restoreAllMocks(); });
 
 const frequencyKeys = ['pedalExplorationUpdateHz', 'steeringExplorationUpdateHz', 'gearExplorationUpdateHz'];
 const defaultSamplingWeights = DEFAULT_DRIVING_CONFIG.recordedSamplingWeights;
+
+it('opens old sampling settings with the default outcome mix and saves the exact percentage', () => {
+    const blank = emptyTrainingDocument();
+    expect(blank.algorithm).toBe('qr-sac');
+    const old = JSON.parse(JSON.stringify(blank));
+    delete old.configuration.recordedSuccessPercent;
+    old.algorithm = 'soft-actor-critic';
+    const migrated = readTrainingDocument(old);
+    expect(migrated.configuration.recordedSuccessPercent).toBe(50);
+    for (const percent of [0, 41, 100]) {
+        migrated.configuration.recordedSuccessPercent = percent;
+        expect(readTrainingDocument(migrated).configuration.recordedSuccessPercent).toBe(percent);
+    }
+});
+
+it.each([-1, 101, 60.5, '40', NaN, null])('rejects unsupported outcome mix %s', recordedSuccessPercent => {
+    const blank = emptyTrainingDocument();
+    expect(() => readTrainingDocument({ ...blank,
+        configuration: { ...blank.configuration, recordedSuccessPercent } })).toThrow(/configuration/);
+});
 
 it('defaults older model files to zero plan difference tolerance and preserves a saved tolerance', () => {
     const document = emptyTrainingDocument();
@@ -48,6 +69,76 @@ it.each([false, true])('rejects old actor-critic documents instead of migrating 
         : emptyTrainingDocument(config);
     document.algorithm = 'online-actor-critic';
     expect(() => readTrainingDocument(document)).toThrow(/incompatible/);
+});
+
+it('preserves a legacy recorded checkpoint for retraining without uploading or predicting from the old head', async () => {
+    const config = cloneConfig();
+    config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
+    const { observation } = trainingFixture();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    checkpoint.algorithm = 'direct-imitation';
+    checkpoint.model.steps = 31890;
+    checkpoint.model.recordedPlanWeights = Array.from({ length: 4 * drivingPlanOutputCount(config) }, () => [0, 0, 0]);
+    expect(readTrainingDocument(JSON.parse(JSON.stringify(checkpoint)))).toEqual(checkpoint);
+
+    const restored = DrivingPolicy.restore(checkpoint);
+    const input = new DrivingMemory(config).encode(observation);
+    expect(restored.requiresRecordedPlanRetraining).toBe(true);
+    await expect(restored.predictRecordedPlanAsync(input)).rejects.toThrow(RECORDED_PLAN_RETRAINING_REQUIRED);
+    await expect(restored.decideAsync(input, false)).rejects.toThrow(RECORDED_PLAN_RETRAINING_REQUIRED);
+    await restored.initializeGpu();
+    const { recordedPlanWeights, ...seed } = checkpoint.model;
+    expect(DrivingGpuModel.create).toHaveBeenCalledWith(restored.configuration, seed);
+    expect(await restored.checkpointAsync()).toEqual(checkpoint);
+
+    const plan = config.actions.planTimesSeconds.map((_, step) => ({ step,
+        action: { gear: 1, pedal: 0.3 - step / 100, steering: step / 200 }, speedKmh: 108 + step,
+        localVelocity: [0, 30 + step / 3.6, 0] as [number, number, number] }));
+    const transition = { plan, input };
+    let active = true;
+    async function* cancelAfterFirstExample() {
+        active = false;
+        yield [transition];
+    }
+    await expect(restored.trainRecordedImitationAsync([transition], () => active, cancelAfterFirstExample)).resolves.toBe(false);
+    expect(await restored.checkpointAsync()).toEqual(checkpoint);
+
+    await expect(restored.trainRecordedImitationAsync([transition], () => true)).resolves.toBe(true);
+    expect(restored.requiresRecordedPlanRetraining).toBe(false);
+    const migrated = await restored.checkpointAsync();
+    expect(migrated.algorithm).toBe(checkpoint.algorithm);
+    expect(migrated.model.steps).toBe(1);
+    expect(migrated.model.gruWeights).toEqual(checkpoint.model.gruWeights);
+    expect(migrated.model.recordedPlanWeights).toBeUndefined();
+    expect(migrated.model.recordedMotionWeights).toHaveLength(config.actions.planTimesSeconds.length * DRIVING_PLAN_STATE_OUTPUTS);
+    expect(migrated.model.recordedPlanCalibration).toHaveLength(DRIVING_ANALOG_AXES + DRIVING_PLAN_STATE_OUTPUTS);
+    expect(readTrainingDocument(JSON.parse(JSON.stringify(migrated)))).toEqual(migrated);
+    await expect(restored.predictRecordedPlanAsync(input)).resolves.toHaveLength(config.actions.planTimesSeconds.length);
+});
+
+it('requires a calibrated motion weight matrix for new recorded checkpoints', () => {
+    const config = cloneConfig();
+    config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
+    const { observation } = trainingFixture();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    checkpoint.algorithm = 'direct-imitation';
+    const rows = config.actions.planTimesSeconds.length * DRIVING_PLAN_STATE_OUTPUTS;
+    const model: PolicyCheckpoint['model'] = { ...checkpoint.model,
+        recordedMotionWeights: Array.from({ length: rows }, () => [0, 0, 0]),
+        recordedPlanCalibration: [0.5, 0.1, 0.3, 0.02, 0.1, 0.005] };
+    const document = { ...checkpoint, model };
+    expect(readTrainingDocument(JSON.parse(JSON.stringify(document)))).toEqual(document);
+    expect(DrivingPolicy.restore(document).requiresRecordedPlanRetraining).toBe(false);
+
+    for (const recordedPlanCalibration of [undefined, [], [0, 1, 1, 1, 1, 1], [1e-50, 1, 1, 1, 1, 1], [Infinity, 1, 1, 1, 1, 1]]) {
+        expect(() => readTrainingDocument({ ...document, model: { ...model, recordedPlanCalibration } })).toThrow(/incompatible/);
+    }
+    const shortened = { ...model, recordedMotionWeights: model.recordedMotionWeights!.slice(0, -1) };
+    expect(() => readTrainingDocument({ ...document, model: shortened })).toThrow(/incompatible/);
+    expect(() => readTrainingDocument({ ...document, algorithm: 'soft-actor-critic' })).toThrow(/incompatible/);
+    const recordedPlanWeights = Array.from({ length: config.actions.planTimesSeconds.length * drivingPlanStepOutputCount(config) },
+        () => [0, 0, 0]);
+    expect(() => readTrainingDocument({ ...document, model: { ...model, recordedPlanWeights } })).toThrow(/incompatible/);
 });
 
 it.each([false, true])('loads older model files with default sampling weights (trained=%s)', (trained) => {
@@ -89,15 +180,24 @@ it.each([false, true])('loads older model files with a recorded batch size of 8 
     expect(legacy.configuration).not.toHaveProperty('recordedBatchSize');
 });
 
-it.each([1, 24, 256])('round-trips a recorded batch size of %s', (recordedBatchSize) => {
-    const document = emptyTrainingDocument({ ...cloneConfig(), recordedBatchSize });
+it('keeps the update size when loading a model saved before GPU batching', () => {
+    const document = emptyTrainingDocument({ ...cloneConfig(), recordedBatchSize: 48 });
+    const { recordedGpuBatchSize, ...configuration } = document.configuration;
+    expect(recordedGpuBatchSize).toBe(1);
+    expect(readTrainingDocument({ ...document, configuration })).toEqual(document);
+});
+
+it.each([[1, 256], [24, 5], [256, 1]])('round-trips update size %s and GPU batch size %s independently', (recordedBatchSize, recordedGpuBatchSize) => {
+    const document = emptyTrainingDocument({ ...cloneConfig(), recordedBatchSize, recordedGpuBatchSize });
     expect(readTrainingDocument(JSON.parse(JSON.stringify(document)))).toEqual(document);
 });
 
-it.each([0, -1, 1.5, 257, '8', null, undefined, Infinity, NaN])('rejects an invalid recorded batch size %s', (recordedBatchSize) => {
+it.each([0, -1, 1.5, 257, '8', null, undefined, Infinity, NaN])('rejects an invalid update or GPU batch size %s', (size) => {
     const document = emptyTrainingDocument();
-    expect(() => readTrainingDocument({ ...document, configuration: { ...document.configuration, recordedBatchSize } }))
-        .toThrow(/configuration/);
+    for (const key of ['recordedBatchSize', 'recordedGpuBatchSize']) {
+        expect(() => readTrainingDocument({ ...document, configuration: { ...document.configuration, [key]: size } }))
+            .toThrow(/configuration/);
+    }
 });
 
 it('requires the epoch setting and rejects checkpoints with a legacy fixed batch count', () => {
@@ -202,6 +302,81 @@ it.each([
     expect(() => readTrainingDocument(document)).toThrow(/checkpoint/);
 });
 
+function addLegacyRecordedWeights(document: PolicyCheckpoint) {
+    const { configuration: config, model } = document;
+    const controls = 51 * config.actions.outputs.length;
+    const units = config.network.hiddenUnits;
+    const criticSize = units * (units + controls + 1) + units + 1;
+    const recordedCriticWeights = Array.from({ length: 2 }, () => new Array<number>(criticSize).fill(0));
+    const motionControlWeights = Array.from({ length: 51 * DRIVING_PLAN_STATE_OUTPUTS }, () => new Array<number>(controls).fill(0));
+    model.recordedCriticWeights = recordedCriticWeights;
+    model.motionControlWeights = motionControlWeights;
+    return { recordedCriticWeights, motionControlWeights };
+}
+
+it('round-trips legacy full-plan critics and motion control coefficients when present', async () => {
+    const config = cloneConfig();
+    config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
+    const { observation } = trainingFixture();
+    config.segmentationLabels = [...observation.vision.classNames];
+    const document = new DrivingPolicy(observation.context, observation.features.length, () => 0.6, config).checkpoint();
+    expect(readTrainingDocument(document)).toEqual(document);
+    const { recordedCriticWeights, motionControlWeights } = addLegacyRecordedWeights(document);
+    recordedCriticWeights[0][0] = 0.123;
+    recordedCriticWeights[1][0] = -0.456;
+    motionControlWeights[0][0] = 0.789;
+
+    const restored = DrivingPolicy.restore(document);
+    await restored.initializeGpu();
+    const saved = await restored.checkpointAsync();
+    expect(saved.model.recordedCriticWeights).toEqual(document.model.recordedCriticWeights);
+    expect(saved.model.motionControlWeights).toEqual(document.model.motionControlWeights);
+    restored.dispose();
+});
+
+it('converts legacy critic readouts to scaled return units once', () => {
+    const config = cloneConfig();
+    config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
+    const { observation } = trainingFixture();
+    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, () => 0.6, config).checkpoint();
+    addLegacyRecordedWeights(checkpoint);
+    const legacy = { ...checkpoint, configuration: { ...config, learning: { ...config.learning, criticGradientLimit: 5 } } };
+    const critics = ({ recordedCriticWeights, sac }: typeof checkpoint.model) =>
+        [...(recordedCriticWeights ?? []), ...sac.criticWeights, ...sac.targetCriticWeights];
+    for (const row of critics(legacy.model)) {
+        row[0] = 0.75;
+        row.splice(-3, 3, 2, -3, 4);
+    }
+    const before = JSON.stringify(legacy);
+
+    const restored = DrivingPolicy.restore(legacy).checkpoint();
+
+    expect(restored.configuration).toEqual(checkpoint.configuration);
+    critics(restored.model).forEach((row, i) => {
+        expect(row.slice(0, -3)).toEqual(critics(legacy.model)[i].slice(0, -3));
+        expect(row.slice(-3)).toEqual([0.02, -0.03, 0.04]);
+    });
+    expect(restored.model.outputWeights).toEqual(checkpoint.model.outputWeights);
+    expect(DrivingPolicy.restore(restored).checkpoint()).toEqual(restored);
+    expect(JSON.stringify(legacy)).toBe(before);
+});
+
+it.each([
+    (c: any) => { c.model.recordedCriticWeights.pop(); },
+    (c: any) => { c.model.recordedCriticWeights[0].pop(); },
+    (c: any) => { c.model.motionControlWeights.pop(); },
+    (c: any) => { c.model.motionControlWeights[0].pop(); },
+    (c: any) => { c.model.motionControlWeights[0][0] = Infinity; },
+])('validates supplied legacy recorded critic and motion weights %#', (change) => {
+    const config = cloneConfig();
+    config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
+    const { observation } = trainingFixture();
+    const document = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    addLegacyRecordedWeights(document);
+    change(document);
+    expect(() => readTrainingDocument(document)).toThrow(/checkpoint/);
+});
+
 it.each([
     (c: any) => { c.learning.entropyTemperature = 0; },
     (c: any) => { c.learning.targetTau = 0; },
@@ -209,7 +384,6 @@ it.each([
     (c: any) => { c.learning.replayCapacity = 0; },
     (c: any) => { c.learning.replayBatchSize = 1.5; },
     (c: any) => { c.learning.replayBatchSize = c.learning.replayCapacity + 1; },
-    (c: any) => { c.learning.criticGradientLimit = 0; },
     (c: any) => { c.learning.advantageLimit = 5; },
 ])('rejects unsupported or invalid SAC learning settings %#', (change) => {
     const config = cloneConfig();
@@ -368,7 +542,7 @@ it('rebuilds the observation, network and plan from a non-default JSON document'
     memory.encode(observation);
     const input = memory.encode({ ...observation, capturedAt: 1300 });
     expect(input.features).toEqual(observation.features);
-    expect(input.history).toEqual([{ capturedAt: observation.capturedAt, vision: observation.vision }]);
+    expect(input.history).toEqual([{ capturedAt: observation.capturedAt, features: observation.features, vision: observation.vision }]);
     const original = new DrivingPolicy(observation.context, observation.features.length, () => 0.6, config);
     const json = JSON.stringify(original.checkpoint());
     const restored = DrivingPolicy.restore(JSON.parse(json));
@@ -381,9 +555,10 @@ it('rebuilds the observation, network and plan from a non-default JSON document'
 });
 
 it.each([
+    { encoding: 'consecutive-vision-frames' },
     { encoding: 'consecutive-frames' },
     { encoding: 'newest-per-bin-presence-age', intervalMs: 300, windowMs: 600, features: ['speed', 'vision'] },
-])('upgrades blank documents and rejects saved weights using historical telemetry (%j)', (memory) => {
+])('upgrades blank documents and rejects weights with older observation histories (%j)', (memory) => {
     const { observation } = trainingFixture();
     const config = cloneConfig();
     config.network.hiddenUnits = 2;
@@ -393,8 +568,8 @@ it.each([
     expect(readTrainingDocument(legacy)).toEqual(blank);
     expect(JSON.stringify(legacy)).toBe(stored);
     const { model } = new DrivingPolicy(observation.context, observation.features.length, () => 0.6, config).checkpoint();
-    expect(() => readTrainingDocument({ ...legacy, model })).toThrow(/historical telemetry/);
-    expect(() => DrivingPolicy.restore({ ...legacy, model })).toThrow(/historical telemetry/);
+    expect(() => readTrainingDocument({ ...legacy, model })).toThrow(/New model.*paired vision and telemetry/);
+    expect(() => DrivingPolicy.restore({ ...legacy, model })).toThrow(/New model.*paired vision and telemetry/);
 });
 
 it.each([
@@ -457,19 +632,21 @@ it('uses saved plan spacing and the fixed 100 ms late tolerance for future targe
     ]);
 });
 
-it('uses configured reward coefficients and freshness instead of current defaults', () => {
+it('uses configured reward coefficients and accepts delayed pairs with legacy age settings', () => {
     const fixture = trainingFixture();
     const config = cloneConfig();
     config.reward.timingWeight *= 3;
     config.runtime.visionMaxAgeMs = 50;
+    config.runtime.telemetryMaxAgeMs = 50;
     const before = fixture.observation;
     const after = { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.255, speed: 106, controls: NEUTRAL };
     const normal = drivingReward(before, after);
     const changed = drivingReward(before, after, config);
     expect(normal.timing).not.toBe(0);
     expect(changed.timing).toBeCloseTo(normal.timing * 3);
-    expect(readDrivingObservation(fixture.live, fixture.vision, fixture.referenceLap, 50, 1100, config, circuitMapFixture(fixture.referenceLap)).error).toMatch(/fresh Track Vision/);
-    expect(readDrivingObservation(fixture.live, fixture.vision, fixture.referenceLap, 50, 1100, undefined, circuitMapFixture(fixture.referenceLap)).observation).toBeDefined();
+    const saved = readTrainingDocument(emptyTrainingDocument(config)).configuration;
+    expect(saved.runtime).toEqual(config.runtime);
+    expect(readDrivingObservation(fixture.live, fixture.vision, fixture.referenceLap, 50, 1100, saved, fixture.circuitMap).observation).toEqual(before);
 });
 
 it('supports a configuration-only JSON and isolates exported values from the running model', () => {
@@ -654,8 +831,8 @@ it.each([false, true])('updates previous speed reward settings without changing 
     config.network.cameraProjectionUnits = 2;
     const legacy: any = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
-    delete legacy.configuration.reward.throttleChangeWeight;
-    delete legacy.configuration.reward.brakeChangeWeight;
+    delete legacy.configuration.reward.pedalChangeWeight;
+    delete legacy.configuration.reward.pedalReversalWindowMs;
     legacy.configuration.reward.accelerationTolerance = 3;
     legacy.configuration.reward.timingWeight = 175;
     const before = JSON.stringify(legacy);
@@ -666,13 +843,56 @@ it.each([false, true])('updates previous speed reward settings without changing 
     expect(JSON.stringify(legacy)).toBe(before);
 });
 
-it.each(['throttleChangeWeight', 'brakeChangeWeight'] as const)('requires a valid %s in new checkpoints', (key) => {
+it.each([false, true])('migrates separate pedal reward settings without changing checkpoint weights (trained=%s)', (trained) => {
+    const { observation } = trainingFixture(), config = cloneConfig();
+    config.network.hiddenUnits = 2;
+    config.network.cameraProjectionUnits = 2;
+    const legacy: any = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
+        : emptyTrainingDocument(config);
+    const throttleChangeWeight = trained ? 0 : 0.175;
+    delete legacy.configuration.reward.pedalChangeWeight;
+    delete legacy.configuration.reward.pedalReversalWindowMs;
+    legacy.configuration.reward.throttleChangeWeight = throttleChangeWeight;
+    legacy.configuration.reward.brakeChangeWeight = 0.25;
+    const before = JSON.stringify(legacy);
+    const migrated = readTrainingDocument(legacy);
+    expect(migrated.model).toEqual(legacy.model);
+    expect(migrated.configuration.reward).toEqual({ ...config.reward, pedalChangeWeight: throttleChangeWeight });
+    expect(readTrainingDocument(migrated)).toEqual(migrated);
+    expect(JSON.stringify(legacy)).toBe(before);
+});
+
+it('requires a valid pedal-change weight in new checkpoints', () => {
     const document = emptyTrainingDocument();
     for (const weight of [-1, 1.01, Infinity, NaN]) {
-        document.configuration.reward[key] = weight;
+        document.configuration.reward.pedalChangeWeight = weight;
         expect(() => readTrainingDocument(document)).toThrow(/configuration/);
     }
-    delete (document.configuration.reward as Partial<typeof document.configuration.reward>)[key];
+    delete (document.configuration.reward as Partial<typeof document.configuration.reward>).pedalChangeWeight;
+    expect(() => readTrainingDocument(document)).toThrow(/configuration/);
+});
+
+it.each(['throttleChangeWeight', 'brakeChangeWeight'])('rejects an invalid legacy %s', (key) => {
+    const document = emptyTrainingDocument();
+    const { pedalChangeWeight, pedalReversalWindowMs, ...settings } = document.configuration.reward;
+    const reward = { ...settings, throttleChangeWeight: pedalChangeWeight, brakeChangeWeight: pedalChangeWeight, [key]: -1 };
+    expect(() => readTrainingDocument({ ...document, configuration: { ...document.configuration, reward } })).toThrow(/configuration/);
+});
+
+it('defaults the pedal reversal window to 500 ms and preserves a configured value', () => {
+    const document = emptyTrainingDocument();
+    expect(document.configuration.reward.pedalReversalWindowMs).toBe(500);
+    document.configuration.reward.pedalReversalWindowMs = 270.5;
+    expect(readTrainingDocument(document)).toEqual(document);
+});
+
+it('requires a positive finite pedal reversal window in new checkpoints', () => {
+    const document = emptyTrainingDocument();
+    for (const windowMs of [0, -1, Infinity, NaN, 1e6 + 1]) {
+        document.configuration.reward.pedalReversalWindowMs = windowMs;
+        expect(() => readTrainingDocument(document)).toThrow(/configuration/);
+    }
+    delete (document.configuration.reward as Partial<typeof document.configuration.reward>).pedalReversalWindowMs;
     expect(() => readTrainingDocument(document)).toThrow(/configuration/);
 });
 
@@ -705,10 +925,10 @@ it.each([false, true])('removes retired exploration settings while preserving ra
     const { observation } = trainingFixture(), config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
     config.learning.randomExplorationEnabled = false;
-    config.learning.explorationPlanIntervalSeconds = 0.75;
     const checkpoint = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
-    const learning = { ...checkpoint.configuration.learning, maneuverExplorationEnabled: true, directedExplorationEnabled: false,
+    const learning = { ...checkpoint.configuration.learning, explorationPlanIntervalSeconds: 0.75,
+        maneuverExplorationEnabled: true, directedExplorationEnabled: false,
         directedSteeringMin: -0.65, directedSteeringMax: 1, directedSteeringSamples: 7,
         directedPedalMin: -1, directedPedalMax: 1, directedPedalSamples: 9 };
     const legacy = { ...checkpoint, configuration: { ...checkpoint.configuration, learning } };
@@ -723,7 +943,6 @@ it.each([false, true])('loads exploration defaults into older model files withou
     const learning: Partial<typeof config.learning> = { ...checkpoint.configuration.learning };
     delete learning.explorationMode;
     delete learning.randomExplorationEnabled;
-    delete learning.explorationPlanIntervalSeconds;
     delete learning.reverseExplorationEnabled;
     delete learning.reverseExplorationDurationSeconds;
     delete learning.reverseSteeringExploration;
@@ -746,9 +965,9 @@ it.each([
 });
 
 it.each([
-    { explorationMode: 'mpc', randomExplorationEnabled: false, explorationPlanIntervalSeconds: 0.1,
+    { explorationMode: 'mpc', randomExplorationEnabled: false,
         reverseExplorationEnabled: true, reverseExplorationDurationSeconds: 0.1, reverseSteeringExploration: 0 },
-    { explorationMode: 'random', randomExplorationEnabled: true, explorationPlanIntervalSeconds: 10,
+    { explorationMode: 'random', randomExplorationEnabled: true,
         reverseExplorationEnabled: false, reverseExplorationDurationSeconds: 10, reverseSteeringExploration: 1 },
 ])('round-trips live exploration settings %j', (settings) => {
     const document = emptyTrainingDocument();
@@ -757,8 +976,6 @@ it.each([
 });
 
 it.each([{ randomExplorationEnabled: 0 }, { explorationMode: 'none' }, { explorationMode: null },
-    { explorationPlanIntervalSeconds: 0.09 }, { explorationPlanIntervalSeconds: 10.01 },
-    { explorationPlanIntervalSeconds: '2' }, { explorationPlanIntervalSeconds: Infinity },
     { reverseExplorationEnabled: 1 }, { reverseExplorationDurationSeconds: 0.09 }, { reverseExplorationDurationSeconds: 10.01 },
     { reverseSteeringExploration: -0.01 }, { reverseSteeringExploration: 1.01 }])(
     'rejects invalid live exploration settings %j', (settings) => {

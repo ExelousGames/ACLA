@@ -465,7 +465,7 @@ export class DrivingDynamicsModel {
         if (!initial) return;
         const durations = actorPlan.map(({ timeSeconds }, index) => actorPlan[index + 1]
             ? actorPlan[index + 1].timeSeconds - timeSeconds
-            : Math.max(DRIVING_MPC_STEP_SECONDS, interpolate ? this.config.learning.explorationPlanIntervalSeconds - timeSeconds : 0));
+            : DRIVING_MPC_STEP_SECONDS);
         const nominal = actorPlan.map(({ action }) => action);
         const throttleReference = throttleLimited ? nominal : undefined;
         const minimumGain = Math.max(MIN_IMPROVEMENT, 0.15 * Math.sqrt(this.state.rewardErrorSquared));

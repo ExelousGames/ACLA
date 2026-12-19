@@ -1,6 +1,7 @@
 import { DrivingAction, DrivingObservation } from './driving-observation';
 import { DrivingPolicyInput } from './driving-memory';
-import { cloneConfig, DEFAULT_DRIVING_CONFIG, DRIVING_ANALOG_AXES, DRIVING_FORWARD_TARGET, DRIVING_GRU_GATES, DRIVING_MIN_GEAR, DrivingModelConfig, drivingCameraInputs, drivingExplorationSigmas, drivingFeatureEncoding, drivingGearFromIndex, drivingGearIndex, drivingObservationInputs, drivingPolicyInputs, isDrivingTargetGear, readDrivingConfig, recordedForecastTimes, validateDrivingConfig } from './driving-model-config';
+import type { RecordedTrainingMethod } from './driving-prepare-recorded-training';
+import { cloneConfig, DEFAULT_DRIVING_CONFIG, DRIVING_ANALOG_AXES, DRIVING_CRITIC_RETURN_SCALE, DRIVING_FORWARD_TARGET, DRIVING_GRU_GATES, DRIVING_MIN_GEAR, DrivingModelConfig, drivingCameraInputs, drivingExplorationSigmas, drivingFeatureEncoding, drivingGearFromIndex, drivingGearIndex, drivingObservationInputs, drivingPolicyInputs, isDrivingTargetGear, readDrivingConfig, recordedForecastTimes, validateDrivingConfig } from './driving-model-config';
 import { DrivingExploration, DrivingExplorationSample, gearExplorationBucket } from './driving-exploration';
 import { DrivingGpuModel, GpuPolicyPass } from './driving-gpu-model';
 import { DrivingRolloutInterval, drivingSequenceTargets } from './driving-rollout';
@@ -8,8 +9,8 @@ import { DRIVING_CAMERA_CONV_OUTPUTS, drivingCameraConvInputs, DRIVING_CAMERA_FI
     sameDrivingVisionLabels, validDrivingVisionLabels } from './driving-vision-frame';
 import { DrivingDynamicsModel, readDrivingDynamicsState, type DrivingDynamicsState,
     type DrivingDynamicsCommand, type DrivingMpcLimits } from './driving-mpc';
-import { decodeDrivingPlanState, drivingPlanOutputCount, drivingPlanStepOutputCount, encodeDrivingPlanState,
-    type DrivingPlanState } from './driving-plan-state';
+import { calibrateRecordedPlan, decodeDrivingPlanState, drivingMotionControlWeightRows, drivingPlanControlCount, drivingPlanOutputCount, drivingPlanStepOutputCount,
+    drivingIqlWeightCount, drivingQrCriticWeightCount, drivingRecordedCriticWeightCount, encodeDrivingPlanState, validRecordedPlanCalibration, type DrivingPlanState, type RecordedPlanCalibration } from './driving-plan-state';
 
 type ObservationLayout = Pick<DrivingObservation, 'features' | 'featureEncoding'> & Partial<Pick<DrivingObservation, 'vision'>>;
 
@@ -17,6 +18,8 @@ type ObservationLayout = Pick<DrivingObservation, 'features' | 'featureEncoding'
 export interface GearAvailability { max: number }
 const allGears: GearAvailability = { max: DRIVING_FORWARD_TARGET };
 const REPLAY_SLICE_MS = 8;
+const LEGACY_RECORDED_PLAN_MODES = 4;
+export const RECORDED_PLAN_RETRAINING_REQUIRED = 'This checkpoint uses the old recorded plan head. Retrain it on prepared samples before running the model.';
 export interface PlannedAction extends DrivingPlanState {
     timeSeconds: number;
     action: DrivingAction;
@@ -35,7 +38,9 @@ export interface PolicyDecision {
     input: DrivingPolicyInput;
     value: number;
     plan: ActionDecision[];
-    /** Target for this plan's gear interval, measured from its first applied command. */
+    /** Time from the paired observation to the first forecast action, if trained with a lead. */
+    forecastLeadMs?: number;
+    /** Target for this plan's gear interval, measured from its first forecast action. */
     explorationGearAt?: (elapsedSeconds: number) => number | undefined;
     /** The learned MPC model assessed this SAC plan. */
     mpcPlan?: true;
@@ -47,22 +52,24 @@ export interface PlannedActionTarget extends DrivingPlanStateTarget {
     action: DrivingAction;
     gearWeight?: number;
 }
-interface RecordedSacSample {
-    input: DrivingPolicyInput;
+export interface RecordedManeuverStep extends DrivingPlanStateTarget {
     action: DrivingAction;
 }
-export interface RecordedSacPlanStep extends PlannedActionTarget {
-    /** Recorded state where the action for this forecast step was taken. */
+export interface RecordedImitationTransition {
     input: DrivingPolicyInput;
+    plan: readonly RecordedManeuverStep[];
 }
-export interface RecordedSacTransition extends RecordedSacSample {
+export interface RecordedQrSacTransition extends RecordedImitationTransition {
     reward: number;
-    elapsedSeconds: number;
-    /** Omitted at a recording boundary, where the target uses only the observed reward. */
-    next?: RecordedSacSample;
-    /** Forecast targets from this transition's origin, aligned to their execution states. */
-    plan?: readonly RecordedSacPlanStep[];
+    /** Elapsed-time discount for a same-clip bootstrap, zero at boundaries. */
+    discount: number;
+    next?: DrivingPolicyInput;
 }
+export interface RecordedIqlTransition extends RecordedQrSacTransition {
+    stepRewards: readonly number[];
+    stepDiscounts: readonly number[];
+}
+type RemainingRecorded<T> = () => AsyncIterable<readonly T[]>;
 export interface DrivingDynamicsSequence {
     input: Pick<DrivingPolicyInput, 'features'>;
     next: Pick<DrivingPolicyInput, 'features'>;
@@ -88,7 +95,7 @@ export interface PolicyModelState {
     context: DrivingObservation['context'];
     inputs: number;
     steps: number;
-    /** Historical counter retained for existing checkpoints. */
+    /** Historical count retained when opening models trained with recorded SAC. */
     criticPretrainingSteps?: number;
     /** One row per filter, with input-channel-major kernel values followed by a bias. */
     cameraConvolutionWeights: number[][];
@@ -98,13 +105,37 @@ export interface PolicyModelState {
     gruNormWeights?: number[][];
     /** Update, reset and candidate rows, with input columns, recurrent columns and bias. */
     gruWeights: number[][];
+    /** Shared full-plan control rows, interleaved with live motion forecast rows. */
     outputWeights: number[][];
+    /** Historical four-mode plan kept for recorded retraining. */
+    recordedPlanWeights?: number[][];
+    /** Recorded speed and local-velocity forecast rows, in plan order. */
+    recordedMotionWeights?: number[][];
+    recordedPlanCalibration?: RecordedPlanCalibration;
+    /** Other recorded methods retain a previous QR-SAC run's quantile critics. */
+    retainedQrCritics?: true;
+    iql?: DrivingIqlWeights;
+    /** Historical recorded SAC weights kept when reopening an older checkpoint. */
+    recordedCriticWeights?: number[][];
+    /** Legacy plan control coefficients used by the original recorded motion forecast. */
+    motionControlWeights?: number[][];
     sac: DrivingSacWeights;
     dynamics?: DrivingDynamicsState;
 }
 
 export type DrivingEncoderWeights = Pick<PolicyModelState, 'cameraConvolutionWeights' | 'cameraProjectionWeights'
     | 'cameraNormWeights' | 'gruNormWeights' | 'gruWeights'>;
+export interface DrivingIqlWeights {
+    qWeights: number[][];
+    targetQWeights: number[][];
+    valueWeights: number[][];
+}
+
+function copyIql({ qWeights, targetQWeights, valueWeights }: DrivingIqlWeights): DrivingIqlWeights {
+    return { qWeights: qWeights.map(row => row.slice()), targetQWeights: targetQWeights.map(row => row.slice()),
+        valueWeights: valueWeights.map(row => row.slice()) };
+}
+
 export interface DrivingSacWeights {
     /** Learned log spread at reference sigma 0.05; configured exploration scales it. */
     logStds: number[];
@@ -127,29 +158,35 @@ interface TrainingTransition {
 
 type ReplayTransition = TrainingTransition & { appliedAt: number };
 
+type DrivingLearningAlgorithm = RecordedTrainingMethod | 'soft-actor-critic';
+const isDrivingLearningAlgorithm = (value: unknown): value is DrivingLearningAlgorithm =>
+    value === 'qr-sac' || value === 'iql' || value === 'soft-actor-critic' || value === 'direct-imitation';
+
 export interface DrivingTrainingDocument {
     format: 'kestrel-self-driving-model';
-    algorithm: 'soft-actor-critic';
+    algorithm: DrivingLearningAlgorithm;
     configuration: DrivingModelConfig;
     model: PolicyModelState | null;
 }
 export interface PolicyCheckpoint extends DrivingTrainingDocument { model: PolicyModelState }
-export type PolicyWeights = DrivingEncoderWeights & Pick<PolicyModelState, 'outputWeights' | 'sac'>;
+export type PolicyWeights = DrivingEncoderWeights & Pick<PolicyModelState,
+    'outputWeights' | 'recordedMotionWeights' | 'recordedPlanCalibration' | 'motionControlWeights' | 'sac' | 'iql'>;
 
-export function emptyTrainingDocument(configuration = DEFAULT_DRIVING_CONFIG): DrivingTrainingDocument {
-    return { format: 'kestrel-self-driving-model', algorithm: 'soft-actor-critic', configuration: cloneConfig(configuration), model: null };
+export function emptyTrainingDocument(configuration = DEFAULT_DRIVING_CONFIG,
+    algorithm: DrivingLearningAlgorithm = 'qr-sac'): DrivingTrainingDocument {
+    return { format: 'kestrel-self-driving-model', algorithm, configuration: cloneConfig(configuration), model: null };
 }
 
 export function readTrainingDocument(value: unknown): DrivingTrainingDocument {
     const data = value as DrivingTrainingDocument;
-    if (!data || data.format !== 'kestrel-self-driving-model' || data.algorithm !== 'soft-actor-critic'
+    if (!data || data.format !== 'kestrel-self-driving-model' || !isDrivingLearningAlgorithm(data.algorithm)
         || Object.keys(data).some((key) => !['format', 'algorithm', 'configuration', 'model'].includes(key))
         || !Object.prototype.hasOwnProperty.call(data, 'model')) throw new Error('Invalid or incompatible self-driving model checkpoint.');
     if (data.model !== null) return DrivingPolicy.restore(data).checkpoint();
-    return emptyTrainingDocument(readDrivingConfig(data.configuration, { allowLegacyBlank: true }));
+    return emptyTrainingDocument(readDrivingConfig(data.configuration, { allowLegacyBlank: true }), data.algorithm);
 }
 
-/** Hybrid SAC with Track Vision frame history and a signed pedal action plan. */
+/** Full action plans from paired Track Vision and telemetry history. */
 export class DrivingPolicy {
     private readonly dynamics: DrivingDynamicsModel;
     private initialWeights?: PolicyWeights;
@@ -161,6 +198,15 @@ export class DrivingPolicy {
     private explorationRevision = 0;
     private replayBuffer: ReplayTransition[] = [];
     private latestReplayActionAt = -Infinity;
+    private algorithm: DrivingLearningAlgorithm = 'soft-actor-critic';
+    private hasQrCritics = false;
+    private recordedPlanCalibration?: RecordedPlanCalibration;
+    private recordedEncoderTrainable?: boolean;
+    /** Kept for checkpoint round-trips and replaced by the first committed full-plan training batch. */
+    private legacyRecordedPlanWeights?: number[][];
+    private legacyRecordedCritics?: number[][];
+    get requiresRecordedPlanRetraining() { return this.legacyRecordedPlanWeights !== undefined; }
+    private get hasRecordedPlan() { return this.recordedPlanCalibration !== undefined; }
     readonly inputs: number;
     steps = 0;
     criticPretrainingSteps = 0;
@@ -169,7 +215,7 @@ export class DrivingPolicy {
     private get actionOutputs() { return this.configuration.actions.outputs.length; }
     private get planStepOutputs() { return drivingPlanStepOutputCount(this.configuration); }
     private get criticOutput() { return drivingPlanOutputCount(this.configuration) - 1; }
-    /** Execution offsets after live control takes over, not offsets from a recorded observation. */
+    /** Offsets within the full plan, relative to its first forecast action. */
     get planTimes() { return this.configuration.actions.planTimesSeconds; }
     /** Recorded targets begin after the input by the configured replay lead time. */
     readonly recordedForecastTimes: readonly number[];
@@ -189,7 +235,12 @@ export class DrivingPolicy {
         }
         // A validated SAC checkpoint already includes online and target weights.
         // Avoid allocating and randomizing a second full model before restoring it.
-        if (restoredWeights) { this.initialWeights = restoredWeights; return; }
+        if (restoredWeights) {
+            this.initialWeights = restoredWeights;
+            this.hasQrCritics = restoredWeights.sac.criticWeights[0].length === drivingQrCriticWeightCount(configuration);
+            this.recordedPlanCalibration = restoredWeights.recordedPlanCalibration;
+            return;
+        }
         const units = configuration.network.hiddenUnits, limit = configuration.learning.weightLimit;
         // These SAC arrays only seed or restore the GPU model.
         const projected = drivingCameraInputs(configuration);
@@ -220,9 +271,13 @@ export class DrivingPolicy {
                 Array.from({ length: gruRows }, (_, row) => Number(row < units))];
         }
         const columns = units + this.actionOutputs + 1;
-        const criticWeights = Array.from({ length: 2 }, () => Array.from({ length: units * columns + units + 1 }, (_, i) =>
-            i < units * columns && i % columns === columns - 1 || i === units * columns + units ? 0
-                : Math.max(-limit, Math.min(limit, (random() * 2 - 1) / Math.sqrt(columns - 1)))));
+        const readoutStart = units * columns;
+        const criticWeights = Array.from({ length: 2 }, () => Array.from({ length: readoutStart + units + 1 }, (_, i) => {
+            const readout = i >= readoutStart;
+            if (readout ? i === readoutStart + units : i % columns === columns - 1) return 0;
+            const weight = Math.max(-limit, Math.min(limit, (random() * 2 - 1) / Math.sqrt(columns - 1)));
+            return readout ? weight * DRIVING_CRITIC_RETURN_SCALE : weight;
+        }));
         this.initialWeights = { ...encoder, outputWeights, sac: {
             logStds: new Array(this.planTimes.length * DRIVING_ANALOG_AXES).fill(Math.log(0.05)),
             criticWeights, targetCriticWeights: criticWeights.map((weights) => weights.slice()),
@@ -277,34 +332,45 @@ export class DrivingPolicy {
         return differences;
     }
 
-    /** SAC inference and learning require the hardware GPU. */
+    /** Inference and learning require the hardware GPU. */
     initializeGpu(...samplingRandom: [random?: () => number]): Promise<void> {
         if (this.disposed) return Promise.reject(new Error('The driving model has been released.'));
-        if (!this.gpuInitialization) this.gpuInitialization = DrivingGpuModel.create(this.configuration, this.checkpoint().model, ...samplingRandom).then((gpu) => {
-            if (this.disposed) { gpu.dispose(); throw new Error('The driving model has been released.'); }
-            this.gpu = gpu;
-            this.initialWeights = undefined;
-        }).catch((error) => { this.gpuInitialization = undefined; throw error; });
+        if (!this.gpuInitialization) {
+            const { model } = this.checkpoint();
+            if (this.requiresRecordedPlanRetraining) delete model.recordedPlanWeights;
+            this.gpuInitialization = DrivingGpuModel.create(this.configuration, model, ...samplingRandom).then((gpu) => {
+                if (this.disposed) { gpu.dispose(); throw new Error('The driving model has been released.'); }
+                this.gpu = gpu;
+                this.initialWeights = undefined;
+            }).catch((error) => { this.gpuInitialization = undefined; throw error; });
+        }
         return this.gpuInitialization;
     }
 
-    async decideAsync(input: DrivingPolicyInput, explore: boolean, gears: GearAvailability = allGears,
+    async decideAsync(input: DrivingPolicyInput, explore: boolean | 'random', gears: GearAvailability = allGears,
         limits: Omit<DrivingMpcLimits, 'interpolate'> = {}): Promise<PolicyDecision> {
+        // Both live modes use the recorded forecast head. Only legacy training uses boolean true.
+        if (explore !== true && this.requiresRecordedPlanRetraining) throw new Error(RECORDED_PLAN_RETRAINING_REQUIRED);
         if (!explore) this.resetExploration();
         const revision = this.explorationRevision;
         const gpu = this.requireGpu();
-        const { pass, outputs, logStds } = await gpu.forward(input);
+        const recordedPlan = this.hasRecordedPlan;
+        const useRecordedMotion = explore !== true && recordedPlan;
+        const { pass, outputs, logStds } = await (useRecordedMotion ? gpu.forward(input, true) : gpu.forward(input));
         try {
             const current = revision === this.explorationRevision;
             const { explorationMode, randomExplorationEnabled, gearExplorationUpdateHz } = this.configuration.learning;
-            const useMpc = current && (!explore || explorationMode === 'mpc') && this.dynamics.ready;
-            const samples = explore && current && explorationMode === 'random' && randomExplorationEnabled
-                ? this.exploration.plan(input, Date.now()) : undefined;
+            const useMpc = !useRecordedMotion && current && (explore === false || (explore === true && explorationMode === 'mpc'))
+                && this.dynamics.ready;
+            const random = explore === 'random' || (explore === true && explorationMode === 'random' && randomExplorationEnabled);
+            const samples = current && random ? this.exploration.plan(input, Date.now()) : undefined;
             const gearTargets = new Map<number, number>();
             const plan = this.planTimes.map((timeSeconds, step) => this.actionDecision(
                 outputs.slice(step * this.planStepOutputs, (step + 1) * this.planStepOutputs), timeSeconds,
                 samples?.[step], logStds.slice(step * DRIVING_ANALOG_AXES, (step + 1) * DRIVING_ANALOG_AXES), gears, gearTargets));
+            // Keep the time offset the shared controls learned from recorded targets in both modes.
             const decision: PolicyDecision = { input, gpu: pass, value: outputs[this.criticOutput], plan,
+                ...(recordedPlan && { forecastLeadMs: this.recordedForecastTimes[0] * 1000 }),
                 explorationGearAt: samples ? (elapsed) => gearTargets.get(gearExplorationBucket(elapsed, gearExplorationUpdateHz)) : undefined };
             if (useMpc) {
                 const active = () => !this.disposed && revision === this.explorationRevision;
@@ -324,7 +390,9 @@ export class DrivingPolicy {
 
     async predictRecordedPlanAsync(input: DrivingPolicyInput): Promise<PlannedAction[]> {
         await this.gpuBatch;
-        const outputs = await this.requireGpu().predictRecorded(input);
+        if (this.requiresRecordedPlanRetraining) throw new Error(RECORDED_PLAN_RETRAINING_REQUIRED);
+        const gpu = this.requireGpu();
+        const outputs = await (this.hasRecordedPlan ? gpu.predictRecorded(input, true) : gpu.predictRecorded(input));
         return this.recordedForecastTimes.map((timeSeconds, step) => {
             const offset = step * this.planStepOutputs;
             const gearLogits = Array.from(outputs.subarray(offset + DRIVING_ANALOG_AXES, offset + this.actionOutputs));
@@ -393,6 +461,8 @@ export class DrivingPolicy {
     async learnAsync(decision: Pick<PolicyDecision, 'input' | 'plan'>, reward: number, next: DrivingPolicyInput, elapsedSeconds: number,
         credits: PlanStepCredit[], terminal = false, nextGears: GearAvailability = allGears, originInput = decision.input,
         sampleWeight = 1, planStates?: readonly DrivingPlanStateTarget[]): Promise<void> {
+        if (this.hasQrCritics) throw new Error('QR-SAC requires a recorded plan batch.');
+        if (this.algorithm === 'iql') throw new Error('IQL requires a recorded plan batch.');
         const gpu = this.requireGpu();
         const transition = this.transition(decision, reward, next, elapsedSeconds, credits, terminal, nextGears, originInput, planStates);
         if (!transition.actions.length && !transition.planStates?.length) return;
@@ -483,49 +553,84 @@ export class DrivingPolicy {
         }
     }
 
-    /** Fit the critics to recorded controls and improve the actor at the aligned forecast steps. */
-    async trainRecordedSacAsync(batch: readonly RecordedSacTransition[], active: () => boolean,
-        remaining?: AsyncIterable<readonly RecordedSacTransition[]>): Promise<boolean> {
-        if (!batch.length || !active()) return false;
+    async trainRecordedQrSacAsync(batch: readonly RecordedQrSacTransition[], active: () => boolean,
+        remaining?: RemainingRecorded<RecordedQrSacTransition>, calibration?: RecordedPlanCalibration): Promise<boolean> {
+        return this.trainRecordedBatch(batch, active, 'qr-sac', remaining, calibration, (gpu, transition) => {
+            const { input, plan, reward, discount, next } = transition;
+            this.validateRecordedReturn(transition, 'QR-SAC');
+            gpu.learnRecordedQrSac({ input, plan, reward, discount, next });
+        });
+    }
+
+    async trainRecordedIqlAsync(batch: readonly RecordedIqlTransition[], active: () => boolean,
+        remaining?: RemainingRecorded<RecordedIqlTransition>, calibration?: RecordedPlanCalibration): Promise<boolean> {
+        return this.trainRecordedBatch(batch, active, 'iql', remaining, calibration, (gpu, transition) => {
+            const { input, plan, reward, discount, next, stepRewards, stepDiscounts } = transition;
+            this.validateRecordedReturn(transition, 'IQL');
+            if ((discount > 0 && plan.length !== this.planTimes.length)
+                || stepRewards?.length !== plan.length || stepDiscounts?.length !== plan.length
+                || plan.some(({ step }) => !Number.isFinite(stepRewards[step]) || !Number.isFinite(Math.fround(stepRewards[step]))
+                    || !Number.isFinite(stepDiscounts[step]) || stepDiscounts[step] < 0 || stepDiscounts[step] > 1)) {
+                throw new Error('Invalid recorded IQL step returns.');
+            }
+            gpu.learnRecordedIql({ input, plan, reward, discount, next, stepRewards, stepDiscounts });
+        });
+    }
+
+    private validateRecordedReturn({ reward, discount, next }: RecordedQrSacTransition, method: string) {
+        if (!Number.isFinite(reward) || !Number.isFinite(Math.fround(reward)) || !Number.isFinite(discount)
+            || discount < 0 || discount > 1 || (discount > 0 && !next)) {
+            throw new Error(`Invalid recorded ${method} transition.`);
+        }
+    }
+
+    async trainRecordedImitationAsync(batch: readonly RecordedImitationTransition[], active: () => boolean,
+        remaining?: RemainingRecorded<RecordedImitationTransition>, calibration?: RecordedPlanCalibration): Promise<boolean> {
+        if (!this.configuration.learning.demonstrationRate) throw new Error('Set a positive demonstration learning rate before training recorded plans.');
+        return this.trainRecordedBatch(batch, active, 'direct-imitation', remaining, calibration,
+            (gpu, transition) => gpu.learnRecordedImitation(transition));
+    }
+
+    private async trainRecordedBatch<T extends RecordedImitationTransition>(batch: readonly T[], active: () => boolean,
+        method: RecordedTrainingMethod, remaining: RemainingRecorded<T> | undefined, measuredCalibration: RecordedPlanCalibration | undefined,
+        learn: (gpu: DrivingGpuModel, transition: T) => void): Promise<boolean> {
         const { actorRate, criticRate } = this.configuration.learning;
-        if (!actorRate || !criticRate) throw new Error('Set positive actor and critic learning rates before SAC training.');
+        if (method !== 'direct-imitation' && (!actorRate || !criticRate)) {
+            throw new Error(`${method.toUpperCase()} needs positive actor and critic learning rates.`);
+        }
+        if (!batch.length || !active()) return false;
         const gpu = this.requireGpu();
-        let steps = this.steps;
+        const calibration = this.recordedPlanCalibration ?? measuredCalibration ?? calibrateRecordedPlan(this.configuration,
+            batch.map(({ input, plan }) => {
+                this.validateRecordedManeuver(plan);
+                return { features: input.features, plan };
+            }));
+        if (!validRecordedPlanCalibration(calibration)) throw new Error('Invalid recorded plan target scales.');
+        const trainEncoder = method !== 'direct-imitation' || (this.recordedEncoderTrainable
+            ?? (!this.hasRecordedPlan && !this.requiresRecordedPlanRetraining && this.steps === 0));
+        let steps = this.legacyRecordedPlanWeights ? 0 : this.steps;
         let sliceStartedAt = performance.now();
-        const apply = async (transitions: readonly RecordedSacTransition[]) => {
-            steps += transitions.length;
-            if (!Number.isSafeInteger(steps)) throw new Error('The SAC learning step limit has been reached.');
+        const apply = async (transitions: readonly T[]) => {
             for (const transition of transitions) {
                 if (performance.now() - sliceStartedAt >= REPLAY_SLICE_MS) {
                     await new Promise<void>((resolve) => setTimeout(resolve, 0));
                     sliceStartedAt = performance.now();
                 }
                 if (!active()) return false;
-                const { action, reward, elapsedSeconds, plan } = transition;
-                if (!Number.isFinite(Math.fround(reward)) || !Number.isFinite(Math.fround(elapsedSeconds)) || Math.fround(elapsedSeconds) <= 0) {
-                    throw new Error('Invalid recorded SAC transition.');
-                }
-                this.validateAction(action);
-                if (plan) {
-                    this.validateTargets(plan);
-                    const slots = new Set<number>();
-                    for (const { step, gearWeight = 1 } of plan) {
-                        if (slots.has(step) || !Number.isFinite(gearWeight) || gearWeight < 0 || gearWeight > 1) {
-                            throw new Error('Invalid recorded SAC plan target.');
-                        }
-                        slots.add(step);
-                    }
-                }
-                gpu.learnRecordedSacTransition(transition);
+                this.validateRecordedManeuver(transition.plan);
+                if (!Number.isSafeInteger(++steps)) throw new Error('The learning step limit has been reached.');
+                learn(gpu, transition);
             }
             return true;
         };
-        gpu.beginRecordedSacSequence();
+        if (method === 'qr-sac') gpu.beginRecordedQrSacSequence(calibration);
+        else if (method === 'iql') gpu.beginRecordedIqlSequence(calibration);
+        else gpu.beginRecordedImitationSequence(calibration, trainEncoder);
         let commit = false;
         try {
             if (!await apply(batch)) return false;
             if (remaining) {
-                for await (const chunk of remaining) {
+                for await (const chunk of remaining()) {
                     if (!await apply(chunk)) return false;
                 }
             }
@@ -533,10 +638,23 @@ export class DrivingPolicy {
             gpu.endSequence(true);
             commit = true;
             this.steps = steps;
+            this.algorithm = method;
+            this.hasQrCritics ||= method === 'qr-sac';
+            this.legacyRecordedPlanWeights = undefined;
+            this.recordedPlanCalibration = calibration;
+            this.recordedEncoderTrainable = trainEncoder;
             return true;
         } finally {
             if (!commit) gpu.endSequence(false);
         }
+    }
+
+    private validateRecordedManeuver(plan: readonly RecordedManeuverStep[]) {
+        if (!Array.isArray(plan) || !plan.length || plan.length > this.planTimes.length
+            || plan.some((target, index) => target?.step !== index)) {
+            throw new Error('Recorded training requires consecutive measured controls from the first plan step.');
+        }
+        this.validateTargets(plan);
     }
 
     observeDynamicsSequence({ input, spans, next, reward, elapsedSeconds, currentGear, nextGear }: DrivingDynamicsSequence): void {
@@ -595,8 +713,11 @@ export class DrivingPolicy {
     /** Serialize seed/restored weights before upload; trained weights require checkpointAsync. */
     checkpoint(): PolicyCheckpoint {
         if (!this.initialWeights) throw new Error('GPU checkpoints must be awaited.');
-        return { ...emptyTrainingDocument(this.configuration), model: {
+        const recordedMotion = this.initialWeights.recordedMotionWeights;
+        return { ...emptyTrainingDocument(this.configuration, this.algorithm), model: {
             context: { ...this.context }, inputs: this.inputs, steps: this.steps,
+            ...(this.hasQrCritics && this.algorithm !== 'qr-sac' && { retainedQrCritics: true }),
+            ...(this.initialWeights.iql && { iql: copyIql(this.initialWeights.iql) }),
             ...(this.criticPretrainingSteps > 0 && { criticPretrainingSteps: this.criticPretrainingSteps }),
             ...(this.dynamicsTrainingSteps > 0 && { dynamics: this.dynamics.checkpoint() }),
             cameraConvolutionWeights: this.initialWeights.cameraConvolutionWeights.map((row) => row.slice()),
@@ -604,6 +725,11 @@ export class DrivingPolicy {
             ...(this.initialWeights.cameraNormWeights && { cameraNormWeights: this.initialWeights.cameraNormWeights.map((row) => row.slice()) }),
             ...(this.initialWeights.gruNormWeights && { gruNormWeights: this.initialWeights.gruNormWeights.map((row) => row.slice()) }),
             gruWeights: this.initialWeights.gruWeights.map((row) => row.slice()), outputWeights: this.initialWeights.outputWeights.map((row) => row.slice()),
+            ...(this.legacyRecordedPlanWeights && { recordedPlanWeights: this.legacyRecordedPlanWeights.map((row) => row.slice()) }),
+            ...(recordedMotion && { recordedMotionWeights: recordedMotion.map((row) => row.slice()) }),
+            ...(this.recordedPlanCalibration && { recordedPlanCalibration: [...this.recordedPlanCalibration] as const }),
+            ...(this.legacyRecordedCritics && { recordedCriticWeights: this.legacyRecordedCritics.map((row) => row.slice()) }),
+            ...(this.initialWeights.motionControlWeights && { motionControlWeights: this.initialWeights.motionControlWeights.map((row) => row.slice()) }),
             sac: JSON.parse(JSON.stringify(this.initialWeights.sac)) } };
     }
 
@@ -612,10 +738,16 @@ export class DrivingPolicy {
         await this.gpuBatch;
         const { steps, criticPretrainingSteps } = this;
         const dynamics = this.dynamicsTrainingSteps > 0 ? this.dynamics.checkpoint() : undefined;
-        const document = emptyTrainingDocument(this.configuration);
+        const document = emptyTrainingDocument(this.configuration, this.algorithm);
+        const retainedQrCritics = this.hasQrCritics && this.algorithm !== 'qr-sac';
+        const legacyRecordedPlanWeights = this.legacyRecordedPlanWeights;
         const weights = await this.gpu.weights();
         return { ...document, model: { context: { ...this.context }, inputs: this.inputs, steps,
-            ...(criticPretrainingSteps > 0 && { criticPretrainingSteps }), ...(dynamics && { dynamics }), ...weights } };
+            ...(retainedQrCritics && { retainedQrCritics: true }),
+            ...(criticPretrainingSteps > 0 && { criticPretrainingSteps }),
+            ...(this.legacyRecordedCritics && { recordedCriticWeights: this.legacyRecordedCritics.map((row) => row.slice()) }),
+            ...(legacyRecordedPlanWeights && { recordedPlanWeights: legacyRecordedPlanWeights.map((row) => row.slice()) }),
+            ...(dynamics && { dynamics }), ...weights } };
     }
 
     dispose() { this.disposed = true; this.resetExploration(); this.replayBuffer = []; this.gpu?.dispose(); }
@@ -623,7 +755,7 @@ export class DrivingPolicy {
     static restore(value: unknown, random = Math.random): DrivingPolicy {
         const document = value as PolicyCheckpoint;
         const invalid = () => { throw new Error('Invalid or incompatible self-driving model checkpoint.'); };
-        if (!document || document.format !== 'kestrel-self-driving-model' || document.algorithm !== 'soft-actor-critic'
+        if (!document || document.format !== 'kestrel-self-driving-model' || !isDrivingLearningAlgorithm(document.algorithm)
             || Object.keys(document).some((key) => !['format', 'algorithm', 'configuration', 'model'].includes(key))) return invalid();
         const config = readDrivingConfig(document.configuration), data = document.model;
         const matrix = (rows: unknown, height: number, width: number, limit = config.learning.weightLimit) => Array.isArray(rows) && rows.length === height
@@ -637,8 +769,17 @@ export class DrivingPolicy {
             && (config.network.cameraLayerNorm ? matrix(encoder.cameraNormWeights, 2, drivingCameraInputs(config), Math.max(1, config.learning.weightLimit)) : encoder.cameraNormWeights === undefined)
             && (config.network.gruLayerNorm ? matrix(encoder.gruNormWeights, 2, gruRows, Math.max(1, config.learning.weightLimit)) : encoder.gruNormWeights === undefined);
         const units = config.network.hiddenUnits, actionCount = config.actions.outputs.length;
-        const criticSize = units * (units + actionCount + 1) + units + 1;
-        if (!data || Object.keys(data).some((key) => !['context', 'inputs', 'steps', 'criticPretrainingSteps', 'outputWeights', 'sac', 'dynamics', ...encoderKeys].includes(key))
+        const qrCritics = document.algorithm === 'qr-sac' || data?.retainedQrCritics === true;
+        const criticSize = qrCritics ? drivingQrCriticWeightCount(config) : units * (units + actionCount + 1) + units + 1;
+        const iqlSize = drivingIqlWeightCount(config);
+        const calibration = data?.recordedPlanCalibration;
+        const legacyRecordedPlan = data?.recordedMotionWeights === undefined && calibration === undefined
+            && matrix(data?.recordedPlanWeights, LEGACY_RECORDED_PLAN_MODES * drivingPlanOutputCount(config), units + 1);
+        const sharedRecordedPlan = data?.recordedPlanWeights === undefined && validRecordedPlanCalibration(calibration)
+            && matrix(data?.recordedMotionWeights, drivingMotionControlWeightRows(config), units + 1);
+        const weightKeys = ['outputWeights', 'recordedPlanWeights', 'recordedMotionWeights', 'recordedPlanCalibration',
+            'recordedCriticWeights', 'motionControlWeights', 'sac', 'iql', 'retainedQrCritics', ...encoderKeys];
+        if (!data || Object.keys(data).some((key) => !['context', 'inputs', 'steps', 'criticPretrainingSteps', 'dynamics', ...weightKeys].includes(key))
             || !Number.isInteger(data.inputs) || data.inputs < 1
             || !Number.isSafeInteger(data.steps) || data.steps < 0
             || (data.criticPretrainingSteps !== undefined && (!Number.isSafeInteger(data.criticPretrainingSteps) || data.criticPretrainingSteps < 0))
@@ -647,12 +788,33 @@ export class DrivingPolicy {
             || data.inputs !== drivingPolicyInputs(config)
             || !validEncoder(data)
             || !matrix(data.outputWeights, drivingPlanOutputCount(config), units + 1)
+            || (data.retainedQrCritics !== undefined && (data.retainedQrCritics !== true
+                || document.algorithm === 'qr-sac' || !sharedRecordedPlan))
+            || (document.algorithm === 'iql' && !data.iql)
+            || (data.iql !== undefined && (!sharedRecordedPlan || !data.iql
+                || Object.keys(data.iql).some(key => !['qWeights', 'targetQWeights', 'valueWeights'].includes(key))
+                || !matrix(data.iql.qWeights, 2, iqlSize) || !matrix(data.iql.targetQWeights, 2, iqlSize)
+                || !matrix(data.iql.valueWeights, 1, iqlSize)))
+            || (document.algorithm === 'qr-sac' || document.algorithm === 'iql' ? !sharedRecordedPlan : document.algorithm === 'direct-imitation'
+                ? !legacyRecordedPlan && !sharedRecordedPlan
+                : data.recordedPlanWeights !== undefined || data.recordedMotionWeights !== undefined || calibration !== undefined)
+            || (data.recordedCriticWeights !== undefined && !matrix(data.recordedCriticWeights, 2, drivingRecordedCriticWeightCount(config)))
+            || (data.motionControlWeights !== undefined && !matrix(data.motionControlWeights, drivingMotionControlWeightRows(config), drivingPlanControlCount(config)))
             || !data.sac || Object.keys(data.sac).some((key) => !['logStds', 'criticWeights', 'targetCriticWeights', 'targetEncoder'].includes(key))
             || !Array.isArray(data.sac.logStds) || data.sac.logStds.length !== config.actions.planTimesSeconds.length * DRIVING_ANALOG_AXES
             || !data.sac.logStds.every((v) => typeof v === 'number' && Number.isFinite(v) && v >= -7 && v <= 1)
             || !matrix(data.sac.criticWeights, 2, criticSize) || !matrix(data.sac.targetCriticWeights, 2, criticSize)
             || !validEncoder(data.sac.targetEncoder)
             || Object.keys(data.sac.targetEncoder).some((key) => !encoderKeys.includes(key))) return invalid();
+        // Checkpoints with the retired residual cap stored Q in raw reward units.
+        const legacyCritics = Object.prototype.hasOwnProperty.call(document.configuration.learning, 'criticGradientLimit');
+        const copyCritics = (weights: number[][]) => weights.map((row) => {
+            const copy = row.slice();
+            if (legacyCritics && !qrCritics) {
+                for (let i = copy.length - units - 1; i < copy.length; i++) copy[i] *= DRIVING_CRITIC_RETURN_SCALE;
+            }
+            return copy;
+        });
         const dynamics = data.dynamics === undefined ? undefined : readDrivingDynamicsState(data.dynamics, config);
         const policy = new DrivingPolicy(data.context, drivingObservationInputs(config), random, config, {
             cameraConvolutionWeights: data.cameraConvolutionWeights.map((row) => row.slice()),
@@ -661,10 +823,20 @@ export class DrivingPolicy {
             ...(data.gruNormWeights && { gruNormWeights: data.gruNormWeights.map((row) => row.slice()) }),
             gruWeights: data.gruWeights.map((row) => row.slice()),
             outputWeights: data.outputWeights.map((row) => row.slice()),
-            sac: JSON.parse(JSON.stringify(data.sac)),
+            ...(data.iql && { iql: copyIql(data.iql) }),
+            ...(data.recordedMotionWeights && data.recordedPlanCalibration && {
+                recordedMotionWeights: data.recordedMotionWeights.map((row) => row.slice()),
+                recordedPlanCalibration: [...data.recordedPlanCalibration] as const,
+            }),
+            ...(data.motionControlWeights && { motionControlWeights: data.motionControlWeights.map((row) => row.slice()) }),
+            sac: { logStds: data.sac.logStds.slice(), criticWeights: copyCritics(data.sac.criticWeights),
+                targetCriticWeights: copyCritics(data.sac.targetCriticWeights), targetEncoder: JSON.parse(JSON.stringify(data.sac.targetEncoder)) },
         }, dynamics);
+        policy.algorithm = document.algorithm;
         policy.steps = data.steps;
+        if (legacyRecordedPlan) policy.legacyRecordedPlanWeights = data.recordedPlanWeights!.map((row) => row.slice());
         policy.criticPretrainingSteps = data.criticPretrainingSteps ?? 0;
+        policy.legacyRecordedCritics = data.recordedCriticWeights && copyCritics(data.recordedCriticWeights);
         return policy;
     }
 }

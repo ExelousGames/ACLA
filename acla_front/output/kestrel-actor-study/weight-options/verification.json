@@ -1,0 +1,32 @@
+{
+  "checkpoint": "289109bde74d1208c41320be75813439bc05c8d3a17dc4930c0eb48f7bf4063a",
+  "cache_checkpoint": "f0f82847fb139ed8571d1979e44daedaf4494376d610c4c2a92685ffa919a057",
+  "archive": "9dda858f-0bf0-43d3-bb40-f5b7068594c7",
+  "clips": 714,
+  "native_frames": 92,
+  "max_projection_error": 0.0,
+  "max_hidden_error": 1.519918441772461e-06,
+  "logged": {
+    "measured_intervals": 818501,
+    "full_plan_intervals": 773772,
+    "max_abs_reward_error": 0.0,
+    "max_abs_control_and_motion_error": 0.0,
+    "max_abs_step_discount_error": 1.1102230246251565e-16,
+    "max_abs_discount_error": 3.3306690738754696e-16,
+    "max_abs_finite_return_error": 5.684341886080802e-14
+  },
+  "scales": {
+    "plan": 1.1514894346279778,
+    "step": 0.62564414770981
+  },
+  "example_idx": 14950,
+  "example_rate": [
+    -9.505938547237442,
+    -7.020168371994606,
+    -3.0187761883062985
+  ],
+  "train_sources": 10,
+  "validation_sources": 1,
+  "train_n": 14910,
+  "validation_n": 1410
+}

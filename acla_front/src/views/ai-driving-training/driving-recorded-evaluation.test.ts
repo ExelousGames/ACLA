@@ -1,6 +1,6 @@
 import type { DrivingPolicyInput } from './driving-memory';
 import type { PlannedAction } from './driving-policy';
-import { RecordedDrivingEvaluation, recordedTrajectoryVelocity, type RecordedClipEvaluationTarget } from './driving-recorded-evaluation';
+import { RecordedDrivingEvaluation, recordedEvaluationSummary, recordedTrajectoryVelocity, type RecordedClipEvaluationTarget } from './driving-recorded-evaluation';
 import type { RecordedDrivingRow } from './recorded-driving-session';
 
 const input: DrivingPolicyInput = { features: [], vision: { classNames: [], features: new Float32Array(0) }, history: [] };
@@ -46,6 +46,42 @@ it('keeps different clips with the same label distinct and puts each clip’s fo
     expect(first.plans.map(({ issuedAtSeconds }) => issuedAtSeconds)).toEqual([28, 30]);
     expect(second).toMatchObject({ id: 'clip-2', title: 'Overtake' });
     expect(second.plans[0].steps[2].predicted.localVelocityMps).toEqual([-3, 2, 26]);
+});
+
+it('separates full-horizon errors on successful driving from differences on failed driving', async () => {
+    const evaluation = new RecordedDrivingEvaluation({ predictRecordedPlanAsync: async () => plan });
+    const full = plan.map(({ action, speedKmh }, step) => ({ step, ...action, speedKmh }));
+    await evaluation.consume(input, full, { ...origin, outcome: 'success' });
+    await evaluation.consume(input, full.map(target => target.step < 2 ? target : { ...target, steering: -0.5 }),
+        { ...origin, id: 'failed', outcome: 'failed' });
+    await evaluation.consume(input, targets, { ...origin, id: 'partial', outcome: 'failed' });
+    const summary = recordedEvaluationSummary(evaluation.result, 3);
+    expect(summary).toContain('3 plans across 3 clips');
+    expect(summary).toContain('Mean absolute error across those plans is 0.0 percentage points for pedal, 0.0 percentage points for steering');
+    expect(summary).toContain('Mean absolute difference from failed driving is 0.0 percentage points for pedal, 16.7 percentage points for steering');
+    expect(summary).not.toContain('prepared maneuver');
+});
+
+it('reports distinct evaluated labels and identifies missing and partial coverage across outcomes', async () => {
+    const evaluation = new RecordedDrivingEvaluation({ predictRecordedPlanAsync: async () => plan });
+    const full = plan.map(({ action, speedKmh }, step) => ({ step, ...action, speedKmh }));
+    await evaluation.consume(input, targets, { ...origin, label: 'Straight', outcome: 'success' });
+    await evaluation.consume(input, targets, { ...origin, id: 'partial', label: ' pit EXIT ', outcome: 'success' });
+    await evaluation.consume(input, full, { ...origin, id: 'complete', label: 'straight', outcome: 'failed' });
+    await evaluation.consume(input, [], { ...origin, id: 'skipped', label: 'Hairpin' });
+
+    const summary = recordedEvaluationSummary(evaluation.result, plan.length, ['Straight', ' straight ', 'Pit exit', 'Hairpin']);
+    expect(summary).toContain('Evaluated 2 of 3 prepared maneuver labels. No evaluation plans for Hairpin. Only partial plans for Pit exit.');
+    expect(summary).toContain('Successful clips. The held-out clips cover only part of the forecast horizon.');
+    expect(summary).toContain('Failed clips. 1 plan covers the full forecast horizon.');
+});
+
+it('counts absent and unknown labels under the same Unlabeled category used in training', async () => {
+    const evaluation = new RecordedDrivingEvaluation({ predictRecordedPlanAsync: async () => plan });
+    await evaluation.consume(input, targets, origin);
+    const summary = recordedEvaluationSummary(evaluation.result, plan.length, [null, 'Unknown']);
+    expect(summary).toContain('Evaluated 1 of 1 prepared maneuver label. Only partial plans for Unlabeled.');
+    expect(summary).not.toContain('No evaluation plans');
 });
 
 it('skips inputs without targets and discards a forecast interrupted by cancellation', async () => {

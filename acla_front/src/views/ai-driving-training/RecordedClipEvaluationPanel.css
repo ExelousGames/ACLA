@@ -42,11 +42,6 @@
     font-size: 12px;
 }
 
-.recorded-clip-evaluation h3 {
-    margin: 20px 0 0;
-    font-size: 14px;
-}
-
 .recorded-clip-evaluation-legend {
     display: flex;
     flex-wrap: wrap;
@@ -111,6 +106,29 @@
     height: auto;
 }
 
+.recorded-clip-evaluation-trajectory svg {
+    max-width: 32rem;
+    margin-inline: auto;
+}
+
+.recorded-clip-evaluation-trajectory-title {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+}
+
+.recorded-clip-evaluation-trajectory figcaption .recorded-clip-evaluation-legend {
+    margin: 0;
+    font-weight: 400;
+}
+
+.recorded-clip-evaluation-trajectory .recorded-clip-evaluation-legend li[data-series="recorded"]::before {
+    width: 7px;
+    height: 7px;
+    border: 1.5px solid var(--forecast-recorded);
+    border-radius: 50%;
+}
+
 .recorded-clip-evaluation-graph svg text {
     fill: var(--forecast-muted);
     font-size: 12px;
@@ -121,11 +139,11 @@
     vector-effect: non-scaling-stroke;
 }
 
-.recorded-clip-evaluation-graph [data-series] {
+.recorded-clip-evaluation-graph svg [data-series] {
     color: var(--forecast-predicted);
 }
 
-.recorded-clip-evaluation-graph [data-series="recorded"] {
+.recorded-clip-evaluation-graph svg [data-series="recorded"] {
     color: var(--forecast-recorded);
 }
 
@@ -143,6 +161,13 @@
 
 .recorded-clip-evaluation-graph [data-series] circle {
     fill: currentColor;
+}
+
+.recorded-clip-evaluation-trajectory [data-series="recorded"] circle {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    vector-effect: non-scaling-stroke;
 }
 
 .recorded-clip-evaluation-values {

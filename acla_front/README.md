@@ -39,15 +39,18 @@ car positions expire after two seconds without an update.
 
 ## AI Self-Driving Training (Windows desktop)
 
-In **AI Self-Driving Training**, select **Live Session** as the observation input
-source to train or run the local SAC policy and MPC in the running simulator. The
-**Training exploration** settings let you choose **Random** or **MPC** before a run.
-The **Model predictive control (MPC)** panel in the **AI driver** card shows warmup
-progress and offers **Train dynamics only**. Start live telemetry, add **Live Map**
-with a matching reference lap, and add **Track Vision** with screen capture enabled.
-The training page reports missing inputs. Kestrel uses the published multilayer Track
-Vision segmentation set and relative depth, not the Track Vision position model or the
-car's world XYZ coordinates. Live Session stays mounted when switching tabs.
+**AI Self-Driving Training** opens on **Recorded session**. Record a video and
+its telemetry in Live Session, [label the clips and train a model](#train-full-plans-from-a-recorded-session),
+then evaluate it on held-out clips. All learning uses recordings. No virtual
+controller or running simulator is needed for training.
+
+Select **Live Session** on the training page to drive manually, evaluate a saved
+model or collect examples with random exploration. Live runs keep model weights
+fixed. For AI driving, start live telemetry, add **Live Map**
+with a matching reference lap and enable screen capture in **Track Vision**.
+Kestrel uses the published multilayer segmentation set and relative depth.
+The car's world XYZ coordinates and the Track Vision position model are excluded
+from the policy and critics. Live Session stays mounted when switching tabs.
 
 Track Vision supports temporal GRU position exports: it reads the model's saved
 window length and keeps aligned image, reference-lap and telemetry history automatically.
@@ -61,7 +64,7 @@ AI driving uses **Steering wheel (vJoy)** output with standard DirectInput axes
 independently of the physical wheel brand (MOZA, Fanatec, Logitech, Thrustmaster,
 etc.). It does not intercept a physical wheel or automatically
 replace that wheel's bindings. The simulator must be bound to the virtual device
-for AI driving and controller takeover during training. Restore your normal controls
+for AI driving and controller takeover during live driving. Restore your normal controls
 when driving outside the training page.
 
 1. The Windows x64 app installer includes the signed Windows 10/11
@@ -105,7 +108,7 @@ Shift controls are available for manual testing, simulator binding, and selectin
 reverse or forward. Enable automatic gears so the simulator manages shifts while driving forward.
 
 **Connected** confirms only that the output device accepted initialization. Check
-the simulator's input meters before training. Controller takeover can relay physical
+the simulator's input meters before live driving. Controller takeover can relay physical
 wheel input; force feedback is not relayed. Both simulators use the same output backend; their
 bindings and calibration are configured separately.
 
@@ -151,14 +154,10 @@ choose **Start human driving** to drive without a model, telemetry or screen cap
 Steering passes through linearly with no dead zone. Each fresh paddle pull produces
 a separate shift press with no cooldown, including rapid repeated or alternating shifts.
 
-During live AI training, takeover ends exploration and gives you control without
-waiting for pending learning. The model finishes its current update and trains on the
-buffered AI rewards, including the last partially observed window, in the background.
-Pressing **Stop** releases the controls, finishes pending training, and saves the model.
-Takeover is latched and owns steering, both pedals and shifts until an explicit
-return to AI. Starting training or evaluation while you are driving arms the AI
-and keeps human ownership; use **Return to AI** when ready. A return requires an
-active AI session with matching, valid observations and no pending handoff learning.
+Takeover keeps you in control of steering, both pedals and shifts until you
+explicitly return control to AI. Starting either AI mode while driving
+manually keeps you in control. Use **Return to AI** when ready. The handoff
+requires matching, valid observations.
 Release a held steering or pedal input after returning to AI before using that axis
 to take over again. A blocked return press is consumed; release and press again when
 AI is ready. Recovery of missing observations never transfers ownership automatically.
@@ -188,30 +187,27 @@ Each handoff revokes the old lease, drops its queued commands, and releases the
 outgoing controls before writing the new driver's action. Stop revokes ownership
 immediately and queues neutral after any in-flight write, so a late acknowledgement
 cannot restart driving. The Electron/Python bridge releases controls on disconnect or failure.
-`DrivingTrainingLoop` schedules the active source and keeps learning separate from
-output ownership. Human control updates on the control clock even between camera
-frames. Live actor–critic training learns from AI-controlled driving. Learning
-pauses during human control. Returning to AI starts a fresh segment and waits for
-a fresh observation before resuming AI output, keeping reward attribution within
-each AI-controlled segment. Evaluation also uses fixed weights.
+`DrivingTrainingLoop` schedules the active source. Human controls update
+between camera frames. Returning to AI starts a fresh segment and waits for
+a fresh observation before resuming AI output. Live rewards are diagnostic.
 
 Disconnecting any mapped device while takeover is enabled stops the session,
-even if AI currently owns the controls. Telemetry/capture loss while AI is driving
-neutralizes vJoy controls and retries automatically without ending the session or
-resetting model progress. Fresh, matching observations resume AI driving. During human control, missing or
-mismatched AI observations still allow physical input to drive vJoy. Returning to AI
+even if AI currently owns the controls. A reported pause, missing capture or invalid
+input while AI is driving neutralizes vJoy controls and triggers automatic retries.
+If the feed stalls while still reporting a valid live pair, the controller keeps
+applying the selected plan until a replacement or interruption. During human control,
+missing or mismatched AI observations still allow physical input to drive vJoy. Returning to AI
 requires valid observations and an explicit handoff. Stop, Escape in the app and
 disconnect release both sources. Calibration tests are exclusive and cannot run
 during either human or AI driving.
 
-### Training
+### Run a trained model
 
-Once the simulator responds to the virtual wheel, start a
-practice session with automatic gears enabled and both shift buttons bound,
-position the car on track, and share the game window in Live Session. Add the **Track Vision**
-visualization and enable segmentation and depth. Choose **New model** to retrain with
-the layered segmentation inputs (or **Open model** to resume a model trained with those
-inputs). Then select **Start training**. The policy
+Start a simulator practice session with automatic gears enabled and both shift
+buttons bound. Share the game window in Live Session and enable Track Vision
+segmentation and depth. In the training page, switch to **Live Session**, use
+**Open model** to load a trained checkpoint, connect vJoy and choose **Run
+trained model**. The policy
 outputs one continuous throttle/brake value from −1 (full brake), through 0 (both
 pedals released), to 1 (full throttle), plus steering and a driving direction.
 The direction is reverse (−1) or forward (1). Neutral (0) is a measured gearbox state.
@@ -222,17 +218,36 @@ and label all engaged forward gears as forward (1) and reverse as −1.
 Repositioning and restarting laps are not automated.
 **Run trained model** uses deterministic inference without updating weights.
 
-In both Random and MPC training modes, the AI executes its timed plan on the control timer.
-By default, 51 samples span
-0 through 5 seconds at 100 ms spacing after the first control acknowledgement.
+To collect a wider range of driving examples, start a recording in Live Session
+and choose **Run with random exploration** on the training page. This samples
+pedals, steering and direction across the whole plan. **New model** also works
+before the first training run. In that case the app creates a temporary,
+untrained policy for each run and discards it on stop. The model file stays
+empty until recorded training. Stop the recording and label the clips **Success**
+or **Failed** before training.
+
+Random exploration refreshes the plan on each fresh frame. Expand **Random
+exploration settings** to set the strength and duration of each control's
+variation and the speed above which exploration can no longer add throttle.
+**Reverse exploration** optionally holds a short reverse maneuver when blocked
+in forward gear. The three strength
+settings also control action sampling in recorded QR-SAC training. **Direction
+exploration** sets the temperature for forward and reverse probabilities in
+IQL training. The timing, speed limit and reverse maneuver settings apply only
+to live exploration.
+
+The live controller executes the timed plan on the control timer.
+By default, 51 samples span five seconds at 100 ms spacing. When a plan is ready,
+the live controller counts elapsed time from the RGB capture, accounting for the
+forecast lead used in recorded training. It starts at the step due at that time.
+If the entire forecast has elapsed, the controller uses the final step.
 Between samples, steering and signed throttle/brake are linearly interpolated
 every 20 ms (or faster if the configured control interval is shorter). Pedal
 transitions pass through zero. The controller uses the direction from the current
 plan step. Each step has two continuous controls and two direction logits, one for
 reverse and one for forward.
-The current plan continues while learning or inference runs. In **Run trained model**,
-**Plan difference tolerance** is saved with the model and applies to SAC plans during
-MPC warmup. It defaults to `0`, so each
+The current plan continues while the next prediction runs. In deterministic mode,
+**Plan difference tolerance** defaults to `0`, so each
 valid new plan replaces the current plan. With a positive tolerance, the current
 plan can continue for up to four seconds if the pending direction changes agree in order
 and the average absolute differences for steering and signed pedal are each below
@@ -241,74 +256,6 @@ tolerance to `0.4` to restore the previous threshold. A late control tick skips
 expired steps. After the final step, the AI keeps its pedals, steering and direction
 until the next plan or input interruption.
 
-SAC supplies the action plan. After 64 accepted dynamics training samples, model
-predictive control (MPC) starts at the latest observation and carries the predicted
-state forward through the plan. It scores bounded pedal and steering changes while
-following the policy's direction. Pedal and steering
-changes must also preserve or improve each predicted interval's reward. Live MPC
-training predicts the interpolated controls through the final hold and plays the
-timed plan until a replacement takes over. In
-**Run trained model**, ready MPC applies the first command and replans from fresh
-telemetry.
-The dynamics model fits the ordered controls the controller acknowledged between
-two real observations, using the measured next state and the total observed
-reward. It learns from both the requested direction and the measured gear as the
-simulator responds.
-This includes commands from the outgoing plan while its replacement is computing.
-The car's XYZ coordinates are excluded from the model inputs.
-
-The selected **Exploration mode** is saved with the model. **Random** varies pedal
-and steering around SAC's preferred controls and samples directions from learned
-probabilities while its **Random exploration** toggle is on. Each control has its
-own exploration duration. **MPC** uses SAC's plan during warmup and evaluates
-alternatives once the dynamics model is ready. **New plan interval (s)** sets the
-earliest time a new plan can replace an acknowledged plan in either mode
-(default: 2 seconds). **Reverse exploration** can request a new plan early in either
-mode. It looks for a speed that rounds to 0.0 km/h in the last 500 ms while measured
-speed stays below 5 km/h and throttle stays above 5%. The current gear must be forward
-and brake must be at or below 5%. **Run trained model** uses MPC when ready.
-
-**Start training** updates SAC and the dynamics model. **Train dynamics only**
-collects live transitions while freezing the SAC actor, critics and shared encoder.
-The SAC checkpoint includes the dynamics weights and training sample count so a new
-live training run can continue fitting the dynamics of the automatic gearbox.
-For each contributing future step, the two SAC critics score that step's choices
-at the observed state where it took effect. The lower estimate of reward after
-penalties guides the step's preferred controls, exploration spread and direction
-probabilities. Observed reward is shared among
-the steps that actually controlled the car, weighted by their acknowledged execution time
-and contribution to each interpolated command. Direction credit follows the active
-step independently of the analog blend.
-This includes the outgoing plan's actions while a replacement was computing;
-steps that neither execute nor contribute to a blend receive no actor gradient.
-
-By default, the SAC critics use up to **5 seconds** of observed rewards after each
-acknowledged action. To change this window for an existing model, set
-`configuration.learning.sequenceSeconds` in its JSON file. The model's three-frame
-observation history supplies past context independently of this training window.
-Collection retains observation inputs and acknowledged actions,
-rewards, and capture/execution timestamps. Rewards are
-calculated backward: `G[t] = r[t] + discount^(dt / discountIntervalSeconds) * G[t+1]`.
-The final value bootstraps from the batch's last valid observation under the weights
-used for that update; reaching the collection duration is not an episode terminal.
-Immediate reward still follows acknowledged execution duration, and later rewards propagate
-to earlier executed decisions. Plan slots that never contribute controls receive
-no actor gradient.
-Training takes completed windows while collection fills the next window, including
-consequences of outgoing plans that keep driving during GPU work. Each batch replays
-saved inputs against one fixed set of current weights, retaining the actions actually
-executed; accumulated updates commit together. The retained sequence stores compact
-visual features rather than raw pixels or each decision's GPU workspace.
-The backlog retains up to two completed windows plus the window being collected;
-if training falls behind, the oldest complete window is dropped without shortening
-the requested batch duration. Evaluation continues collection and reward reporting
-without updating weights. **Stop** releases the wheel immediately and saves the
-model after the queued updates and final partial window finish. Escape, invalid
-inputs and long telemetry gaps discard queued and incomplete sequences.
-Taking over flushes the outgoing AI's partial window before human control begins.
-Sequence gradients are summed, then globally clipped once per update.
-
-Direction choices learn from the same driving reward as the continuous controls.
 Any engaged forward gear satisfies a forward command. To select reverse, the
 controller waits for the automatic transmission to reach first or neutral, then
 uses the shift-down binding. It uses the shift-up binding to select forward from
@@ -322,16 +269,18 @@ category encodings,
 yaw rate (rad/s, normalized by π and clamped to ±1), g-force XYZ
 (in g, divided by `gForceScale`, default 5, and clamped to ±1), current
 steering/pedals, current gear, engine RPM, map centerline offsets, aggression, and
-all segmentation layers and relative depth from the same Track Vision capture. Recorded
-video uses the same published layer set and the same feature encoder as live vision.
+all segmentation layers and relative depth from the same frame. Live Session
+uses Track Vision for these inputs. Recorded video uses independent segmentation
+and depth models with the same published layer set and feature encoder.
 The centerline input uses 50 samples behind and 50 ahead. Kestrel anchors the
 window at capture-time lap progress and samples every 5 m along the 3D centerline,
 spanning 250 m each way and wrapping at start/finish. The model receives relative
 XYZ offsets from the centerline at the anchor. The AI observation inputs panel
 displays a map of the sampled centerline.
 G-force retains the telemetry adapter's axis order, signs and gravity contribution.
-The current frame supplies vision and scalar inputs. Each of the three preceding
-frames supplies only its layered segmentation and relative depth features.
+The current frame and each of the three preceding frames supply the same inputs.
+Each step pairs segmentation and depth with the telemetry, lap progress,
+centerline and speed targets for that capture.
 The policy uses one **64 × 36 mask-coverage grid** per class in the loaded segmentation
 set, in manifest layer order and then class-ID order, followed by a mean relative depth
 grid (unitless). Road-surface and driving-use predictions (such as asphalt and directly
@@ -341,23 +290,20 @@ the same list for training and inference.
 Eight learned 4 × 4 filters with stride 4 and tanh activation produce eight 16 × 9 feature
 maps per frame. A learned dense projection compresses those maps to 256 visual features
 by default. The segmentation and depth networks supply the policy's visual inputs and run
-with frozen weights during driving training. Live driving waits for a fresh capture with
+with frozen weights during driving training. Live driving waits for a complete capture with
 all segmentation layers and relative depth.
 
 A 128-unit GRU processes the observation sequence from oldest to newest, starting
-from zero hidden state for every prediction. Live and recorded SAC training
-backpropagate through the sequence, updating the shared convolution and projection
-weights along with the GRU weights and biases.
-Policy/GRU inference, learning-gradient calculations, backpropagation and weight
-updates run on a hardware WebGPU device. The CPU sends rewards, elapsed time, and
-actions aligned to their forecast steps. The GPU calculates masked gear
-probabilities, the TD advantage and clipped gradients without intermediate readbacks.
+from zero hidden state for every prediction. Recorded QR-SAC and IQL backpropagate
+through the sequence, updating the convolution, projection and GRU parameters.
+WebGPU runs the encoder, actor, critics, gradient calculations and
+weight updates. The CPU supplies aligned measurements and discounted rewards.
 Weights, activations and training predictions stay on the GPU. Control decisions
 read the small action/value output.
 Repeated perception frames share the encoded features within a decision.
 Sequence training replays stored feature grids using that batch's encoder weights.
 Saving the model reads the current trained weights back after the entire training tick.
-SAC training and inference require WebGPU and report an error if it is unavailable.
+Driving model training and inference require WebGPU and report an error if it is unavailable.
 Human driving is available without WebGPU.
 Run `npx electron scripts/check-driving-gpu.cjs` for real-GPU
 gradient checks using finite differences, readback checks and a full training-tick
@@ -367,19 +313,24 @@ One model can train and run across multiple games, cars and maps. Game/car/map v
 are observation features; the checkpoint's `model.context` records where the model was
 created and does not restrict reuse. Existing compatible model files keep their learned
 weights. Stop the current episode after switching combinations, prepare fresh telemetry,
-Track Vision outputs and a matching Live Map reference lap, then restart training or evaluation
+Track Vision outputs and a matching Live Map reference lap, then restart evaluation
 with the same model file. Input layout and encoding must match the saved configuration.
-Choose **New model** to retrain a policy saved before layered segmentation. The old
-vision input encoding is not supported.
+Choose **New model** to retrain policies that used vision-only history or predate
+layered segmentation. Blank model files upgrade automatically. Prepared clips
+that contain the original telemetry can be reused. Rebuild older sample archives
+that lack telemetry for previous frames with **Prepare training samples**.
 
 Live driving uses the current Track Vision frame and the three immediately preceding
 frames in capture order, oldest first. AI controls stay neutral while this sequence fills.
 Recorded policy training uses the same sequence of three consecutive recorded frames and the current frame for each policy input.
 All frames use the same visual encoder. Invalid inputs, a human/AI handover, a session or
-reference change, backwards timestamps, or a gap over 1.5 seconds interrupt the sequence.
+reference change, or backwards timestamps interrupt the sequence. Slow consecutive
+captures preserve the frame history and current plan.
 Heading, pitch and roll angles are not required for training or used as policy features.
-Telemetry is paired with the image before inference;
-stale or mismatched sessions are rejected. New policies have a 128-unit GRU,
+Track Vision takes a telemetry snapshot when it captures each RGB frame.
+Kestrel uses that snapshot with the segmentation and depth from the same frame.
+Input profiling reports the delays. Live evaluation accepts matching
+pairs regardless of processing time. New policies have a 128-unit GRU,
 a two-dimensional Gaussian actor and a categorical head for reverse or forward.
 **Driving aggression** shapes the reference lap's speed goals:
 AI training owns its speed-profile calculation independently of Live Phrases.
@@ -410,16 +361,20 @@ The speed term is `−timingWeight × integratedGap / speedTolerance`. With the 
 of 1 and 20 km/h, a scored 20 km/h gap held for one second costs 1 point. The scored
 speed gap is reported under **Reward signal** in (km/h)·s.
 
-**Steering-change penalty** and **Throttle-change penalty** are zero while a control
-moves continuously in either direction or holds steady. Steering through center counts
-as one movement. Reversing direction, or moving again after a pause, scores the preceding
-movement once. Steering uses the squared distance the wheel moved. Throttle sums the
-squared position changes during that movement, each scaled by `100 ms / elapsedMs`.
+**Steering-change penalty** charges the preceding movement when the wheel reverses
+direction or starts moving after a pause. Steering through center in the same
+direction counts as one movement. The penalty uses the squared distance the wheel moved.
 
-**Brake-change penalty** applies that time-scaled squared change to every brake movement.
-All three weights default to 0.05. AI training scores acknowledged commands across plan
-steps and replacements.
-The three penalties appear under **Reward signal**.
+**Pedal-change penalty** uses one signed value from full brake through neutral to full
+throttle. Holding that value or moving it in one direction costs zero, even through
+neutral. A reversal is free unless it happens less than 500 ms after the previous
+reversal. A rapid repeat charges the preceding movement once. The cost sums its
+squared changes, each scaled by `100 ms / elapsedMs`. Set the window in the model
+file under `configuration.reward.pedalReversalWindowMs`.
+
+Both weights default to 0.05. Recorded training scores measured controls.
+Live evaluation scores acknowledged commands and displays the penalties
+under **Reward signal**.
 
 The normalized-position progress reward uses the signed lap-position change, corrected
 for start/finish crossings, divided by elapsed telemetry seconds. Progress is capped
@@ -453,7 +408,7 @@ penalty can start again.
 
 **Impact penalty** monitors live horizontal local velocity independently of camera
 and GPU processing. A bounded history checks telemetry intervals 20–500 ms apart
-inside each training transition, so a brief bounce can be detected even when AI
+inside each live interval, so a brief bounce can be detected even when AI
 images are more than 500 ms apart or the car is already sliding by the next image.
 Only telemetry up to the image's paired timestamp is used. The strongest detected
 impact in the interval contributes one penalty; later intervals do not reuse it.
@@ -489,88 +444,207 @@ progress. It appears separately under **Reward signal** and
 scales with telemetry time so additional samples do not earn extra credit.
 
 The total reward combines acceleration/deceleration timing, normalized-position progress,
-on-track reward, and the off-track, impact, blocking, steering, throttle and brake penalties.
+on-track reward, and the off-track, impact, blocking, steering and pedal penalties.
 The configured total limit caps the result at ±10 by default. Yaw rate
 remains a policy input but does not incur an instability penalty. The removed reward
 settings `yawWindowMs`, `yawDeadband` and `yawPenalty` are no longer accepted in model
 JSON. New policies are untrained;
 successful driving is an empirical training outcome, not a built-in capability.
 
-Only observations captured after a controller acknowledgement can train that
-action, and each image is learned from at most once. Session changes, telemetry
-older than 500 ms, images older than 1.5 s, invalid inputs and large position jumps
-pause learning and discard the pending transition while the loop waits and retries.
-AI controls stay neutral until fresh inputs match the model, original session and
-reference. Recovery starts a new learning transition without using the interrupted sample.
-Pauses between training commands keep the virtual controller connected with its
-last applied inputs. **Stop** and Escape in the app release
-controls; Escape is not a global simulator hotkey. Select **New model** to choose a
-model file with the desktop save dialog, or **Open model** to resume an existing file.
-The complete model saves back to that file every 50 learning steps by default and
-at stop. **Save model** saves immediately. The selected path is shown on the page. A model
-must match the current game, car, map and observation configuration.
+Gaps, session changes and large jumps in lap progress end the current
+recorded return. In live driving, invalid inputs release controls until fresh
+observations match the model, session and reference. **Stop** and Escape in
+the app release controls. Escape is not a global simulator hotkey.
+
 All three local velocity and g-force components and yaw rate must be present in telemetry. Gear and RPM do not gate observation validity, so stalled-engine readings can still be used. Missing or non-finite gear/RPM readings use neutral gear and zero RPM as policy inputs. Pitch and roll rates are not used or required.
 
-### Train with SAC from a recorded session
+### Train full plans from a recorded session
 
-In **Recorded session**, choose a **Working folder**, create or open a model,
-select your annotations, and click **Start** in **Training**. Leave **Prepare training
-samples** checked to build and save model inputs and their target plans in
-`prepared-driving-samples` in the working folder. Clear the checkbox to reuse the
-same sample set. Rebuild older frame-only archives and rebuild after changing the
-reward or discount settings. The training seed controls each new split and the order
-of training batches.
+1. In **Recorded session**, choose the **Working folder** with your video
+   and telemetry JSONL. Add ranges or use the full aligned recording. Select
+   a maneuver label and set **Clip outcome** or **Full recording outcome**
+   to **Success** or **Failed**. Save the annotation and select it for training.
+2. Choose **New model** and a JSON path for fresh weights, or **Open model**
+   to continue a saved run. Under **Recorded training settings**, choose a
+   **Recorded training method**. **Imitation learning** copies successful
+   demonstrations. **QR-SAC** learns from the driving rewards and penalties
+   calculated from recorded telemetry. **Combined plan and per-step IQL**
+   trains critics on those rewards and uses their scores to improve the actor's
+   own plan at every step.
+   For QR-SAC or IQL, edit either outcome percentage and choose **Save outcome mix**.
+   The other percentage adjusts automatically.
+3. With **Prepare training samples** checked, set **Extraction workers** to
+   choose how many recordings to process at once. The app remembers this
+   setting on this computer. The default is 2, with a range of 1 to 8.
+   Each worker loads its own segmentation and depth models. Use fewer workers
+   to reduce GPU memory use.
+4. Click **Start**. Each worker saves frames, telemetry, segmentation and
+   depth to a separate temporary file. When extraction finishes,
+   **Merge worker files** combines them in selection order. **Prepare training data**
+   then splits the combined clips into training and held-out evaluation data.
+   Kestrel saves the archive and split in `prepared-driving-samples` under
+   the working folder. Clear the checkbox to reuse them. Prepare again after
+   editing annotations.
+5. **Label balance** shows distinct clips and plan samples for every label in
+   the training split. **Eligible** counts samples that pass the training method,
+   outcome and sampling weight filters. A warning appears when an enabled label has
+   no eligible samples or fewer than half as many as the largest eligible group.
+   This check leaves sampling and training unchanged.
+6. Kestrel trains with the selected method, saves after each completed epoch and evaluates
+   the full plans when separate held-out footage is available. Stopping during
+   an epoch preserves the last completed checkpoint.
 
-Live Session recordings save a telemetry row for each video frame at that frame's
-presentation timestamp. Keep the video and its telemetry JSONL together when creating
-an annotation. Preview and sample preparation read the recorded pair directly.
-Preparation aligns video and telemetry every 100 ms. It prepares five-second windows
-starting every 500 ms where they fit. Short clips produce one shorter window when
-usable inputs and targets are available. Each model input uses the current frame and
-the three immediately preceding source frames. Segmentation and
-depth from each frame supply visual context. The recorded models use a 0.5
+Use **Prepare samples** to build the archive on its own, including before choosing a
+model. You can reuse the same clip archive after changing plan timing or sampling
+weights. Prepare again to change the selected footage or rebuild the split. The
+training seed controls each new split and the order of training batches.
+
+Live Session pairs each saved video frame with one unique telemetry reading. It
+skips frames without a reading within 50 ms of capture and preserves elapsed time
+across gaps. The recorder checks every MP4 presentation timestamp against the
+committed JSONL rows before making the video available. If the check fails, the
+telemetry file remains available and the app discards the incomplete video.
+Keep the video and its telemetry JSONL together when creating an annotation.
+Preview and sample preparation read the recorded pair directly.
+Training and evaluation align the prepared video and telemetry every 100 ms and start
+a new plan at each aligned frame where the window fits. A short clip can train and evaluate
+the forecast steps covered by its consecutive aligned measurements. Each model input
+uses the current frame and the three immediately preceding source frames. Each
+source frame uses its own paired telemetry, even between 100 ms plan starts.
+The recorded models use a 0.5
 segmentation confidence threshold and 518-pixel depth input, matching the Live
 Session defaults. The car's world XYZ coordinates are excluded from model inputs.
 
-Preparation scores each sample's aligned transitions and saves the discounted return
-through the last connected action. Clip boundaries and gaps end the return.
-Recorded SAC batches these saved samples and fits both critics offline. At each
-aligned forecast step, the critics score the policy's actions at the recorded
-execution state and guide the update at the plan's original input. The default
-five-second forecast spans +0.1 s through +5.1 s relative to the input frame.
-With a positive `learning.demonstrationRate`, recorded speed and car-local velocity
-also train the motion forecasts.
+The head directly predicts one 51-step plan, from +0.1 s through +5.1 s relative to
+the input frame at the default timing. Short clips contribute only the consecutive
+steps covered by the recording. Held-out evaluation reports mean pedal, steering and speed
+error across every step of plans with full forecast coverage. It reports the
+differences from failed driving separately so matching a failed maneuver
+cannot improve the error reported for successful examples.
 
-Under **Recorded training settings**, **Sampling weights** guide the mix of labels
-across batches. Set the percentages to a total of 100% and choose **Save sampling
-weights**. Each epoch uses every scored training sample with a positive weight
-once. **Recorded batch size** caps the samples per update, and **Recorded epochs**
-controls the number of passes. New models default to 8 samples per batch and
-10 epochs.
+#### Outcome mix and label weights
+
+For QR-SAC and IQL, **Success** and **Failed** control only how often clips are sampled.
+Relabeling the same driving leaves its reward, penalties and discount unchanged.
+The default mix is 50% success and 50% failed. Use whole percentages from 0 to
+100. If only one outcome is available, give it 100%.
+A requested outcome with no eligible training clips blocks training
+until you adjust the mix or prepare more footage. When outcomes are present,
+unspecified clips are excluded. Older datasets with no outcomes can still train
+at the default mix. Imitation learning uses
+successful clips and ignores the saved outcome mix. If the entire training set
+has no outcome labels, imitation learning treats it as demonstration footage.
+
+An epoch draws as many plan windows as there are eligible training windows.
+Percentages control draws from each outcome, independent of clip length. Kestrel
+cycles through shuffled clips within each outcome, repeating windows as needed.
+Rounding carries across batches and epochs. Separately, **Sampling weights**
+guide how maneuver labels are interleaved within each outcome. They must add up
+to 100%. A zero weight excludes a label. Select **Save sampling weights** to
+apply them. New models default to 10 epochs.
+
+**Recorded batch size** sets the number of samples per weight update (default
+8). **GPU batch size** sets how many of those samples WebGPU processes together
+(default 1). Both settings accept whole numbers from 1 to 256 and are saved
+with the model. For example, with a recorded batch of 8 and a GPU batch of 3,
+the GPU processes 3, 3 and 2 samples, then applies one update using all 8.
+The last update of an epoch uses the remaining samples. A larger GPU batch
+uses more GPU memory and never crosses an update boundary.
 
 Use **Count training clips** to count the saved ranges in the selected annotations.
 An annotation set to use the full recording counts as one clip. Ranges with an
 unrecognized label use **Unlabeled**. Available labels are listed in
 [`recorded-training-labels.json`](src/data/recorded-training-labels.json).
 
-Preparation reports recording progress. Training reports epoch and batch progress
-and saves the model at the end of each completed epoch.
+The training panel shows the current stage, with recording progress during sample
+preparation and epoch and batch progress during training.
 
-Preparation aims to hold out about 20% of eligible windows for evaluation while
-retaining a longest available training plan. It keeps evaluated inputs, their
-histories, and their targets separate from training, including when footage or
-telemetry is reused. Small datasets can train with no held-out windows.
-Choose **Evaluate clips** to load the saved model and compare its action plans with
-held-out footage. Clear **Prepare training samples** to evaluate the same split used
-during training. Select a clip and a plan issue time to see predicted and recorded
-pedal, steering, speed, and car-local velocity for the full forecast. Expand the
-action plan to view the exact values for each step. Plots show gaps when the clip
-ends before a forecast step or a recorded measurement is unavailable.
+Preparation aims to hold out about 20% of recorded time and include every recorded
+maneuver label in evaluation. It prefers separate recordings and complete forecasts.
+To cover more labels it can reserve disjoint ranges within a recording or split a
+long clip in time. Overlapping clips that share video or telemetry use the same
+partition at each timestamp. Training and evaluation build their histories and
+targets entirely within their own partitions.
 
-Kestrel calculates recorded car-local velocity from consecutive recorded player
+Kestrel keeps usable footage for each label and outcome in training. A single
+short clip may therefore stay entirely in training. The evaluation summary lists
+labels with no aligned plans and labels with only partial forecasts. Only complete
+forecasts contribute to the reported errors. **Prepare samples** rebuilds the split.
+Reusing a prepared archive keeps its original split. For an independent comparison
+after changing the split, train a fresh model so it has never seen the new holdout.
+Choose **Evaluate clips** to run evaluation on its own with the saved model and
+held-out split. Select a clip and a plan issue time to see predicted and recorded
+pedal, steering, speed, and car-local velocity across the forecast. Expand the action
+plan to view the exact values for each step. Short clips may only cover part of the
+forecast. Plots show gaps where recorded measurements are unavailable.
+
+For evaluation plots only, Kestrel calculates recorded car-local velocity from consecutive recorded player
 positions and the car’s orientation. ACC has the required trajectory and orientation
 fields. Existing iRacing recordings and prepared samples without compatible trajectory
 data can still be evaluated for pedal, steering, and speed.
+
+#### Recorded imitation learning
+
+Imitation learning fits the recorded pedal, steering, direction, speed and
+car-local velocity at every measured step of the plan. It uses
+`learning.demonstrationRate` for supervised updates. It skips reward calculations,
+next-state sampling and critic updates. A new model learns the visual encoder
+and driving outputs together. When continuing a trained checkpoint, imitation
+updates the output layers while preserving the learned encoder.
+
+#### Recorded QR-SAC
+
+This is an offline adaptation of [Sony AI’s published GT Sophy QR-SAC method](https://www.cs.utexas.edu/~pstone/Papers/bib2html-links/nature22.pdf#page=8).
+Kestrel uses your recorded plans as replay data. Both critics receive the encoded
+observation and all measured controls in a plan. Each predicts 32 return quantiles.
+Kestrel sums the existing driving scores across the measured plan, discounting
+each score by elapsed time. `reward.totalLimit` caps each individual driving score.
+A complete window with a valid continuation in the same training clip bootstraps
+from the target critic with the lower mean, using its entire distribution and the
+sampled next plan's entropy. Clip ends, gaps and partition boundaries stop the
+return. The critics use pairwise quantile Huber loss and slowly updated targets.
+
+The actor optimizes the lower mean critic value and an entropy bonus averaged
+over the plan horizon. It uses squashed Gaussian pedals and steering and a
+categorical drive direction. Recorded controls supply the actions evaluated by
+the critics. Only the critic values and entropy guide the actor's control updates.
+The motion forecast still learns measured speed and car-local velocity at every
+available step. Outcome labels stay out of the model inputs. Adam uses
+`learning.actorRate` for the policy and `learning.criticRate` for the critics,
+encoder and motion forecast.
+
+#### Combined plan and per-step IQL
+
+Kestrel combines the critic and value updates from [Implicit Q-Learning](https://arxiv.org/abs/2110.06169)
+with a policy that directly maximizes the critics' scores. The critics learn
+from recorded controls and driving rewards. The actor proposes its own plan
+and updates pedal, steering and direction using only the critics' gradients.
+IQL runs without a control imitation loss or demonstration learning rate.
+
+The two online critics each score the proposed plan and every step within it.
+A step score includes all proposed controls through that step. Kestrel takes
+the lower of the two scores separately for the plan and for each step. On a
+complete plan, the actor gives equal weight to the plan score and the mean
+step score. On a short clip, the actor scores only the covered prefix and
+keeps the full horizon as the denominator for the step scores.
+
+Training uses the actor's pedal and steering predictions and the probabilities
+of reverse and forward at `learning.shiftTemperature`. Inference chooses the
+more probable direction. IQL leaves the QR-SAC exploration parameters unchanged.
+
+Two Q networks and a value network each produce a plan score and a score for
+each step. The value network fits the 0.7 expectile of the lower target Q.
+Plan Q learns the discounted return over the measured window. Step Q learns
+the interval reward plus the discounted value of the next step. Only a complete
+plan with a valid continuation can use the next observation's values at the end
+of the window. Gaps, clip ends and partition boundaries end both returns.
+Unmeasured steps contribute no loss. The policy still outputs all 51 steps
+at the default timing.
+
+IQL uses `learning.actorRate` for the controls and `learning.criticRate` for
+the Q networks, value network, encoder and motion forecast. Speed and local
+velocity use the measured targets across the plan. You can reuse the same
+prepared clips and held-out evaluation split when switching methods.
 
 ### Self-contained model JSON
 
@@ -583,18 +657,30 @@ The desktop dialogs label these files **Kestrel self driving model** and default
 the ordered segmentation labels, vision feature encoding and projection size,
 the consecutive-frame input encoding, GRU size and layer normalization,
 action plan times, shift timing, exploration and learning parameters, reward
-parameters, input freshness limits, checkpoint frequency, and aggression.
+parameters, transition limits, outcome percentage (`recordedSuccessPercent`), and aggression.
+The saved `telemetryMaxAgeMs` and `visionMaxAgeMs` fields remain compatible with
+existing checkpoints. Neither field limits live inputs.
 `model` owns the game/car/track, per-timestep input count, learning step count,
 convolution weights (`cameraConvolutionWeights`: one row per filter, with channel-major
 kernel values and a final bias), dense projection weights (`cameraProjectionWeights`:
 one row per output, with filter-major activation values and a final bias),
 GRU weights (`gruWeights` with update, reset and candidate row blocks, each with
 input, previous hidden state and bias columns), optional GRU normalization scales and
-offsets (`gruNormWeights`), the actor output matrix (`outputWeights`),
-and the SAC parameters (`sac`), including the online and target critic weights and the
-target encoder weights.
-Older checkpoints may include `criticPretrainingSteps`, a separate count of samples
-used for standalone critic fitting.
+offsets (`gruNormWeights`) and full-plan control weights (`outputWeights`).
+The checkpoint records the last completed training method. Reopening a file
+selects that method. Changing the selector leaves the trained weights untouched
+until you start training. Imitation checkpoints use `algorithm: "direct-imitation"`.
+After a switch from QR-SAC to imitation or IQL, `model.retainedQrCritics` marks the
+saved quantile critics so you can resume QR-SAC later.
+Combined IQL checkpoints use `algorithm: "iql"`. The `model.iql` field stores
+both Q networks, their slowly updated targets and the value network. Switching
+to another recorded method preserves these weights for later IQL training.
+Recorded QR-SAC checkpoints use `algorithm: "qr-sac"` and store motion weights
+(`recordedMotionWeights`), target scales (`recordedPlanCalibration`), both
+online and target quantile critics, the target encoder and policy log spreads
+(`sac`). Older compatible `soft-actor-critic` and `direct-imitation` files can
+still be opened. Their scalar critics are replaced when the first recorded
+QR-SAC batch commits. Learning steps count the plan windows used for updates.
 An untrained document has `model: null`.
 The format and algorithm names identify supported operations; there is no numeric model version.
 
@@ -608,7 +694,7 @@ The app remembers the selected path while it is running; after restarting, use
 Validation checks supported encodings, finite values, resource limits, timing,
 feature names/order and the matrix dimensions derived from the configuration.
 Select **New model** to retrain checkpoints that used a single segmentation model.
-Model files must specify `learning.sequenceSeconds`. Training uses the saved duration.
+Legacy live learning settings remain readable for checkpoint compatibility. The recorded return follows the configured plan horizon.
 
 Models are never saved in browser local storage. The old `acla.self-driving.model`,
 numbered checkpoints and separate aggression setting are deleted when the training

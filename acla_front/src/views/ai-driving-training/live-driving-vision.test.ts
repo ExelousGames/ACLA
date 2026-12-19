@@ -67,7 +67,7 @@ it('publishes the same layered feature grid for a live Kestrel observation and d
 
     reader.read(source);
     publish({ ...vision, detections: { ...vision.detections, segment: { ...segment, segmentationLayers: undefined } } });
-    expect(reader.read(source)).toMatchObject({ visionError: expect.stringContaining('complete Track Vision segmentation layer set') });
+    expect(reader.read(source)).toMatchObject({ visionError: expect.stringContaining('complete segmentation layer set') });
     expect(reader.read(source)?.vision).toBeUndefined();
 
     publish(vision);
@@ -75,10 +75,10 @@ it('publishes the same layered feature grid for a live Kestrel observation and d
     expect(reader.read(source)?.vision?.classNames).toEqual(['road', 'car', 'alternative road', 'directly drivable']);
 });
 
-it('reuses vision and continuity metadata across polls and rejects invalid captures', () => {
+it('reuses paired vision and telemetry across polls and rejects invalid captures', () => {
     const reader = new LiveDrivingVisionReader();
     const { publish, source } = publicationSource();
-    const { vision, referenceLap, circuitMap } = trainingFixture();
+    const { vision, observation, referenceLap, circuitMap } = trainingFixture();
     const config = withFixtureVision();
     reader.read(source);
     publish(vision);
@@ -87,7 +87,7 @@ it('reuses vision and continuity metadata across polls and rejects invalid captu
 
     const [original, invalid] = reader.readHistory(referenceLap, 50, config, circuitMap);
     expect(original).toEqual({
-        capturedAt: 1000, measuredAt: 1000, vision: expect.any(Object), session: expect.any(String),
+        capturedAt: 1000, measuredAt: 1000, vision: observation.vision, features: observation.features, session: expect.any(String),
         reference: expect.any(Object), context: expect.any(Object), normalizedPosition: expect.any(Number),
     });
     expect(invalid).toBeNull();

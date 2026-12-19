@@ -1,8 +1,5 @@
-import type { SegmentResult } from './track-vision-types';
-import { isCarInteriorLabel } from './vision-labels';
-
-/** Pixel coverage in the letterboxed model input. */
-export interface MaskRegion { width: number; height: number; mask: Uint8Array }
+import type { MaskRegion, SegmentResult } from 'common/vision/vision-types';
+import { isCarInteriorLabel } from 'common/vision/vision-labels';
 
 /** Keep the entire image, subtracting only accepted car-interior pixels, independent of order. */
 export function createWorldMask(segment: SegmentResult & { classNames: string[] }, minimumConfidence = 0) {

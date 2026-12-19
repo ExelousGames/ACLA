@@ -1,6 +1,6 @@
 import { VISION_INPUT_SIZE } from './vision-config';
 import type { SegmentResult, TrackVisionFrame } from './track-vision-types';
-import { letterboxRect } from './yolo-segmentation';
+import { letterboxRect } from 'common/vision/yolo-segmentation';
 import { createSegmentationLayers } from './segmentation-layers';
 import { createTrackBoundaryMask } from './track-boundary-mask';
 

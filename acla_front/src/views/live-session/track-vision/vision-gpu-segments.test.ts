@@ -1,7 +1,7 @@
 import type { Tensor } from 'onnxruntime-web';
-import { GpuLayeredSegments, GpuSegments, readSegmentInstances } from './vision-gpu-segments';
+import { GpuLayeredSegments, GpuSegments, readSegmentInstances } from 'common/vision/vision-gpu-segments';
 import { mockGpuDevice } from './vision-gpu-test-device';
-import { runWithVisionGpuQueue } from './vision-gpu-queue';
+import { runWithVisionGpuQueue } from 'common/vision/vision-gpu-queue';
 import type { SegmentResult } from './track-vision-types';
 
 afterEach(() => jest.restoreAllMocks());

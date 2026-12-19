@@ -4,7 +4,11 @@ const os = require('os');
 const path = require('path');
 const { EventEmitter } = require('events');
 const { runInThisContext } = require('vm');
+const { Output, Mp4OutputFormat, BufferTarget, EncodedVideoPacketSource, EncodedPacket } = require('mediabunny');
 const { registerSessionVideo } = require('../../../electron/session-video');
+
+// Jest 27 defaults to the browser bundle. Electron resolves the Node export with FilePathSource.
+jest.mock('mediabunny', () => jest.requireActual('mediabunny/dist/bundles/mediabunny.node.cjs'));
 
 jest.mock('../../data/recorded-training-labels.json', () => [
     'Warmup', 'Configured corner', 'Switch lane left', 'Switch lane right', 'Decreasing radius corner',
@@ -36,13 +40,35 @@ beforeEach(async () => {
 afterEach(async () => { await fs.rm(directory, { recursive: true, force: true }); });
 const call = (name, ...args) => handlers[`session-video-${name}`](event, ...args);
 
+async function videoBytes(times) {
+    const target = new BufferTarget();
+    const output = new Output({ target, format: new Mp4OutputFormat({ fastStart: 'fragmented' }) });
+    const source = new EncodedVideoPacketSource('avc');
+    output.addVideoTrack(source);
+    await output.start();
+    // Black 16×16 AVC key frame and two delta frames, encoded once to avoid needing WebCodecs in Jest.
+    const frames = [
+        '000000016742c00ad91ec044000003000400000300c83c4899200000000168cb83cb20000000016588840bf2628000abce',
+        '00000001419a3817ea', '00000001419a54057a80',
+    ];
+    const decoderConfig = { codec: 'avc1.42c00a', codedWidth: 16, codedHeight: 16 };
+    for (const [index, time] of times.entries()) {
+        const data = Uint8Array.from(Buffer.from(frames[index], 'hex'));
+        await source.add(new EncodedPacket(data, index ? 'delta' : 'key', time, 0.04), { decoderConfig });
+    }
+    await output.finalize();
+    return new Uint8Array(target.buffer);
+}
+
 it('rejects a second video while recording and after saving without changing the first', async () => {
     const { filePath } = await call('create', telemetry);
     await expect(call('create', telemetry)).rejects.toThrow('Only one video is allowed per session');
-    await call('append', filePath, Uint8Array.from([1, 2]));
+    const video = await videoBytes([0]);
+    await call('append', filePath, video);
+    await call('frame', filePath, 0, { Graphics_status: 2 });
     await call('finish', filePath);
     await expect(call('create', telemetry)).rejects.toThrow('Only one video is allowed per session');
-    expect(await call('read', filePath, 0)).toEqual({ data: 'AQI=', bytesRead: 2 });
+    expect(await fs.readFile(filePath)).toEqual(Buffer.from(video));
     expect(await call('list', telemetry)).toHaveLength(1);
 });
 
@@ -50,7 +76,7 @@ it('rejects concurrent video creation for the same session', async () => {
     const results = await Promise.allSettled([call('create', telemetry), call('create', telemetry)]);
     expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
     expect(results.find(result => result.status === 'rejected').reason.message).toContain('Only one video');
-    expect((await fs.readdir(directory)).filter(name => name.endsWith('.mp4'))).toHaveLength(1);
+    expect((await fs.readdir(directory)).filter(name => name.endsWith('.mp4.partial'))).toHaveLength(1);
 });
 
 it('recognizes an existing video on disk and allows a separate session to record', async () => {
@@ -64,12 +90,16 @@ it('recognizes an existing video on disk and allows a separate session to record
 it('persists ordered bytes and discovers clips again for the same telemetry file', async () => {
     const { filePath } = await call('create', telemetry);
     expect(filePath).toMatch(/\.mp4$/);
-    await call('append', filePath, Uint8Array.from([1, 2]));
-    await call('append', filePath, Uint8Array.from([3, 4]));
+    const video = await videoBytes([0]);
+    await call('append', filePath, video.subarray(0, 20));
+    await call('append', filePath, video.subarray(20));
+    await call('frame', filePath, 0, { Graphics_status: 2 });
     await expect(call('read', filePath, 0)).rejects.toThrow('not ready');
     await call('finish', filePath);
-    expect(await call('list', telemetry)).toEqual([expect.objectContaining({ filePath, size: 4, mimeType: 'video/mp4' })]);
-    expect(await call('read', filePath, 2)).toEqual({ data: 'AwQ=', bytesRead: 2 });
+    expect(await call('list', telemetry)).toEqual([expect.objectContaining({ filePath, size: video.length, mimeType: 'video/mp4' })]);
+    expect(await call('read', filePath, 2)).toEqual({
+        data: Buffer.from(video.subarray(2)).toString('base64'), bytesRead: video.length - 2,
+    });
     await fs.unlink(telemetry);
     expect(await call('list', telemetry)).toHaveLength(1);
     await call('delete', filePath);
@@ -78,15 +108,16 @@ it('persists ordered bytes and discovers clips again for the same telemetry file
 
 it('publishes the paired video only after its telemetry rows commit', async () => {
     const beforeCreateUs = Number(process.hrtime.bigint() / 1000n);
-    const { filePath, captureClockUs } = await call('create', telemetry, true);
+    const { filePath, captureClockUs } = await call('create', telemetry);
     expect(Number.isSafeInteger(captureClockUs)).toBe(true);
     expect(captureClockUs).toBeGreaterThanOrEqual(beforeCreateUs);
     expect(captureClockUs).toBeLessThanOrEqual(Number(process.hrtime.bigint() / 1000n));
     const sample = { Graphics_status: 2, Physics_speed_kmh: 70 };
-    const appending = call('append', filePath, Uint8Array.from([1, 2, 3]));
+    const video = await videoBytes([0, 0.04]);
+    const appending = call('append', filePath, video);
     await expect(call('finish', filePath, true)).rejects.toThrow('Unknown video recording');
     await appending;
-    await expect(call('create', telemetry, true)).rejects.toThrow('Only one video');
+    await expect(call('create', telemetry)).rejects.toThrow('Only one video');
     await expect(call('frame', filePath, 0.1, sample)).rejects.toThrow('Invalid recorded video frame');
     await call('frame', filePath, 0, sample);
     await call('frame', filePath, 0.04, sample);
@@ -109,12 +140,36 @@ it('publishes the paired video only after its telemetry rows commit', async () =
     finishCommit();
     await finishing;
 
-    expect(await call('list', telemetry)).toEqual([expect.objectContaining({ filePath, size: 3 })]);
+    expect(await call('list', telemetry)).toEqual([expect.objectContaining({ filePath, size: video.length })]);
     await expect(call('frame', filePath, 0.08, sample)).rejects.toThrow('Invalid recorded video frame');
 });
 
+it('matches by presentation time across encoder reordering and clock rounding', async () => {
+    const { filePath } = await call('create', telemetry);
+    await call('append', filePath, await videoBytes([0, 0.08, 1 / 30]));
+    for (const time of [0, 0.033333, 0.08]) await call('frame', filePath, time, { Graphics_status: 2 });
+    await call('finish', filePath, true);
+    expect(await call('list', telemetry)).toHaveLength(1);
+});
+
+it.each([
+    ['extra video frame', [0, 0.04, 0.08], [0, 0.04]],
+    ['missing video frame', [0, 0.04], [0, 0.04, 0.08]],
+    ['wrong timestamp', [0, 0.06, 0.08], [0, 0.04, 0.08]],
+    ['duplicate timestamp', [0, 0.04, 0.04], [0, 0.04, 0.08]],
+    ['missing telemetry', [0], []],
+    ['empty video', [], [0]],
+])('discards the MP4 when pairing fails (%s)', async (_reason, frames, rows) => {
+    // An older caller passing the former "unpaired" flag cannot bypass the check.
+    const { filePath } = await call('create', telemetry, false);
+    if (frames.length) await call('append', filePath, await videoBytes(frames));
+    for (const time of rows) await call('frame', filePath, time, { Graphics_status: 2 });
+    await expect(call('finish', filePath, true)).rejects.toThrow(/video.*telemetry/i);
+    expect(await fs.readdir(directory)).toEqual([path.basename(telemetry)]);
+});
+
 it('discards a paired video if its telemetry rows cannot commit', async () => {
-    const { filePath } = await call('create', telemetry, true);
+    const { filePath } = await call('create', telemetry);
     await call('append', filePath, Uint8Array.from([1, 2, 3]));
     await call('frame', filePath, 0, { Graphics_status: 2 });
     waitForVideoFrames.mockRejectedValueOnce(new Error('Telemetry write failed'));
@@ -124,34 +179,41 @@ it('discards a paired video if its telemetry rows cannot commit', async () => {
     expect(await fs.readdir(directory)).toEqual([path.basename(telemetry)]);
 });
 
-it('leaves a paired video undiscoverable when its renderer exits', async () => {
-    const { filePath } = await call('create', telemetry, true);
-    await call('append', filePath, Uint8Array.from([1]));
-    event.sender.emit('render-process-gone');
+it('discards an unreadable video even if its telemetry committed', async () => {
+    const { filePath } = await call('create', telemetry);
+    await call('append', filePath, Uint8Array.from([1, 2, 3]));
+    await call('frame', filePath, 0, { Graphics_status: 2 });
+    await expect(call('finish', filePath, true)).rejects.toThrow();
+    expect(await fs.readdir(directory)).toEqual([path.basename(telemetry)]);
+});
 
-    expect(await call('list', telemetry)).toEqual([]);
-    await expect(call('append', filePath, Uint8Array.from([2]))).rejects.toThrow('Invalid video write');
+it('allows cancellation when no frame has a telemetry match', async () => {
+    const { filePath } = await call('create', telemetry);
+    await call('finish', filePath, false);
+    expect(waitForVideoFrames).not.toHaveBeenCalled();
+    expect(await fs.readdir(directory)).toEqual([path.basename(telemetry)]);
 });
 
 it('only lists MP4 recordings and rejects WebM file operations', async () => {
     const legacyPath = `${telemetry}.video-1-abc.webm`;
     await fs.writeFile(legacyPath, Uint8Array.from([1, 2]));
-    const { filePath } = await call('create', telemetry);
-    await call('append', filePath, Uint8Array.from([3, 4]));
-    await call('finish', filePath);
+    const filePath = `${telemetry}.video-1-def.mp4`;
+    await fs.writeFile(filePath, Uint8Array.from([3, 4]));
     expect(await call('list', telemetry)).toEqual([
-        expect.objectContaining({ filePath, mimeType: 'video/mp4', size: 2 }),
+        expect.objectContaining({ filePath: await fs.realpath(filePath), mimeType: 'video/mp4', size: 2 }),
     ]);
     await expect(call('read', legacyPath, 0)).rejects.toThrow('Invalid video file');
     await expect(call('reveal', legacyPath)).rejects.toThrow('Invalid video file');
     await expect(call('delete', legacyPath)).rejects.toThrow('Invalid video file');
 });
 
-it('allows recovery after a renderer crash and rejects stale writes', async () => {
+it('leaves a crashed recording undiscoverable and rejects stale writes after recovery', async () => {
     const { filePath } = await call('create', telemetry);
     await call('append', filePath, Uint8Array.from([1]));
     event.sender.emit('render-process-gone');
-    expect(await call('read', filePath, 0)).toEqual({ data: 'AQ==', bytesRead: 1 });
+    expect(await call('list', telemetry)).toEqual([]);
+    await expect(call('read', filePath, 0)).rejects.toHaveProperty('code', 'ENOENT');
+    await expect(call('create', telemetry)).resolves.toHaveProperty('filePath');
     await expect(call('append', filePath, Uint8Array.from([2]))).rejects.toThrow('Invalid video write');
 });
 
@@ -258,6 +320,30 @@ it('persists a full recording label and clears it when clips are selected', asyn
     await call('training-update', id, { ranges: null, fullRecordingLabel: selection.fullRecordingLabel });
     await call('training-update', id, { ranges: [{ start: 0, end: 1 }], fullRecordingLabel: selection.fullRecordingLabel });
     expect(await call('training-read', video)).not.toHaveProperty('fullRecordingLabel');
+});
+
+it('round-trips independent clip outcomes and rejects invalid changes without replacing the saved selection', async () => {
+    const video = path.join(directory, 'outcomes.mp4');
+    await fs.writeFile(video, 'video');
+    const ranges = [{ start: 0, end: 1, label: 'Warmup', outcome: 'success' },
+        { start: 1, end: 2, outcome: 'failed' }, { start: 2, end: 3 }];
+    const { id, selection } = await call('training-write', video, telemetry, { ranges });
+    expect(selection.ranges).toEqual(ranges);
+    await expect(call('training-read', video)).resolves.toEqual(selection);
+    await expect(call('training-write', video, telemetry, { ranges: [{ start: 1, end: 2, outcome: 'maybe' }] }))
+        .rejects.toThrow('Training clip outcome');
+    await expect(call('training-update', id, { ranges: null, fullRecordingOutcome: 1 })).rejects.toThrow('Training clip outcome');
+    await expect(call('training-read', video)).resolves.toEqual(selection);
+
+    const full = { ranges: null, fullRecordingLabel: 'Warmup', fullRecordingOutcome: 'failed' };
+    await call('training-update', id, full);
+    await expect(call('training-read', video)).resolves.toEqual({ ...selection, ...full });
+    await call('training-update', id, { ranges: null });
+    await expect(call('training-read', video)).resolves.toEqual({ ...selection, ranges: null });
+    await call('training-write', video, telemetry, full);
+    await expect(call('training-read', video)).resolves.toEqual({ ...selection, ...full });
+    await call('training-update', id, { ...full, ranges });
+    await expect(call('training-read', video)).resolves.toEqual(selection);
 });
 
 it('keeps training ranges when ignoring obsolete timing metadata', async () => {

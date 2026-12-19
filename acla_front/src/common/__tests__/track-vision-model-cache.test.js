@@ -52,7 +52,7 @@ it.each([Buffer.from([4, 3, 2, 1]), Buffer.from([1]), Buffer.alloc(0)])(
     });
 
 it('rejects non-binary downloads', async () => {
-    await expect(makeCache().prepare(model, 'not binary')).rejects.toThrow('Invalid Track Vision model download');
+    await expect(makeCache().prepare(model, 'not binary')).rejects.toThrow('Invalid vision model download');
     expect(await fs.readdir(directory)).toEqual([]);
 });
 
@@ -107,7 +107,7 @@ it.each([
     { id: '../outside' }, { sha256: 'invalid' }, { sizeBytes: 0 }, { sizeBytes: 512 * 1024 * 1024 + 1 },
     { classNames: [] }, { classNames: ['track', 'track'] },
 ])('rejects unsupported artifacts and invalid metadata (%j)', async (invalid) => {
-    await expect(makeCache().prepare({ ...model, ...invalid }, weights)).rejects.toThrow('Invalid Track Vision model metadata');
+    await expect(makeCache().prepare({ ...model, ...invalid }, weights)).rejects.toThrow('Invalid vision model metadata');
     expect(await fs.readdir(directory)).toEqual([]);
 });
 

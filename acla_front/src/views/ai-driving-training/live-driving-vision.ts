@@ -42,13 +42,13 @@ export class LiveDrivingVisionReader {
             if (!frame.vision || !frame.telemetry) return null;
             const cached = captures.get(frame);
             if (cached !== undefined) return cached;
-            // Preserve capture-time pairing checks and keep only the vision and continuity metadata.
+            // Encode the telemetry paired with this capture, even if newer readings have arrived.
             const { observation } = readDrivingObservation(frame.telemetry, frame,
                 referenceLap, aggression, frame.capturedAt, config, circuitMap);
             let capture: LiveDrivingHistoryCapture | null = null;
             if (observation) {
-                const { capturedAt, vision, measuredAt, session, reference, context, normalizedPosition } = observation;
-                capture = { capturedAt, vision, measuredAt, session, reference, context, normalizedPosition };
+                const { capturedAt, features, vision, measuredAt, session, reference, context, normalizedPosition } = observation;
+                capture = { capturedAt, features, vision, measuredAt, session, reference, context, normalizedPosition };
             }
             captures.set(frame, capture);
             return capture;

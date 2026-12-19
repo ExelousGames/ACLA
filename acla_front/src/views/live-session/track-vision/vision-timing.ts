@@ -12,34 +12,6 @@ export const VISION_TIMING_STAGES = [
     { id: 'birdsEye', label: 'Bird’s-eye projection / history' },
 ] as const;
 
-/** Wall-clock phases; runMs is the ORT call, not GPU kernel execution time. */
-export interface VisionModelTiming {
-    queueMs: number;
-    inputMs: number;
-    runMs: number;
-    outputMs: number;
-}
-
-export interface DepthReadbackTiming {
-    queueMs: number;
-    /** Shared queue wait before depth download, including pending segmentation/depth work and callback scheduling. */
-    gpuWaitMs: number;
-    /** Tensor download, including mapping/copy and promise scheduling. */
-    downloadMs: number;
-    conversionMs: number;
-    totalMs: number;
-}
-
-export interface SegmentReadbackTiming {
-    /** Staging allocation and final mask/metadata copy submission. */
-    submissionMs: number;
-    /** Mapping includes pending GPU work, transfer and promise scheduling. */
-    mapMs: number;
-    /** CPU instance metadata assembly and byte-mask copying. */
-    assemblyMs: number;
-    totalMs: number;
-}
-
 export type VisionTimingStage = typeof VISION_TIMING_STAGES[number]['id'];
 export interface VisionTimingSnapshot {
     capturedAt: number;

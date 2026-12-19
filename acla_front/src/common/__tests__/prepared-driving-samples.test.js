@@ -1,6 +1,7 @@
 /** @jest-environment node */
 
 const fs = require('fs/promises');
+const { randomBytes } = require('crypto');
 const os = require('os');
 const path = require('path');
 const { EventEmitter } = require('events');
@@ -40,6 +41,7 @@ function setup() {
         getMainWindow: () => window,
     });
     return {
+        webContents,
         raw: (name, senderEvent, ...args) => handlers.get(`prepared-driving-samples-${name}`)(senderEvent, ...args),
         call: (name, ...args) => handlers.get(`prepared-driving-samples-${name}`)(event, ...args),
     };
@@ -110,6 +112,115 @@ it('publishes one shared dataset and lets a reader finish during replacement', a
         await call('close', old.token);
     }
     await committedFile();
+});
+
+it('merges worker ranges in requested order and queues file cleanup behind the copies', async () => {
+    const { call } = setup();
+    await call('select-folder', pickedFile, pickedRelativePath);
+    const [first, second, output] = await Promise.all(Array.from({ length: 3 }, () => call('begin', workFolder)));
+    // Incompressible pixels span more than one copy buffer.
+    const pixels = randomBytes(4 * 1024 * 1024 + 123);
+    await Promise.all([
+        call('append', first, ['third clip']),
+        call('append', first, ['first clip']),
+        call('append', first, [pixels]),
+        call('append', second, ['second clip']),
+        call('merge', output, first, 1, 2),
+        call('merge', output, second, 0, 1),
+        call('merge', output, first, 0, 1),
+        call('cancel', first),
+        call('cancel', second),
+    ]);
+    expect(await call('open', workFolder)).toBeNull();
+    await call('commit', output, { clips: 3 });
+    await committedFile();
+    const saved = await call('open', workFolder);
+    try {
+        expect(saved.batchCount).toBe(4);
+        expect(await call('read', saved.token, 0)).toEqual(['first clip']);
+        const [image] = await call('read', saved.token, 1);
+        expect(pixels.equals(image)).toBe(true);
+        expect(await call('read', saved.token, 2)).toEqual(['second clip']);
+        expect(await call('read', saved.token, 3)).toEqual(['third clip']);
+    } finally {
+        await call('close', saved.token);
+    }
+});
+
+it('only merges valid ranges from another open writer in the same working folder', async () => {
+    const { call } = setup();
+    await call('select-folder', pickedFile, pickedRelativePath);
+    const nested = await call('select-folder', pickedFile, 'stint/recording.mp4');
+    const worker = await call('begin', workFolder);
+    const other = await call('begin', nested);
+    const output = await call('begin', workFolder);
+    await call('append', worker, ['partial']);
+    await expect(call('merge', worker, worker, 0, 1)).rejects.toThrow(/separate/);
+    await expect(call('merge', other, worker, 0, 1)).rejects.toThrow(/same working folder/);
+    for (const [start, count] of [[-1, 1], [0.5, 1], [0, 0], [0, 1.5], [0, 2], [1, 1]]) {
+        await expect(call('merge', output, worker, start, count)).rejects.toThrow(/batch range/);
+    }
+    await call('cancel', worker);
+    await expect(call('merge', output, worker, 0, 1)).rejects.toThrow(/session is closed/);
+    await expect(call('commit', output, {})).rejects.toThrow(/no prepared training samples/);
+    await call('cancel', other);
+    await call('cancel', output);
+});
+
+it('keeps the previous preparation if a worker file is incomplete during merge', async () => {
+    const { call } = setup();
+    await call('select-folder', pickedFile, pickedRelativePath);
+    await writeDataset(call, ['ready'], 'ready');
+    const worker = await call('begin', workFolder);
+    const output = await call('begin', workFolder);
+    await call('append', worker, ['partial']);
+    await fs.truncate(path.join(workFolder, 'prepared-driving-samples', `samples.${worker}.bin`), 1);
+    await expect(call('merge', output, worker, 0, 1)).rejects.toThrow(/incomplete/);
+    await expect(call('commit', output, {})).rejects.toThrow(/no prepared training samples/);
+    await call('cancel', worker);
+    await call('cancel', output);
+    await committedFile();
+    const saved = await call('open', workFolder);
+    expect(saved.metadata).toBe('ready');
+    await call('close', saved.token);
+});
+
+it.each(['render-process-gone', 'did-start-navigation'])('releases files on %s while a merge is being published', async event => {
+    const { call, webContents } = setup();
+    await call('select-folder', pickedFile, pickedRelativePath);
+    await writeDataset(call, ['retired'], 'retired');
+    const reader = await call('open', workFolder);
+    await writeDataset(call, ['ready'], 'ready');
+    const worker = await call('begin', workFolder);
+    const output = await call('begin', workFolder);
+    // Neither a nested frame navigating nor the app changing its own route should interrupt extraction.
+    webContents.emit('did-start-navigation', {}, '', false, false);
+    webContents.emit('did-start-navigation', {}, '', true, true);
+    await call('append', worker, ['partial']);
+    await call('merge', output, worker, 0, 1);
+
+    // Wait for asynchronous cleanup of the retired reader, worker file and merged file.
+    const unlink = fs.unlink;
+    const discarded = new Promise(resolve => {
+        let count = 0;
+        jest.spyOn(fs, 'unlink').mockImplementation(async file => {
+            await unlink(file);
+            if (file.endsWith('.bin') && ++count === 3) resolve();
+        });
+    });
+    const publishing = call('commit', output, 'partial');
+    webContents.emit(event, {}, '', false, true);
+    await expect(publishing).rejects.toThrow(/session is closed/);
+    await discarded;
+    await committedFile();
+
+    await expect(call('read', reader.token, 0)).rejects.toThrow(/session is closed/);
+    await expect(call('open', workFolder)).rejects.toThrow(/Choose a working folder/);
+    await call('select-folder', pickedFile, pickedRelativePath);
+    const saved = await call('open', workFolder);
+    expect(saved.metadata).toBe('ready');
+    await call('close', saved.token);
+    expect(webContents.listenerCount(event)).toBe(1);
 });
 
 it('preserves the prior preparation after a failed save and removes a cancelled partial file', async () => {

@@ -5,6 +5,7 @@ import { ACC_STATUS } from 'data/live-analysis/live-map-data';
 import type { LiveTrajectoryMapHandle } from '../LiveTrajectoryMap';
 import { useSessionScreenCapture } from '../live-session-recording/SessionScreenCapture';
 import { GpuInferenceError, TrackVisionModel } from './track-vision-model';
+import type { VisionModel } from 'common/vision/vision-model';
 import { TrackPositionModel } from './track-position-model';
 import { MODEL_INPUT_RESOLUTIONS, POSITION_MODEL_NAMES, PositionModelVersion } from './vision-config';
 import { CameraCalibration, DETECTION_TASKS, SegmentationLayer, TrackVisionDetection, TrackVisionFrame } from './track-vision-types';
@@ -22,8 +23,8 @@ import { liveTelemetryStore } from '../live-telemetry-store';
 import { filteredFrame, filteredMasks, PIPELINE_STEPS, PipelineStep } from './pipeline-visuals';
 import PipelineDetails from './PipelineDetails';
 import { createDepthMap, depthAtMouse, drawDepthMap, formatDepth } from './depth-map';
-import { readDepthValues } from './vision-gpu-depth';
-import { readSegmentInstances } from './vision-gpu-segments';
+import { readDepthValues } from 'common/vision/vision-gpu-depth';
+import { readSegmentInstances } from 'common/vision/vision-gpu-segments';
 import { VisionFrameTimer, VisionTimingSnapshot } from './vision-timing';
 import './LiveTrackVision.css';
 
@@ -63,7 +64,7 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
     const previewRef = useRef<HTMLDialogElement>(null);
     const previewFrameRef = useRef<HTMLCanvasElement | null>(null);
     const stream = useSessionScreenCapture()?.stream ?? null;
-    const models = useRef<{ segment?: TrackVisionModel; depth?: TrackVisionModel; position?: TrackPositionModel }>({});
+    const models = useRef<{ segment?: VisionModel; depth?: VisionModel; position?: TrackPositionModel }>({});
     const modelQueue = useRef<Promise<void>>(Promise.resolve());
     const inferenceRef = useRef<Promise<unknown>>(Promise.resolve());
     const captureVersion = useRef(0);
@@ -327,12 +328,12 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
                         ? await TrackVisionModel.loadBuiltin(id, inputSizes[id])
                         : id === 'segment' ? await TrackVisionModel.loadBackend() : await TrackPositionModel.load(positionModelVersion);
                     if (version !== modelVersion.current) { await model.dispose().catch(() => undefined); return; }
-                    if (id === 'depth') models.current.depth = model as TrackVisionModel;
-                    else if (id === 'segment') models.current.segment = model as TrackVisionModel;
+                    if (id === 'depth') models.current.depth = model as VisionModel;
+                    else if (id === 'segment') models.current.segment = model as VisionModel;
                     else models.current.position = model as TrackPositionModel;
                     setDetectors((current) => ({ ...current, [id]: {
-                        status: 'ready', classNames: id === 'position' ? undefined : (model as TrackVisionModel).classNames,
-                        segmentationLayers: id === 'segment' ? (model as TrackVisionModel).segmentationLayers : undefined,
+                        status: 'ready', classNames: id === 'position' ? undefined : (model as VisionModel).classNames,
+                        segmentationLayers: id === 'segment' ? (model as VisionModel).segmentationLayers : undefined,
                     } }));
                 } catch (reason) {
                     if (version === modelVersion.current) setDetectors((current) => ({ ...current, [id]: {
@@ -435,7 +436,8 @@ const LiveTrackVision = forwardRef<TrackVisionHandle, { name: string }>(({ name 
                                                 timing.start('depth');
                                                 result.detections.depth = await models.current.depth!.detect(frame, frameConfidence);
                                                 const depth = result.detections.depth;
-                                                if (depth.task === 'depth' && (options.current.needsCpuDepth || Date.now() < cpuDepthUntil.current
+                                                // Honor a depth request covering this capture even if GPU processing takes longer.
+                                                if (depth.task === 'depth' && (options.current.needsCpuDepth || capturedAt < cpuDepthUntil.current
                                                     || (depth.scale !== 'relative' && cameraCalibration.current))) {
                                                     timing.start('depthReadback');
                                                     await readDepthValues(depth);

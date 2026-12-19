@@ -1,7 +1,7 @@
 import { VISION_INPUT_SIZE } from './vision-config';
 import type { SegmentResult, TrackVisionFrame } from './track-vision-types';
-import { letterboxRect } from './yolo-segmentation';
-import { isCarInteriorLabel } from './vision-labels';
+import { letterboxRect } from 'common/vision/yolo-segmentation';
+import { isCarInteriorLabel } from 'common/vision/vision-labels';
 
 export type AmodalMask = SegmentResult['instances'][number] & {
     label: string;

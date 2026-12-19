@@ -1,4 +1,4 @@
-import { readVisionModel, visionAssetUrl } from './vision-assets';
+import { readVisionModel, visionAssetUrl } from 'common/vision/vision-assets';
 
 let request: { open: jest.Mock; send: jest.Mock; status: number; response: ArrayBuffer | null; onload: () => void; onerror: () => void; ontimeout: () => void };
 beforeEach(() => {

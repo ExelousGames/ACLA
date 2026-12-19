@@ -1,7 +1,7 @@
 import { VISION_INPUT_SIZE } from './vision-config';
 import type { CameraParameters, SegmentResult, TrackVisionFrame, VisionResult, DepthResult } from './track-vision-types';
 import { createCameraProjection, DEFAULT_CAMERA } from './camera-projection';
-import { letterbox } from './yolo-segmentation';
+import { letterbox } from 'common/vision/yolo-segmentation';
 
 type Box = SegmentResult['instances'][number]['box'];
 export type CornerPosition = 'inside' | 'middle' | 'outside';

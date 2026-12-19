@@ -5,6 +5,9 @@ import trainingLabels from 'data/recorded-training-labels.json';
 import RecordedFrameViewer, { RecordedFrameViewerHandle, type RecordedDrivingFrame, type RecordedReplayRole,
     type RecordedReplayFrame } from './RecordedFrameViewer';
 import { cloneConfig } from './driving-model-config';
+import type { PreparedRecording } from './driving-prepared-clips';
+import { createRecordedWorker } from './create-recorded-worker';
+import { createExtractionHandler, type ExtractionCommand } from './recorded-extraction';
 import { drivingVisionInputs, RecordedDrivingVision, type DrivingVisionFrame } from './driving-vision';
 import { parseRecordedDrivingSessionStream, type RecordedDrivingRow, type RecordedDrivingSession } from './recorded-driving-session';
 import type { TrainingAnnotation, TrainingSelection } from './RecordedTrainingRanges';
@@ -16,7 +19,9 @@ jest.mock('./recorded-driving-session', () => ({
 jest.mock('./driving-vision', () => ({
     ...jest.requireActual('./driving-vision-frame'),
     RecordedDrivingVision: { create: jest.fn() },
+    loadRecordedVisionWeights: async () => ({ segmentation: {}, depth: {} }),
 }));
+jest.mock('./create-recorded-worker', () => ({ createRecordedWorker: jest.fn() }));
 jest.mock('mediabunny', () => ({
     ALL_FORMATS: [],
     Input: jest.fn(),
@@ -44,6 +49,7 @@ const decodeSample = (timestamp: number) => ({
 });
 type MockVideoSample = ReturnType<typeof decodeSample>;
 const sampleAtTimestamps = jest.fn<AsyncGenerator<MockVideoSample | null>, [Iterable<number>]>();
+const samplesInRange = jest.fn<AsyncGenerator<MockVideoSample>, [number, number]>();
 const disposeInput = jest.fn();
 const frameCallbacks = new WeakMap<HTMLVideoElement, VideoFrameRequestCallback>();
 const latestFrameAt = (timeline: number[], at: number) => timeline.filter((timestamp) => timestamp <= at + 1e-9).pop();
@@ -81,8 +87,14 @@ beforeEach(() => {
             yield timestamp === undefined ? null : decodeSample(timestamp);
         }
     });
+    samplesInRange.mockReset().mockImplementation(async function* (start, end) {
+        for (const time of decodedTimes) {
+            if (time >= start && time < end) yield decodeSample(time);
+        }
+    });
     mockVideoSampleSink.mockReset().mockImplementation(() => ({
         samplesAtTimestamps: sampleAtTimestamps,
+        samples: samplesInRange,
     } as unknown as InstanceType<typeof media.VideoSampleSink>));
     Object.defineProperties(HTMLVideoElement.prototype, {
         requestVideoFrameCallback: { configurable: true, value: function (this: HTMLVideoElement, callback: VideoFrameRequestCallback) {
@@ -112,8 +124,8 @@ afterEach(() => {
     jest.restoreAllMocks();
 });
 
-function mockVideo(video: HTMLVideoElement, duration: number) {
-    let time = 0;
+function mockVideo(video: HTMLVideoElement, duration: number, origin = 0) {
+    let time = origin;
     Object.defineProperties(video, {
         duration: { configurable: true, value: duration }, videoWidth: { configurable: true, value: 16 },
         videoHeight: { configurable: true, value: 9 }, readyState: { configurable: true, value: 2 },
@@ -125,7 +137,7 @@ function mockVideo(video: HTMLVideoElement, duration: number) {
             });
         } },
     });
-    act(() => { presentFrame(video, latestFrameAt(decodedTimes, 0)); });
+    act(() => { presentFrame(video, latestFrameAt(decodedTimes, origin)); });
 }
 function mockTimeline() {
     const timeline = screen.getByRole('slider', { name: /Recorded frame/ });
@@ -225,6 +237,43 @@ it('starts a new recording at the first telemetry sample and revokes its video U
     await waitFor(() => expect(dispose).toHaveBeenCalledTimes(1));
 });
 
+it('keeps the paired frame, timeline, inspection and annotation on the recording clock when Chromium shifts the MP4', async () => {
+    const origin = 1.838524;
+    decodedTimes = recording.rows.map(({ timeSeconds }) => origin + timeSeconds);
+    const onFrame = jest.fn();
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={onFrame} />);
+    openEditor();
+    fireEvent.change(screen.getByLabelText('Recorded video'), { target: { files: [new File([], 'drive.mp4')] } });
+    const video = await screen.findByLabelText('Original recorded video') as HTMLVideoElement;
+    mockVideo(video, 2.5, origin);
+    fireEvent.loadedMetadata(video); fireEvent.loadedData(video);
+    await loadTelemetry();
+    const slider = screen.getByRole('slider', { name: 'Recorded frame' });
+    expect(slider).toHaveAttribute('aria-valuetext', '0:00.00 of 0:02.50');
+    await waitFor(() => expect(screen.getByLabelText('Throttle at playhead')).toHaveTextContent('20%'));
+    expect(onFrame).toHaveBeenLastCalledWith(expect.objectContaining({ telemetry: recording.rows[0], videoSeconds: 0 }));
+
+    fireEvent.change(slider, { target: { value: '0.2' } });
+    expect(video.currentTime).toBeCloseTo(origin + 0.2, 6);
+    await waitFor(() => expect(screen.getByLabelText('Throttle at playhead')).toHaveTextContent('45%'));
+    expect(onFrame).toHaveBeenLastCalledWith(expect.objectContaining({ telemetry: recording.rows[1], videoSeconds: 0.125 }));
+    fireEvent.click(screen.getByRole('button', { name: 'Mark start here' }));
+    expect(screen.getByRole('spinbutton', { name: 'Range start (seconds)' })).toHaveValue(0.2);
+
+    await act(async () => { video.currentTime = origin + 0.27; });
+    expect(slider).toHaveAttribute('aria-valuetext', '0:00.27 of 0:02.50');
+    expect(screen.getByLabelText('Gear at playhead')).toHaveTextContent('3');
+    // The playhead can reach the next row before the next image is presented.
+    Object.defineProperty(video, 'paused', { configurable: true, value: false });
+    await act(async () => { presentFrame(video, origin + 0.250001); });
+    Object.defineProperty(video, 'paused', { configurable: true, value: true });
+    Object.defineProperty(video, 'currentTime', { configurable: true, value: origin + 0.31 });
+    fireEvent.timeUpdate(video);
+    expect(screen.getByLabelText('Throttle at playhead')).toHaveTextContent('70%');
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect current frame' }));
+    expect(await screen.findByAltText('Original recorded frame at 0:00.25')).toBeVisible();
+});
+
 it('publishes only the latest playhead observation after vision inference completes', async () => {
     const onFrame = jest.fn();
     let finish!: (frame: DrivingVisionFrame) => void;
@@ -256,12 +305,17 @@ it('waits for the presented timestamp before pairing preview telemetry or runnin
 
     await act(async () => { video.currentTime = 0.2; });
     expect(onFrame).toHaveBeenLastCalledWith(null);
+    expect(screen.getByLabelText('Throttle at playhead')).toHaveTextContent('—');
+    await act(async () => { presentFrame(video, 0.19); });
+    expect(onFrame).toHaveBeenLastCalledWith(null);
+    expect(screen.getByLabelText('Throttle at playhead')).toHaveTextContent('—');
     expect(detect).not.toHaveBeenCalled();
 
     await act(async () => { presentFrame(video, 0.125); });
     expect(onFrame).toHaveBeenLastCalledWith(expect.objectContaining({
         telemetry: recording.rows[1], videoSeconds: 0.125, vision: visionFrame,
     }));
+    expect(screen.getByLabelText('Throttle at playhead')).toHaveTextContent('45%');
     expect(detect).toHaveBeenCalledTimes(1);
 });
 
@@ -567,7 +621,7 @@ it('passes the selected working folder to the training page even when it only co
     const folderChanged = jest.fn();
     const selectWorkingFolder = jest.fn(async () => 'C:/practice');
     window.preparedDrivingSamples = {
-        selectWorkingFolder, begin: jest.fn(), append: jest.fn(), commit: jest.fn(), cancel: jest.fn(),
+        selectWorkingFolder, begin: jest.fn(), append: jest.fn(), merge: jest.fn(), commit: jest.fn(), cancel: jest.fn(),
         open: jest.fn(), read: jest.fn(), close: jest.fn(),
     };
     render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()}
@@ -679,7 +733,7 @@ it('inspects the segmentation and depth grids without a driving policy', async (
 
 it('replays only the overlap, awaits each training consumer, and stops on cancellation', async () => {
     const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', null);
-    mockAnnotationPicker([{ ...annotation, selection: { ...annotation.selection, fullRecordingLabel: 'Warmup' } }]);
+    mockAnnotationPicker([{ ...annotation, selection: { ...annotation.selection, fullRecordingLabel: 'Warmup', fullRecordingOutcome: 'success' } }]);
     const ref = React.createRef<RecordedFrameViewerHandle>();
     const onBusyChange = jest.fn();
     render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} disabled={false}
@@ -694,7 +748,7 @@ it('replays only the overlap, awaits each training consumer, and stops on cancel
     await act(async () => { pending = ref.current!.replay(consume, abort.signal, onProgress); await Promise.resolve(); });
     expect(consume).toHaveBeenCalledTimes(1);
     expect(consume).toHaveBeenCalledWith(expect.objectContaining({ videoSeconds: 0, telemetry: recording.rows[0],
-        recordingId: annotation.id, clipLabel: 'Warmup', vision: visionFrame }));
+        recordingId: annotation.id, clipLabel: 'Warmup', clipOutcome: 'success', vision: visionFrame }));
     expect(onBusyChange).toHaveBeenLastCalledWith(true);
     const progressCalls = onProgress.mock.calls.length;
     await act(async () => {
@@ -715,17 +769,19 @@ it('marks, edits and removes saved ranges on the timeline, and restores each vid
         return stored;
     });
     window.recordedTrainingRanges = { read: jest.fn(async () => stored?.selection ?? null), write, update: jest.fn(), open: jest.fn(), scan: jest.fn() };
-    const props = { configuration: cloneConfig(), disabled: false, onFrame: jest.fn() };
+    const props = { configuration: cloneConfig(), disabled: false, onFrame: jest.fn(), onAnnotationSaved: jest.fn() };
     const view = render(<RecordedFrameViewer {...props} />);
     const video = await loadVideo();
     await loadTelemetry();
     const start = () => screen.getByLabelText('Range start (seconds)');
     const end = () => screen.getByLabelText('Range end (seconds)');
     const label = () => screen.getByRole('combobox', { name: 'Clip label (optional)' });
-    const fullLabel = screen.getByRole('combobox', { name: 'Full recording label (optional)' });
-    for (const select of [label(), fullLabel]) {
-        expect(within(select).getAllByRole<HTMLOptionElement>('option').map((option) => option.value)).toEqual(['', ...trainingLabels]);
+    const outcome = () => screen.getByRole('combobox', { name: 'Clip outcome' });
+    for (const select of [outcome(), screen.getByRole('combobox', { name: 'Full recording outcome' })]) {
+        expect(within(select).getAllByRole<HTMLOptionElement>('option').map((option) => option.value)).toEqual(['', 'success', 'failed']);
     }
+    expect(screen.queryByRole('combobox', { name: /Full recording label/i })).not.toBeInTheDocument();
+    expect(within(label()).getAllByRole<HTMLOptionElement>('option').map((option) => option.value)).toEqual(['', ...trainingLabels]);
     for (const direction of ['up', 'down']) {
         expect(Boolean(screen.queryByRole('button', { name: `Add shift ${direction}` })))
             .toBe(trainingLabels.some((name) => name.trim().toLowerCase() === `shift ${direction}`));
@@ -734,8 +790,10 @@ it('marks, edits and removes saved ranges on the timeline, and restores each vid
     await act(async () => { video.currentTime = 0.4; });
     fireEvent.click(screen.getByRole('button', { name: 'Mark end here' }));
     fireEvent.change(label(), { target: { value: 'Hairpin' } });
+    fireEvent.change(outcome(), { target: { value: 'success' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add range' }));
     expect(label()).toHaveValue('');
+    expect(outcome()).toHaveValue('');
     fireEvent.click(screen.getByRole('button', { name: 'Mark start here' }));
     fireEvent.change(end(), { target: { value: '1.5' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add range' }));
@@ -748,17 +806,20 @@ it('marks, edits and removes saved ranges on the timeline, and restores each vid
     fireEvent.click(screen.getByRole('button', { name: 'Update range' }));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     const save = () => screen.getByRole('button', { name: 'Save training annotation' });
+    expect(props.onAnnotationSaved).not.toHaveBeenCalled();
     fireEvent.click(save());
     await waitFor(() => expect(screen.queryByText('Unsaved annotation changes')).not.toBeInTheDocument());
+    expect(props.onAnnotationSaved).toHaveBeenCalledTimes(1);
     expect(write).toHaveBeenCalledWith(expect.objectContaining({ name: 'drive.mp4' }), expect.objectContaining({ name: 'drive.jsonl' }), {
-        ranges: [{ start: 0, end: 0.4, label: 'Hairpin' }, { start: 0.3, end: 1.5 }] });
+        ranges: [{ start: 0, end: 0.4, label: 'Hairpin', outcome: 'success' }, { start: 0.3, end: 1.5 }] });
+    expect(screen.getByText('Outcomes · 1 success · 1 unspecified')).toBeVisible();
     expect(screen.getByRole('checkbox', { name: /drive.mp4.training-ranges.json/ })).toBeChecked();
     view.unmount();
 
     render(<RecordedFrameViewer {...props} />);
     const reopenedVideo = await loadVideo();
     await loadTelemetry();
-    const hairpin = timeline().getByRole('button', { name: 'Range 1: Hairpin, 0:00.00 – 0:00.40' });
+    const hairpin = timeline().getByRole('button', { name: 'Range 1: Hairpin, success, 0:00.00 – 0:00.40' });
     const unlabeled = timeline().getByRole('button', { name: 'Range 2: Unlabeled, 0:00.30 – 0:01.50' });
     expect(hairpin).toBeVisible();
     expect(parseFloat(hairpin.style.left)).toBe(0);
@@ -775,6 +836,11 @@ it('marks, edits and removes saved ranges on the timeline, and restores each vid
     expect(reopenedVideo.currentTime).toBeCloseTo(0.3);
     fireEvent.click(screen.getByRole('button', { name: 'Remove range 2' }));
     await act(async () => { fireEvent.click(hairpin); });
+    fireEvent.click(screen.getByRole('button', { name: 'Edit range 1' }));
+    expect(outcome()).toHaveValue('success');
+    fireEvent.change(outcome(), { target: { value: 'failed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Update range' }));
+    expect(hairpin).toHaveAccessibleName('Range 1: Hairpin, failed, 0:00.00 – 0:00.40');
     fireEvent.click(screen.getByRole('button', { name: 'Remove range 1' }));
     expect(screen.getByText(/No footage selected/)).toBeInTheDocument();
     fireEvent.click(save());
@@ -808,10 +874,11 @@ it.each([
     const addShift = screen.getByRole('button', { name: `Add shift ${direction}` });
 
     expect(video.currentTime).toBe(0);
+    fireEvent.change(screen.getByRole('combobox', { name: 'Clip outcome' }), { target: { value: 'failed' } });
     await act(async () => { fireEvent.click(addShift); });
     expect(video.currentTime).toBe(0.875);
     // Include the 1.75 s match. The 2.71875 s shift is outside the one-second lookahead.
-    expect(timeline.getByRole('button', { name: `Range 1: Shift ${direction}, 0:00.00 – 0:01.75` })).toBeVisible();
+    expect(timeline.getByRole('button', { name: `Range 1: Shift ${direction}, failed, 0:00.00 – 0:01.75` })).toBeVisible();
     expect(screen.getByText('Unsaved annotation changes')).toBeVisible();
     expect(update).not.toHaveBeenCalled();
 
@@ -829,7 +896,7 @@ it.each([
     fireEvent.click(screen.getByRole('button', { name: 'Save training annotation' }));
     await screen.findByText('Saved drive.json beside the video.');
     expect(update).toHaveBeenCalledWith(annotation.id, { ranges: [
-        { start: 0, end: 1.75, label: `Shift ${direction}` },
+        { start: 0, end: 1.75, label: `Shift ${direction}`, outcome: 'failed' },
         hairpin,
         { start: 1.75, end: 2.75, label: `Shift ${direction}` },
     ] });
@@ -1106,30 +1173,34 @@ it('updates a clip label in a saved annotation and preserves its training checkb
     expect(screen.getByRole('button', { name: 'Save training annotation' })).toBeDisabled();
 });
 
-it('selects and clears a fixed label for the full recording', async () => {
+it('preserves an existing full recording label when setting and clearing the outcome', async () => {
     const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', null);
     const labeled = { ...annotation, selection: { ...annotation.selection, fullRecordingLabel: 'Warmup' } };
-    mockAnnotationPicker([annotation]);
-    const update = jest.mocked(window.recordedTrainingRanges!.update).mockResolvedValueOnce(labeled).mockResolvedValueOnce(annotation);
-    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
+    const failed: TrainingAnnotation = { ...labeled, selection: { ...labeled.selection, fullRecordingOutcome: 'failed' } };
+    mockAnnotationPicker([labeled]);
+    const update = jest.mocked(window.recordedTrainingRanges!.update).mockResolvedValueOnce(failed).mockResolvedValueOnce(labeled);
+    const onAnnotationSaved = jest.fn();
+    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} onAnnotationSaved={onAnnotationSaved} />);
     await editAnnotationFromFolder(annotation.name);
     await loadAnnotationPreview(2.5);
-    const label = screen.getByRole('combobox', { name: 'Full recording label (optional)' });
+    const outcome = screen.getByRole('combobox', { name: 'Full recording outcome' });
     const save = screen.getByRole('button', { name: 'Save training annotation' });
     const timeline = within(screen.getByRole('region', { name: 'Label timeline' }));
-    expect(label).toHaveValue('');
-    expect(timeline.getByRole('img', { name: 'Full aligned recording: Unlabeled, 0:00.00 – 0:00.30' })).toBeVisible();
-    fireEvent.change(label, { target: { value: 'Warmup' } });
+    expect(timeline.getByRole('img', { name: 'Full aligned recording: Warmup, 0:00.00 – 0:00.30' })).toBeVisible();
+    fireEvent.change(outcome, { target: { value: 'failed' } });
+    expect(outcome).toHaveValue('failed');
+    fireEvent.click(save);
+    await screen.findByText('Saved drive.json beside the video.');
+    expect(update).toHaveBeenLastCalledWith(annotation.id, { ranges: null, fullRecordingLabel: 'Warmup', fullRecordingOutcome: 'failed' });
+    expect(onAnnotationSaved).toHaveBeenCalledTimes(1);
+    expect(timeline.getByRole('img', { name: 'Full aligned recording: Warmup, failed, 0:00.00 – 0:00.30' })).toBeVisible();
+    expect(timeline.queryByRole('button', { name: /^Range / })).not.toBeInTheDocument();
+
+    fireEvent.change(outcome, { target: { value: '' } });
     fireEvent.click(save);
     await screen.findByText('Saved drive.json beside the video.');
     expect(update).toHaveBeenLastCalledWith(annotation.id, { ranges: null, fullRecordingLabel: 'Warmup' });
-    expect(timeline.getByRole('img', { name: 'Full aligned recording: Warmup, 0:00.00 – 0:00.30' })).toBeVisible();
-    expect(timeline.queryByRole('button', { name: /^Range / })).not.toBeInTheDocument();
-
-    fireEvent.change(label, { target: { value: '' } });
-    fireEvent.click(save);
-    await screen.findByText('Saved drive.json beside the video.');
-    expect(update).toHaveBeenLastCalledWith(annotation.id, { ranges: null });
+    expect(onAnnotationSaved).toHaveBeenCalledTimes(2);
 });
 
 it('uses the saved simulator for renamed telemetry and allows restoring automatic detection', async () => {
@@ -1284,8 +1355,8 @@ it('decodes and replays the clips from each checked annotation in one pass, incl
 
 it('keeps clip IDs stable within a clip and distinguishes same-label ranges', async () => {
     const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', [
-        { start: 0, end: 0.1, label: 'Hairpin' },
-        { start: 0.2, end: 0.3, label: 'Hairpin' },
+        { start: 0, end: 0.1, label: 'Hairpin', outcome: 'success' },
+        { start: 0.2, end: 0.3, label: 'Hairpin', outcome: 'failed' },
     ]);
     mockAnnotationPicker([annotation]);
     const ref = React.createRef<RecordedFrameViewerHandle>();
@@ -1301,6 +1372,7 @@ it('keeps clip IDs stable within a clip and distinguishes same-label ranges', as
         [true, 'Hairpin'], [true, 'Hairpin'], [false, 'Hairpin'], [false, 'Hairpin'], [false, 'Hairpin'],
     ]);
     const clipIds = frames.map(({ clipId }) => clipId);
+    expect(frames.map(({ clipOutcome }) => clipOutcome)).toEqual(['success', 'failed', 'failed', 'failed', 'failed']);
     expect(clipIds).toEqual([expect.any(String), expect.any(String), clipIds[1], clipIds[1], clipIds[1]]);
     expect(clipIds[0]).not.toBe(clipIds[1]);
     expect(frames.every(({ sourceId, telemetrySourceId }) =>
@@ -1418,4 +1490,215 @@ it('uses exact frame timestamps and runs vision only for frames with paired tele
     expect(afterGap.draw).toHaveBeenCalledTimes(1);
     expect(detect).toHaveBeenCalledTimes(2);
     for (const { close } of [beforeGap, withoutTelemetry, afterGap]) expect(close).toHaveBeenCalledTimes(1);
+});
+
+// Exercise the worker protocol and batch acknowledgements without starting browser threads in jsdom.
+const originalCanvas = globalThis.OffscreenCanvas;
+const convertToBlob = jest.fn<Promise<Blob>, [object]>();
+const createWorker = jest.mocked(createRecordedWorker);
+const extractionRows = () => recording.rows.map(row => ({ ...row,
+    sample: { ...row.sample, Graphics_analyst_session_time: row.timeSeconds } }));
+const extractionOutput = () => ({
+    append: jest.fn(async (_batch: unknown[]) => undefined),
+    finishRecording: jest.fn((_index: number, _recording: PreparedRecording) => undefined),
+});
+function setupExtraction() {
+    convertToBlob.mockReset().mockResolvedValue(new Blob(['frame pixels'], { type: 'image/png' }));
+    globalThis.OffscreenCanvas = class {
+        constructor(readonly width: number, readonly height: number) {}
+        getContext() { return {}; }
+        convertToBlob = convertToBlob;
+    } as unknown as typeof OffscreenCanvas;
+    createWorker.mockReset().mockImplementation(() => {
+        const worker = { terminate: jest.fn(), postMessage: (data: ExtractionCommand) => {
+            queueMicrotask(() => { void handle(data); });
+        } } as unknown as Worker;
+        const handle = createExtractionHandler(data => {
+            queueMicrotask(() => worker.onmessage?.(new MessageEvent('message', { data })));
+        });
+        return worker;
+    });
+    return jest.fn(async () => extractionOutput());
+}
+afterEach(() => { globalThis.OffscreenCanvas = originalCanvas; });
+
+it('tracks extraction across clips and recordings even when a range has no video', async () => {
+    const annotations = [
+        savedAnnotation('first.json', 'first.mp4', 'first.jsonl', [
+            { start: 0.125, end: 0.375 }, { start: 0.25, end: 0.25 }, { start: 2.6, end: 2.9 }, { start: 3.5, end: 3.6 },
+        ]),
+        savedAnnotation('second.json', 'second.mp4', 'second.jsonl', null),
+    ];
+    mockAnnotationPicker(annotations);
+    parse.mockResolvedValue({ ...recording, durationSeconds: 3.2, rows: extractionRows() });
+    decodedTimes = [0.25, 1.25];
+    const openWriter = setupExtraction();
+    const ref = React.createRef<RecordedFrameViewerHandle>();
+    render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
+    fireEvent.change(screen.getByLabelText('Select annotation files for training'), { target: {
+        files: annotations.map(({ name }) => new File(['{}'], name)),
+    } });
+    await screen.findByRole('group', { name: 'Annotations for training (2 selected)' });
+
+    const onProgress = jest.fn();
+    await act(async () => ref.current!.extract(openWriter, new AbortController().signal, onProgress));
+
+    const fractions = onProgress.mock.calls.map(([position]) => position.fraction);
+    expect(fractions.every((value, index) => index === 0 || value >= fractions[index - 1])).toBe(true);
+    expect(fractions[0]).toBe(0);
+    const totals = { recordingCount: 2, workerCount: 1 };
+    const first = { workerNumber: 1, recordingNumber: 1, recordingName: 'first.json' };
+    const second = { workerNumber: 1, recordingNumber: 2, recordingName: 'second.json' };
+    expect(onProgress).toHaveBeenCalledWith({ ...totals, completedRecordings: 0, processedFrames: 1, fraction: 0.1,
+        workers: [{ ...first, status: 'extracting', processedFrames: 1, fraction: 0.125 }] });
+    expect(onProgress).toHaveBeenCalledWith({ ...totals, completedRecordings: 1, processedFrames: 2, fraction: 0.8,
+        workers: [{ ...second, status: 'starting', processedFrames: 0, fraction: 0 }] });
+    expect(onProgress).toHaveBeenCalledWith({ ...totals, completedRecordings: 1, processedFrames: 4, fraction: 0.9,
+        workers: [{ ...second, status: 'extracting', processedFrames: 2, fraction: 0.5 }] });
+    expect(onProgress).toHaveBeenLastCalledWith({ ...totals, completedRecordings: 2, processedFrames: 4, fraction: 1,
+        workers: [{ ...second, status: 'complete', processedFrames: 2, fraction: 1 }] });
+    expect(createVision).toHaveBeenCalledTimes(1);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(samplesInRange).toHaveBeenCalledTimes(3);
+});
+
+it('extracts every native frame and complete telemetry row in the clip, including unmatched data', async () => {
+    const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', [{ start: 0.1, end: 0.45, outcome: 'failed' }]);
+    const rows = [0, 0.1, 0.2, 0.3, 0.6].map((time, index) => {
+        const row = recordedRow(index, time, 0.5, 0, 2);
+        return { ...row, sample: { ...row.sample, Graphics_analyst_session_time: time, Graphics_car_coordinates: Array.from({ length: 60 }, () => ({ x: 1, y: 2, z: 3 })) } };
+    });
+    parse.mockResolvedValue({ ...recording, rows, durationSeconds: 0.6 });
+    const sourceFrames = [0.09, 0.1, 0.13, 0.3, 0.44, 0.45, 0.46].map(decodeSample);
+    samplesInRange.mockImplementationOnce(async function* () { yield* sourceFrames; });
+    const openWriter = setupExtraction();
+    mockAnnotationPicker([annotation]);
+    const ref = React.createRef<RecordedFrameViewerHandle>();
+    render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
+    fireEvent.change(screen.getByLabelText('Select annotation files for training'), { target: { files: [new File(['{}'], annotation.name)] } });
+    await screen.findByRole('checkbox', { name: /^drive\.json/ });
+
+    await act(async () => ref.current!.extract(openWriter, new AbortController().signal, undefined, 8));
+
+    expect(createWorker).toHaveBeenCalledTimes(1);
+    expect(parse).toHaveBeenCalledWith(telemetryStream('drive.jsonl'), 'acc', undefined, { fullRows: true });
+    const { append, finishRecording } = await openWriter.mock.results[0].value;
+    const [[header], savedRows, frames, images] = append.mock.calls.map(([batch]: [unknown[]]) => batch);
+    expect(header).toMatchObject({ recordingId: annotation.id, startSeconds: 0.1, endSeconds: 0.45, clipOutcome: 'failed' });
+    expect(savedRows).toEqual(rows.slice(1, 4));
+    expect(frames.map((entry: any) => entry.videoSampleTime)).toEqual([0.1, 0.13, 0.3, 0.44, 0.45]);
+    expect(frames.every((entry: any) => entry.vision instanceof ArrayBuffer)).toBe(true);
+    expect(images).toHaveLength(5);
+    expect(finishRecording).toHaveBeenCalledWith(0, expect.objectContaining({ labels: classNames }));
+    expect(convertToBlob).toHaveBeenCalledTimes(5);
+    expect(detect).toHaveBeenCalledTimes(5);
+    expect(sampleAtTimestamps).not.toHaveBeenCalled();
+    expect(sourceFrames.every((sample) => sample.close.mock.calls.length === 1)).toBe(true);
+});
+
+async function selectExtractionJobs() {
+    const annotations = ['first', 'second', 'third'].map(name =>
+        savedAnnotation(name + '.json', name + '.mp4', name + '.jsonl', null));
+    mockAnnotationPicker(annotations);
+    const ref = React.createRef<RecordedFrameViewerHandle>();
+    render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
+    fireEvent.change(screen.getByLabelText('Select annotation files for training'), { target: {
+        files: annotations.map(({ name }) => new File(['{}'], name)),
+    } });
+    await screen.findByRole('group', { name: 'Annotations for training (3 selected)' });
+    return ref.current!;
+}
+
+it('runs separate workers concurrently and reuses the free worker for the next session', async () => {
+    const viewer = await selectExtractionJobs();
+    const open = setupExtraction();
+    const session = { ...recording, rows: extractionRows() };
+    parse.mockResolvedValue(session);
+    let release!: () => void;
+    const firstFrame = new Promise<void>(resolve => { release = resolve; });
+    const slow = { detect: jest.fn(async () => { await firstFrame; return visionFrame; }), dispose: jest.fn() };
+    const fast = { detect: jest.fn(async () => visionFrame), dispose: jest.fn() };
+    createVision.mockResolvedValueOnce(slow as unknown as RecordedDrivingVision)
+        .mockResolvedValueOnce(fast as unknown as RecordedDrivingVision);
+    const progress = jest.fn();
+    let task!: Promise<void>;
+    act(() => { task = viewer.extract(open, new AbortController().signal, progress, 2); });
+    await waitFor(() => expect(fast.dispose).toHaveBeenCalledTimes(1));
+    expect(slow.detect).toHaveBeenCalledTimes(1);
+    expect(slow.dispose).not.toHaveBeenCalled();
+    expect(fast.detect).toHaveBeenCalledTimes(8);
+    const first = { workerNumber: 1, recordingNumber: 1, recordingName: 'first.json' };
+    const second = { workerNumber: 2, recordingNumber: 2, recordingName: 'second.json' };
+    const third = { workerNumber: 2, recordingNumber: 3, recordingName: 'third.json' };
+    const starting = { status: 'starting', processedFrames: 0, fraction: 0 };
+    const waiting = { ...first, ...starting, status: 'extracting' };
+    const complete = { status: 'complete', processedFrames: 4, fraction: 1 };
+    expect(progress).toHaveBeenLastCalledWith(expect.objectContaining({ completedRecordings: 2, processedFrames: 8,
+        workers: [waiting, { ...third, ...complete }] }));
+    await act(async () => {
+        release();
+        await task;
+    });
+    expect(createWorker).toHaveBeenCalledTimes(2);
+    expect(createVision).toHaveBeenCalledTimes(2);
+    expect(slow.dispose).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledTimes(2);
+    const [a, b] = await Promise.all(open.mock.results.map(r => r.value));
+    expect(a.finishRecording).toHaveBeenCalledWith(0, expect.any(Object));
+    expect(b.finishRecording).toHaveBeenNthCalledWith(1, 1, expect.any(Object));
+    expect(b.finishRecording).toHaveBeenNthCalledWith(2, 2, expect.any(Object));
+    // Earlier snapshots still describe the original assignment and an independent frame count.
+    expect(progress).toHaveBeenNthCalledWith(1, expect.objectContaining({
+        workers: [{ ...first, ...starting }, { ...second, ...starting }] }));
+    expect(progress).toHaveBeenCalledWith(expect.objectContaining({ completedRecordings: 0, processedFrames: 2,
+        workers: [waiting, { ...second, status: 'extracting', processedFrames: 2, fraction: 0.05 }] }));
+    expect(progress).toHaveBeenCalledWith(expect.objectContaining({ completedRecordings: 1, processedFrames: 4,
+        workers: [waiting, { ...third, ...starting }] }));
+    expect(progress).toHaveBeenLastCalledWith({ completedRecordings: 3, recordingCount: 3, processedFrames: 12,
+        workerCount: 2, fraction: 1, workers: [{ ...first, ...complete }, { ...third, ...complete }] });
+    const fractions = progress.mock.calls.map(([position]) => position.fraction);
+    expect(fractions).toEqual([...fractions].sort((a, b) => a - b));
+    for (const { value } of createWorker.mock.results) expect(value.terminate).toHaveBeenCalledTimes(1);
+});
+
+it.each(['cancel', 'error'])('stops all extraction workers on %s without scheduling more recordings', async reason => {
+    const viewer = await selectExtractionJobs();
+    const open = setupExtraction();
+    const controller = new AbortController();
+    parse.mockImplementation(() => new Promise(() => {}));
+    const progress = jest.fn();
+    let task!: Promise<void>;
+    act(() => { task = viewer.extract(open, controller.signal, progress, 2); });
+    await waitFor(() => expect(parse).toHaveBeenCalledTimes(2));
+    await act(async () => {
+        if (reason === 'cancel') controller.abort();
+        else createWorker.mock.results[1].value.onerror({ message: 'worker stopped' });
+        await expect(task).rejects.toThrow(reason === 'cancel' ? /cancelled/ : /second.json: worker stopped/);
+    });
+    expect(parse).toHaveBeenCalledTimes(2);
+    expect(progress).toHaveBeenLastCalledWith(expect.objectContaining({ workers: [
+        expect.objectContaining({ workerNumber: 1, status: 'extracting' }),
+        expect.objectContaining({ workerNumber: 2, status: reason === 'cancel' ? 'extracting' : 'failed' }),
+    ] }));
+    for (const { value } of createWorker.mock.results) expect(value.terminate).toHaveBeenCalledTimes(1);
+});
+
+it('marks the worker whose file write failed and preserves the other worker’s progress', async () => {
+    const viewer = await selectExtractionJobs();
+    const open = setupExtraction();
+    const first = extractionOutput();
+    const second = extractionOutput();
+    open.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+    parse.mockResolvedValue({ ...recording, rows: extractionRows() });
+    first.append.mockImplementation(() => new Promise(() => {}));
+    second.append.mockRejectedValueOnce(new Error('Disk full'));
+    const progress = jest.fn();
+    await act(async () => {
+        await expect(viewer.extract(open, new AbortController().signal, progress, 2)).rejects.toThrow('Disk full');
+    });
+    expect(progress).toHaveBeenLastCalledWith(expect.objectContaining({ completedRecordings: 0, workers: [
+        expect.objectContaining({ workerNumber: 1, recordingName: 'first.json', status: 'extracting' }),
+        expect.objectContaining({ workerNumber: 2, recordingName: 'second.json', status: 'failed' }),
+    ] }));
+    expect(parse).toHaveBeenCalledTimes(2);
 });

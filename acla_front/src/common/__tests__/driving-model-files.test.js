@@ -3,7 +3,7 @@ const os = require('os');
 const path = require('path');
 const { registerDrivingModelFiles } = require('../../../electron/driving-model-files');
 
-const document = (steps = 0) => JSON.stringify({ format: 'kestrel-self-driving-model', algorithm: 'soft-actor-critic',
+const document = (steps = 0, algorithm = 'soft-actor-critic') => JSON.stringify({ format: 'kestrel-self-driving-model', algorithm,
     configuration: { aggression: 50 }, model: { steps, gruWeights: [[0.1]], outputWeights: [[0.2]] } });
 let directory;
 beforeEach(async () => { directory = await fs.mkdtemp(path.join(os.tmpdir(), 'acla-driving-files-test-')); });
@@ -27,7 +27,7 @@ function setup() {
     return { handlers, event, dialog, filePath, call: (name, ...args) => handlers[`driving-model-${name}`](event, ...args) };
 }
 
-it('creates a complete model at the selected location, replaces it on save and reopens it', async () => {
+it.each(['qr-sac', 'iql', 'soft-actor-critic', 'direct-imitation'])('creates, saves and reopens a %s model', async (algorithm) => {
     const run = setup();
     expect(await run.call('current')).toBeNull();
     expect(await run.call('choose', 'new')).toBe(run.filePath);
@@ -39,8 +39,8 @@ it('creates a complete model at the selected location, replaces it on save and r
     await run.call('write', run.filePath, document());
     await run.call('select', run.filePath);
     expect(await run.call('current')).toBe(run.filePath);
-    await run.call('write', run.filePath, document(50));
-    expect(await fs.readFile(run.filePath, 'utf8')).toBe(document(50));
+    await run.call('write', run.filePath, document(50, algorithm));
+    expect(await fs.readFile(run.filePath, 'utf8')).toBe(document(50, algorithm));
     expect(await fs.readdir(directory)).toEqual(['model.json']);
     const restarted = setup();
     expect(await restarted.call('current')).toBeNull();
@@ -49,7 +49,7 @@ it('creates a complete model at the selected location, replaces it on save and r
         title: 'Open Kestrel self driving model',
         filters: [{ name: 'Kestrel self driving model', extensions: ['json'] }],
     }));
-    expect(await restarted.call('read', run.filePath)).toBe(document(50));
+    expect(await restarted.call('read', run.filePath)).toBe(document(50, algorithm));
 });
 
 it.each(['new', 'open'])('cancels %s without changing the current file or writing anything', async (mode) => {

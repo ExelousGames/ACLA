@@ -12,7 +12,7 @@ function validateModel(model) {
     || model.sizeBytes > 512 * 1024 * 1024 || !Array.isArray(model.classNames) || !model.classNames.length
     || !model.classNames.every((label) => typeof label === 'string' && label.trim())
     || new Set(model.classNames).size !== model.classNames.length) {
-    throw new Error('Invalid Track Vision model metadata.');
+    throw new Error('Invalid vision model metadata.');
   }
 }
 
@@ -36,12 +36,12 @@ function createTrackVisionModelCache({ directory }) {
     if (!weights || weights.length !== model.sizeBytes || hash(weights) !== model.sha256) {
       if (download === undefined) return null;
       if (!(download instanceof ArrayBuffer) && !ArrayBuffer.isView(download)) {
-        throw new Error('Invalid Track Vision model download.');
+        throw new Error('Invalid vision model download.');
       }
       weights = Buffer.from(download instanceof ArrayBuffer
         ? new Uint8Array(download) : new Uint8Array(download.buffer, download.byteOffset, download.byteLength));
       if (weights.length !== model.sizeBytes || hash(weights) !== model.sha256) {
-        throw new Error('Track Vision model checksum mismatch. Retry the download.');
+        throw new Error('Vision model checksum mismatch. Retry the download.');
       }
       await fs.mkdir(folder, { recursive: true });
       await writeFile(weightsPath, weights);
@@ -70,7 +70,7 @@ function registerTrackVisionModels({ app, ipcMain, getMainWindow }) {
     const window = getMainWindow();
     if (!window || window.isDestroyed() || event.sender !== window.webContents
       || event.senderFrame !== window.webContents.mainFrame) {
-      throw new Error('Track Vision models are available only in the main workspace.');
+      throw new Error('Vision models are available only in the main workspace.');
     }
     return cache.prepare(model, download);
   });

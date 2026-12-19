@@ -2,7 +2,8 @@ import type { DesktopGame } from 'contexts/DesktopGameContext';
 import type { DrivingPolicyInput } from './driving-memory';
 import { DEFAULT_DRIVING_CONFIG } from './driving-model-config';
 import type { DrivingPolicy } from './driving-policy';
-import { recordedPlayerTrajectory, type RecordedDrivingRow } from './recorded-driving-session';
+import { recordedSamplingCategory } from './recorded-driving-balance';
+import { recordedPlayerTrajectory, type RecordedClipOutcome, type RecordedDrivingRow } from './recorded-driving-session';
 
 /** Right, forward and up in the car's frame, in metres per second. */
 export type EvaluationLocalVelocity = readonly [number, number, number];
@@ -27,6 +28,8 @@ export interface RecordedClipPlan {
 
 export interface RecordedClipForecasts {
     id: string;
+    label?: string;
+    outcome?: RecordedClipOutcome;
     title: string;
     plans: readonly RecordedClipPlan[];
 }
@@ -37,6 +40,8 @@ export interface RecordedClipEvaluation {
 
 export interface RecordedClipEvaluationOrigin {
     id: string;
+    label?: string;
+    outcome?: RecordedClipOutcome;
     title: string;
     issuedAtSeconds: number;
     game: DesktopGame;
@@ -86,16 +91,68 @@ function predictedLocalVelocity(game: DesktopGame, [x, y, z]: EvaluationLocalVel
     return game === 'iracing' ? [x, z, y] : [-x, y, z];
 }
 
+function labelCoverage(preparedLabels: readonly (string | null)[], evaluated: Set<string>, complete: Set<string>) {
+    const labels = Array.from(new Set(preparedLabels.map(label => recordedSamplingCategory(label ?? undefined))));
+    const missing = labels.filter(label => !evaluated.has(label));
+    const partial = labels.filter(label => evaluated.has(label) && !complete.has(label));
+    return ` Evaluated ${labels.length - missing.length} of ${labels.length} prepared maneuver ${labels.length === 1 ? 'label' : 'labels'}.`
+        + (missing.length ? ` No evaluation plans for ${missing.join(', ')}.` : '')
+        + (partial.length ? ` Only partial plans for ${partial.join(', ')}.` : '');
+}
+
+// Keep imitation error on successful examples separate from differences on failed maneuvers.
+export function recordedEvaluationSummary({ clips }: RecordedClipEvaluation, horizon: number, preparedLabels?: readonly (string | null)[]) {
+    const planCount = clips.reduce((count, clip) => count + clip.plans.length, 0);
+    const total = `Clip evaluation complete. ${planCount.toLocaleString()} ${planCount === 1 ? 'plan' : 'plans'} across ${clips.length.toLocaleString()} ${clips.length === 1 ? 'clip' : 'clips'}.`;
+    const evaluated = new Set<string>();
+    const complete = new Set<string>();
+    const groups = new Set(clips.map(clip => clip.outcome));
+    const summaries = Array.from(groups, outcome => {
+        const fullPlans = clips.filter(clip => clip.outcome === outcome).flatMap(clip => {
+            const plans = clip.plans.filter(({ steps }) => steps.length === horizon && steps.every(({ recorded }) => recorded !== null));
+            const category = recordedSamplingCategory(clip.label);
+            if (clip.plans.length) evaluated.add(category);
+            if (plans.length) complete.add(category);
+            return plans;
+        });
+        const label = outcome === 'failed' ? ' Failed clips.' : outcome === 'success' ? ' Successful clips.'
+            : groups.size > 1 ? ' Unspecified clips.' : '';
+        const metric = outcome === 'failed' ? 'Mean absolute difference from failed driving' : 'Mean absolute error across those plans';
+        let coverage = ' The held-out clips cover only part of the forecast horizon.';
+        if (fullPlans.length) {
+            let pedalError = 0;
+            let steeringError = 0;
+            let speedError = 0;
+            for (const { steps } of fullPlans) {
+                for (const { predicted, recorded } of steps) {
+                    pedalError += Math.abs(predicted.pedal - recorded!.pedal);
+                    steeringError += Math.abs(predicted.steering - recorded!.steering);
+                    speedError += Math.abs(predicted.speedKmh - recorded!.speedKmh);
+                }
+            }
+            const count = fullPlans.length * horizon;
+            coverage = ` ${fullPlans.length.toLocaleString()} ${fullPlans.length === 1 ? 'plan covers' : 'plans cover'} the full forecast horizon.`
+                + ` ${metric} is ${(100 * pedalError / count).toFixed(1)} percentage points for pedal`
+                + `, ${(100 * steeringError / count).toFixed(1)} percentage points for steering,`
+                + ` and ${(speedError / count).toFixed(1)} km/h for speed.`;
+        }
+        return label + coverage;
+    });
+    return total + (preparedLabels?.length ? labelCoverage(preparedLabels, evaluated, complete) : '') + summaries.join('');
+}
+
 /** Compare deterministic forecasts with the aligned samples from the same clip. */
 export class RecordedDrivingEvaluation {
-    private readonly clips = new Map<string, { title: string; plans: RecordedClipPlan[] }>();
+    private readonly clips = new Map<string, { title: string; label?: string; outcome?: RecordedClipOutcome; plans: RecordedClipPlan[] }>();
 
     constructor(private readonly policy: Pick<DrivingPolicy, 'predictRecordedPlanAsync'>) {}
 
     get result(): RecordedClipEvaluation {
-        return { clips: Array.from(this.clips, ([id, { title, plans }]) => ({
+        return { clips: Array.from(this.clips, ([id, { title, label, outcome, plans }]) => ({
             id,
             title,
+            label,
+            outcome,
             plans: plans.slice().sort((a, b) => a.issuedAtSeconds - b.issuedAtSeconds),
         })) };
     }
@@ -120,7 +177,7 @@ export class RecordedDrivingEvaluation {
                 } : null,
             };
         });
-        const clip = this.clips.get(origin.id) ?? { title: origin.title, plans: [] };
+        const clip = this.clips.get(origin.id) ?? { title: origin.title, label: origin.label, outcome: origin.outcome, plans: [] };
         clip.plans.push({ issuedAtSeconds: origin.issuedAtSeconds, steps });
         this.clips.set(origin.id, clip);
     }

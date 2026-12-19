@@ -12,19 +12,26 @@ export interface RecordedEpochProgress {
     phase: 'training' | 'complete';
 }
 
-interface RecordedSacTraining {
+interface RecordedTraining {
     readonly trainingSamples: number;
-    trainSacEpoch(active: () => boolean, onBatch: (completedBatches: number) => void | Promise<void>): Promise<void>;
+    trainEpoch(active: () => boolean,
+        onBatch: (completedBatches: number) => void | Promise<void>): Promise<void>;
 }
 
 interface RecordedEpochOptions {
     onProgress?: (progress: RecordedEpochProgress) => void | Promise<void>;
-    /** Save the completed epoch before training starts the next one. */
+    /** Save each completed epoch before training proceeds. */
     onCheckpoint?: (progress: RecordedEpochProgress) => void | Promise<void>;
 }
 
 export function isConsecutiveRecordedObservation(previous: DrivingObservationMetadata, current: DrivingObservationMetadata,
-    { runtime }: DrivingModelConfig): boolean {
+    config: DrivingModelConfig): boolean {
+    return current.session === previous.session && current.reference === previous.reference
+        && isConsecutiveRecordedTiming(previous, current, config);
+}
+
+type RecordedTiming = Pick<DrivingObservationMetadata, 'capturedAt' | 'measuredAt' | 'normalizedPosition'>;
+export function isConsecutiveRecordedTiming(previous: RecordedTiming, current: RecordedTiming, { runtime }: DrivingModelConfig): boolean {
     const maxTransitionMs = runtime.maxTransitionSeconds * 1000;
     const maxCaptureGapMs = Math.min(maxTransitionMs, recordedReplayIntervalMs(runtime.controlIntervalMs) + RECORDED_PLAN_TARGET_TOLERANCE_MS);
     const elapsed = current.capturedAt - previous.capturedAt;
@@ -33,13 +40,13 @@ export function isConsecutiveRecordedObservation(previous: DrivingObservationMet
     const from = previous.normalizedPosition, to = current.normalizedPosition;
     const movement = from !== null && to !== null ? Math.abs(to - from) : undefined;
     return elapsed > 0 && elapsed <= maxCaptureGapMs + roundoff && telemetryGap > 0 && telemetryGap <= maxTransitionMs
-        && current.measuredAt > previous.capturedAt && current.session === previous.session && current.reference === previous.reference
+        && current.measuredAt > previous.capturedAt
         && (movement === undefined || Math.min(movement, 1 - movement) <= runtime.maxPositionJump);
 }
 
-interface RecordedPlanOrigin {
+export interface RecordedPlanOrigin {
     replayRole: 'origin';
-    observation: DrivingObservationMetadata;
+    observation: Pick<DrivingObservationMetadata, 'capturedAt'>;
     consecutive: boolean;
     clipLabel?: string;
     recordingId?: string;
@@ -55,7 +62,7 @@ interface RecordedPlanOrigin {
 type RecordedReplayFrame = { replayRole: 'history' } | RecordedPlanOrigin;
 
 const RECORDED_SAMPLE_SECONDS = 5;
-const RECORDED_SAMPLE_STRIDE_SECONDS = 0.5;
+export const RECORDED_SAMPLE_STRIDE_SECONDS = 0.1;
 const SAMPLE_TIME_TOLERANCE_SECONDS = 1e-7;
 
 type WindowOrigin = { index: number; frame: RecordedPlanOrigin };
@@ -70,7 +77,7 @@ type RecordedSampleWindow = {
 const replaySeconds = ({ videoSeconds, observation }: RecordedPlanOrigin) => videoSeconds ?? observation.capturedAt / 1000;
 const scheduledSeconds = (frame: RecordedPlanOrigin) => frame.sampleSeconds ?? replaySeconds(frame);
 
-/** Choose the window origins and align their complete available targets during preparation. */
+/** Choose plan origins and align forecast steps to measured targets within a replay range. */
 export function recordedSampleWindows(frames: readonly RecordedReplayFrame[], config: DrivingModelConfig): RecordedSampleWindow[] {
     const clips: WindowOrigin[][] = [];
     for (let index = 0; index < frames.length; index++) {
@@ -87,8 +94,9 @@ export function recordedSampleWindows(frames: readonly RecordedReplayFrame[], co
         }
     }
 
-    const forecastTimes = recordedForecastTimes(config).filter((_, step) =>
-        config.actions.planTimesSeconds[step] <= RECORDED_SAMPLE_SECONDS);
+    const forecastTimes = recordedForecastTimes(config);
+    const sampleSeconds = Math.max(RECORDED_SAMPLE_SECONDS,
+        config.actions.planTimesSeconds[config.actions.planTimesSeconds.length - 1]);
     const windows: RecordedSampleWindow[] = [];
     for (const clip of clips) {
         const first = clip[0].frame;
@@ -99,9 +107,9 @@ export function recordedSampleWindows(frames: readonly RecordedReplayFrame[], co
         const firstWithHistory = clip.find(({ frame }) => frame.historyStart !== null)?.frame;
         if (!firstWithHistory) continue;
         const startsAtClipBoundary = Math.abs(scheduledSeconds(first) - clipStart) <= SAMPLE_TIME_TOLERANCE_SECONDS;
-        const rebase = startsAtClipBoundary ? first.historyStart === null : clipEnd - clipStart < RECORDED_SAMPLE_SECONDS;
+        const rebase = startsAtClipBoundary ? first.historyStart === null : clipEnd - clipStart < sampleSeconds;
         const anchor = rebase ? scheduledSeconds(firstWithHistory) : clipStart;
-        const shortClip = clipEnd - anchor < RECORDED_SAMPLE_SECONDS - SAMPLE_TIME_TOLERANCE_SECONDS;
+        const shortClip = clipEnd - anchor < sampleSeconds - SAMPLE_TIME_TOLERANCE_SECONDS;
         const rangeEnds = new Array<number>(clip.length);
         let rangeEnd = clipEnd;
         for (let position = clip.length - 1; position >= 0; position--) {
@@ -118,7 +126,7 @@ export function recordedSampleWindows(frames: readonly RecordedReplayFrame[], co
             // Forecast slots begin after the current input by the recorded control lead.
             const targets = recordedWindowTargets(clip, position, forecastTimes, clipEnd);
             if (!targets.length) return false;
-            const endSeconds = Math.min(rangeEnds[position], startSeconds + RECORDED_SAMPLE_SECONDS);
+            const endSeconds = Math.min(rangeEnds[position], startSeconds + sampleSeconds);
             clipWindows.push({ index, historyStart: frame.historyStart, startSeconds, endSeconds, targets });
             return true;
         };
@@ -129,7 +137,7 @@ export function recordedSampleWindows(frames: readonly RecordedReplayFrame[], co
             const tick = Math.round((seconds - anchor) / RECORDED_SAMPLE_STRIDE_SECONDS);
             const startSeconds = anchor + tick * RECORDED_SAMPLE_STRIDE_SECONDS;
             if (tick < 0 || Math.abs(seconds - startSeconds) > SAMPLE_TIME_TOLERANCE_SECONDS
-                || (shortClip ? tick !== 0 : startSeconds + RECORDED_SAMPLE_SECONDS > clipEnd + SAMPLE_TIME_TOLERANCE_SECONDS)) continue;
+                || (shortClip ? tick !== 0 : startSeconds + sampleSeconds > clipEnd + SAMPLE_TIME_TOLERANCE_SECONDS)) continue;
             addWindow(position, startSeconds);
         }
         if (!clipWindows.length) {
@@ -137,7 +145,7 @@ export function recordedSampleWindows(frames: readonly RecordedReplayFrame[], co
             clip.some(({ frame }, position) => addWindow(position, scheduledSeconds(frame)));
         }
         const fullWindows = clipWindows.filter(({ startSeconds, endSeconds }) =>
-            endSeconds - startSeconds >= RECORDED_SAMPLE_SECONDS - SAMPLE_TIME_TOLERANCE_SECONDS);
+            endSeconds - startSeconds >= sampleSeconds - SAMPLE_TIME_TOLERANCE_SECONDS);
         if (fullWindows.length) {
             for (const window of fullWindows) windows.push(window);
         } else if (clipWindows.length) {
@@ -166,18 +174,21 @@ function recordedWindowTargets(clip: readonly WindowOrigin[], origin: number, fo
             const delay = elapsed - due;
             const roundoff = 4 * Number.EPSILON * Math.max(Math.abs(targetAt), Math.abs(capturedAt + due));
             if (delay < -roundoff) break;
-            if (delay <= RECORDED_PLAN_TARGET_TOLERANCE_MS + roundoff) targets.push({ step, index });
+            if (delay <= RECORDED_PLAN_TARGET_TOLERANCE_MS + roundoff) {
+                targets.push({ step, index });
+                step++;
+                break;
+            }
         }
     }
     return targets;
 }
 
-/** Run recorded SAC epochs and retain the latest fully trained checkpoint. */
-export async function trainRecordedEpochs(policy: Pick<DrivingPolicy, 'configuration' | 'steps'>, sac: RecordedSacTraining,
+export async function trainRecordedEpochs(policy: Pick<DrivingPolicy, 'configuration' | 'steps'>, trainer: RecordedTraining,
     active = () => true, { onProgress, onCheckpoint }: RecordedEpochOptions = {}) {
     if (!active()) return;
-    const { trainingSamples } = sac;
-    if (!trainingSamples) throw new Error('Recorded training needs consecutive aligned samples. Select more recorded driving footage.');
+    const { trainingSamples } = trainer;
+    if (!trainingSamples) throw new Error('Recorded training needs consecutive aligned controls. Select more recorded driving footage.');
     const { recordedEpochCount: totalEpochs, recordedBatchSize } = policy.configuration;
     const totalBatches = Math.ceil(trainingSamples / recordedBatchSize);
     const trainingSteps = totalEpochs * trainingSamples;
@@ -189,7 +200,7 @@ export async function trainRecordedEpochs(policy: Pick<DrivingPolicy, 'configura
         const status = { epoch, totalEpochs, totalBatches };
         await onProgress?.({ ...status, completedBatches, phase: 'training' });
         if (!active()) return;
-        await sac.trainSacEpoch(active, async (completed) => {
+        await trainer.trainEpoch(active, async (completed) => {
             if (!active()) return;
             completedBatches = completed;
             await onProgress?.({ ...status, completedBatches, phase: 'training' });
@@ -200,4 +211,5 @@ export async function trainRecordedEpochs(policy: Pick<DrivingPolicy, 'configura
         await onCheckpoint?.(checkpoint);
         if (active()) await onProgress?.(checkpoint);
     }
+    return active();
 }

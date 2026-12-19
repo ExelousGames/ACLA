@@ -36,6 +36,10 @@ export const DEFAULT_DRIVING_CONFIG: DrivingModelConfig = {
 };
 export const cloneConfig = (config = DEFAULT_DRIVING_CONFIG): DrivingModelConfig => JSON.parse(JSON.stringify(config));
 
+export function validRecordedSuccessPercent(value: unknown): value is number {
+    return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 100;
+}
+
 export function validRecordedBatchSize(value: unknown): value is number {
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= MAX_RECORDED_BATCH_SIZE;
 }
@@ -82,6 +86,8 @@ function migrateRecordedSamplingWeights(value: unknown): RecordedSamplingWeights
 }
 
 export const DRIVING_ANALOG_AXES = 2;
+/** Convert accumulated rewards to the units used by the live and recorded critics. */
+export const DRIVING_CRITIC_RETURN_SCALE = 0.01;
 export const DRIVING_GRU_GATES = 3;
 export const DRIVING_HISTORY_FRAMES = 3;
 export const DRIVING_MIN_GEAR = -1;
@@ -89,8 +95,6 @@ export const DRIVING_MAX_GEAR = 10;
 export const DRIVING_FORWARD_TARGET = 1;
 export const DRIVING_GEAR_COUNT = 2; // Reverse and forward.
 export const MAX_DRIVING_PLAN_STEPS = 64;
-export const MIN_EXPLORATION_PLAN_INTERVAL_SECONDS = 0.1;
-export const MAX_EXPLORATION_PLAN_INTERVAL_SECONDS = 10;
 export const MIN_REVERSE_EXPLORATION_DURATION_SECONDS = 0.1;
 export const MAX_REVERSE_EXPLORATION_DURATION_SECONDS = 10;
 export const isDrivingGear = (gear: number): boolean => Number.isInteger(gear) && gear >= DRIVING_MIN_GEAR && gear <= DRIVING_MAX_GEAR;
@@ -123,10 +127,10 @@ export const drivingExplorationFrequencies = (config: DrivingModelConfig): [numb
     [config.learning.pedalExplorationUpdateHz, config.learning.steeringExplorationUpdateHz, config.learning.gearExplorationUpdateHz];
 
 const compatibleLearningKeys = ['throttleExplorationSpeedLimitKmh', 'explorationMode', 'randomExplorationEnabled',
-    'explorationPlanIntervalSeconds', 'reverseExplorationEnabled', 'reverseExplorationDurationSeconds', 'reverseSteeringExploration'] as const;
-const retiredLearningKeys = ['directedExplorationEnabled', 'directedSteeringMin', 'directedSteeringMax',
+    'reverseExplorationEnabled', 'reverseExplorationDurationSeconds', 'reverseSteeringExploration'] as const;
+const retiredLearningKeys = ['explorationPlanIntervalSeconds', 'directedExplorationEnabled', 'directedSteeringMin', 'directedSteeringMax',
     'directedSteeringSamples', 'directedPedalMin', 'directedPedalMax', 'directedPedalSamples',
-    'maneuverExplorationEnabled', 'planTargetToleranceMs', 'actionEpsilon'] as const;
+    'maneuverExplorationEnabled', 'planTargetToleranceMs', 'actionEpsilon', 'criticGradientLimit'] as const;
 
 export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } = {}): DrivingModelConfig {
     const outputs = (value as Partial<DrivingModelConfig> | null)?.actions?.outputs;
@@ -144,10 +148,10 @@ export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } =
         network?: { type?: unknown } } | null;
     const visionEncoding = saved?.observation?.visionEncoding;
     if (typeof visionEncoding === 'string' && visionEncoding.startsWith('track-vision-segmentation-depth-')) {
-        throw new Error('This Kestrel model configuration uses single-layer segmentation. Choose New model to train with multilayer Track Vision segmentation and depth.');
+        throw new Error('This Kestrel model configuration uses single-layer segmentation. Choose New model to train with multilayer segmentation and depth.');
     }
     if (saved?.observation?.cameraEncoding === 'rgb-bytes-cnn' || saved?.network?.type === 'cnn-gru') {
-        throw new Error('This checkpoint uses the retired camera CNN. Create a new model file to train with Track Vision segmentation and depth.');
+        throw new Error('This checkpoint uses the retired camera CNN. Create a new model file to train with segmentation and depth.');
     }
     const usesMapBinCenterline = saved?.observation?.centerlineEncoding === 'fixed-map-resolution-relative-xyz';
     if (saved?.observation?.centerlineEncoding === 'map-resolution-relative-xyz' || (usesMapBinCenterline && !allowLegacyBlank)) {
@@ -171,12 +175,13 @@ export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } =
             throw new Error('Invalid or unsupported self-driving model configuration.');
         }
     }
-    if (memory?.encoding === 'consecutive-frames' || memory?.encoding === 'newest-per-bin-presence-age') {
-        if (memory.encoding === 'consecutive-frames' && Object.keys(memory).length !== 1) {
+    if (memory?.encoding === 'consecutive-vision-frames' || memory?.encoding === 'consecutive-frames'
+        || memory?.encoding === 'newest-per-bin-presence-age') {
+        if (memory.encoding !== 'newest-per-bin-presence-age' && Object.keys(memory).length !== 1) {
             throw new Error('Invalid or unsupported self-driving model configuration.');
         }
         if (!allowLegacyBlank) {
-            throw new Error('This checkpoint uses historical telemetry. Choose New model to train with vision-only history.');
+            throw new Error('This checkpoint uses an older input history. Choose New model to train with paired vision and telemetry.');
         }
         value = { ...value as object, memory: { ...defaults.memory } };
     }
@@ -190,7 +195,9 @@ export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } =
             const configuration: Record<string, unknown> = {
                 ...value,
                 recordedSamplingWeights: { ...weights },
+                recordedSuccessPercent: 'recordedSuccessPercent' in value ? value.recordedSuccessPercent : defaults.recordedSuccessPercent,
                 recordedBatchSize: 'recordedBatchSize' in value ? value.recordedBatchSize : defaults.recordedBatchSize,
+                recordedGpuBatchSize: 'recordedGpuBatchSize' in value ? value.recordedGpuBatchSize : defaults.recordedGpuBatchSize,
             };
             delete configuration.recordedBatchesPerEpoch;
             value = configuration;
@@ -201,7 +208,6 @@ export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } =
         && (learning.explorationMode === 'directed' || compatibleLearningKeys.some((key) => !(key in learning))
             || retiredLearningKeys.some((key) => key in learning))) {
         const settings = { ...learning };
-        // Retired settings can be removed without changing the saved model weights.
         for (const key of retiredLearningKeys) delete settings[key];
         for (const key of compatibleLearningKeys) {
             if (!(key in learning)) settings[key] = defaults.learning[key];
@@ -215,12 +221,21 @@ export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } =
     }
     // Speed and pedal rewards changed without changing the SAC model's input or weight layout.
     const reward = (value as { reward?: Record<string, unknown> } | null)?.reward;
-    if (reward && typeof reward === 'object' && !('throttleChangeWeight' in reward) && !('brakeChangeWeight' in reward)) {
-        const { accelerationTolerance, timingWeight, ...settings } = reward;
-        if (typeof accelerationTolerance === 'number' && accelerationTolerance > 0 && accelerationTolerance <= 1e6
-            && typeof timingWeight === 'number' && timingWeight >= 0 && timingWeight <= 1e6) {
-            value = { ...value as object, reward: { ...settings, timingWeight: timingWeight / 100,
-                throttleChangeWeight: defaults.reward.throttleChangeWeight, brakeChangeWeight: defaults.reward.brakeChangeWeight } };
+    if (reward && typeof reward === 'object' && !Array.isArray(reward)
+        && !('pedalChangeWeight' in reward) && !('pedalReversalWindowMs' in reward)) {
+        const { throttleChangeWeight, brakeChangeWeight, ...settings } = reward;
+        const { pedalReversalWindowMs } = defaults.reward;
+        if (typeof throttleChangeWeight === 'number' && throttleChangeWeight >= 0 && throttleChangeWeight <= 1
+            && typeof brakeChangeWeight === 'number' && brakeChangeWeight >= 0 && brakeChangeWeight <= 1) {
+            // The previous throttle penalty also charged reversals.
+            value = { ...value as object, reward: { ...settings, pedalChangeWeight: throttleChangeWeight, pedalReversalWindowMs } };
+        } else if (!('throttleChangeWeight' in reward) && !('brakeChangeWeight' in reward)) {
+            const { accelerationTolerance, timingWeight, ...speedSettings } = settings;
+            if (typeof accelerationTolerance === 'number' && accelerationTolerance > 0 && accelerationTolerance <= 1e6
+                && typeof timingWeight === 'number' && timingWeight >= 0 && timingWeight <= 1e6) {
+                value = { ...value as object, reward: { ...speedSettings, timingWeight: timingWeight / 100,
+                    pedalChangeWeight: defaults.reward.pedalChangeWeight, pedalReversalWindowMs } };
+            }
         }
     }
     validateDrivingConfig(value);
@@ -233,7 +248,7 @@ export function drivingFeatureEncoding(config = DEFAULT_DRIVING_CONFIG): string 
         [key, observation[key as keyof typeof observation]]), config.reward.referenceTiming]);
 }
 
-/** Scalar feature sizes; Track Vision features travel separately until projection.
+/** Scalar feature sizes. Segmentation and depth travel separately until projection.
  * Feature names, order and preprocessing are part of the saved model, not a version number. */
 export function drivingFeatureSizes(config = DEFAULT_DRIVING_CONFIG): Record<string, number> {
     const o = config.observation;
@@ -246,7 +261,7 @@ export function drivingCameraInputs(config = DEFAULT_DRIVING_CONFIG): number {
     return config.network.cameraProjectionUnits;
 }
 
-/** The shared GRU timestep width for the current observation and earlier vision frames. */
+/** All paired observations use the same GRU timestep width. */
 export function drivingPolicyInputs(config = DEFAULT_DRIVING_CONFIG): number {
     const sizes: Record<string, number> = { ...drivingFeatureSizes(config), vision: drivingCameraInputs(config) };
     return 2 + config.observation.features.reduce((sum, name) => sum + sizes[name], 0);
@@ -292,7 +307,8 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
     const integer = (n: number, min: number, max: number) => Number.isSafeInteger(n) && n >= min && n <= max;
     if (!integer(c.network.cameraProjectionUnits, 1, 256)
         || c.network.layerNormEpsilon < 1e-9 || c.network.layerNormEpsilon > 0.01) return invalid();
-    if (!validRecordedBatchSize(c.recordedBatchSize) || !validRecordedEpochCount(c.recordedEpochCount)
+    if (!validRecordedBatchSize(c.recordedBatchSize) || !validRecordedBatchSize(c.recordedGpuBatchSize)
+        || !validRecordedEpochCount(c.recordedEpochCount) || !validRecordedSuccessPercent(c.recordedSuccessPercent)
         || !validRecordedSamplingWeights(c.recordedSamplingWeights)
         || !integer(c.network.hiddenUnits, 1, 256) || !integer(o.categoryBits, 1, 32)
         || DRIVING_GRU_GATES * c.network.hiddenUnits * (drivingPolicyInputs(c) + c.network.hiddenUnits + 1) > 2000000
@@ -300,7 +316,7 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
         || o.centerlineStepsPerSide !== defaults.observation.centerlineStepsPerSide
         || o.centerlineStepMeters !== defaults.observation.centerlineStepMeters
         || ![o.velocityScale, o.speedScale, o.gearScale, o.rpmScale, o.yawRateScale, o.gForceScale, o.centerlineScale,
-            l.discountIntervalSeconds, l.weightLimit, l.criticGradientLimit, l.policyGradientLimit,
+            l.discountIntervalSeconds, l.weightLimit, l.policyGradientLimit,
             l.demonstrationGradientLimit, l.gradientNormLimit, c.reward.totalLimit,
             c.reward.speedTolerance].every((n) => n > 0)
         || c.aggression > 100 || l.discount > 1 || drivingExplorationSigmas(c).some((sigma) => sigma < 1e-6)
@@ -309,12 +325,10 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
         || l.shiftTemperature < 0.001 || l.shiftTemperature > 1
         || !integer(l.throttleExplorationSpeedLimitKmh, 0, defaults.learning.throttleExplorationSpeedLimitKmh)
         || drivingExplorationFrequencies(c).some((frequency) => frequency < 0.1 || frequency > 10)
-        || l.explorationPlanIntervalSeconds < MIN_EXPLORATION_PLAN_INTERVAL_SECONDS
-        || l.explorationPlanIntervalSeconds > MAX_EXPLORATION_PLAN_INTERVAL_SECONDS
         || l.reverseExplorationDurationSeconds < MIN_REVERSE_EXPLORATION_DURATION_SECONDS
         || l.reverseExplorationDurationSeconds > MAX_REVERSE_EXPLORATION_DURATION_SECONDS
         || l.reverseSteeringExploration > 1
-        || [c.reward.steeringChangeWeight, c.reward.throttleChangeWeight, c.reward.brakeChangeWeight].some((weight) => weight > 1)
+        || c.reward.steeringChangeWeight > 1 || c.reward.pedalChangeWeight > 1 || c.reward.pedalReversalWindowMs <= 0
         || l.sequenceSeconds <= 0 || l.sequenceSeconds > 30
         || c.network.initialActionBias.some((n) => Math.abs(n) > l.weightLimit)
         || c.network.initialOutputWeightScale > l.weightLimit

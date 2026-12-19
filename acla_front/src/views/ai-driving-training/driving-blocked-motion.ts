@@ -1,3 +1,4 @@
+import { drivingTargetGear } from './driving-model-config';
 import type { DrivingTelemetrySample } from './driving-observation';
 
 const RAMP_MS = 450;
@@ -22,6 +23,10 @@ const MIN_TURN_RATE_RAD_S = 0.05;
 const CONSISTENT_TURN_FRACTION = 0.75;
 
 export type BlockedMotionPenalties = { vertical: number; horizontal: number };
+
+function measuredDirection(gear: number, available?: boolean): number {
+    return available === false ? 0 : drivingTargetGear(gear) ?? 0;
+}
 
 interface MotionSample {
     at: number;
@@ -112,7 +117,7 @@ export class DrivingBlockedMotionMonitor {
         const previous = last && at - last.at <= MAX_SAMPLE_GAP_MS ? last : undefined;
         const longitudinalAxis = context.game === 'iracing' ? 2 : 1;
         const longitudinalVelocity = localVelocity[longitudinalAxis];
-        const gearDirection = gearAvailable === false ? 0 : Math.sign(gear);
+        const gearDirection = measuredDirection(gear, gearAvailable);
         const lastEngagedDirection = gearDirection || previous?.lastEngagedDirection || 0;
         const scoreLongitudinal = controls.throttle > MIN_THROTTLE && gearAvailable !== false;
         const lowSpeedWithThrottle = scoreLongitudinal && speed < LONGITUDINAL_BLOCKED_SPEED_KMH;

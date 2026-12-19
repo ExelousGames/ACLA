@@ -1,9 +1,11 @@
-import { TrackVisionModel } from 'views/live-session/track-vision/track-vision-model';
-import type { TrackVisionFrame, VisionResult } from 'views/live-session/track-vision/track-vision-types';
-import { VISION_INPUT_SIZE } from 'views/live-session/track-vision/vision-config';
-import { readDepthValues } from 'views/live-session/track-vision/vision-gpu-depth';
-import { readSegmentInstances } from 'views/live-session/track-vision/vision-gpu-segments';
-import { letterboxRect } from 'views/live-session/track-vision/yolo-segmentation';
+import { VisionModel } from 'common/vision/vision-model';
+import { readDepthWeights, readSegmentationWeights, type VisionWeights } from 'common/vision/vision-weights';
+import type { VisionCanvas } from 'common/vision/vision-gpu-input';
+import type { VisionResult } from 'common/vision/vision-types';
+import { VISION_INPUT_SIZE } from 'common/vision/vision-config';
+import { readDepthValues } from 'common/vision/vision-gpu-depth';
+import { readSegmentInstances } from 'common/vision/vision-gpu-segments';
+import { letterboxRect } from 'common/vision/yolo-segmentation';
 import { DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH, drivingVisionInputs, sameDrivingVisionLabels, validDrivingVisionLabels,
     type DrivingVisionFrame } from './driving-vision-frame';
 
@@ -12,7 +14,11 @@ export * from './driving-vision-frame';
 const GRID_PIXELS = DRIVING_VISION_WIDTH * DRIVING_VISION_HEIGHT;
 const RECORDED_CONFIDENCE = 0.5;
 
-type VisionCapture = Pick<TrackVisionFrame, 'width' | 'height' | 'detections'>;
+type VisionCapture = {
+    width: number;
+    height: number;
+    detections: { segment?: VisionResult; depth?: VisionResult };
+};
 
 function axisCoverage(size: number, start: number, length: number, bins: number) {
     return Array.from({ length: bins }, (_, bin) => {
@@ -73,7 +79,7 @@ export function encodeDrivingVisionFrame(capture: VisionCapture): DrivingVisionF
         || new Set(segmentationLayers.map((layer) => layer.name)).size !== segmentationLayers.length
         || segmentationLayers.some((layer) => !layer.name.trim() || !layer.classNames.length)
         || !sameDrivingVisionLabels(classNames, segmentationLayers.flatMap((layer) => layer.classNames))) {
-        throw new Error('Driving requires the complete Track Vision segmentation layer set in model label order.');
+        throw new Error('Driving requires the complete segmentation layer set in model label order.');
     }
     if (!depths) throw new Error('Driving is waiting for relative depth values.');
     if (depths.length !== depth.width * depth.height) throw new Error('The driving depth grid does not match its dimensions.');
@@ -128,29 +134,34 @@ export async function readDrivingVisionFrame(capture: VisionCapture): Promise<Dr
     return encodeDrivingVisionFrame(capture);
 }
 
-class RecordedSegmentationModel {
-    private constructor(private readonly model: TrackVisionModel) {}
-    static async create() { return new RecordedSegmentationModel(await TrackVisionModel.loadBackend()); }
-    detect(frame: HTMLCanvasElement) { return this.model.detect(frame, RECORDED_CONFIDENCE); }
-    dispose() { return this.model.dispose(); }
+export type RecordedVisionWeights = { segmentation: VisionWeights<Blob>; depth: VisionWeights<Blob> };
+
+async function readRecordedModels() {
+    const [segmentation, depth] = await Promise.all([readSegmentationWeights(), readDepthWeights('depth')]);
+    return { segmentation, depth };
 }
 
-class RecordedDepthModel {
-    private constructor(private readonly model: TrackVisionModel) {}
-    static async create() { return new RecordedDepthModel(await TrackVisionModel.loadBuiltin('depth')); }
-    detect(frame: HTMLCanvasElement) { return this.model.detect(frame, RECORDED_CONFIDENCE); }
-    dispose() { return this.model.dispose(); }
+/** Share immutable model bytes with all workers without cloning each graph per message. */
+export async function loadRecordedVisionWeights(): Promise<RecordedVisionWeights> {
+    const { segmentation, depth } = await readRecordedModels();
+    const share = (model: VisionWeights): VisionWeights<Blob> => ({
+        ...model, graphs: model.graphs.map(graph => ({ ...graph, bytes: new Blob([graph.bytes]) })),
+    });
+    return { segmentation: share(segmentation), depth: share(depth) };
 }
 
-/** Owns replay's model sessions, independent of the live Track Vision component and its settings. */
+/** Each preview or extraction worker owns its own segmentation and depth sessions. */
 export class RecordedDrivingVision {
     private pending?: Promise<DrivingVisionFrame>;
     private release?: Promise<void>;
 
-    private constructor(private readonly segmentation: RecordedSegmentationModel, private readonly depth: RecordedDepthModel) {}
+    private constructor(private readonly segmentation: VisionModel, private readonly depth: VisionModel) {}
 
-    static async create(): Promise<RecordedDrivingVision> {
-        const [segmentation, depth] = await Promise.allSettled([RecordedSegmentationModel.create(), RecordedDepthModel.create()]);
+    static async create(weights?: RecordedVisionWeights): Promise<RecordedDrivingVision> {
+        const source = weights ?? await readRecordedModels();
+        const [segmentation, depth] = await Promise.allSettled([
+            VisionModel.load(source.segmentation), VisionModel.load(source.depth),
+        ]);
         if (segmentation.status === 'rejected') {
             if (depth.status === 'fulfilled') await depth.value.dispose().catch(() => undefined);
             throw segmentation.reason;
@@ -162,11 +173,13 @@ export class RecordedDrivingVision {
         return new RecordedDrivingVision(segmentation.value, depth.value);
     }
 
-    async detect(frame: HTMLCanvasElement): Promise<DrivingVisionFrame> {
+    async detect(frame: VisionCanvas): Promise<DrivingVisionFrame> {
         if (this.release) throw new Error('The recorded driving vision models have been released.');
         if (this.pending) throw new Error('Recorded driving vision inference is already running.');
         const operation = (async () => {
-            const [segment, depth] = await Promise.allSettled([this.segmentation.detect(frame), this.depth.detect(frame)]);
+            const [segment, depth] = await Promise.allSettled([
+                this.segmentation.detect(frame, RECORDED_CONFIDENCE), this.depth.detect(frame, RECORDED_CONFIDENCE),
+            ]);
             try {
                 if (segment.status === 'rejected') throw segment.reason;
                 if (depth.status === 'rejected') throw depth.reason;

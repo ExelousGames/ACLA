@@ -4,7 +4,7 @@ import { reconstructTrack } from './track-reconstruction';
 import { fitRoadPolynomial } from './road-polynomial';
 import { MODEL_LABELS, vision } from './test-fixtures';
 import type { TrackVisionFrame } from './track-vision-types';
-import { letterbox } from './yolo-segmentation';
+import { letterbox } from 'common/vision/yolo-segmentation';
 
 function hideEdge(frame: TrackVisionFrame, side: 'left' | 'right' | 'both', label = 'car', near = 12, far = 21) {
     const segment = frame.detections.segment!, depth = frame.detections.depth!;

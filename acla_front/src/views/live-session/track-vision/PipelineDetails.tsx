@@ -4,7 +4,7 @@ import { countLabelsWithDepth, PipelineStep } from './pipeline-visuals';
 import type { TrackVisionFrame } from './track-vision-types';
 import { createDepthMap, formatDepth } from './depth-map';
 
-import { VISION_DEPTH_COLORS, VISION_LABEL_COLORS as COLORS } from './vision-colors';
+import { VISION_DEPTH_COLORS, VISION_LABEL_COLORS as COLORS } from 'common/vision/vision-colors';
 
 export default function PipelineDetails({ step, frame, masks, classNames, filterConfidence, depthMap, segmentEnabled, depthEnabled }: {
     step: PipelineStep; frame: TrackVisionFrame | null; masks: AmodalMask[]; classNames: string[];

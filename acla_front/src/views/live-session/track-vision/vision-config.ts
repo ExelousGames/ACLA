@@ -1,6 +1,5 @@
-/** Default segmentation input size and shared letterbox coordinate system. */
-export const VISION_INPUT_SIZE = 768;
-export const DEPTH_INPUT_SIZE = 518;
+import { DEPTH_INPUT_SIZE, VISION_INPUT_SIZE } from 'common/vision/vision-config';
+export { DEPTH_INPUT_SIZE, VISION_INPUT_SIZE };
 
 export const POSITION_MODEL_NAMES = { v1: 'track-position', v2: 'position_model_v2' } as const;
 export type PositionModelVersion = keyof typeof POSITION_MODEL_NAMES;

@@ -2,7 +2,7 @@ import { VISION_INPUT_SIZE } from './vision-config';
 import { createSegmentationLayers } from './segmentation-layers';
 import { VISION_CONFIDENCE } from './semantic-scene';
 import type { TrackVisionFrame } from './track-vision-types';
-import { letterboxRect } from './yolo-segmentation';
+import { letterboxRect } from 'common/vision/yolo-segmentation';
 import { fitTrackRibbon } from './track-ribbon';
 import type { ImagePoint, TrackRibbon, TrackRibbonPair } from './track-ribbon';
 
