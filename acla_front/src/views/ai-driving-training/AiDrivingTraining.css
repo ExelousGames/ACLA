@@ -52,7 +52,7 @@
 .driving-settings { border: 1px solid #3a414d; border-radius: 8px; padding: 16px; margin: 20px 0; min-width: 0; }
 .driving-settings legend { padding: 0 6px; font-size: 14px; }
 .driving-settings input:disabled { opacity: .4; }
-.driving-settings > .driving-settings-fields { max-width: 210px; }
+.driving-settings > .driving-settings-fields { max-width: 432px; }
 .driving-sampling-fields, .driving-settings-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr)); gap: 12px; }
 .driving-sampling-fields label, .driving-recorded-batch label, .driving-settings-fields label { display: grid; grid-template-rows: 1fr auto; gap: 6px; font-size: 12px; }
 .driving-sampling-fields input, .driving-recorded-batch input, .driving-settings-fields input { box-sizing: border-box; min-width: 0; width: 100%; padding: 8px; border: 1px solid #3a414d; border-radius: 6px; background: #232934; color: #edf3f2; color-scheme: dark; }

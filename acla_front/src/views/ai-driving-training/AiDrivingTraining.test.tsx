@@ -1579,7 +1579,7 @@ it('saves exploration settings with an empty model and discards temporary weight
     expect(JSON.parse(files.get(MODEL_PATH)!)).toMatchObject({ model: null, configuration: { learning: config.learning } });
 });
 
-it('saves the plan difference tolerance and uses it when running the trained model', async () => {
+it('saves the trained model’s swap interval and restores its tolerance when timed swaps are off', async () => {
     const { observation } = trainingFixture(Date.now()), config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
 
@@ -1589,26 +1589,40 @@ it('saves the plan difference tolerance and uses it when running the trained mod
     mockInput = { observation };
     const start = jest.spyOn(DrivingTrainingLoop.prototype, 'start');
     const tolerance = () => screen.getByRole('spinbutton', { name: 'Plan difference tolerance' });
+    const interval = () => screen.getByRole('spinbutton', { name: 'Plan swap interval (s)' });
 
     const view = await renderTraining();
+    expect(interval()).toHaveValue(0);
+    expect(interval()).toHaveAttribute('max', '5');
+    expect(interval()).toHaveAccessibleDescription(/latest plan generated in the background/i);
     expect(tolerance()).toHaveValue(0);
     fireEvent.change(tolerance(), { target: { value: '0.25' } });
     fireEvent.blur(tolerance()); await flush();
+    fireEvent.change(interval(), { target: { value: '0.5' } });
+    fireEvent.blur(interval()); await flush();
+    expect(tolerance()).toBeDisabled();
     const saved = JSON.parse(files.get(MODEL_PATH)!);
+    expect(saved.configuration.runtime.inferencePlanSwapIntervalSeconds).toBe(0.5);
     expect(saved.configuration.runtime.inferencePlanTolerance).toBe(0.25);
     expect(saved.model).toEqual(checkpoint.model);
 
     view.unmount();
     await renderTraining();
+    expect(interval()).toHaveValue(0.5);
     expect(tolerance()).toHaveValue(0.25);
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(start).toHaveBeenCalledWith(expect.objectContaining({ configuration: expect.objectContaining({
-        runtime: expect.objectContaining({ inferencePlanTolerance: 0.25 }),
+        runtime: expect.objectContaining({ inferencePlanSwapIntervalSeconds: 0.5, inferencePlanTolerance: 0.25 }),
     }) }));
+    expect(interval()).toBeDisabled();
     expect(tolerance()).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
+    expect(interval()).toBeEnabled();
+    fireEvent.change(interval(), { target: { value: '0' } });
+    fireEvent.blur(interval()); await flush();
     expect(tolerance()).toBeEnabled();
+    expect(tolerance()).toHaveValue(0.25);
 });
 
 it('persists the aggression setting, restores it on remount and resets to reference', async () => {

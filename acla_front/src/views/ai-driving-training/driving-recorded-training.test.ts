@@ -1,6 +1,6 @@
 import { cloneConfig, emptyRecordedSamplingWeights } from './driving-model-config';
 import { mockDrivingGpu } from './driving-gpu-test-model';
-import { DrivingPolicy, type RecordedImitationTransition, type RecordedIqlTransition, type RecordedQrSacTransition } from './driving-policy';
+import { DrivingPolicy, type RecordedImitationTransition, type RecordedRewardedTransition } from './driving-policy';
 import type { PreparedRecordedSamples } from './driving-prepared-samples';
 import { RecordedPlanTraining, eligibleRecordedManeuvers } from './driving-recorded-training';
 import { archiveRecordedVisionFrame } from './driving-recorded-input-archive';
@@ -37,9 +37,9 @@ function fixture() {
 
 it('calibrates on measured steps of eligible plans before streaming the first batch', async () => {
     const { configuration, frames, maneuvers, plan } = fixture();
-    const chunks: (readonly RecordedQrSacTransition[])[] = [];
-    const trainRecordedQrSacAsync = jest.fn(async (initial: readonly RecordedQrSacTransition[], active: () => boolean,
-        remaining?: () => AsyncIterable<readonly RecordedQrSacTransition[]>, _calibration?: readonly number[]) => {
+    const chunks: (readonly RecordedRewardedTransition[])[] = [];
+    const trainRecordedQrSacAsync = jest.fn(async (initial: readonly RecordedRewardedTransition[], active: () => boolean,
+        remaining?: () => AsyncIterable<readonly RecordedRewardedTransition[]>, _calibration?: readonly number[]) => {
         chunks.push(initial);
         if (remaining) for await (const chunk of remaining()) chunks.push(chunk);
         return active();
@@ -59,23 +59,24 @@ it('calibrates on measured steps of eligible plans before streaming the first ba
     }
 });
 
-it('streams both kinds of IQL return across decode chunks using the saved outcome mix', async () => {
+it.each(['qr-sac', 'cql'] as const)('streams %s plan and step returns across decode chunks using the saved outcome mix', async method => {
     const { configuration, frames, maneuvers } = fixture();
     configuration.recordedSuccessPercent = 0;
     frames.forEach((frame, index) => { frame.clipOutcome = index === 13 ? 'success' : 'failed'; });
-    const chunks: (readonly RecordedIqlTransition[])[] = [];
-    const trainRecordedIqlAsync = jest.fn(async (initial: readonly RecordedIqlTransition[], active: () => boolean,
-        remaining?: () => AsyncIterable<readonly RecordedIqlTransition[]>) => {
+    const chunks: (readonly RecordedRewardedTransition[])[] = [];
+    const train = jest.fn(async (initial: readonly RecordedRewardedTransition[], active: () => boolean,
+        remaining?: () => AsyncIterable<readonly RecordedRewardedTransition[]>) => {
         chunks.push(initial);
         if (remaining) for await (const chunk of remaining()) chunks.push(chunk);
         return active();
     });
-    const policy = { configuration, trainBatchAsync: async (run: () => Promise<void>) => run(), trainRecordedIqlAsync };
-    const trainer = new RecordedPlanTraining(policy as unknown as DrivingPolicy, frames, maneuvers, () => 0.999, 'iql');
+    const policy = { configuration, trainBatchAsync: async (run: () => Promise<void>) => run(),
+        [method === 'qr-sac' ? 'trainRecordedQrSacAsync' : 'trainRecordedCqlAsync']: train };
+    const trainer = new RecordedPlanTraining(policy as unknown as DrivingPolicy, frames, maneuvers, () => 0.999, method);
     expect(trainer.trainingSamples).toBe(10);
     expect(trainer.fullPlans).toBe(9);
     await trainer.trainEpoch(() => true, jest.fn());
-    expect(trainRecordedIqlAsync).toHaveBeenCalledTimes(2);
+    expect(train).toHaveBeenCalledTimes(2);
     expect(chunks.map(chunk => chunk.length)).toEqual([8, 1, 1]);
     const ordered = chunks.flat().sort((a, b) => a.input.recurrent!.capturedAt - b.input.recurrent!.capturedAt);
     ordered.forEach(({ input, next, ...returns }, i) => {
@@ -87,7 +88,7 @@ it('streams both kinds of IQL return across decode chunks using the saved outcom
     });
 });
 
-it('rolls back a canceled IQL batch between decode chunks and can retry the epoch', async () => {
+it('rolls back a canceled CQL batch between decode chunks and can retry the epoch', async () => {
     const { configuration, frames, maneuvers } = fixture();
     configuration.network.hiddenUnits = 3;
     const observation = frames[3].observation!;
@@ -96,9 +97,9 @@ it('rolls back a canceled IQL batch between decode chunks and can retry the epoc
     try {
         await policy.initializeGpu();
         const gpu = await create.mock.results[0].value;
-        const trainer = new RecordedPlanTraining(policy, frames, maneuvers, () => 0.999, 'iql');
+        const trainer = new RecordedPlanTraining(policy, frames, maneuvers, () => 0.999, 'cql');
         const onBatch = jest.fn();
-        await trainer.trainEpoch(() => jest.mocked(gpu.learnRecordedIql).mock.calls.length < 8, onBatch);
+        await trainer.trainEpoch(() => jest.mocked(gpu.learnRecordedCql).mock.calls.length < 8, onBatch);
         expect(gpu.endSequence).toHaveBeenCalledWith(false);
         expect(policy.steps).toBe(0);
         expect(onBatch).not.toHaveBeenCalled();
@@ -111,7 +112,7 @@ it('rolls back a canceled IQL batch between decode chunks and can retry the epoc
     }
 });
 
-it('trains IQL on measured prefixes without imitation and rejects nonconsecutive steps', async () => {
+it('trains CQL on measured prefixes without imitation and rejects nonconsecutive steps', async () => {
     const { configuration, frames, maneuvers } = fixture();
     configuration.network.hiddenUnits = 3;
     configuration.learning.demonstrationRate = 0;
@@ -122,14 +123,14 @@ it('trains IQL on measured prefixes without imitation and rejects nonconsecutive
         await policy.initializeGpu();
         const gpu = await create.mock.results[0].value;
         const prefix = maneuvers[9];
-        const train = (plan: typeof prefix.plan) => new RecordedPlanTraining(policy, frames, [{ ...prefix, plan }], () => 0.999, 'iql')
+        const train = (plan: typeof prefix.plan) => new RecordedPlanTraining(policy, frames, [{ ...prefix, plan }], () => 0.999, 'cql')
             .trainEpoch(() => true, jest.fn());
         const invalid = prefix.plan.map((step, i) => i === prefix.plan.length - 1 ? { ...step, step: 0 } : step);
         await expect(train(invalid)).rejects.toThrow(/consecutive/);
         expect(policy.steps).toBe(0);
         await train(prefix.plan);
-        expect(gpu.learnRecordedIql).toHaveBeenCalledTimes(1);
-        expect(gpu.learnRecordedIql).toHaveBeenCalledWith(expect.objectContaining({
+        expect(gpu.learnRecordedCql).toHaveBeenCalledTimes(1);
+        expect(gpu.learnRecordedCql).toHaveBeenCalledWith(expect.objectContaining({
             plan: prefix.plan, stepRewards: prefix.stepRewards, stepDiscounts: prefix.stepDiscounts,
         }));
         expect(gpu.beginRecordedImitationSequence).not.toHaveBeenCalled();

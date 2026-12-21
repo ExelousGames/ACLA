@@ -58,6 +58,7 @@
     "criticRate": 0.001,
     "demonstrationRate": 0.001,
     "entropyTemperature": 0.02,
+    "cqlAlpha": 1,
     "targetTau": 0.005,
     "replayCapacity": 128,
     "replayBatchSize": 4,
@@ -105,6 +106,7 @@
     "maxPositionJump": 0.1,
     "controlIntervalMs": 100,
     "manualControlIntervalMs": 50,
+    "inferencePlanSwapIntervalSeconds": 0,
     "inferencePlanTolerance": 0,
     "saveEverySteps": 50
   },

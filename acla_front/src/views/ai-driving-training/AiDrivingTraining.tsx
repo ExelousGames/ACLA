@@ -76,8 +76,8 @@ function explorationSettings(learning: DrivingModelConfig['learning']) {
         reverseExplorationEnabled, reverseExplorationDurationSeconds, reverseSteeringExploration };
 }
 
-function DrivingNumberInput({ label, value, min, max, descriptionId, onChange }: {
-    label: string; value: number; min: number; max: number; descriptionId: string; onChange: (value: number) => void;
+function DrivingNumberInput({ label, value, min, max, descriptionId, disabled, onChange }: {
+    label: string; value: number; min: number; max: number; descriptionId: string; disabled?: boolean; onChange: (value: number) => void;
 }) {
     const [draft, setDraft] = useState<string>();
     const commit = () => {
@@ -89,7 +89,7 @@ function DrivingNumberInput({ label, value, min, max, descriptionId, onChange }:
     };
 
     return <label>{label}
-        <input type="number" min={min} max={max} step="any" value={draft ?? value} aria-describedby={descriptionId}
+        <input type="number" min={min} max={max} step="any" disabled={disabled} value={draft ?? value} aria-describedby={descriptionId}
             onChange={(event) => setDraft(event.target.value)} onBlur={commit}
             onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} />
     </label>;
@@ -160,7 +160,7 @@ function RandomExplorationSettings({ exploration, disabled, changeExploration }:
                 <p id="driving-throttle-exploration-speed-limit-meaning">At or above this speed, exploration adds no extra throttle.</p>
             </div>
             <button onClick={() => changeExploration(explorationSettings(DEFAULT_DRIVING_CONFIG.learning))}>Reset exploration</button>
-            <p className="driving-note">Settings save with this model. The three exploration strengths also control sampling during recorded QR-SAC training. Direction exploration sets the forward and reverse probabilities used in IQL training.</p>
+            <p className="driving-note">Settings save with this model. The three exploration strengths also control sampling during recorded QR-SAC training. Direction exploration sets the forward and reverse probabilities used in CQL training.</p>
         </fieldset>
     </details>;
 }
@@ -172,11 +172,11 @@ const RECORDED_METHODS: Record<RecordedTrainingMethod, { label: string; name: st
     },
     'qr-sac': {
         label: 'QR-SAC', name: 'QR-SAC',
-        description: 'QR-SAC learns from the existing driving rewards and penalties across the full plan.',
+        description: 'QR-SAC learns from driving rewards and penalties across the full plan. Separate pairs of critics score the whole plan and each step using the controls up to that step.',
     },
-    iql: {
-        label: 'Combined plan and per-step IQL', name: 'IQL',
-        description: 'Implicit Q-learning (IQL) uses recorded actions and rewards to train the critics. The actor learns from the critics’ scores for its own full plan and each step.',
+    cql: {
+        label: 'Combined plan and per-step CQL', name: 'CQL',
+        description: 'Conservative Q-learning (CQL) trains two critics on recorded rewards. It penalizes high scores for proposed and random actions relative to recorded actions. The actor learns from the critics’ scores for its own full plan and each step.',
     },
 };
 const RECORDED_TRAINING_FIELDS = [
@@ -472,9 +472,9 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         setExploration(next);
         void save();
     };
-    const changeInferencePlanTolerance = (value: number) => {
+    const changePlanSetting = (key: 'inferencePlanSwapIntervalSeconds' | 'inferencePlanTolerance', value: number) => {
         if (liveSettingsDisabled) return;
-        configuration.current.runtime.inferencePlanTolerance = value;
+        configuration.current.runtime[key] = value;
         void save();
     };
     const saveSamplingWeights = async () => {
@@ -1224,6 +1224,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     };
     const config = configuration.current;
     const planEnd = config.actions.planTimesSeconds[config.actions.planTimesSeconds.length - 1];
+    const swapInterval = config.runtime.inferencePlanSwapIntervalSeconds;
     const output: ControllerAction = running ? state.action : testAction;
     const observation = inputs.observation;
     const measuredControls = observation?.controls;
@@ -1271,7 +1272,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         <header className="driving-training-header">
             <div><span className="driving-eyebrow">SIMULATOR LAB</span><h1>AI Self-Driving Training</h1>
                 <p>{inputSource === 'live' ? 'Drive manually, evaluate a trained model or explore while recording. Learning stays off during live driving.'
-                    : 'Train from recorded clips with imitation learning, QR-SAC or IQL. Compare complete plans against held-out driving.'}</p></div>
+                    : 'Train from recorded clips with imitation learning, QR-SAC or CQL. Compare complete plans against held-out driving.'}</p></div>
             <button onClick={onOpenLiveSession}>Open Live Session</button>
         </header>
         <section className="driving-card driving-source-picker" aria-label="Observation input source">
@@ -1364,12 +1365,19 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 {inputSource === 'live' ? <>
                     <fieldset className="driving-settings" disabled={liveSettingsDisabled}>
                         <legend>Trained model settings</legend>
-                        <div className="driving-settings-fields">
-                            <DrivingNumberInput key={filePath} label="Plan difference tolerance" value={config.runtime.inferencePlanTolerance}
+                        <div className="driving-settings-fields" key={filePath}>
+                            <DrivingNumberInput label="Plan swap interval (s)" value={swapInterval}
+                                min={0} max={planEnd} descriptionId="driving-plan-swap-meaning"
+                                onChange={(value) => changePlanSetting('inferencePlanSwapIntervalSeconds', value)} />
+                            <DrivingNumberInput label="Plan difference tolerance" value={config.runtime.inferencePlanTolerance}
+                                disabled={swapInterval > 0}
                                 min={0} max={MAX_INFERENCE_PLAN_TOLERANCE} descriptionId="driving-inference-plan-tolerance-meaning"
-                                onChange={changeInferencePlanTolerance} />
+                                onChange={(value) => changePlanSetting('inferencePlanTolerance', value)} />
                         </div>
-                        <p id="driving-inference-plan-tolerance-meaning">The default of 0 uses each new plan. A positive value keeps the current plan for up to four seconds if the average steering and throttle/brake differences are both below the tolerance and upcoming direction changes agree.</p>
+                        <p id="driving-plan-swap-meaning">Set an interval of up to {planEnd} seconds to switch to the latest plan generated in the background. If no new plan is ready, the AI follows the current plan until one is ready.</p>
+                        <p id="driving-inference-plan-tolerance-meaning">{swapInterval > 0
+                            ? 'Set the interval to 0 to use plan difference tolerance.'
+                            : 'With the interval at 0, a tolerance of 0 uses each new plan. A positive tolerance keeps the current plan for up to four seconds if average steering and throttle/brake differences are below the tolerance and upcoming direction changes agree.'}</p>
                     </fieldset>
                     <div className="driving-buttons">
                         <button className="driving-primary" disabled={!policy.current || Boolean(liveStartBlocker)} aria-describedby="driving-start-status"

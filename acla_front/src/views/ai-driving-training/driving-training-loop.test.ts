@@ -600,6 +600,7 @@ it('samples full plans in random mode across a handoff without training or retai
 it('replaces a random plan on every fresh frame, even if the plans agree', async () => {
     const run = setup();
     run.policy.configuration.runtime.inferencePlanTolerance = 0.5;
+    run.policy.configuration.runtime.inferencePlanSwapIntervalSeconds = 1;
     const decision = await plannedDecision(run);
     const decide = jest.spyOn(run.policy, 'decideAsync').mockResolvedValue(decision);
     await run.loop.start(run.policy, 'random'); await flush();
@@ -699,6 +700,93 @@ it('uses capture-time telemetry for MPC and the latest gear for controller outpu
         { throttleLimited: false, currentGear: observation.gear });
     expect(run.loop.state.action.throttle).toBeCloseTo(0.6);
     expect(run.loop.state.action.shiftDown).toBe(true);
+    await run.loop.stop();
+});
+
+it('swaps to the newest completed forecast on the control clock while another prediction is pending', async () => {
+    const run = setup();
+    run.policy.configuration.runtime.inferencePlanSwapIntervalSeconds = 0.5;
+    run.policy.configuration.runtime.inferencePlanTolerance = 2;
+    const first = await plannedDecision(run), superseded = await plannedDecision(run);
+    const latest = await plannedDecision(run, -1), pending = await plannedDecision(run);
+    superseded.plan[10].action.gear = -1; // A direction disagreement must not trigger an early swap.
+    latest.forecastLeadMs = 100;
+    let acknowledge!: () => void, finish!: (decision: PolicyDecision) => void;
+    run.controller.apply.mockImplementationOnce(() => new Promise<void>((resolve) => { acknowledge = resolve; }));
+    const decide = jest.spyOn(run.policy, 'decideAsync').mockResolvedValueOnce(first)
+        .mockResolvedValueOnce(superseded).mockResolvedValueOnce(latest)
+        .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await run.loop.start(run.policy); await flush();
+    run.input({ observation: run.fixture.observation }, 1100);
+    acknowledge(); await flush();
+    const original = run.loop.state.plan;
+    const tick = async (capturedAt: number, now = capturedAt) => {
+        run.input({ observation: { ...run.fixture.observation, capturedAt } }, now);
+        jest.advanceTimersByTime(20); await flush();
+    };
+    await tick(1200);
+    await tick(1300);
+    await tick(1400);
+    expect(decide).toHaveBeenCalledTimes(4);
+    expect(superseded.gpu.released).toBe(true);
+    expect(latest.gpu.released).toBe(true);
+    await tick(1400, 1599);
+    expect(run.loop.state.plan).toBe(original);
+
+    // The interval began at acknowledgement (1100). The new forecast began at 1300 + 100.
+    await tick(1400, 1600);
+    expect(run.loop.state.plan?.map(({ action }) => action)).toEqual(latest.plan.map(({ action }) => action));
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(latest.plan[2].action));
+    expect(run.controller.apply).toHaveBeenLastCalledWith(run.loop.state.action);
+    const active = run.loop.state.plan;
+    finish(pending); await flush();
+    await tick(1400, 2099);
+    expect(run.loop.state.plan).toBe(active);
+    await tick(1400, 2100);
+    expect(run.loop.state.plan?.map(({ action }) => action)).toEqual(pending.plan.map(({ action }) => action));
+    await run.loop.stop();
+});
+
+it.each([false, true])('continues the active plan past the interval until a prediction is ready (MPC=%s)', async (mpc) => {
+    const run = setup();
+    run.policy.configuration.runtime.inferencePlanSwapIntervalSeconds = 0.3;
+    const first = await plannedDecision(run), late = await plannedDecision(run, -1);
+    if (mpc) first.mpcPlan = late.mpcPlan = true;
+    late.forecastLeadMs = 150;
+    let finish!: (decision: PolicyDecision) => void;
+    jest.spyOn(run.policy, 'decideAsync').mockResolvedValueOnce(first)
+        .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await run.loop.start(run.policy); await flush();
+    const observation = { ...run.fixture.observation, capturedAt: 1050 };
+    run.input({ observation }, 1050);
+    jest.advanceTimersByTime(20); await flush();
+    run.input({ observation }, 1400);
+    jest.advanceTimersByTime(20); await flush();
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(first.plan[4].action));
+    finish(late); await flush();
+    jest.advanceTimersByTime(20); await flush();
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(late.plan[2].action));
+    await run.loop.stop();
+});
+
+it('discards the queued prediction on input loss and starts the recovered plan immediately', async () => {
+    const run = setup();
+    run.policy.configuration.runtime.inferencePlanSwapIntervalSeconds = 0.5;
+    const first = await plannedDecision(run), queued = await plannedDecision(run, -1), recovered = await plannedDecision(run);
+    jest.spyOn(run.policy, 'decideAsync').mockResolvedValueOnce(first).mockResolvedValueOnce(queued).mockResolvedValueOnce(recovered);
+    await run.loop.start(run.policy); await flush();
+    run.input({ observation: { ...run.fixture.observation, capturedAt: 1100 } }, 1100);
+    jest.advanceTimersByTime(20); await flush();
+    run.input({ error: 'Camera disconnected.' }, 1200);
+    jest.advanceTimersByTime(20); await flush();
+    expect(run.loop.state).toMatchObject({ action: NEUTRAL, plan: null });
+    const observation = { ...run.fixture.observation, capturedAt: 1400 };
+    run.input({ observation }, 1400);
+    jest.advanceTimersByTime(20); await flush();
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(recovered.plan[0].action));
+    run.input({ observation }, 1900);
+    jest.advanceTimersByTime(20); await flush();
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(recovered.plan[5].action));
     await run.loop.stop();
 });
 

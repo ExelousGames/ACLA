@@ -1,5 +1,5 @@
 import { DEFAULT_DRIVING_CONFIG, type DrivingModelConfig } from './driving-model-config';
-import type { DrivingPolicy, RecordedImitationTransition, RecordedIqlTransition } from './driving-policy';
+import type { DrivingPolicy, RecordedImitationTransition, RecordedRewardedTransition } from './driving-policy';
 import type { PreparedRecordedManeuver, RecordedTrainingMethod } from './driving-prepare-recorded-training';
 import { calibrateRecordedPlan } from './driving-plan-state';
 import { readPreparedRecordedInput, type PreparedRecordedSamples } from './driving-prepared-samples';
@@ -17,7 +17,7 @@ const readRecordedPlan: Decode<RecordedImitationTransition> = async (frames, { i
     input: await readPreparedRecordedInput(frames, input, reads), plan,
 });
 
-const readRewardedPlan: Decode<RecordedIqlTransition> = async (frames, maneuver, reads) => {
+const readRewardedPlan: Decode<RecordedRewardedTransition> = async (frames, maneuver, reads) => {
     if (!('reward' in maneuver)) throw new Error('Recorded reinforcement learning needs measured returns for each plan.');
     const { next, reward, discount, stepRewards, stepDiscounts } = maneuver;
     return { ...await readRecordedPlan(frames, maneuver, reads), reward, discount, stepRewards, stepDiscounts,
@@ -106,8 +106,8 @@ export class RecordedPlanTraining {
             const committed = this.method === 'direct-imitation'
                 ? await this.trainBatch(batch, active, readRecordedPlan, (initial, remaining) =>
                     this.policy.trainRecordedImitationAsync(initial, active, remaining, this.calibration))
-                : await this.trainBatch(batch, active, readRewardedPlan, (initial, remaining) => this.method === 'iql'
-                    ? this.policy.trainRecordedIqlAsync(initial, active, remaining, this.calibration)
+                : await this.trainBatch(batch, active, readRewardedPlan, (initial, remaining) => this.method === 'cql'
+                    ? this.policy.trainRecordedCqlAsync(initial, active, remaining, this.calibration)
                     : this.policy.trainRecordedQrSacAsync(initial, active, remaining, this.calibration));
             if (!active()) return;
             if (!committed) throw new Error('Could not finish a recorded plan training batch.');

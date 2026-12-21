@@ -74,14 +74,28 @@ export function drivingPlanControlCount(config: DrivingModelConfig): number {
 
 export const DRIVING_QR_QUANTILES = 32;
 
-/** Each critic consumes the encoded observation and all planned controls, then predicts a return distribution. */
-export function drivingQrCriticWeightCount(config: DrivingModelConfig): number {
+/** The original whole-plan network stays at the start of each online and target row. */
+export function drivingQrPlanCriticWeightCount(config: DrivingModelConfig): number {
     const hidden = config.network.hiddenUnits;
     return hidden * (hidden + drivingPlanControlCount(config) + 1) + DRIVING_QR_QUANTILES * (hidden + 1);
 }
 
-/** Each IQL network shares a prefix projection across the plan and all step readouts. */
-export function drivingIqlWeightCount(config: DrivingModelConfig): number {
+/** Limit the size of the independent MLPs repeated across up to 64 plan steps. */
+export function drivingQrStepUnits(config: DrivingModelConfig): number {
+    return Math.min(config.network.hiddenUnits, 16);
+}
+
+export function drivingQrCriticWeightCount(config: DrivingModelConfig): number {
+    const steps = config.actions.planTimesSeconds.length;
+    const units = drivingQrStepUnits(config);
+    // Step k sees the encoded observation and the first k actions. Store only those columns.
+    const prefixControls = config.actions.outputs.length * steps * (steps + 1) / 2;
+    return drivingQrPlanCriticWeightCount(config) + units * prefixControls
+        + steps * (units * (config.network.hiddenUnits + 1) + DRIVING_QR_QUANTILES * (units + 1));
+}
+
+/** Each CQL network shares a prefix projection across the plan and all step readouts. */
+export function drivingCqlWeightCount(config: DrivingModelConfig): number {
     const hidden = config.network.hiddenUnits;
     return hidden * (hidden + drivingPlanControlCount(config) + 1) + (1 + config.actions.planTimesSeconds.length) * (hidden + 1);
 }

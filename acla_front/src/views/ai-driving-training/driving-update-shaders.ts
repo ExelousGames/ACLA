@@ -64,9 +64,9 @@ fn main(@builtin(local_invocation_index) local: u32) {
     }
 }`;
     return {
-        // LayerNorm backpropagation writes separate gain and bias gradients per sample.
-        // Only this reduction writes their shared optimizer buffer.
-        reduceNormGradients: `
+        // LayerNorm and QR-SAC spread gradients are computed independently per sample.
+        // Only this reduction writes their shared optimizer buffers.
+        reduceSampleGradients: `
 @group(0) @binding(0) var<storage, read> partials: array<f32>;
 @group(0) @binding(1) var<storage, read_write> gradient: array<f32>;
 @group(0) @binding(2) var<storage, read> count: array<u32>;

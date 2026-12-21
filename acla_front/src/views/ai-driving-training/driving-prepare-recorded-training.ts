@@ -2,17 +2,17 @@ import { DrivingBlockedMotionMonitor } from './driving-blocked-motion';
 import { DrivingControlChanges } from './driving-control-changes';
 import { type DrivingModelConfig, DRIVING_HISTORY_FRAMES } from './driving-model-config';
 import { drivingReward, encodeDrivingAction } from './driving-observation';
-import type { RecordedIqlTransition, RecordedManeuverStep } from './driving-policy';
+import type { RecordedManeuverStep, RecordedRewardedTransition } from './driving-policy';
 import type { PreparedRecordedFrame, PreparedRecordedInput, PreparedRecordedSamples } from './driving-prepared-samples';
 import { resolveRecordedDriveDirections } from './driving-recorded-directions';
 
-export type RecordedTrainingMethod = 'direct-imitation' | 'qr-sac' | 'iql';
+export type RecordedTrainingMethod = 'direct-imitation' | 'qr-sac' | 'cql';
 
 type PreparedDemonstration = {
     input: PreparedRecordedInput;
     plan: readonly RecordedManeuverStep[];
 };
-type PreparedRewardedManeuver = PreparedDemonstration & Pick<RecordedIqlTransition,
+type PreparedRewardedManeuver = PreparedDemonstration & Pick<RecordedRewardedTransition,
     'reward' | 'discount' | 'stepRewards' | 'stepDiscounts'> & {
     next?: PreparedRecordedInput;
 };
@@ -66,7 +66,7 @@ function recordedRewards(frames: PreparedRecordedSamples['frames'], nextFrame: R
 
 /** Reconstruct the measured plan and, for reward-based methods, its discounted return. */
 export function prepareRecordedTraining(prepared: PreparedRecordedSamples, config: DrivingModelConfig,
-    consecutive: ReadonlySet<number>, method: 'qr-sac' | 'iql'): PreparedRewardedManeuver[];
+    consecutive: ReadonlySet<number>, method: 'qr-sac' | 'cql'): PreparedRewardedManeuver[];
 export function prepareRecordedTraining(prepared: PreparedRecordedSamples, config: DrivingModelConfig,
     consecutive: ReadonlySet<number>, method: RecordedTrainingMethod): PreparedRecordedManeuver[];
 export function prepareRecordedTraining({ frames, partitions, samples }: PreparedRecordedSamples, config: DrivingModelConfig,
@@ -143,7 +143,7 @@ export function prepareRecordedTraining({ frames, partitions, samples }: Prepare
         }
         const next = plan.length === stepCount && nextFrame.has(current) ? bootstrapInput(frames, partitions, current) : undefined;
         // The last measured interval earns its reward even when there is no following value to bootstrap.
-        if (method === 'iql' && !next) stepDiscounts[plan.length - 1] = 0;
+        if (!next) stepDiscounts[plan.length - 1] = 0;
         maneuvers.push({ input, plan, reward, stepRewards, stepDiscounts, discount: next ? factor : 0, ...(next && { next }) });
     }
     return maneuvers;

@@ -6,7 +6,7 @@ import { DrivingDynamicsModel } from './driving-mpc';
 import { circuitMapFixture, trainingFixture } from './training-fixtures';
 import { cloneConfig, DRIVING_GEAR_COUNT, DRIVING_FORWARD_TARGET, DRIVING_MIN_GEAR, drivingGearIndex } from './driving-model-config';
 import { readDrivingObservation } from './driving-observation';
-import { drivingIqlWeightCount, drivingQrCriticWeightCount, DRIVING_PLAN_STATE_OUTPUTS, decodeDrivingPlanState, drivingPlanOutputCount, drivingPlanStepOutputCount,
+import { drivingCqlWeightCount, drivingQrCriticWeightCount, drivingQrPlanCriticWeightCount, DRIVING_PLAN_STATE_OUTPUTS, decodeDrivingPlanState, drivingPlanOutputCount, drivingPlanStepOutputCount,
     encodeDrivingPlanState, recordedPlanOrigin, type DrivingPlanState } from './driving-plan-state';
 
 beforeEach(() => { mockDrivingGpu(); });
@@ -25,6 +25,11 @@ const action = { pedal: -0.1, steering: -0.3, gear: 1 };
 const planState = (step: number): DrivingPlanState => ({ speedKmh: 75 + step, localVelocity: [-2 - step / 10, 20 + step / 5, 0.2 - step / 10] });
 const recordedSample = (policy: DrivingPolicy, input: RecordedImitationTransition['input'], controls = action): RecordedImitationTransition => ({
     input, plan: policy.planTimes.map((_, step) => ({ step, action: controls, ...planState(step) })),
+});
+const rewardedSample = (demo: RecordedImitationTransition, reward = 1, discount = 0) => ({
+    ...demo, reward, discount, next: discount ? demo.input : undefined,
+    stepRewards: demo.plan.map(({ step }) => step === demo.plan.length - 1 ? reward : 0),
+    stepDiscounts: demo.plan.map(({ step }) => step === demo.plan.length - 1 ? discount : 1),
 });
 const explorationFrequencies = (frequency: number) => ({ pedalExplorationUpdateHz: frequency,
     steeringExplorationUpdateHz: frequency, gearExplorationUpdateHz: frequency });
@@ -46,12 +51,13 @@ it('requires GPU initialization for every prediction and learning entry point', 
     }
 });
 
-it('commits recorded QR-SAC as one batch and validates both full-plan critic matrices on reload', async () => {
+it('commits recorded QR-SAC as one batch and validates the plan and step critic matrices on reload', async () => {
     const { policy, input } = setup();
     const before = policy.checkpoint();
     await policy.initializeGpu();
-    const sample = { ...recordedSample(policy, input), reward: 2, discount: 0.5, next: input };
-    const terminal = { ...sample, reward: -3, discount: 0, next: undefined };
+    const demo = recordedSample(policy, input);
+    const sample = rewardedSample(demo, 2, 0.5);
+    const terminal = rewardedSample(demo, -3);
     async function* invalid() { yield [{ ...terminal, discount: 0.5 }]; }
     await expect(policy.trainRecordedQrSacAsync([sample], () => true, invalid)).rejects.toThrow(/transition/);
     expect(await policy.checkpointAsync()).toEqual(before);
@@ -60,6 +66,7 @@ it('commits recorded QR-SAC as one batch and validates both full-plan critic mat
     // Ignore any sampling metadata supplied by older callers.
     const previousFormat = { ...terminal, outcome: 'success' };
     expect(await policy.trainRecordedQrSacAsync([sample, previousFormat], () => true)).toBe(true);
+    expect(gpu.learnRecordedQrSac).toHaveBeenCalledWith(sample);
     expect(gpu.learnRecordedQrSac).toHaveBeenLastCalledWith(terminal);
     expect(gpu.learnRecordedImitation).not.toHaveBeenCalled();
     const saved = await policy.checkpointAsync();
@@ -73,9 +80,18 @@ it('commits recorded QR-SAC as one batch and validates both full-plan critic mat
         const sac = { ...saved.model.sac, [key]: [critics[0], critics[1].slice(1)] };
         expect(() => readTrainingDocument({ ...saved, model: { ...saved.model, sac } })).toThrow(/incompatible/);
     }
+    const planOnly = (rows: number[][]) => rows.map(row => row.slice(0, drivingQrPlanCriticWeightCount(saved.configuration)));
+    const sac = { ...saved.model.sac, criticWeights: planOnly(saved.model.sac.criticWeights) };
+    expect(() => readTrainingDocument({ ...saved, model: { ...saved.model, sac } })).toThrow(/incompatible/);
+    const model = { ...saved.model, sac: { ...sac, targetCriticWeights: planOnly(sac.targetCriticWeights) } };
+    const legacy = { ...saved, model };
+    const retained = { ...saved, algorithm: 'direct-imitation', model: { ...model, retainedQrCritics: true } };
+    for (const checkpoint of [legacy, retained]) {
+        expect(DrivingPolicy.restore(checkpoint).checkpoint()).toEqual(checkpoint);
+    }
 });
 
-it('rejects malformed IQL intervals before committing even when a previous chunk was valid', async () => {
+it.each(['trainRecordedQrSacAsync', 'trainRecordedCqlAsync'] as const)('%s rolls back malformed intervals after a valid chunk', async method => {
     const { policy, input } = setup();
     const before = policy.checkpoint();
     await policy.initializeGpu();
@@ -83,61 +99,114 @@ it('rejects malformed IQL intervals before committing even when a previous chunk
     const terminal = { ...demo, plan: demo.plan.slice(0, 2), reward: 0.5, discount: 0, stepRewards: [1, -1], stepDiscounts: [0.5, 0] };
     for (const invalid of [
         { stepRewards: [1] }, { stepRewards: [1, Number.MAX_VALUE] }, { stepDiscounts: [0.5] },
-        { stepDiscounts: [NaN, 0] }, { stepDiscounts: [1.1, 0] }, { discount: 0.5 }, { discount: 0.5, next: input },
+        { stepDiscounts: [NaN, 0] }, { stepDiscounts: [1.1, 0] }, { stepDiscounts: [0.5, -0.1] },
+        { discount: 0.5 }, { discount: 0.5, next: input },
     ]) {
         const remaining = async function* () { yield [{ ...terminal, ...invalid }]; };
-        await expect(policy.trainRecordedIqlAsync([terminal], () => true, remaining)).rejects.toThrow(/Invalid recorded IQL/);
+        await expect(policy[method]([terminal], () => true, remaining)).rejects.toThrow(/Invalid recorded (QR-SAC|CQL)/);
     }
     expect(await policy.checkpointAsync()).toEqual(before);
-    expect(await policy.trainRecordedIqlAsync([terminal], () => true)).toBe(true);
+    policy.dispose();
+});
+
+it('commits CQL with a measured prefix and validates its critic matrices on reload', async () => {
+    const { policy, input } = setup();
+    const before = policy.checkpoint();
+    await policy.initializeGpu();
+    const demo = recordedSample(policy, input);
+    const terminal = rewardedSample({ ...demo, plan: demo.plan.slice(0, 2) });
+    expect(await policy.trainRecordedCqlAsync([terminal], () => true)).toBe(true);
     const saved = await policy.checkpointAsync();
-    expect(saved).toMatchObject({ algorithm: 'iql', model: { steps: 1 } });
+    expect(saved).toMatchObject({ algorithm: 'cql', model: { steps: 1 } });
     expect(saved.model.sac).toEqual(before.model.sac);
     expect(readTrainingDocument(JSON.parse(JSON.stringify(saved)))).toEqual(saved);
-    const validate = (iql: unknown) => DrivingPolicy.restore({ ...saved, model: { ...saved.model, iql } });
+    const validate = (cql: unknown) => DrivingPolicy.restore({ ...saved, model: { ...saved.model, cql } });
     expect(() => validate(undefined)).toThrow(/incompatible/);
-    for (const key of ['qWeights', 'targetQWeights', 'valueWeights'] as const) {
-        const rows = saved.model.iql![key];
-        expect(rows).toHaveLength(key === 'valueWeights' ? 1 : 2);
-        expect(rows[0]).toHaveLength(drivingIqlWeightCount(saved.configuration));
-        expect(() => validate({ ...saved.model.iql, [key]: [rows[0].slice(1), ...rows.slice(1)] })).toThrow(/incompatible/);
+    expect(saved.model.cql).not.toHaveProperty('valueWeights');
+    for (const key of ['qWeights', 'targetQWeights'] as const) {
+        const rows = saved.model.cql![key];
+        expect(rows).toHaveLength(2);
+        expect(rows[0]).toHaveLength(drivingCqlWeightCount(saved.configuration));
+        expect(() => validate({ ...saved.model.cql, [key]: [rows[0].slice(1), ...rows.slice(1)] })).toThrow(/incompatible/);
     }
     policy.dispose();
 });
 
-it('preserves both sets of critics through QR-SAC, IQL and imitation checkpoints', async () => {
+it('migrates empty, active and retained IQL checkpoints and validates all the legacy weights', async () => {
     const { policy, input } = setup();
     await policy.initializeGpu();
     const demo = recordedSample(policy, input);
-    const sample = { ...demo, reward: 1, discount: 0, stepRewards: demo.plan.map(({ step }) => Number(step === 50)),
-        stepDiscounts: demo.plan.map(({ step }) => Number(step < 50)) };
+    const sample = rewardedSample(demo);
+    await policy.trainRecordedCqlAsync([sample], () => true);
+    const saved = await policy.checkpointAsync();
+    const { cql, ...model } = saved.model;
+    const valueWeights = [new Array<number>(drivingCqlWeightCount(saved.configuration)).fill(0.25)];
+    const iql = { ...cql!, valueWeights };
+    const learning: Partial<typeof saved.configuration.learning> = { ...saved.configuration.learning };
+    delete learning.cqlAlpha;
+    const legacy = { ...saved, algorithm: 'iql', configuration: { ...saved.configuration, learning }, model: { ...model, iql } };
+    expect(readTrainingDocument({ ...legacy, model: null })).toMatchObject({ algorithm: 'cql', model: null });
+    expect(readTrainingDocument(legacy)).toEqual(saved);
+    expect(DrivingPolicy.restore(legacy).checkpoint().model.cql).toEqual(cql);
+    expect(legacy.model.iql.valueWeights).toEqual(valueWeights);
+    for (const invalid of [
+        { valueWeights: undefined }, { valueWeights: [[0]] }, { valueWeights: [valueWeights[0].map(() => NaN)] },
+        { qWeights: [iql.qWeights[0]] }, { targetQWeights: [] }, { unexpected: [] },
+    ]) {
+        expect(() => readTrainingDocument({ ...legacy, model: { ...model, iql: { ...iql, ...invalid } } })).toThrow(/incompatible/);
+    }
+    expect(() => readTrainingDocument({ ...legacy, algorithm: 'cql' })).toThrow(/incompatible/);
+    expect(() => readTrainingDocument({ ...saved, algorithm: 'iql' })).toThrow(/incompatible/);
+    expect(() => readTrainingDocument({ ...saved, model: { ...model, cql: iql } })).toThrow(/incompatible/);
+    expect(() => readTrainingDocument({ ...legacy, model: { ...model, cql, iql } })).toThrow(/incompatible/);
+
+    await policy.trainRecordedImitationAsync([demo], () => true);
+    const imitation = await policy.checkpointAsync();
     await policy.trainRecordedQrSacAsync([sample], () => true);
     const qr = await policy.checkpointAsync();
-    await policy.trainRecordedIqlAsync([sample], () => true);
-    const iql = await policy.checkpointAsync();
-    expect(iql).toMatchObject({ algorithm: 'iql', model: { steps: 2, retainedQrCritics: true } });
-    expect(iql.model.sac).toEqual(qr.model.sac);
+    for (const retained of [imitation, qr]) {
+        const { cql: retainedCql, ...rest } = retained.model;
+        const previous = { ...retained, model: { ...rest, iql: { ...retainedCql, valueWeights } } };
+        const migrated = readTrainingDocument(previous);
+        expect(migrated.algorithm).toBe(retained.algorithm);
+        expect(migrated.model!.cql).toEqual(retainedCql);
+        expect(migrated.model).not.toHaveProperty('iql');
+    }
+    policy.dispose();
+});
+
+it('preserves both sets of critics through QR-SAC, CQL and imitation checkpoints', async () => {
+    const { policy, input } = setup();
+    await policy.initializeGpu();
+    const demo = recordedSample(policy, input);
+    const sample = rewardedSample(demo);
+    await policy.trainRecordedQrSacAsync([sample], () => true);
+    const qr = await policy.checkpointAsync();
+    await policy.trainRecordedCqlAsync([sample], () => true);
+    const cql = await policy.checkpointAsync();
+    expect(cql).toMatchObject({ algorithm: 'cql', model: { steps: 2, retainedQrCritics: true } });
+    expect(cql.model.sac).toEqual(qr.model.sac);
     policy.dispose();
 
-    const restored = DrivingPolicy.restore(iql);
+    const restored = DrivingPolicy.restore(cql);
     await restored.initializeGpu();
     await restored.trainRecordedImitationAsync([demo], () => true);
     const imitation = await restored.checkpointAsync();
-    expect(imitation.model.iql).toEqual(iql.model.iql);
+    expect(imitation.model.cql).toEqual(cql.model.cql);
     expect(imitation.model.sac).toEqual(qr.model.sac);
     expect(readTrainingDocument(imitation)).toEqual(imitation);
     await restored.trainRecordedQrSacAsync([sample], () => true);
     const updated = await restored.checkpointAsync();
-    expect(updated.model.iql).toEqual(iql.model.iql);
+    expect(updated.model.cql).toEqual(cql.model.cql);
     expect(updated.model).not.toHaveProperty('retainedQrCritics');
     expect(readTrainingDocument(updated)).toEqual(updated);
     restored.dispose();
 
     const resumed = DrivingPolicy.restore(updated);
     await resumed.initializeGpu();
-    await resumed.trainRecordedIqlAsync([sample], () => true);
+    await resumed.trainRecordedCqlAsync([sample], () => true);
     const final = await resumed.checkpointAsync();
-    expect(final.model.iql!.qWeights[0][0]).toBeGreaterThan(iql.model.iql!.qWeights[0][0]);
+    expect(final.model.cql!.qWeights[0][0]).toBeGreaterThan(cql.model.cql!.qWeights[0][0]);
     expect(final.model.sac).toEqual(updated.model.sac);
     resumed.dispose();
 });
@@ -146,7 +215,7 @@ it('switches between recorded methods on commit and preserves quantile critics t
     const { policy, input } = setup();
     await policy.initializeGpu();
     const demo = recordedSample(policy, input);
-    const transition = { ...demo, reward: 1, discount: 0 };
+    const transition = rewardedSample(demo);
     await policy.trainRecordedQrSacAsync([transition], () => true);
     const qr = await policy.checkpointAsync();
     policy.dispose();
@@ -178,7 +247,7 @@ it('switches between recorded methods on commit and preserves quantile critics t
 it('explores a recorded QR-SAC plan without changing its motion forecasts, weights or subsequent fixed driving', async () => {
     const { policy, input } = setup(0.7, { explorationMode: 'mpc', randomExplorationEnabled: true });
     await policy.initializeGpu();
-    await policy.trainRecordedQrSacAsync([{ ...recordedSample(policy, input), reward: 1, discount: 0 }], () => true);
+    await policy.trainRecordedQrSacAsync([rewardedSample(recordedSample(policy, input))], () => true);
     const saved = await policy.checkpointAsync();
     policy.dispose();
     const restored = DrivingPolicy.restore(saved, () => 0.98);

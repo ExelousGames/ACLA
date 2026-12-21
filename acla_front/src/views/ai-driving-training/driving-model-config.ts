@@ -127,7 +127,7 @@ export const drivingExplorationFrequencies = (config: DrivingModelConfig): [numb
     [config.learning.pedalExplorationUpdateHz, config.learning.steeringExplorationUpdateHz, config.learning.gearExplorationUpdateHz];
 
 const compatibleLearningKeys = ['throttleExplorationSpeedLimitKmh', 'explorationMode', 'randomExplorationEnabled',
-    'reverseExplorationEnabled', 'reverseExplorationDurationSeconds', 'reverseSteeringExploration'] as const;
+    'reverseExplorationEnabled', 'reverseExplorationDurationSeconds', 'reverseSteeringExploration', 'cqlAlpha'] as const;
 const retiredLearningKeys = ['explorationPlanIntervalSeconds', 'directedExplorationEnabled', 'directedSteeringMin', 'directedSteeringMax',
     'directedSteeringSamples', 'directedPedalMin', 'directedPedalMax', 'directedPedalSamples',
     'maneuverExplorationEnabled', 'planTargetToleranceMs', 'actionEpsilon', 'criticGradientLimit'] as const;
@@ -216,8 +216,10 @@ export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } =
         value = { ...value as object, learning: settings };
     }
     const runtime = (value as { runtime?: Record<string, unknown> } | null)?.runtime;
-    if (runtime && typeof runtime === 'object' && !Array.isArray(runtime) && !('inferencePlanTolerance' in runtime)) {
-        value = { ...value as object, runtime: { ...runtime, inferencePlanTolerance: defaults.runtime.inferencePlanTolerance } };
+    if (runtime && typeof runtime === 'object' && !Array.isArray(runtime)
+        && (!('inferencePlanTolerance' in runtime) || !('inferencePlanSwapIntervalSeconds' in runtime))) {
+        const { inferencePlanTolerance, inferencePlanSwapIntervalSeconds } = defaults.runtime;
+        value = { ...value as object, runtime: { inferencePlanTolerance, inferencePlanSwapIntervalSeconds, ...runtime } };
     }
     // Speed and pedal rewards changed without changing the SAC model's input or weight layout.
     const reward = (value as { reward?: Record<string, unknown> } | null)?.reward;
@@ -334,6 +336,7 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
         || c.network.initialOutputWeightScale > l.weightLimit
         || !integer(c.actions.shiftPulseMs, 1, 1000)
         || c.actions.planAgreementTolerance > 1
+        || c.runtime.inferencePlanSwapIntervalSeconds > c.actions.planTimesSeconds[c.actions.planTimesSeconds.length - 1]
         || c.runtime.inferencePlanTolerance > MAX_INFERENCE_PLAN_TOLERANCE
         || !integer(c.runtime.saveEverySteps, 1, 1000000)
         || ![c.runtime.telemetryMaxAgeMs, c.runtime.visionMaxAgeMs, c.runtime.maxTransitionSeconds,

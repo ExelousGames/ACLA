@@ -2,8 +2,8 @@ const fs = require('fs/promises');
 const path = require('path');
 const { randomUUID } = require('crypto');
 
-// Checkpoints can include twin quantile critics, a target encoder and the full motion plan.
-const MAX_MODEL_BYTES = 96 * 1024 * 1024;
+// A 64-step model with independent QR critics, targets and retained CQL weights can exceed 96 MiB.
+const MAX_MODEL_BYTES = 128 * 1024 * 1024;
 
 function validateDocument(json) {
   if (typeof json !== 'string' || Buffer.byteLength(json, 'utf8') > MAX_MODEL_BYTES) {
@@ -11,7 +11,7 @@ function validateDocument(json) {
   }
   const document = JSON.parse(json);
   if (!document || document.format !== 'kestrel-self-driving-model'
-    || !['qr-sac', 'iql', 'soft-actor-critic', 'direct-imitation'].includes(document.algorithm)
+    || !['qr-sac', 'cql', 'iql', 'soft-actor-critic', 'direct-imitation'].includes(document.algorithm)
     || !document.configuration || typeof document.configuration !== 'object'
     || !(document.model === null || (document.model && typeof document.model === 'object'))) {
     throw new Error('Invalid self-driving model file.');

@@ -27,7 +27,7 @@ function setup() {
     return { handlers, event, dialog, filePath, call: (name, ...args) => handlers[`driving-model-${name}`](event, ...args) };
 }
 
-it.each(['qr-sac', 'iql', 'soft-actor-critic', 'direct-imitation'])('creates, saves and reopens a %s model', async (algorithm) => {
+it.each(['qr-sac', 'cql', 'iql', 'soft-actor-critic', 'direct-imitation'])('creates, saves and reopens a %s model', async (algorithm) => {
     const run = setup();
     expect(await run.call('current')).toBeNull();
     expect(await run.call('choose', 'new')).toBe(run.filePath);
@@ -99,7 +99,7 @@ it('leaves the last complete file intact after a failed replacement and permits 
     expect(await run.call('read', run.filePath)).toBe(document(100));
 });
 
-it.each(['{broken', '{}', JSON.stringify({ version: 13, weights: [1] }), ' '.repeat(96 * 1024 * 1024 + 1)])(
+it.each(['{broken', '{}', JSON.stringify({ version: 13, weights: [1] }), ' '.repeat(128 * 1024 * 1024 + 1)])(
     'rejects invalid or oversized writes without damaging a saved model %#', async (json) => {
         const run = setup();
         await run.call('choose', 'new');
@@ -114,7 +114,7 @@ it('reports missing, corrupt and oversized files without selecting them as the a
     await expect(run.call('read', run.filePath)).rejects.toThrow();
     await fs.writeFile(run.filePath, '{broken');
     await expect(run.call('read', run.filePath)).rejects.toThrow();
-    await fs.truncate(run.filePath, 96 * 1024 * 1024 + 1);
+    await fs.truncate(run.filePath, 128 * 1024 * 1024 + 1);
     await expect(run.call('read', run.filePath)).rejects.toThrow(/too large/);
     expect(await run.call('current')).toBeNull();
 });

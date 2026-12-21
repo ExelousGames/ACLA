@@ -65,11 +65,11 @@ it('bootstraps from the three native frames before the last plan target', async 
     expect(input.recurrent?.capturedAt).toBe(275);
 });
 
-it('keeps the interval and plan returns aligned for IQL, including intermediate telemetry', () => {
+it.each(['qr-sac', 'cql'] as const)('keeps the interval and plan returns aligned for %s, including intermediate telemetry', method => {
     const { config, prepared, consecutive } = nativeCaptures();
     const { frames } = prepared;
     const reward = (from: number, to: number) => drivingReward(frames[from].observation!, frames[to].observation!, config).total;
-    const train = () => prepareRecordedTraining(prepared, config, consecutive, 'iql')[0];
+    const train = () => prepareRecordedTraining(prepared, config, consecutive, method)[0];
     const complete = train();
     expect(complete.next).toEqual({ frame: 11, history: [8, 9, 10] });
     expect(complete.discount).toBeCloseTo(0.64);
@@ -96,8 +96,9 @@ it.each(['missing vision', 'skipped frame', 'next clip', 'validation', 'capture 
         if (boundary === 'capture gap') consecutive.delete(15);
         if (boundary === 'end of range') frames[12].startsRange = true;
         if (boundary === 'new session') frames[15].observation!.session = 'other';
-        expect(train()).toEqual(expect.objectContaining({ reward, plan, discount: 0 }));
-        expect(train().next).toBeUndefined();
+        const terminal = train();
+        expect(terminal).toMatchObject({ reward, plan, discount: 0, stepDiscounts: [0.8, 0] });
+        expect(terminal.next).toBeUndefined();
     },
 );
 
@@ -107,6 +108,8 @@ it('stops before held-out history and excludes its following rewards and control
     const transition = train();
     expect(transition.reward).toBeCloseTo(drivingReward(frames[3].observation!, frames[7].observation!, config).total);
     expect(transition.plan).toHaveLength(1);
+    expect(transition.stepRewards).toEqual([transition.reward]);
+    expect(transition.stepDiscounts).toEqual([0]);
     expect(transition.discount).toBe(0);
     expect(transition.next).toBeUndefined();
 });
@@ -161,12 +164,12 @@ it('aligns all measured imitation steps without scoring rewards or building boot
     } finally { reward.mockRestore(); }
 });
 
-it('keeps all 51 IQL interval targets and stops a measured prefix before held-out frames', () => {
+it.each(['qr-sac', 'cql'] as const)('keeps all 51 %s interval targets and stops a measured prefix before held-out frames', method => {
     const { add, prepared, config, consecutive } = fixture();
     add('complete', index => ({ offTrack: index === HORIZON }));
     const split = add('split', index => ({ offTrack: index === HORIZON }));
     prepared.partitions[split.input.frame + HORIZON] = 'validation';
-    const [complete, prefix] = prepareRecordedTraining(prepared, config, consecutive, 'iql');
+    const [complete, prefix] = prepareRecordedTraining(prepared, config, consecutive, method);
     expect(complete.stepRewards).toHaveLength(HORIZON);
     expect(complete.stepRewards[HORIZON - 1]).toBeLessThan(0);
     expect(prefix.stepRewards).toEqual(complete.stepRewards.slice(0, -1));

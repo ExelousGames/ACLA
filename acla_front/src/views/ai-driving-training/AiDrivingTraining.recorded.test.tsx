@@ -348,7 +348,7 @@ it('prepares, trains with QR-SAC and evaluates a local recording after one Start
     expect(screen.queryByRole('button', { name: 'Connect wheel' })).not.toBeInTheDocument();
     expect(trainingMethod()).toHaveValue('qr-sac');
     expect(within(trainingMethod()).getByRole('option', { name: 'Imitation learning' })).toHaveValue('direct-imitation');
-    expect(within(trainingMethod()).getByRole('option', { name: 'Combined plan and per-step IQL' })).toHaveValue('iql');
+    expect(within(trainingMethod()).getByRole('option', { name: 'Combined plan and per-step CQL' })).toHaveValue('cql');
     const start = trainingSection.getByRole('button', { name: 'Start' });
     expect(start).toBeEnabled();
     expect(screen.queryByRole('checkbox', { name: 'Prepare training samples' })).not.toBeInTheDocument();
@@ -1552,7 +1552,14 @@ it('trains only successful plans with imitation, then reuses the prepared clips 
     expect(mockDecodedReplays).toBe(1);
 });
 
-it('trains with combined IQL on the saved outcome mix and restores the method after evaluation', async () => {
+it('selects CQL for a legacy IQL configuration without overwriting the file on open', async () => {
+    savedJson = JSON.stringify({ ...JSON.parse(savedJson), algorithm: 'iql' });
+    await loadRecording();
+    expect(trainingMethod()).toHaveValue('cql');
+    expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
+});
+
+it('trains with combined CQL on the saved outcome mix and restores the method after evaluation', async () => {
     const document = JSON.parse(savedJson);
     document.configuration.actions.planTimesSeconds = DEFAULT_DRIVING_CONFIG.actions.planTimesSeconds;
     document.configuration.learning.demonstrationRate = 0;
@@ -1563,10 +1570,10 @@ it('trains with combined IQL on the saved outcome mix and restores the method af
         ...recordedManeuverClip('Warmup', 26, 0.7),
     ];
     const imitate = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedImitationAsync');
-    const train = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedIqlAsync');
+    const train = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedCqlAsync');
     const view = await loadPreparedRecording();
-    fireEvent.change(trainingMethod(), { target: { value: 'iql' } });
-    expect(trainingMethod()).toHaveAccessibleDescription(/recorded actions and rewards to train the critics.*actor learns.*its own full plan and each step/i);
+    fireEvent.change(trainingMethod(), { target: { value: 'cql' } });
+    expect(trainingMethod()).toHaveAccessibleDescription(/Conservative Q-learning.*penalizes high scores.*recorded actions.*full plan and each step/i);
     const start = screen.getByRole('button', { name: 'Start' });
     fireEvent.change(screen.getByRole('spinbutton', { name: 'Failed clips (%)' }), { target: { value: '100' } });
     expect(start).toBeDisabled();
@@ -1583,21 +1590,21 @@ it('trains with combined IQL on the saved outcome mix and restores the method af
         expect(stepRewards).toHaveLength(plan.length);
         expect(stepDiscounts).toHaveLength(plan.length);
     }
-    expect(JSON.parse(savedJson)).toMatchObject({ algorithm: 'iql', model: { steps: 2 } });
+    expect(JSON.parse(savedJson)).toMatchObject({ algorithm: 'cql', model: { steps: 2 } });
     view.unmount(); await flush();
     await loadRecording();
-    expect(trainingMethod()).toHaveValue('iql');
+    expect(trainingMethod()).toHaveValue('cql');
     expect(screen.getByRole('spinbutton', { name: 'Failed clips (%)' })).toHaveValue(100);
 });
 
-it.each(['actorRate', 'criticRate'])('blocks IQL before updating the model when %s is zero', async rate => {
+it.each(['actorRate', 'criticRate'])('blocks CQL before updating the model when %s is zero', async rate => {
     const document = JSON.parse(savedJson);
     document.configuration.learning[rate] = 0;
     savedJson = JSON.stringify(document);
     await loadPreparedRecording();
-    fireEvent.change(trainingMethod(), { target: { value: 'iql' } });
+    fireEvent.change(trainingMethod(), { target: { value: 'cql' } });
     fireEvent.click(screen.getByRole('button', { name: 'Start' })); await finishRecordedRun();
-    expect(screen.getByRole('alert')).toHaveTextContent('IQL needs positive actor and critic learning rates.');
+    expect(screen.getByRole('alert')).toHaveTextContent('CQL needs positive actor and critic learning rates.');
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
 });
 

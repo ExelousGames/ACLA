@@ -39,8 +39,10 @@ async function checks(soakIterations, targetGearsOnly) {
         drivingCameraInputs, drivingGearIndex: gearIndex, drivingGearFromIndex,
         drivingObservationInputs, drivingPolicyInputs } = require('views/ai-driving-training/driving-model-config');
     const { sacPolicySampleFloats } = require('views/ai-driving-training/driving-sac-shaders');
+    const { CQL_CANDIDATES, CQL_CHANNELS } = require('views/ai-driving-training/driving-cql-shaders');
     const { drivingGruStateWidth } = require('views/ai-driving-training/driving-gru-shaders');
-    const { DRIVING_QR_QUANTILES, drivingQrCriticWeightCount, drivingMotionControlWeightRows, drivingPlanOutputCount, drivingPlanStepOutputCount } = require('views/ai-driving-training/driving-plan-state');
+    const { DRIVING_QR_QUANTILES, drivingQrCriticWeightCount, drivingQrPlanCriticWeightCount, drivingQrStepUnits,
+        drivingMotionControlWeightRows, drivingPlanOutputCount, drivingPlanStepOutputCount } = require('views/ai-driving-training/driving-plan-state');
     const { DRIVING_CAMERA_CONV_HEIGHT, DRIVING_CAMERA_CONV_OUTPUTS, DRIVING_CAMERA_CONV_WIDTH,
         DRIVING_CAMERA_FILTERS, DRIVING_CAMERA_KERNEL_SIZE, DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH,
         drivingCameraConvInputs, drivingVisionInputs } = require('views/ai-driving-training/driving-vision-frame');
@@ -102,9 +104,9 @@ async function checks(soakIterations, targetGearsOnly) {
         }
         for (const key of ['logStds', 'criticWeights', 'targetCriticWeights']) close(a.model.sac[key].flat(), b.model.sac[key].flat(), `${label}/sac/${key}`);
         for (const key of Object.keys(a.model.sac.targetEncoder)) close(a.model.sac.targetEncoder[key].flat(2), b.model.sac.targetEncoder[key].flat(2), `${label}/sac/targetEncoder/${key}`);
-        assert(!!a.model.iql === !!b.model.iql, `${label}: IQL state`);
-        if (a.model.iql) for (const key of ['qWeights', 'targetQWeights', 'valueWeights']) {
-            close(a.model.iql[key].flat(), b.model.iql[key].flat(), `${label}/iql/${key}`);
+        assert(!!a.model.cql === !!b.model.cql, `${label}: CQL state`);
+        if (a.model.cql) for (const key of ['qWeights', 'targetQWeights']) {
+            close(a.model.cql[key].flat(), b.model.cql[key].flat(), `${label}/cql/${key}`);
         }
     };
     const changed = (a, b) => {
@@ -119,7 +121,7 @@ async function checks(soakIterations, targetGearsOnly) {
         assert([checkpoint.model.sac.logStds, checkpoint.model.sac.criticWeights,
             checkpoint.model.sac.targetCriticWeights, ...Object.values(checkpoint.model.sac.targetEncoder)]
             .flat(3).every(Number.isFinite), 'Finite SAC parameters and targets');
-        if (checkpoint.model.iql) assert(Object.values(checkpoint.model.iql).flat(2).every(Number.isFinite), 'Finite IQL parameters and targets');
+        if (checkpoint.model.cql) assert(Object.values(checkpoint.model.cql).flat(2).every(Number.isFinite), 'Finite CQL parameters and targets');
     };
     const predict = async (policy, input, gears) => {
         const decision = await policy.decideAsync(input, false, gears);
@@ -170,7 +172,7 @@ async function checks(soakIterations, targetGearsOnly) {
     const recordedPlan = (config, actionTaken = action) => motionTargets(config).map(step => ({ ...step, action: actionTaken }));
     const recordedTransition = (config, input, plan = recordedPlan(config)) => ({ input, plan });
     const trainRecorded = (policy, transitions) => policy.trainRecordedImitationAsync(transitions, () => true);
-    const iqlTransition = (config, { input, plan, next }) => {
+    const rewardedTransition = (config, { input, plan, next }) => {
         if (plan.length < config.actions.planTimesSeconds.length) next = undefined;
         const stepRewards = plan.map(({ step }) => 0.1 * Math.sin(step + 1));
         const stepDiscounts = plan.map(({ step }) => !next && step === plan.length - 1 ? 0 : 0.98 + 0.01 * (step % 2));
@@ -191,14 +193,13 @@ async function checks(soakIterations, targetGearsOnly) {
         const examples = Array.from({ length: config.recordedBatchSize }, (_, i) => {
             const input = makeInput(config, i, i % 2 === 1, true);
             const plan = recordedPlan(config, { pedal: 0.1 * i, steering: 0.6 - i * 0.2, gear: i === 1 ? -1 : 1 });
-            const discount = i % 2 ? 0 : 0.77;
-            return { input, plan: i % 3 ? plan : plan.slice(0, 7), reward: 0.2 * i - 0.4, discount,
-                next: discount ? makeInput(config, i + 1, i !== 2, true) : undefined };
+            return { input, plan: i % 3 ? plan : plan.slice(0, 7),
+                next: i % 2 ? undefined : makeInput(config, i + 1, i !== 2, true) };
         });
         const serial = await create({ ...config, recordedGpuBatchSize: 1 });
         const batched = await create({ ...config, recordedGpuBatchSize: 3 });
-        for (const method of ['trainRecordedImitationAsync', 'trainRecordedQrSacAsync', 'trainRecordedIqlAsync']) {
-            const batch = method === 'trainRecordedIqlAsync' ? examples.map(item => iqlTransition(config, item)) : examples;
+        for (const method of ['trainRecordedImitationAsync', 'trainRecordedQrSacAsync', 'trainRecordedCqlAsync']) {
+            const batch = method === 'trainRecordedImitationAsync' ? examples : examples.map(item => rewardedTransition(config, item));
             const remaining = async function* () { yield batch.slice(2); };
             for (const policy of [serial, batched]) {
                 await withoutReadbacks(method, () => policy[method](batch.slice(0, 2), () => true, remaining));
@@ -216,10 +217,12 @@ async function checks(soakIterations, targetGearsOnly) {
     // Check the recorded training path on the hardware adapter, including the distributional backup.
     {
         const config = cloneConfig();
-        config.network.hiddenUnits = 16;
+        const h = 24; // Exercise different widths for plan and step networks.
+        config.network.hiddenUnits = h;
         config.network.cameraProjectionUnits = 16;
         const input = makeInput(config), next = makeInput(config, 1);
-        const sample = { ...recordedTransition(config, input), reward: 0.1, discount: 0.77, next };
+        const sample = rewardedTransition(config, { ...recordedTransition(config, input), next });
+        const n = sample.plan.length, M = DRIVING_QR_QUANTILES;
         const policy = await create(config);
         let seed = 9;
         policy.gpu.random = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
@@ -232,7 +235,7 @@ async function checks(soakIterations, targetGearsOnly) {
         const saved = await policy.checkpointAsync();
         const { criticWeights, targetCriticWeights, logStds } = saved.model.sac;
         assert(saved.algorithm === 'qr-sac' && saved.model.steps === 1, 'QR-SAC checkpoint');
-        assert(criticWeights.length === 2 && criticWeights.every(row => row.length === drivingQrCriticWeightCount(config)), 'Twin plan critics');
+        assert(criticWeights.length === 2 && criticWeights.every(row => row.length === drivingQrCriticWeightCount(config)), 'Twin plan and step critics');
         assert(changed(criticWeights, targetCriticWeights), 'Target critics move more slowly');
         assert(changed(logStds, fresh.model.sac.logStds), 'Policy spread learns');
         assertTrained(fresh, saved, 'QR-SAC encoder');
@@ -241,51 +244,181 @@ async function checks(soakIterations, targetGearsOnly) {
             assert(changed(fresh.model.outputWeights.slice(start, end), saved.model.outputWeights.slice(start, end)), 'Full QR-SAC actor step ' + step);
         }
         const read = name => policy.gpu.download([policy.gpu.training.get(name)]);
-        const M = DRIVING_QR_QUANTILES;
-        const checkLoss = async (reward, discount) => {
-            const [values, errors, plans] = await Promise.all([read('qrValues'), read('qrErrors'), read('qrPlans')]);
-            const mean = i => values.slice(i * M, (i + 1) * M).reduce((sum, x) => sum + x, 0) / M;
-            const lower = mean(4) < mean(5) ? 4 : 5;
-            const n = sample.plan.length;
-            const logP = sample.plan.reduce((sum, { step }) => sum + plans[(2 * n + step) * 8 + 7], 0) / n;
-            const expected = Array.from({ length: 2 * M }, (_, index) => {
-                const tau = (index % M + 0.5) / M;
-                let g = 0;
-                for (let i = 0; i < M; i++) {
-                    const residual = reward + discount * (values[lower * M + i] - config.learning.entropyTemperature * logP) - values[index];
-                    g += (residual < 0 ? 1 - tau : tau) * Math.max(-1, Math.min(1, residual));
+        // Rebuild each MLP independently from the saved weights and the sampled controls.
+        let size = 0;
+        const networks = Array.from({ length: n + 1 }, (_, head) => {
+            const units = head ? drivingQrStepUnits(config) : h, width = h + (head || n) * actionOutputs + 1;
+            const base = size, readout = base + units * width;
+            size = readout + M * (units + 1);
+            for (const q of [0, 1]) {
+                assert(criticWeights[q].slice(base, size).some((v, i) => v !== targetCriticWeights[q][base + i]),
+                    'QR-SAC trains critic ' + q + ' at head ' + head);
+            }
+            return { base, readout, units, width };
+        });
+        assert(size === criticWeights[0].length && networks[1].base === drivingQrPlanCriticWeightCount(config), 'QR-SAC network layout');
+        const { entropyTemperature: alpha, shiftTemperature, policyGradientLimit } = config.learning;
+        const clip = g => Math.max(-policyGradientLimit, Math.min(policyGradientLimit, g));
+        const checkLoss = async item => {
+            const [states, values, errors, plans, control, spread, gradients] = await Promise.all(
+                ['qrStates', 'qrValues', 'qrErrors', 'qrPlans', 'recordedControlOutputGradient', 'logStdGradient', 'qrCriticGradient'].map(read));
+            const measured = item.plan.length;
+            const mean = (head, pair) => {
+                const start = (head * 6 + pair) * M;
+                return values.slice(start, start + M).reduce((sum, x) => sum + x, 0) / M;
+            };
+            const dq = Array.from({ length: n }, () => [0, 0, 0]);
+            const encoder = new Float64Array(h);
+            for (let head = 0; head <= measured; head++) {
+                const label = head ? 'QR-SAC step ' + (head - 1) : 'QR-SAC plan';
+                const { base, readout, units, width } = networks[head];
+                const scale = head ? 0.5 / n : 0.5;
+                const reward = head ? item.stepRewards[head - 1] : item.reward;
+                const discount = head ? item.stepDiscounts[head - 1] : item.discount;
+                const nextHead = head === 0 ? 0 : head === measured ? 1 : head + 1;
+                const logP = head === 0 ? sample.plan.reduce((sum, { step }) => sum + plans[(2 * n + step) * 8 + 7], 0) / n
+                    : plans[(head === measured ? 2 * n : n + head) * 8 + 7];
+                const lower = mean(nextHead, 5) < mean(nextHead, 4) ? 5 : 4;
+                const expected = Array.from({ length: 2 * M }, (_, index) => {
+                    const tau = (index % M + 0.5) / M;
+                    let g = 0;
+                    for (let i = 0; i < M; i++) {
+                        const backup = reward + discount * (values[(6 * nextHead + lower) * M + i] - alpha * logP);
+                        const residual = backup - values[head * 6 * M + index];
+                        g += (residual < 0 ? 1 - tau : tau) * Math.max(-1, Math.min(1, residual));
+                    }
+                    return scale * g / (M * M);
+                });
+                const winner = mean(head, 3) < mean(head, 2) ? 1 : 0;
+                const advantage = scale * (mean(head, 2 + winner) - Math.min(mean(head, 0), mean(head, 1)));
+                const stride = 2 * M + 2;
+                close(errors.slice(head * stride, (head + 1) * stride), [...expected, winner, advantage], label + ' Huber derivatives and actor baseline', 1e-6);
+                for (let step = 0; step < (head || measured); step++) dq[step][2] += advantage;
+                for (let pair = 0; pair < 6; pair++) {
+                    const target = pair >= 4, endpoint = target && head <= 1, q = pair % 2;
+                    if (endpoint && !item.next) continue;
+                    const weights = (target ? targetCriticWeights : criticWeights)[q];
+                    const state = target ? (endpoint ? h : 2 * h) : 0;
+                    const features = Array.from(states.slice(state, state + h));
+                    for (let step = 0; step < (head || n); step++) {
+                        const slot = endpoint ? 2 : target ? Number(step === head - 1) : Math.floor(pair / 2);
+                        const start = (slot * n + step) * 8;
+                        features.push(...plans.slice(start, start + actionOutputs));
+                    }
+                    const hidden = Array.from({ length: units }, (_, u) => {
+                        const row = base + u * width;
+                        return Math.tanh(features.reduce((sum, x, i) => sum + x * weights[row + i], weights[row + width - 1]));
+                    });
+                    const quantiles = Array.from({ length: M }, (_, j) => {
+                        const row = readout + j * (units + 1);
+                        return hidden.reduce((sum, x, u) => sum + x * weights[row + u], weights[row + units]);
+                    });
+                    const start = (6 * head + pair) * M;
+                    close(values.slice(start, start + M), quantiles, label + ' distribution ' + pair);
+                    if (pair < 2) {
+                        const biases = quantiles.map((_, j) => gradients[q * size + readout + j * (units + 1) + units]);
+                        close(biases, expected.slice(q * M, (q + 1) * M), label + ' critic readout ' + q, 1e-7);
+                        const delta = hidden.map((x, u) => (1 - x * x) * quantiles.reduce((sum, _, j) =>
+                            sum + expected[q * M + j] * weights[readout + j * (units + 1) + u], 0));
+                        delta.forEach((g, u) => {
+                            for (let i = 0; i < h; i++) encoder[i] += g * weights[base + u * width + i];
+                        });
+                        const col = h + ((head || measured) - 1) * actionOutputs + 1;
+                        close(delta.map((_, u) => gradients[q * size + base + u * width + col]), delta.map(g => g * features[col]),
+                            label + ' critic steering projection ' + q, 1e-7);
+                    } else if (pair === 2 + winner) {
+                        // Each control receives gradients from the plan and all prefixes containing it.
+                        hidden.forEach((x, u) => {
+                            const delta = scale * (1 - x * x) * quantiles.reduce((sum, _, j) =>
+                                sum + weights[readout + j * (units + 1) + u], 0) / M;
+                            for (let step = 0; step < (head || measured); step++) {
+                                const col = base + u * width + h + actionOutputs * step;
+                                for (let axis = 0; axis < 2; axis++) dq[step][axis] += delta * weights[col + axis];
+                            }
+                        });
+                    }
                 }
-                return g / (M * M);
-            });
-            close(expected, errors.slice(0, 2 * M), 'All pairwise quantile Huber derivatives', 1e-6);
+            }
+            for (const { step } of item.plan) {
+                const [a, b, reverse, , da, db, p] = plans.slice((n + step) * 8, (n + step + 1) * 8);
+                const [ga, gb] = [a, b].map((x, i) => dq[step][i] * (1 - x * x) - 2 * alpha / n * x);
+                const entropy = p * (1 - p) * Math.log(Math.max(1e-30, 1 - p) / Math.max(1e-30, p));
+                const gear = clip(((reverse - p) * dq[step][2] + alpha / n * entropy) / shiftTemperature);
+                const [start, end] = controlRows(step);
+                close(control.slice(start, end), [clip(ga), clip(gb), gear, -gear], 'QR-SAC actor step ' + step, 1e-6);
+                close(spread.slice(2 * step, 2 * step + 2), [clip(ga * da + alpha / n), clip(gb * db + alpha / n)], 'QR-SAC spread step ' + step, 1e-6);
+            }
+            assert(control.slice(measured * planStride).every(x => x === 0) && spread.slice(2 * measured).every(x => x === 0),
+                'QR-SAC masks unmeasured actor steps');
+            assert(errors.slice((measured + 1) * (2 * M + 2)).every(x => x === 0), 'QR-SAC masks unmeasured returns');
+            if (measured < n) for (const q of [0, 1]) {
+                assert(gradients.slice(q * size + networks[measured + 1].base, (q + 1) * size).every(x => x === 0),
+                    'QR-SAC masks unmeasured critic ' + q);
+            }
+            // The GRU consumes its upstream buffer during training. Rerun just the critic contribution in isolation.
+            const gpu = policy.gpu, commands = gpu.device.createCommandEncoder();
+            const upstream = gpu.scratch(gpu.training, 'checkQrEncoderGradient', h * 4);
+            commands.clearBuffer(upstream);
+            gpu.dispatch(commands, 'qrEncoderGradient', [gpu.criticWeights, gpu.training.get('qrDeltas'), upstream], Math.ceil(h / 64));
+            close(await gpu.download([upstream], commands), encoder, 'QR-SAC encoder gradient across all critics', 1e-6);
+            return { values, control };
         };
-        await checkLoss(sample.reward, sample.discount);
-        await fit({ ...sample, reward: -0.8, discount: 0, next: undefined });
-        await checkLoss(-0.8, 0);
-        // Hold the actor sample and driving reward fixed while varying the recorded plan.
-        const inspect = async (steering, steps = sample.plan.length) => {
-            const plan = sample.plan.slice(0, steps);
-            const last = plan.length - 1;
-            plan[last] = { ...plan[last], action: { ...plan[last].action, steering } };
+        const inspect = async item => {
             seed = 137;
             policy.gpu.beginRecordedQrSacSequence(saved.model.recordedPlanCalibration);
             try {
-                policy.gpu.learnRecordedQrSac({ input, plan, reward: -0.8, discount: 0 });
-                const values = await read('qrValues');
-                const gradient = await read('recordedControlOutputGradient');
-                return { behavior: values.slice(0, 2 * M), gradient };
+                policy.gpu.learnRecordedQrSac(item);
+                return await checkLoss(item);
             } finally { policy.gpu.endSequence(false); }
         };
-        const left = await inspect(-0.8), right = await inspect(0.8);
-        assert(left.behavior.some((value, i) => Math.abs(value - right.behavior[i]) > 1e-5), 'Final plan step changes the critic distribution');
-        const analog = ({ gradient }) => sample.plan.flatMap(({ step }) =>
-            Array.from(gradient.slice(step * planStride, step * planStride + DRIVING_ANALOG_AXES)));
+        // Hold actor noise and rewards fixed. Only the plan and final prefix see a changed final action.
+        const left = await inspect(sample);
+        const right = await inspect({ ...sample, plan: sample.plan.map(item => item.step === n - 1
+            ? { ...item, action: { ...item.action, steering: 0.8 } } : item) });
+        for (let head = 0; head <= n; head++) {
+            const start = head * 6 * M;
+            const different = left.values.slice(start, start + 2 * M).some((v, i) => Math.abs(v - right.values[start + i]) > 1e-5);
+            assert(different === (head === 0 || head === n), 'QR-SAC causal replay inputs at head ' + head);
+        }
+        const analog = ({ control }) => sample.plan.flatMap(({ step }) =>
+            Array.from(control.slice(step * planStride, step * planStride + DRIVING_ANALOG_AXES)));
         close(analog(left), analog(right), 'Recorded steering is never an analog actor target');
-        const prefix = await inspect(0.8, 3);
-        assert(prefix.gradient.slice(3 * planStride).every(value => value === 0), 'No stale control gradients beyond a measured prefix');
+        // The plan discount may underflow in either JS or f32 while its final interval still bootstraps.
+        for (const gamma of [0.1, 1e-8]) {
+            const stepDiscounts = sample.plan.map(({ step }) => step === n - 1 ? 0.8 : gamma);
+            await inspect({ ...sample, stepDiscounts, discount: gamma ** (n - 1) * 0.8,
+                reward: sample.stepRewards.reduceRight((total, r) => r + gamma * total, 0) });
+        }
+        await inspect(rewardedTransition(config, { input, plan: sample.plan.slice(0, 3) }));
+        const terminalSample = rewardedTransition(config, { input, plan: sample.plan });
+        await inspect(terminalSample);
+        await fit(terminalSample);
         const terminal = await policy.checkpointAsync();
         assert(changed(terminal.model.sac.criticWeights, criticWeights), 'Terminal rewards train the critics');
-        assert(changed(terminal.model.sac.targetCriticWeights, targetCriticWeights), 'Polyak targets advance');
+        const checkTargets = (before, after, label) => {
+            before.model.sac.targetCriticWeights.forEach((row, q) => {
+                const targets = after.model.sac.targetCriticWeights[q], online = after.model.sac.criticWeights[q];
+                assert(targets.length === size && online.length === size, label + ' complete QR-SAC row ' + q);
+                close(targets.slice(0, row.length), row.map((v, i) => v + config.learning.targetTau * (online[i] - v)),
+                    label + ' target twin ' + q, 1e-6);
+            });
+        };
+        checkTargets(saved, terminal, 'QR-SAC');
+        // A plan-only checkpoint must retain both twins until the first successful update.
+        const legacy = JSON.parse(JSON.stringify(saved));
+        for (const key of ['criticWeights', 'targetCriticWeights']) {
+            legacy.model.sac[key] = legacy.model.sac[key].map(row => row.slice(0, networks[1].base));
+        }
+        const upgrade = await create(config, legacy);
+        checks = 0;
+        assert(!await upgrade.trainRecordedQrSacAsync([sample], () => ++checks < 3), 'Cancel QR-SAC upgrade');
+        compare(legacy, await upgrade.checkpointAsync(), 'Canceled upgrade preserves plan-only critics');
+        await withoutReadbacks('Upgrade plan-only critics', () => upgrade.trainRecordedQrSacAsync([sample], () => true));
+        const upgraded = await upgrade.checkpointAsync();
+        checkTargets(legacy, upgraded, 'Upgrade QR-SAC');
+        legacy.model.sac.criticWeights.forEach((row, q) => close(row, upgraded.model.sac.criticWeights[q].slice(0, row.length),
+            'Upgrade preserves online plan critic ' + q, 1.1 * config.learning.criticRate));
+        upgrade.dispose();
         const restored = await create(config, JSON.parse(JSON.stringify(terminal)));
         const fixed = await predict(restored, input);
         close(planValues(await predict(policy, input)), planValues(fixed), 'QR-SAC checkpoint reload');
@@ -328,41 +461,71 @@ async function checks(soakIterations, targetGearsOnly) {
         resumed.dispose();
         policy.dispose();
         restored.dispose();
-        console.log('Recorded QR-SAC passed: both critics, all quantiles, full actor plan, returns, cancellation, resume, independent imitation training.');
+        console.log('Recorded QR-SAC passed for all plan and step critics, quantiles, actor gradients, masked prefixes, upgrades and resume.');
+    }
+    // Exercise both horizon limits and the largest saved network with both training methods.
+    for (const steps of [1, 64]) {
+        const config = cloneConfig();
+        config.actions.planTimesSeconds = Array.from({ length: steps }, (_, i) => i / 10);
+        config.network.hiddenUnits = steps === 1 ? 3 : 256;
+        config.observation.categoryBits = 32;
+        config.recordedGpuBatchSize = 4;
+        const policy = await create(config);
+        let seed = 117;
+        policy.gpu.random = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
+        const input = makeInput(config), next = makeInput(config, 1);
+        const sample = rewardedTransition(config, { ...recordedTransition(config, input), next });
+        if (steps === 64) await policy.trainRecordedCqlAsync([sample], () => true);
+        const batch = Array.from({ length: 4 }, (_, i) => i === 0 ? sample
+            : rewardedTransition(config, { input, plan: sample.plan.slice(0, i) }));
+        await withoutReadbacks('QR-SAC horizon limits', () => policy.trainRecordedQrSacAsync(batch, () => true));
+        const stats = await policy.trainingDiagnosticsAsync();
+        assert(stats.finite && stats.samples === batch.length, 'Finite QR-SAC update at ' + steps + ' steps');
+        const decision = await predict(policy, input);
+        assert(decision.plan.length === steps && planValues(decision).every(Number.isFinite), 'Full QR-SAC prediction at ' + steps + ' steps');
+        const saved = await policy.checkpointAsync();
+        const bytes = JSON.stringify(saved).length; // All labels and metadata in this fixture are ASCII.
+        assert(bytes <= 128 * 1024 * 1024, 'QR-SAC checkpoint fits the desktop file limit');
+        console.log('QR-SAC ' + steps + '-step checkpoint ' + (bytes / 1024 / 1024).toFixed(1) + ' MiB');
+        policy.dispose();
     }
     {
         const config = cloneConfig();
         const h = 16;
         config.network.hiddenUnits = config.network.cameraProjectionUnits = h;
         config.learning.policyGradientLimit = 0.03;
+        config.learning.cqlAlpha = 0.65;
         const input = makeInput(config), next = makeInput(config, 1);
-        const sample = iqlTransition(config, { ...recordedTransition(config, input), next });
+        const sample = rewardedTransition(config, { ...recordedTransition(config, input), next });
         const n = sample.plan.length, heads = n + 1;
         const policy = await create(config);
         let seed = 137, checks = 0;
-        policy.gpu.random = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
+        const random = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
+        policy.gpu.random = random;
         const fresh = await policy.checkpointAsync();
-        assert(!await policy.trainRecordedIqlAsync([sample], () => ++checks < 3), 'Cancel IQL before commit');
-        compare(fresh, await policy.checkpointAsync(), 'Canceled IQL leaves no critic state');
-        await withoutReadbacks('Recorded IQL', () => policy.trainRecordedIqlAsync([sample], () => true));
+        assert(!await policy.trainRecordedCqlAsync([sample], () => ++checks < 3), 'Cancel CQL before commit');
+        compare(fresh, await policy.checkpointAsync(), 'Canceled CQL leaves no critic state');
+        await withoutReadbacks('Recorded CQL', () => policy.trainRecordedCqlAsync([sample], () => true));
         const saved = await policy.checkpointAsync();
-        assert(saved.algorithm === 'iql' && saved.model.steps === 1, 'IQL checkpoint');
-        assert(JSON.stringify(saved.model.sac) === JSON.stringify(fresh.model.sac), 'IQL preserves SAC critics and exploration');
-        assertTrained(fresh, saved, 'IQL encoder');
+        assert(saved.algorithm === 'cql' && saved.model.steps === 1, 'CQL checkpoint');
+        assert(JSON.stringify(saved.model.sac) === JSON.stringify(fresh.model.sac), 'CQL preserves SAC critics and exploration');
+        assertTrained(fresh, saved, 'CQL encoder');
         for (const { step } of sample.plan) {
             const [start, end] = controlRows(step);
-            assert(changed(fresh.model.outputWeights.slice(start, end), saved.model.outputWeights.slice(start, end)), 'IQL controls at step ' + step);
+            assert(changed(fresh.model.outputWeights.slice(start, end), saved.model.outputWeights.slice(start, end)), 'CQL controls at step ' + step);
         }
-        assert(saved.model.recordedMotionWeights.every(row => row[h] !== 0), 'IQL learns all recorded motion targets');
+        assert(saved.model.recordedMotionWeights.every(row => row[h] !== 0), 'CQL learns all recorded motion targets');
         const resumed = await create(config, JSON.parse(JSON.stringify(saved)));
-        compare(saved, await resumed.checkpointAsync(), 'IQL checkpoint reload');
-        close(planValues(await predict(policy, input)), planValues(await predict(resumed, input)), 'IQL full-plan reload');
+        compare(saved, await resumed.checkpointAsync(), 'CQL checkpoint reload');
+        close(planValues(await predict(policy, input)), planValues(await predict(resumed, input)), 'CQL full-plan reload');
         policy.dispose();
 
-        // Independently evaluate every Q and V readout against the pre-update parameters.
-        const { qWeights, valueWeights, targetQWeights } = saved.model.iql;
-        const networks = [...qWeights, ...valueWeights, ...targetQWeights];
+        // Independently evaluate all online and target scores against the pre-update parameters.
+        const { qWeights, targetQWeights } = saved.model.cql;
+        const networks = [...qWeights, ...targetQWeights];
         const gpu = resumed.gpu;
+        const defaultRandom = gpu.random;
+        gpu.random = random;
         const derivative = (parameters, index, objective) => {
             const original = parameters[index], epsilon = 1e-5;
             parameters[index] = original + epsilon;
@@ -374,12 +537,12 @@ async function checks(soakIterations, targetGearsOnly) {
         };
         const checkLoss = async item => {
             const read = name => gpu.download([gpu.training.get(name)]);
-            const [states, values, errors, control, logits, gradients] = await Promise.all([read('iqlStates'), read('iqlValues'),
-                read('iqlErrors'), read('recordedControlOutputGradient'), gpu.download([gpu.recordedCurrent.get('outputs')]),
-                read('iqlCriticGradient')]);
+            const [states, values, errors, control, logits, gradients, plans, nextLogits] = await Promise.all([read('cqlStates'), read('cqlValues'),
+                read('cqlErrors'), read('recordedControlOutputGradient'), gpu.download([gpu.recordedCurrent.get('outputs')]),
+                read('cqlCriticGradient'), read('cqlPlans'), item.next && gpu.download([gpu.recordedNext.get('outputs')])]);
             const measured = item.plan.flatMap(({ action: a }) => [a.pedal, a.steering, Number(a.gear < 0), Number(a.gear > 0)]);
-            const evaluate = (channel, head, actions = measured, endpoint = false) => {
-                const count = channel === 2 ? Math.max(0, head - 1) : head || item.plan.length;
+            const evaluate = (channel, head, actions, endpoint = false) => {
+                const count = head || item.plan.length;
                 const weights = networks[channel], width = h + actionOutputs * n + 1;
                 const row = h * width + head * (h + 1);
                 let result = weights[row + h];
@@ -392,27 +555,60 @@ async function checks(soakIterations, targetGearsOnly) {
                 }
                 return result;
             };
-            if (item.next) close(values.slice(7 * heads), [evaluate(2, 0, [], true), evaluate(2, 1, [], true)], 'IQL bootstrap values');
             const outputs = Array.from(logits);
-            const { shiftTemperature, policyGradientLimit } = config.learning;
-            const policyPlan = () => item.plan.flatMap(({ step }) => {
+            const { shiftTemperature, policyGradientLimit, cqlAlpha } = config.learning;
+            const policyPlan = (rows = outputs) => item.plan.flatMap(({ step }) => {
                 const row = step * planStride;
-                const reverse = 1 / (1 + Math.exp((outputs[row + 3] - outputs[row + 2]) / shiftTemperature));
-                return [Math.tanh(outputs[row]), Math.tanh(outputs[row + 1]), reverse, 1 - reverse];
+                const reverse = 1 / (1 + Math.exp((rows[row + 3] - rows[row + 2]) / shiftTemperature));
+                return [Math.tanh(rows[row]), Math.tanh(rows[row + 1]), reverse, 1 - reverse];
             });
             const predicted = policyPlan();
+            const online = 2 * CQL_CANDIDATES;
+            const actionsAt = p => plans.slice(p * n * actionOutputs, (p + 1) * n * actionOutputs);
+            const candidates = [measured, predicted];
+            close(actionsAt(0).slice(0, measured.length), measured, 'CQL replay plan');
+            close(actionsAt(1).slice(0, measured.length), predicted, 'CQL actor plan');
+            for (let p = 2; p < CQL_CANDIDATES; p++) {
+                const proposal = actionsAt(p);
+                for (const { step } of item.plan) {
+                    const [pedal, steering, reverse, forward] = proposal.slice(step * actionOutputs);
+                    assert(Math.abs(pedal) <= 1 && Math.abs(steering) <= 1 && [0, 1].includes(reverse)
+                        && forward === 1 - reverse, 'Valid CQL proposal at step ' + step);
+                }
+                candidates.push(proposal);
+            }
+            for (let p = 0; p < CQL_CANDIDATES; p++) {
+                assert(actionsAt(p).slice(measured.length).every(x => x === 0), 'CQL masks each candidate tail');
+            }
+            const nextPlan = item.next && policyPlan(nextLogits);
+            if (nextPlan) close(actionsAt(CQL_CANDIDATES), nextPlan, 'CQL endpoint policy');
+            const backups = [];
             for (let j = 0; j <= item.plan.length; j++) {
-                const label = j ? 'IQL step ' + (j - 1) : 'IQL whole plan';
-                close(networks.map((_, channel) => values[channel * heads + j]), networks.map((_, channel) => evaluate(channel, j)), label);
-                const continuation = j && j < item.plan.length ? values[2 * heads + j + 1] : values[7 * heads + Number(j > 0)];
+                const label = j ? 'CQL step ' + (j - 1) : 'CQL whole plan';
+                const endpoint = j === 0 || j === item.plan.length;
+                const nextHead = endpoint ? Number(j > 0) : j + 1;
+                const nextActions = endpoint ? nextPlan : measured.slice(0, j * actionOutputs).concat(predicted.slice(j * actionOutputs));
+                let continuation = 0;
+                if (nextActions) {
+                    const targets = [2, 3].map(channel => evaluate(channel, nextHead, nextActions, endpoint));
+                    close([values[online * heads + nextHead], values[(online + 1) * heads + nextHead]], targets, label + ' target Q');
+                    continuation = Math.min(...targets);
+                }
                 const backup = j ? item.stepRewards[j - 1] + item.stepDiscounts[j - 1] * continuation : item.reward + item.discount * continuation;
+                backups.push(backup);
                 const scale = j ? 0.5 / n : 0.5;
-                const advantage = Math.min(values[3 * heads + j], values[4 * heads + j]) - values[2 * heads + j];
-                close([errors[j], errors[heads + j], errors[2 * heads + j]], [(backup - values[j]) * scale,
-                    (backup - values[heads + j]) * scale, advantage * (advantage > 0 ? 0.7 : 0.3) * scale], label + ' Q and expectile gradients');
-                const q = [evaluate(0, j, predicted), evaluate(1, j, predicted)];
-                close([values[5 * heads + j], values[6 * heads + j]], q, label + ' policy Q');
-                close([errors[3 * heads + j], errors[4 * heads + j]], q[0] <= q[1] ? [scale, 0] : [0, scale], label + ' lower policy Q');
+                for (const q of [0, 1]) {
+                    const scores = candidates.map(actions => evaluate(q, j, actions));
+                    const indices = scores.map((_, p) => (2 * p + q) * heads + j);
+                    close(indices.map(i => values[i]), scores, label + ' candidate scores');
+                    const total = scores.reduce((sum, score) => sum + Math.exp(score), 0);
+                    const expected = scores.map((score, p) => scale * ((p === 0 ? backup - score + cqlAlpha : 0)
+                        - cqlAlpha * Math.exp(score) / total));
+                    close(indices.map(i => errors[i]), expected, label + ' TD and conservative gradients', 1e-5);
+                }
+                const lowerFirst = evaluate(0, j, predicted) <= evaluate(1, j, predicted);
+                close([errors[online * heads + j], errors[(online + 1) * heads + j]],
+                    lowerFirst ? [scale, 0] : [0, scale], label + ' lower policy Q');
             }
             // Perturb each policy logit and rescore every affected prefix and the whole plan.
             const actorObjective = () => {
@@ -426,65 +622,80 @@ async function checks(soakIterations, targetGearsOnly) {
                     const gradient = derivative(outputs, start + axis, actorObjective);
                     return Math.max(-policyGradientLimit, Math.min(policyGradientLimit, gradient));
                 });
-                close(control.slice(start, end), expected, 'IQL actor gradients at step ' + step, 1e-5);
+                close(control.slice(start, end), expected, 'CQL actor gradients at step ' + step, 1e-5);
             }
-            assert(control.slice(item.plan.length * planStride).every(x => x === 0), 'IQL masks unmeasured actor steps');
-            for (let channel = 0; channel < 5; channel++) {
-                assert(errors.slice(channel * heads + item.plan.length + 1, (channel + 1) * heads).every(x => x === 0), 'IQL masks missing returns');
+            assert(control.slice(item.plan.length * planStride).every(x => x === 0), 'CQL masks unmeasured actor steps');
+            for (let channel = 0; channel < CQL_CHANNELS; channel++) {
+                assert(errors.slice(channel * heads + item.plan.length + 1, (channel + 1) * heads).every(x => x === 0), 'CQL masks missing returns');
             }
-            // Hold the Bellman targets and output derivatives fixed. Differentiate the
-            // shared projection and the last action/readout independently of the GPU scan.
-            for (let channel = 0; channel < 3; channel++) {
+            // Differentiate the complete sampled CQL objective with detached targets and actions.
+            for (let channel = 0; channel < 2; channel++) {
                 const weights = networks[channel];
-                const objective = () => {
-                    let total = 0;
-                    for (let j = 0; j <= item.plan.length; j++) total += errors[channel * heads + j] * evaluate(channel, j);
-                    return total;
-                };
+                const objective = () => backups.reduce((sum, backup, j) => {
+                    const scores = candidates.map(actions => evaluate(channel, j, actions));
+                    const penalty = Math.log(scores.reduce((total, score) => total + Math.exp(score), 0)) - scores[0];
+                    return sum - (j ? 0.5 / n : 0.5) * (0.5 * (backup - scores[0]) ** 2 + cqlAlpha * penalty);
+                }, 0);
                 const last = item.plan.length, width = h + actionOutputs * n + 1;
                 const indices = [0, h, h + (last - 1) * actionOutputs + 1, h * width, h * width + last * (h + 1)];
                 const derivatives = indices.map(index => derivative(weights, index, objective));
-                close(indices.map(i => gradients[channel * weights.length + i]), derivatives, 'IQL network ' + channel + ' gradients', 1e-5);
+                close(indices.map(i => gradients[channel * weights.length + i]), derivatives, 'CQL network ' + channel + ' gradients', 1e-5);
             }
             return { control, replayQ: values.slice(0, 2 * heads) };
         };
-        const prefix = iqlTransition(config, { input, plan: sample.plan.slice(0, 5) });
+        const prefix = rewardedTransition(config, { input, plan: sample.plan.slice(0, 5) });
         const checkItem = async item => {
-            gpu.beginRecordedIqlSequence(saved.model.recordedPlanCalibration);
+            gpu.beginRecordedCqlSequence(saved.model.recordedPlanCalibration);
             try {
-                gpu.learnRecordedIql(item);
+                gpu.learnRecordedCql(item);
                 return await checkLoss(item);
             } finally { gpu.endSequence(false); }
         };
         // Hold the state and weights fixed while changing every recorded control.
         const baseline = await checkItem(sample);
         const altered = await checkItem({ ...sample, plan: recordedPlan(config, { pedal: -0.8, steering: 0.9, gear: DRIVING_MIN_GEAR }) });
-        assert(baseline.replayQ.some((q, i) => Math.abs(q - altered.replayQ[i]) > 1e-5), 'IQL critics evaluate the recorded controls');
-        close(baseline.control, altered.control, 'IQL actor gradients are independent of recorded controls', 1e-7);
+        assert(baseline.replayQ.some((q, i) => Math.abs(q - altered.replayQ[i]) > 1e-5), 'CQL critics evaluate the recorded controls');
+        close(baseline.control, altered.control, 'CQL actor gradients are independent of recorded controls', 1e-7);
+        // The plan discount rounds to zero in f32, but the last interval still has a valid continuation.
+        await checkItem({ ...sample, stepDiscounts: sample.plan.map(() => 0.1), discount: 0.1 ** n,
+            reward: sample.stepRewards.reduceRight((total, r) => r + 0.1 * total, 0) });
         // Reuse buffers from a full plan to catch stale terminal or unmeasured gradients.
         await checkItem(prefix);
-        compare(saved, await resumed.checkpointAsync(), 'Inspecting IQL gradients leaves the checkpoint unchanged');
-        await resumed.trainRecordedIqlAsync([sample], () => true);
+        gpu.random = defaultRandom;
+        compare(saved, await resumed.checkpointAsync(), 'Inspecting CQL gradients leaves the checkpoint unchanged');
+        await resumed.trainRecordedCqlAsync([sample], () => true);
         const updated = await resumed.checkpointAsync();
-        for (const key of Object.keys(saved.model.iql)) assert(changed(saved.model.iql[key], updated.model.iql[key]), 'Resume IQL ' + key);
+        for (const key of Object.keys(saved.model.cql)) assert(changed(saved.model.cql[key], updated.model.cql[key]), 'Resume CQL ' + key);
+        updated.model.cql.targetQWeights.forEach((row, q) => close(row, targetQWeights[q].map((old, i) =>
+            old + config.learning.targetTau * (updated.model.cql.qWeights[q][i] - old)), 'CQL target update ' + q, 1e-6));
+        const tdSeed = JSON.parse(JSON.stringify(saved));
+        tdSeed.configuration.learning.cqlAlpha = 0;
+        const td = await create(config, tdSeed);
+        await td.trainRecordedCqlAsync([sample], () => true);
+        const tdErrors = await td.gpu.download([td.gpu.training.get('cqlErrors')]);
+        assert(tdErrors.slice(2 * heads, 2 * CQL_CANDIDATES * heads).every(x => x === 0), 'Zero alpha disables proposal gradients');
+        const tdUpdate = await td.checkpointAsync();
+        for (const q of [0, 1]) assert(changed(updated.model.cql.qWeights[q], tdUpdate.model.cql.qWeights[q]),
+            'CQL changes critic ' + q + ' beyond the TD update');
+        td.dispose();
         const noDemoSeed = JSON.parse(JSON.stringify(saved));
         noDemoSeed.configuration.learning.demonstrationRate = 0;
         const noDemos = await create(config, noDemoSeed);
-        await noDemos.trainRecordedIqlAsync([sample], () => true);
-        compare(updated, await noDemos.checkpointAsync(), 'IQL is independent of the imitation learning rate');
+        await noDemos.trainRecordedCqlAsync([sample], () => true);
+        compare(updated, await noDemos.checkpointAsync(), 'CQL is independent of the imitation learning rate');
         noDemos.dispose();
         await trainRecorded(resumed, [sample]);
         const imitation = await resumed.checkpointAsync();
-        assert(imitation.algorithm === 'direct-imitation' && JSON.stringify(imitation.model.iql) === JSON.stringify(updated.model.iql),
-            'Imitation preserves IQL critics and values');
+        assert(imitation.algorithm === 'direct-imitation' && JSON.stringify(imitation.model.cql) === JSON.stringify(updated.model.cql),
+            'Imitation preserves CQL critics and targets');
         // Flat critics give the actor no direction, even immediately after an imitation update.
-        gpu.device.queue.writeBuffer(gpu.iql.online, 0, new Float32Array(2 * qWeights[0].length));
-        await resumed.trainRecordedIqlAsync([sample], () => true);
+        gpu.device.queue.writeBuffer(gpu.cql.online, 0, new Float32Array(2 * qWeights[0].length));
+        await resumed.trainRecordedCqlAsync([sample], () => true);
         const flat = await resumed.checkpointAsync();
-        assert(flat.model.iql.qWeights.flat().some(x => x !== 0), 'Flat IQL critics learn from recorded returns');
-        assert(!changed(imitation.model.outputWeights, flat.model.outputWeights), 'No imitation loss or momentum reaches the IQL actor');
+        assert(flat.model.cql.qWeights.flat().some(x => x !== 0), 'Flat CQL critics learn from recorded returns');
+        assert(!changed(imitation.model.outputWeights, flat.model.outputWeights), 'No imitation loss or momentum reaches the CQL actor');
         resumed.dispose();
-        console.log('Recorded IQL passed for plan and step backups, expectiles, masked prefixes and critic-driven actor gradients.');
+        console.log('Recorded CQL passed for plan and step backups, conservative gradients, masked prefixes and critic-driven actor gradients.');
     }
     const motionObjective = async (policy, input, targets) => {
         const { outputs, pass } = await policy.gpu.forward(input);
@@ -1107,7 +1318,7 @@ async function checks(soakIterations, targetGearsOnly) {
     if (targetGearsOnly) {
         assert(errors.length === 0, errors.join('\n'));
         return { adapter: { vendor: adapter.info.vendor, architecture: adapter.info.architecture },
-            checks: 'Reverse and forward distributions, live critic targets, full-plan imitation, QR-SAC, combined plan and per-step IQL, and legacy motion conditioning passed', results };
+            checks: 'Reverse and forward distributions, live critic targets, full-plan imitation, plan and per-step QR-SAC and CQL, and legacy motion conditioning passed', results };
     }
 
     // Give every input column in the first GRU row the same synthetic gradient.

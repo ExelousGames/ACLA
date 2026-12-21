@@ -54,6 +54,7 @@ export class DrivingTrainingLoop {
     private get config() { return this.policy?.configuration ?? DEFAULT_DRIVING_CONFIG; }
     private previous?: LiveSample;
     private activePlan?: ExecutedPlan;
+    private pendingPlan?: ExecutedPlan;
     private installingPlan = false;
     private planWrite?: Promise<boolean>;
     private boundary?: DrivingObservation;
@@ -232,6 +233,7 @@ export class DrivingTrainingLoop {
         this.pendingChanges = [];
         this.lastCommand = undefined;
         this.activePlan = undefined;
+        this.pendingPlan = undefined;
     }
 
     private changeSource(source: ControlSource, firstAction?: ControllerAction) {
@@ -406,6 +408,10 @@ export class DrivingTrainingLoop {
             }
             // Advance the current plan on the control clock, including during GPU work.
             if (this.activePlan) {
+                if (this.pendingPlan && this.swapDue(this.activePlan, this.now())) {
+                    this.activePlan = this.pendingPlan;
+                    this.pendingPlan = undefined;
+                }
                 this.planWrite = this.applyPlan(this.activePlan, lease);
                 if (!await this.planWrite) return;
             }
@@ -427,6 +433,14 @@ export class DrivingTrainingLoop {
         } finally { this.controlBusy = false; this.planWrite = undefined; }
     }
 
+    private get timedSwaps() {
+        return this.state.mode === 'evaluation' && this.config.runtime.inferencePlanSwapIntervalSeconds > 0;
+    }
+
+    private swapDue(plan: ExecutedPlan, now: number) {
+        return now - plan.startedAt >= this.config.runtime.inferencePlanSwapIntervalSeconds * 1000;
+    }
+
     private planRefreshDue(sample: LiveSample, observation: DrivingObservation) {
         const plan = this.activePlan;
         const unused = sample.observation.capturedAt > this.lastInferenceFrame;
@@ -439,7 +453,7 @@ export class DrivingTrainingLoop {
             return unused || (validFrame && this.shouldExploreReverse(this.now()));
         }
         if (!unused) return false;
-        if (!plan?.mpcPlan) return true;
+        if (!plan?.mpcPlan || this.timedSwaps) return true;
         const firstStepSeconds = Math.min(plan.steps[1]?.timeSeconds ?? Infinity, DRIVING_MPC_STEP_SECONDS);
         return sample.observation.measuredAt - plan.startedAt >= firstStepSeconds * 1000;
     }
@@ -481,8 +495,8 @@ export class DrivingTrainingLoop {
         const elapsed = Math.max(0, (now - plan.forecastAt) / 1000);
         const receding = this.state.mode === 'evaluation' && plan.mpcPlan;
         let step = receding ? plan.lastStep ?? 0 : 0;
-        // Receding-horizon evaluation holds the first command it actually selected until replanning.
-        if (!receding || plan.lastStep === undefined) {
+        // Timed swaps play through the MPC preview. Otherwise MPC holds its selected command until replanning.
+        if (!receding || this.timedSwaps || plan.lastStep === undefined) {
             while (step + 1 < plan.steps.length && plan.steps[step + 1].timeSeconds <= elapsed) step++;
         }
         const selected = plan.steps[step];
@@ -512,7 +526,13 @@ export class DrivingTrainingLoop {
             if (changes.steering || changes.pedal) this.pendingChanges.push({ at: appliedAt, ...changes });
         }
         this.lastCommand = { at: appliedAt, controls };
-        if (plan.lastStep === undefined) plan.startedAt = appliedAt;
+        if (plan.lastStep === undefined) {
+            plan.startedAt = appliedAt;
+            this.state = { ...this.state,
+                plan: plan.steps.map(({ timeSeconds, action, speedKmh, localVelocity }) => ({
+                    timeSeconds, action: { ...action }, speedKmh, localVelocity: [...localVelocity],
+                })) };
+        }
         plan.lastStep = step;
         if (fromGear !== undefined) {
             this.lastShift = { gear: fromGear, appliedAt };
@@ -543,9 +563,16 @@ export class DrivingTrainingLoop {
             // The capture clock includes Track Vision and policy latency. applyPlan
             // selects the due controls, holding the final step beyond the horizon.
             const forecastAt = sample.observation.capturedAt + (decision.forecastLeadMs ?? 0);
+            const plan: ExecutedPlan = { steps: decision.plan, mpcPlan: decision.mpcPlan, forecastAt, startedAt: now };
             const outgoing = this.activePlan;
             const tolerance = this.config.runtime.inferencePlanTolerance;
-            if (!exploring && outgoing && tolerance > 0 && !outgoing.mpcPlan && !decision.mpcPlan) {
+            if (this.timedSwaps && outgoing) {
+                // Only the newest completed forecast matters. A late result can take over immediately.
+                if (!this.swapDue(outgoing, now)) {
+                    this.pendingPlan = plan;
+                    return true;
+                }
+            } else if (!exploring && outgoing && tolerance > 0 && !outgoing.mpcPlan && !decision.mpcPlan) {
                 const elapsed = (now - forecastAt) / 1000;
                 const outgoingElapsed = (now - outgoing.forecastAt) / 1000;
                 if (now - outgoing.startedAt < DRIVING_PLAN_REFRESH_SECONDS * 1000 && !drivingPlanControlsDiffer(
@@ -554,7 +581,6 @@ export class DrivingTrainingLoop {
                     return true;
                 }
             }
-            const plan: ExecutedPlan = { steps: decision.plan, mpcPlan: decision.mpcPlan, forecastAt, startedAt: now };
             if (outgoing?.reverseIntervalSeconds === undefined && this.shouldExploreReverse(now)) {
                 const { reverseExplorationDurationSeconds, reverseSteeringExploration } = this.config.learning;
                 const steering = (2 * Math.random() - 1) * reverseSteeringExploration;
@@ -564,13 +590,9 @@ export class DrivingTrainingLoop {
             } else if (exploring) {
                 plan.explorationGearAt = decision.explorationGearAt;
             }
+            this.pendingPlan = undefined;
             this.activePlan = plan;
-            if (!await this.applyPlan(plan, lease) || !active()) return false;
-            this.state = { ...this.state,
-                plan: plan.steps.map(({ timeSeconds, action, speedKmh, localVelocity }) => ({
-                    timeSeconds, action: { ...action }, speedKmh, localVelocity: [...localVelocity],
-                })) };
-            return true;
+            return await this.applyPlan(plan, lease) && active();
         } finally { this.installingPlan = false; }
     }
 

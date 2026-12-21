@@ -41,6 +41,27 @@ it.each([-1, 101, 60.5, '40', NaN, null])('rejects unsupported outcome mix %s', 
         configuration: { ...blank.configuration, recordedSuccessPercent } })).toThrow(/configuration/);
 });
 
+it('defaults the CQL penalty on older files and preserves custom values including zero', () => {
+    const document = emptyTrainingDocument();
+    expect(document.configuration.learning.cqlAlpha).toBe(1);
+    const legacy = JSON.parse(JSON.stringify(document));
+    delete legacy.configuration.learning.cqlAlpha;
+    const restored = readTrainingDocument(legacy);
+    expect(restored).toEqual(document);
+    expect(legacy.configuration.learning).not.toHaveProperty('cqlAlpha');
+
+    for (const alpha of [0, 0.25, 2]) {
+        restored.configuration.learning.cqlAlpha = alpha;
+        expect(readTrainingDocument(JSON.parse(JSON.stringify(restored)))).toEqual(restored);
+    }
+});
+
+it.each([-0.1, Infinity, NaN, '1', null])('rejects invalid CQL penalty %s', (cqlAlpha) => {
+    const document = emptyTrainingDocument();
+    const learning = { ...document.configuration.learning, cqlAlpha };
+    expect(() => readTrainingDocument({ ...document, configuration: { ...document.configuration, learning } })).toThrow(/configuration/);
+});
+
 it('defaults older model files to zero plan difference tolerance and preserves a saved tolerance', () => {
     const document = emptyTrainingDocument();
     const legacy = JSON.parse(JSON.stringify(document));
@@ -58,6 +79,28 @@ it('defaults older model files to zero plan difference tolerance and preserves a
 it.each([-0.01, 2.01, '0.4', NaN])('rejects an invalid plan difference tolerance %s', (inferencePlanTolerance) => {
     const document = emptyTrainingDocument();
     const runtime = { ...document.configuration.runtime, inferencePlanTolerance };
+    expect(() => readTrainingDocument({ ...document, configuration: { ...document.configuration, runtime } })).toThrow(/configuration/);
+});
+
+it('keeps timed swaps off for existing models and accepts fractional intervals through the plan horizon', () => {
+    const document = emptyTrainingDocument();
+    document.configuration.actions.planTimesSeconds = [0, 0.2, 0.4];
+    document.configuration.runtime.inferencePlanTolerance = 0.25;
+    const legacy = JSON.parse(JSON.stringify(document));
+    delete legacy.configuration.runtime.inferencePlanSwapIntervalSeconds;
+    const restored = readTrainingDocument(legacy);
+    expect(restored).toEqual(document);
+    expect(restored.configuration.runtime.inferencePlanSwapIntervalSeconds).toBe(0);
+    expect(legacy.configuration.runtime).not.toHaveProperty('inferencePlanSwapIntervalSeconds');
+
+    restored.configuration.runtime.inferencePlanSwapIntervalSeconds = 0.4;
+    expect(readTrainingDocument(JSON.parse(JSON.stringify(restored)))).toEqual(restored);
+});
+
+it.each([-0.01, 0.41, '0.3', NaN, Infinity])('rejects an invalid plan swap interval %s', (inferencePlanSwapIntervalSeconds) => {
+    const document = emptyTrainingDocument();
+    document.configuration.actions.planTimesSeconds = [0, 0.2, 0.4];
+    const runtime = { ...document.configuration.runtime, inferencePlanSwapIntervalSeconds };
     expect(() => readTrainingDocument({ ...document, configuration: { ...document.configuration, runtime } })).toThrow(/configuration/);
 });
 

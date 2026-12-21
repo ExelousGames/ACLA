@@ -233,7 +233,7 @@ variation and the speed above which exploration can no longer add throttle.
 in forward gear. The three strength
 settings also control action sampling in recorded QR-SAC training. **Direction
 exploration** sets the temperature for forward and reverse probabilities in
-IQL training. The timing, speed limit and reverse maneuver settings apply only
+CQL training. The timing, speed limit and reverse maneuver settings apply only
 to live exploration.
 
 The live controller executes the timed plan on the control timer.
@@ -246,9 +246,18 @@ every 20 ms (or faster if the configured control interval is shorter). Pedal
 transitions pass through zero. The controller uses the direction from the current
 plan step. Each step has two continuous controls and two direction logits, one for
 reverse and one for forward.
-The current plan continues while the next prediction runs. In deterministic mode,
-**Plan difference tolerance** defaults to `0`, so each
-valid new plan replaces the current plan. With a positive tolerance, the current
+The current plan continues while the next prediction runs. For **Run trained model**,
+set **Plan swap interval (s)** under **Trained model settings** to switch on a timer.
+For example, `0.5` switches to the newest completed plan every half second.
+The first plan starts immediately. Each interval starts when the controller
+acknowledges the new plan's first command. If no replacement is ready when the
+interval ends, the current plan continues until one is ready. Each swap uses
+the step due at that moment. The interval can be as long as the model's plan
+(five seconds by default).
+
+An interval of `0` (the default) turns off timed swaps and enables
+**Plan difference tolerance**. Its default of `0` uses each valid new plan.
+With a positive tolerance, the current
 plan can continue for up to four seconds if the pending direction changes agree in order
 and the average absolute differences for steering and signed pedal are each below
 the tolerance. The control comparison aligns the plans by elapsed time. Set the
@@ -294,7 +303,7 @@ with frozen weights during driving training. Live driving waits for a complete c
 all segmentation layers and relative depth.
 
 A 128-unit GRU processes the observation sequence from oldest to newest, starting
-from zero hidden state for every prediction. Recorded QR-SAC and IQL backpropagate
+from zero hidden state for every prediction. Recorded QR-SAC and CQL backpropagate
 through the sequence, updating the convolution, projection and GRU parameters.
 WebGPU runs the encoder, actor, critics, gradient calculations and
 weight updates. The CPU supplies aligned measurements and discounted rewards.
@@ -469,10 +478,10 @@ All three local velocity and g-force components and yaw rate must be present in 
    to continue a saved run. Under **Recorded training settings**, choose a
    **Recorded training method**. **Imitation learning** copies successful
    demonstrations. **QR-SAC** learns from the driving rewards and penalties
-   calculated from recorded telemetry. **Combined plan and per-step IQL**
-   trains critics on those rewards and uses their scores to improve the actor's
-   own plan at every step.
-   For QR-SAC or IQL, edit either outcome percentage and choose **Save outcome mix**.
+   calculated from recorded telemetry. **Combined plan and per-step CQL**
+   uses those rewards and penalizes high scores for alternative controls
+   relative to the recorded controls.
+   For QR-SAC or CQL, edit either outcome percentage and choose **Save outcome mix**.
    The other percentage adjusts automatically.
 3. Set **Extraction workers** to choose how many recordings to process at once.
    The app remembers this setting on this computer. The default is 2,
@@ -529,7 +538,7 @@ cannot improve the error reported for successful examples.
 
 #### Outcome mix and label weights
 
-For QR-SAC and IQL, **Success** and **Failed** control only how often clips are sampled.
+For QR-SAC and CQL, **Success** and **Failed** control only how often clips are sampled.
 Relabeling the same driving leaves its reward, penalties and discount unchanged.
 The default mix is 50% success and 50% failed. Use whole percentages from 0 to
 100. If only one outcome is available, give it 100%.
@@ -554,7 +563,8 @@ apply them. New models default to 10 epochs.
 with the model. For example, with a recorded batch of 8 and a GPU batch of 3,
 the GPU processes 3, 3 and 2 samples, then applies one update using all 8.
 The last update of an epoch uses the remaining samples. A larger GPU batch
-uses more GPU memory and never crosses an update boundary.
+uses more GPU memory and never crosses an update boundary. CQL can split GPU
+batches further to keep its candidate projections within the device's buffer limit.
 
 Use **Count training clips** to count the saved ranges in the selected annotations.
 An annotation set to use the full recording counts as one clip. Ranges with an
@@ -600,56 +610,71 @@ updates the output layers while preserving the learned encoder.
 #### Recorded QR-SAC
 
 This is an offline adaptation of [Sony AI’s published GT Sophy QR-SAC method](https://www.cs.utexas.edu/~pstone/Papers/bib2html-links/nature22.pdf#page=8).
-Kestrel uses your recorded plans as replay data. Both critics receive the encoded
-observation and all measured controls in a plan. Each predicts 32 return quantiles.
-Kestrel sums the existing driving scores across the measured plan, discounting
-each score by elapsed time. `reward.totalLimit` caps each individual driving score.
-A complete window with a valid continuation in the same training clip bootstraps
-from the target critic with the lower mean, using its entire distribution and the
-sampled next plan's entropy. Clip ends, gaps and partition boundaries stop the
-return. The critics use pairwise quantile Huber loss and slowly updated targets.
+Kestrel trains one pair of critics for the full plan and a separate pair for
+each step. All pairs use the same encoded observation. Each step pair sees
+only the controls through its step and has its own hidden layer (up to 16
+units), 32 return quantiles per critic and slowly updated target networks.
+The full-plan pair sees all measured controls and uses the configured hidden
+width. Each pair trains with pairwise quantile Huber loss.
 
-The actor optimizes the lower mean critic value and an entropy bonus averaged
-over the plan horizon. It uses squashed Gaussian pedals and steering and a
-categorical drive direction. Recorded controls supply the actions evaluated by
-the critics. Only the critic values and entropy guide the actor's control updates.
+The plan target sums driving scores discounted by elapsed time.
+`reward.totalLimit` caps each individual score. Each step target starts with
+its own interval's discounted scores. Inside the plan, it continues with the
+next step's target critics evaluating the recorded controls so far followed
+by the next sampled policy action. At the end of a complete window, the next
+observation supplies a new plan for the plan target and its first action for
+the final step target. Each continuation uses the entire distribution from
+the target critic with the lower mean and the entropy of the corresponding
+plan or action. Clip ends, gaps and partition boundaries stop the return.
+
+The actor optimizes the lower mean of each online pair for its sampled
+controls, plus an entropy bonus averaged over the plan horizon. Each action
+receives feedback from the plan and every measured prefix containing that
+action. The actor and critic objectives give half the weight to the plan
+and split the other half evenly across all configured steps. Short windows
+skip unmeasured steps without increasing the weight of earlier steps.
+The actor uses squashed Gaussian pedals and steering and a categorical drive
+direction. Only the critic values and entropy guide its control updates.
 The motion forecast still learns measured speed and car-local velocity at every
 available step. Outcome labels stay out of the model inputs. Adam uses
 `learning.actorRate` for the policy and `learning.criticRate` for the critics,
 encoder and motion forecast.
 
-#### Combined plan and per-step IQL
+#### Combined plan and per-step CQL
 
-Kestrel combines the critic and value updates from [Implicit Q-Learning](https://arxiv.org/abs/2110.06169)
-with a policy that directly maximizes the critics' scores. The critics learn
-from recorded controls and driving rewards. The actor proposes its own plan
-and updates pedal, steering and direction using only the critics' gradients.
-IQL runs without a control imitation loss or demonstration learning rate.
+Kestrel adapts [Conservative Q-Learning](https://arxiv.org/abs/2006.04779)
+to recorded driving plans. Two critics each score the recorded plan, the
+actor's proposed plan and four random plans. Each critic also scores all
+controls through each measured step. Random plans sample pedal and steering
+uniformly from −1 to 1 and choose forward or reverse with equal probability.
 
-The two online critics each score the proposed plan and every step within it.
-A step score includes all proposed controls through that step. Kestrel takes
-the lower of the two scores separately for the plan and for each step. On a
-complete plan, the actor gives equal weight to the plan score and the mean
-step score. On a short clip, the actor scores only the covered prefix and
-keeps the full horizon as the denominator for the step scores.
+For each critic, the plan and each step have their own Bellman error and
+conservative penalty. Kestrel computes the penalty as
+`learning.cqlAlpha × (logsumexp(six candidate scores) − recorded score)`.
+It discourages the critic from assigning high scores to alternatives without
+support in the recordings. The default weight is 1. Set it to 0 in the model
+JSON to disable the penalty.
 
-Training uses the actor's pedal and steering predictions and the probabilities
-of reverse and forward at `learning.shiftTemperature`. Inference chooses the
-more probable direction. IQL leaves the QR-SAC exploration parameters unchanged.
+The plan target uses the discounted rewards over the measured window. Within
+the window, each step target adds the interval reward to the discounted score
+of the next policy action after the preceding recorded controls. At the end
+of a complete window, the next observation supplies the new policy plan and
+its first interval for the two returns. Each continuation uses the lower score
+from two slowly updated target critics. Clip ends, gaps and partition boundaries
+stop the return.
 
-Two Q networks and a value network each produce a plan score and a score for
-each step. The value network fits the 0.7 expectile of the lower target Q.
-Plan Q learns the discounted return over the measured window. Step Q learns
-the interval reward plus the discounted value of the next step. Only a complete
-plan with a valid continuation can use the next observation's values at the end
-of the window. Gaps, clip ends and partition boundaries end both returns.
-Unmeasured steps contribute no loss. The policy still outputs all 51 steps
-at the default timing.
+The actor maximizes the lower online critic score for its own plan and each
+of its prefixes. The actor and critics give half the weight to the plan and
+divide the other half equally across the configured steps. Short clips only
+contribute measured steps, with the same weight per step. Kestrel still
+predicts all 51 steps at the default timing. The motion forecast learns speed
+and car-local velocity across the plan.
 
-IQL uses `learning.actorRate` for the controls and `learning.criticRate` for
-the Q networks, value network, encoder and motion forecast. Speed and local
-velocity use the measured targets across the plan. You can reuse the same
-prepared clips and held-out evaluation split when switching methods.
+Training uses forward and reverse probabilities at `learning.shiftTemperature`.
+Inference chooses the more probable direction. CQL keeps QR-SAC exploration
+parameters unchanged. Adam uses `learning.actorRate` for the controls and
+`learning.criticRate` for the critics, encoder and motion forecast. Control
+updates use only the actor objective and are independent of `learning.demonstrationRate`.
 
 ### Self-contained model JSON
 
@@ -675,17 +700,23 @@ offsets (`gruNormWeights`) and full-plan control weights (`outputWeights`).
 The checkpoint records the last completed training method. Reopening a file
 selects that method. Changing the selector leaves the trained weights untouched
 until you start training. Imitation checkpoints use `algorithm: "direct-imitation"`.
-After a switch from QR-SAC to imitation or IQL, `model.retainedQrCritics` marks the
+After a switch from QR-SAC to imitation or CQL, `model.retainedQrCritics` marks the
 saved quantile critics so you can resume QR-SAC later.
-Combined IQL checkpoints use `algorithm: "iql"`. The `model.iql` field stores
-both Q networks, their slowly updated targets and the value network. Switching
-to another recorded method preserves these weights for later IQL training.
+CQL checkpoints use `algorithm: "cql"`. The `model.cql` field stores both Q
+networks and their slowly updated targets. Switching to another recorded method
+preserves these weights. Older IQL checkpoints open with CQL selected. Kestrel
+keeps the actor, encoder, motion forecast and both pairs of Q weights, validates
+and discards the old value network, and writes the new format on the next save.
 Recorded QR-SAC checkpoints use `algorithm: "qr-sac"` and store motion weights
 (`recordedMotionWeights`), target scales (`recordedPlanCalibration`), both
 online and target quantile critics, the target encoder and policy log spreads
-(`sac`). Older compatible `soft-actor-critic` and `direct-imitation` files can
-still be opened. Their scalar critics are replaced when the first recorded
-QR-SAC batch commits. Learning steps count the plan windows used for updates.
+(`sac`). Each critic row stores the whole-plan network followed by the step
+networks in time order. Older QR-SAC files retain their whole-plan weights
+and gain the step networks when the next QR-SAC batch commits. Older compatible
+`soft-actor-critic` and `direct-imitation` files can still be opened. Their
+scalar critics are replaced when the first recorded QR-SAC batch commits.
+Learning steps count the plan windows used for updates. The desktop model
+file limit is 128 MiB.
 An untrained document has `model: null`.
 The format and algorithm names identify supported operations; there is no numeric model version.
 
