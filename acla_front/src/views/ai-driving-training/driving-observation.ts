@@ -1,6 +1,7 @@
 import { ACC_STATUS } from 'data/live-analysis/live-map-data';
 import type { LiveTelemetrySnapshot } from 'views/live-session/live-telemetry-store';
 import { DEFAULT_DRIVING_CONFIG, drivingFeatureEncoding, drivingFeatureSizes } from './driving-model-config';
+import { DRIVING_REWARD } from './driving-reward-settings';
 import type { TopLapReferenceEntry } from 'services/topLapReferenceService';
 import { selectLiveMapReference } from 'views/live-session/live-map-reference';
 import { DrivingReference, inspectDrivingReference, normalizedAggression, ReferenceSpeedTargets, referenceSpeedTargets } from './driving-reference';
@@ -275,7 +276,7 @@ function compareReferenceSpeeds(previous: DrivingObservationMetadata, current: D
 export function drivingReward(previous: DrivingObservationMetadata, current: DrivingObservationMetadata,
     config = DEFAULT_DRIVING_CONFIG, telemetryImpact?: DrivingImpact,
     controlChanges: ControlChanges = NO_CONTROL_CHANGES, blockedMotion: BlockedMotionPenalties = { vertical: 0, horizontal: 0 }): DrivingReward {
-    const r = config.reward;
+    const r = DRIVING_REWARD;
     const dt = (current.capturedAt - previous.capturedAt) / 1000;
     if (dt <= 0 || dt > config.runtime.maxTransitionSeconds || previous.session !== current.session) throw new Error('Training transition crossed a session boundary or data gap.');
     const measuredSeconds = (current.measuredAt - previous.measuredAt) / 1000;
@@ -298,9 +299,9 @@ export function drivingReward(previous: DrivingObservationMetadata, current: Dri
     // Reversing incurs at least the stationary penalty, even when lap position increases.
     const progress = current.speed < 1 ? stationaryPenalty
         : currentSpeed < 0 ? Math.min(distanceReward, stationaryPenalty) : distanceReward;
+    const penalty = (weight: number, amount: number) => weight > 0 && amount > 0 ? -weight * amount : 0;
     const speedComparison = compareReferenceSpeeds(previous, current, positionChange, measuredSeconds);
-    const speedGapTime = speedComparison?.speedGapTime ?? 0;
-    const timing = speedGapTime > 0 && r.timingWeight > 0 ? -r.timingWeight * speedGapTime / r.speedTolerance : 0;
+    const timing = penalty(r.timingWeight, speedComparison?.speedGapTime ?? 0);
     const impactSample = (observation: DrivingObservationMetadata): ImpactSample => ({ measuredAt: observation.measuredAt,
         velocity: [observation.localVelocity[0], longitudinalVelocity(observation)],
         steering: observation.controls.steering, brake: observation.controls.brake });
@@ -309,7 +310,6 @@ export function drivingReward(previous: DrivingObservationMetadata, current: Dri
     const offTrack = current.offTrack === true ? -OFF_TRACK_PENALTY_PER_SECOND * measuredSeconds : 0;
     // Reward confirmed on-track driving without paying the policy to park or reverse.
     const onTrack = current.offTrack === false && forwardProgress > 0 ? ON_TRACK_REWARD_PER_SECOND * measuredSeconds : 0;
-    const penalty = (weight: number, change: number) => weight > 0 && change > 0 ? -weight * change : 0;
     const steeringChange = penalty(r.steeringChangeWeight, controlChanges.steering);
     const pedalChange = penalty(r.pedalChangeWeight, controlChanges.pedal);
     return { timing, progress, impact, impactEstimate, blockedMotion, onTrack, offTrack,

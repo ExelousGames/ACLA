@@ -21,6 +21,7 @@ import { DrivingTrainingLoop, initialTrainingState } from './driving-training-lo
 import { DrivingControlOutput } from './driving-control-output';
 import type { ControlSource } from './driving-control';
 import { DrivingImpactMonitor } from './driving-impact-monitor';
+import { DRIVING_REWARD } from './driving-reward-settings';
 import type { AccControlPreset, ControllerAction, VirtualController } from './virtual-controller';
 import CenterlineObservation from './CenterlineObservation';
 import ManualDrivingControls, { ManualDrivingControlsHandle } from './ManualDrivingControls';
@@ -133,7 +134,7 @@ function RandomExplorationSettings({ exploration, disabled, changeExploration }:
                     onClick={() => changeExploration({ ...exploration, reverseExplorationEnabled: !exploration.reverseExplorationEnabled })}>
                     Reverse exploration <span aria-hidden="true">· {exploration.reverseExplorationEnabled ? 'On' : 'Off'}</span>
                 </button></legend>
-                <p id="driving-reverse-exploration-meaning">When stuck in forward gear, try a short reverse plan. This requires a stop in the last 500 ms, speed below 5 km/h, throttle above 5% and brake at or below 5%.</p>
+                <p id="driving-reverse-exploration-meaning">When stuck in forward gear, interrupt the plan and reverse for the selected duration. This requires a stop in the last 500 ms, speed below 5 km/h, throttle above 5% and brake at or below 5%.</p>
                 <div className="driving-settings-fields">
                     <DrivingNumberInput label="Reverse duration (s)" value={exploration.reverseExplorationDurationSeconds}
                         min={MIN_REVERSE_EXPLORATION_DURATION_SECONDS} max={MAX_REVERSE_EXPLORATION_DURATION_SECONDS}
@@ -1364,7 +1365,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 </div>}
                 {inputSource === 'live' ? <>
                     <fieldset className="driving-settings" disabled={liveSettingsDisabled}>
-                        <legend>Trained model settings</legend>
+                        <legend>Live plan settings</legend>
                         <div className="driving-settings-fields" key={filePath}>
                             <DrivingNumberInput label="Plan swap interval (s)" value={swapInterval}
                                 min={0} max={planEnd} descriptionId="driving-plan-swap-meaning"
@@ -1374,10 +1375,10 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                                 min={0} max={MAX_INFERENCE_PLAN_TOLERANCE} descriptionId="driving-inference-plan-tolerance-meaning"
                                 onChange={(value) => changePlanSetting('inferencePlanTolerance', value)} />
                         </div>
-                        <p id="driving-plan-swap-meaning">Set an interval of up to {planEnd} seconds to switch to the latest plan generated in the background. If no new plan is ready, the AI follows the current plan until one is ready.</p>
+                        <p id="driving-plan-swap-meaning">Both live modes switch to the latest plan generated in the background at the end of each interval (up to {planEnd} seconds). If no new plan is ready, the AI continues the current plan until one is ready.</p>
                         <p id="driving-inference-plan-tolerance-meaning">{swapInterval > 0
-                            ? 'Set the interval to 0 to use plan difference tolerance.'
-                            : 'With the interval at 0, a tolerance of 0 uses each new plan. A positive tolerance keeps the current plan for up to four seconds if average steering and throttle/brake differences are below the tolerance and upcoming direction changes agree.'}</p>
+                            ? 'Set the interval to 0 to use plan difference tolerance with Run trained model.'
+                            : 'At 0 seconds, random exploration uses each new plan. Run trained model does the same at zero tolerance. A positive tolerance keeps the plan for up to four seconds if average steering and throttle/brake differences are below the tolerance and upcoming direction changes agree.'}</p>
                     </fieldset>
                     <div className="driving-buttons">
                         <button className="driving-primary" disabled={!policy.current || Boolean(liveStartBlocker)} aria-describedby="driving-start-status"
@@ -1650,7 +1651,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                         <p>Turning the wheel in one direction costs zero, even through center. A penalty applies when you reverse direction or resume turning after a pause.</p>
                     </div>
                     <div><dt>Pedal-change penalty</dt><dd>{state.reward?.pedalChange ?? 0}</dd>
-                        <p>One pedal value runs from full brake through neutral to full throttle. A reversal costs reward only if it follows another reversal by less than {config.reward.pedalReversalWindowMs} ms. Faster movements cost more.</p>
+                        <p>One pedal value runs from full brake through neutral to full throttle. A reversal costs reward only if it follows another reversal by less than {DRIVING_REWARD.pedalReversalWindowMs} ms. Faster movements cost more.</p>
                     </div>
                     <div><dt>On-track reward</dt><dd>{state.reward?.onTrack ?? 0}</dd>
                         <p>Earns 1 point per second while moving forward on a confirmed track surface.</p>

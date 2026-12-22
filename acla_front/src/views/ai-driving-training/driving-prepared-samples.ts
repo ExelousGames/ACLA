@@ -109,7 +109,18 @@ const incompatibleSamples = () => new Error('The prepared training samples were 
 export function recordedPreparationKey(config: DrivingModelConfig): string {
     const { runtime } = config;
     return JSON.stringify([drivingFeatureEncoding(config), config.aggression, recordedForecastTimes(config),
-        runtime.maxTransitionSeconds, runtime.maxPositionJump, config.reward, config.learning.discount, config.learning.discountIntervalSeconds]);
+        runtime.maxTransitionSeconds, runtime.maxPositionJump, config.learning.discount, config.learning.discountIntervalSeconds]);
+}
+
+function matchesPreparationKey(saved: string, expected: string): boolean {
+    if (saved === expected) return true;
+    // Older archives included the model's reward settings. Training recomputes scores from telemetry.
+    try {
+        const fields = JSON.parse(saved);
+        if (!Array.isArray(fields) || fields.length !== 8 || !object(fields[5])) return false;
+        fields.splice(5, 1);
+        return JSON.stringify(fields) === expected;
+    } catch { return false; }
 }
 
 function bridge() {
@@ -288,7 +299,7 @@ export async function readPreparedRecordedSamplesSummary(folder: string, key: st
     if (!file) return null;
     try {
         const { key: savedKey, sampleCount, labels } = readManifest(file.metadata, file.batchCount);
-        return key === savedKey ? { sampleCount, labels } : null;
+        return matchesPreparationKey(savedKey, key) ? { sampleCount, labels } : null;
     } finally {
         await api.close(file.token);
     }
@@ -389,7 +400,7 @@ export async function loadPreparedRecordedSamples(folder: string, key: string,
     if (!file) return null;
     try {
         const manifest = readManifest(file.metadata, file.batchCount);
-        if (manifest.key !== key) throw incompatibleSamples();
+        if (!matchesPreparationKey(manifest.key, key)) throw incompatibleSamples();
         if (!active()) return null;
         onProgress?.(0, file.batchCount);
         const { labels, frameCount, sampleCount, clipLabels, partitions } = manifest;

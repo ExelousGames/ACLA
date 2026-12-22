@@ -226,11 +226,12 @@ untrained policy for each run and discards it on stop. The model file stays
 empty until recorded training. Stop the recording and label the clips **Success**
 or **Failed** before training.
 
-Random exploration refreshes the plan on each fresh frame. Expand **Random
+Random exploration generates a new plan on each fresh frame. Expand **Random
 exploration settings** to set the strength and duration of each control's
 variation and the speed above which exploration can no longer add throttle.
-**Reverse exploration** optionally holds a short reverse maneuver when blocked
-in forward gear. The three strength
+If enabled, **Reverse exploration** interrupts the plan when the car is blocked
+in forward gear. It uses its own reverse duration, then starts a new plan interval.
+The three strength
 settings also control action sampling in recorded QR-SAC training. **Direction
 exploration** sets the temperature for forward and reverse probabilities in
 CQL training. The timing, speed limit and reverse maneuver settings apply only
@@ -246,17 +247,19 @@ every 20 ms (or faster if the configured control interval is shorter). Pedal
 transitions pass through zero. The controller uses the direction from the current
 plan step. Each step has two continuous controls and two direction logits, one for
 reverse and one for forward.
-The current plan continues while the next prediction runs. For **Run trained model**,
-set **Plan swap interval (s)** under **Trained model settings** to switch on a timer.
-For example, `0.5` switches to the newest completed plan every half second.
+The current plan continues while the next prediction runs. **Plan swap interval (s)**
+under **Live plan settings** applies to both **Run trained model** and
+**Run with random exploration**. For example, `4` keeps the same plan in the table
+for four seconds as the controller follows its steps, then switches to the newest completed plan.
 The first plan starts immediately. Each interval starts when the controller
 acknowledges the new plan's first command. If no replacement is ready when the
 interval ends, the current plan continues until one is ready. Each swap uses
 the step due at that moment. The interval can be as long as the model's plan
 (five seconds by default).
 
-An interval of `0` (the default) turns off timed swaps and enables
-**Plan difference tolerance**. Its default of `0` uses each valid new plan.
+An interval of `0` (the default) turns off timed swaps. Random exploration then
+uses each new plan. **Run trained model** uses **Plan difference tolerance**
+with this interval. Its default of `0` uses each valid new plan.
 With a positive tolerance, the current
 plan can continue for up to four seconds if the pending direction changes agree in order
 and the average absolute differences for steering and signed pedal are each below
@@ -367,9 +370,9 @@ normalized lap position stays flat or moves backward, the scored gap is at least
 the gap from standing still over the same interval. Larger speed errors still add
 cost. Forward progress is corrected for start/finish crossings.
 
-The speed term is `−timingWeight × integratedGap / speedTolerance`. With the defaults
-of 1 and 20 km/h, a scored 20 km/h gap held for one second costs 1 point. The scored
-speed gap is reported under **Reward signal** in (km/h)·s.
+The speed term is `−timingWeight × integratedGap`. At a weight of 0.01,
+a 20 km/h gap held for 0.2 seconds costs 0.04 points. **Reward signal** shows the
+integrated gap in (km/h)·s and the speed penalty before the total reward cap.
 
 **Steering-change penalty** charges the preceding movement when the wheel reverses
 direction or starts moving after a pause. Steering through center in the same
@@ -379,10 +382,9 @@ direction counts as one movement. The penalty uses the squared distance the whee
 throttle. Holding that value or moving it in one direction costs zero, even through
 neutral. A reversal is free unless it happens less than 500 ms after the previous
 reversal. A rapid repeat charges the preceding movement once. The cost sums its
-squared changes, each scaled by `100 ms / elapsedMs`. Set the window in the model
-file under `configuration.reward.pedalReversalWindowMs`.
+squared changes, each scaled by `100 ms / elapsedMs`.
 
-Both weights default to 0.05. Recorded training scores measured controls.
+Both weights are 0.05. Recorded training scores measured controls.
 Live evaluation scores acknowledged commands and displays the penalties
 under **Reward signal**.
 
@@ -455,11 +457,8 @@ scales with telemetry time so additional samples do not earn extra credit.
 
 The total reward combines acceleration/deceleration timing, normalized-position progress,
 on-track reward, and the off-track, impact, blocking, steering and pedal penalties.
-The configured total limit caps the result at ±10 by default. Yaw rate
-remains a policy input but does not incur an instability penalty. The removed reward
-settings `yawWindowMs`, `yawDeadband` and `yawPenalty` are no longer accepted in model
-JSON. New policies are untrained;
-successful driving is an empirical training outcome, not a built-in capability.
+Kestrel caps each interval's total at ±10. Yaw rate remains a policy input and
+incurs no instability penalty. New policies start untrained.
 
 Gaps, session changes and large jumps in lap progress end the current
 recorded return. In live driving, invalid inputs release controls until fresh
@@ -618,7 +617,7 @@ The full-plan pair sees all measured controls and uses the configured hidden
 width. Each pair trains with pairwise quantile Huber loss.
 
 The plan target sums driving scores discounted by elapsed time.
-`reward.totalLimit` caps each individual score. Each step target starts with
+Kestrel caps each individual score at ±10. Each step target starts with
 its own interval's discounted scores. Inside the plan, it continues with the
 next step's target critics evaluating the recorded controls so far followed
 by the next sampled policy action. At the end of a complete window, the next
@@ -650,10 +649,9 @@ uniformly from −1 to 1 and choose forward or reverse with equal probability.
 
 For each critic, the plan and each step have their own Bellman error and
 conservative penalty. Kestrel computes the penalty as
-`learning.cqlAlpha × (logsumexp(six candidate scores) − recorded score)`.
+`CQL_PENALTY_WEIGHT × (logsumexp(six candidate scores) − recorded score)`.
 It discourages the critic from assigning high scores to alternatives without
-support in the recordings. The default weight is 1. Set it to 0 in the model
-JSON to disable the penalty.
+support in the recordings. The weight is 1 for all models.
 
 The plan target uses the discounted rewards over the measured window. Within
 the window, each step target adds the interval reward to the discounted score
@@ -676,9 +674,15 @@ parameters unchanged. Adam uses `learning.actorRate` for the controls and
 `learning.criticRate` for the critics, encoder and motion forecast. Control
 updates use only the actor objective and are independent of `learning.demonstrationRate`.
 
-### Self-contained model JSON
+### Model JSON
 
-The settings above are defaults for a new model, defined in
+Kestrel uses the same driving rewards, penalties and CQL penalty weight for
+all models. The app defines these values in
+[`driving-reward-settings.ts`](src/views/ai-driving-training/driving-reward-settings.ts).
+Opening a compatible older model ignores its scoring settings. Saving it omits
+`configuration.reward` and `configuration.learning.cqlAlpha` and preserves the learned weights.
+
+The defaults for a new model are defined in
 [`driving-model-defaults.json`](src/views/ai-driving-training/driving-model-defaults.json).
 Each model file contains `format`, `algorithm`, `configuration`, and `model`.
 The desktop dialogs label these files **Kestrel self driving model** and default to
@@ -686,8 +690,8 @@ The desktop dialogs label these files **Kestrel self driving model** and default
 `configuration` owns the ordered input features and their normalization/encodings,
 the ordered segmentation labels, vision feature encoding and projection size,
 the consecutive-frame input encoding, GRU size and layer normalization,
-action plan times, shift timing, exploration and learning parameters, reward
-parameters, transition limits, outcome percentage (`recordedSuccessPercent`), and aggression.
+action plan times, shift timing, exploration and learning parameters,
+transition limits, outcome percentage (`recordedSuccessPercent`), and aggression.
 The saved `telemetryMaxAgeMs` and `visionMaxAgeMs` fields remain compatible with
 existing checkpoints. Neither field limits live inputs.
 `model` owns the game/car/track, per-timestep input count, learning step count,

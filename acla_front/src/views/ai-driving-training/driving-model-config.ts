@@ -126,9 +126,10 @@ export const drivingExplorationSigmas = (config: DrivingModelConfig): [number, n
 export const drivingExplorationFrequencies = (config: DrivingModelConfig): [number, number, number] =>
     [config.learning.pedalExplorationUpdateHz, config.learning.steeringExplorationUpdateHz, config.learning.gearExplorationUpdateHz];
 
+const REFERENCE_TIMING = 'live-phrase-speed-profile';
 const compatibleLearningKeys = ['throttleExplorationSpeedLimitKmh', 'explorationMode', 'randomExplorationEnabled',
-    'reverseExplorationEnabled', 'reverseExplorationDurationSeconds', 'reverseSteeringExploration', 'cqlAlpha'] as const;
-const retiredLearningKeys = ['explorationPlanIntervalSeconds', 'directedExplorationEnabled', 'directedSteeringMin', 'directedSteeringMax',
+    'reverseExplorationEnabled', 'reverseExplorationDurationSeconds', 'reverseSteeringExploration'] as const;
+const retiredLearningKeys = ['cqlAlpha', 'explorationPlanIntervalSeconds', 'directedExplorationEnabled', 'directedSteeringMin', 'directedSteeringMax',
     'directedSteeringSamples', 'directedPedalMin', 'directedPedalMax', 'directedPedalSamples',
     'maneuverExplorationEnabled', 'planTargetToleranceMs', 'actionEpsilon', 'criticGradientLimit'] as const;
 
@@ -221,24 +222,13 @@ export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } =
         const { inferencePlanTolerance, inferencePlanSwapIntervalSeconds } = defaults.runtime;
         value = { ...value as object, runtime: { inferencePlanTolerance, inferencePlanSwapIntervalSeconds, ...runtime } };
     }
-    // Speed and pedal rewards changed without changing the SAC model's input or weight layout.
-    const reward = (value as { reward?: Record<string, unknown> } | null)?.reward;
-    if (reward && typeof reward === 'object' && !Array.isArray(reward)
-        && !('pedalChangeWeight' in reward) && !('pedalReversalWindowMs' in reward)) {
-        const { throttleChangeWeight, brakeChangeWeight, ...settings } = reward;
-        const { pedalReversalWindowMs } = defaults.reward;
-        if (typeof throttleChangeWeight === 'number' && throttleChangeWeight >= 0 && throttleChangeWeight <= 1
-            && typeof brakeChangeWeight === 'number' && brakeChangeWeight >= 0 && brakeChangeWeight <= 1) {
-            // The previous throttle penalty also charged reversals.
-            value = { ...value as object, reward: { ...settings, pedalChangeWeight: throttleChangeWeight, pedalReversalWindowMs } };
-        } else if (!('throttleChangeWeight' in reward) && !('brakeChangeWeight' in reward)) {
-            const { accelerationTolerance, timingWeight, ...speedSettings } = settings;
-            if (typeof accelerationTolerance === 'number' && accelerationTolerance > 0 && accelerationTolerance <= 1e6
-                && typeof timingWeight === 'number' && timingWeight >= 0 && timingWeight <= 1e6) {
-                value = { ...value as object, reward: { ...speedSettings, timingWeight: timingWeight / 100,
-                    pedalChangeWeight: defaults.reward.pedalChangeWeight, pedalReversalWindowMs } };
-            }
+    if (value && typeof value === 'object' && 'reward' in value) {
+        // Legacy files bundled the target-speed input encoding with their scoring settings.
+        const { reward, ...configuration } = value as { reward?: { referenceTiming?: unknown } };
+        if (reward?.referenceTiming !== undefined && reward.referenceTiming !== REFERENCE_TIMING) {
+            throw new Error('Unsupported target speed encoding in self-driving model configuration.');
         }
+        value = configuration;
     }
     validateDrivingConfig(value);
     return value;
@@ -247,7 +237,7 @@ export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } =
 export function drivingFeatureEncoding(config = DEFAULT_DRIVING_CONFIG): string {
     const observation = config.observation;
     return JSON.stringify([Object.keys(observation).sort().map((key) =>
-        [key, observation[key as keyof typeof observation]]), config.reward.referenceTiming]);
+        [key, observation[key as keyof typeof observation]]), REFERENCE_TIMING]);
 }
 
 /** Scalar feature sizes. Segmentation and depth travel separately until projection.
@@ -319,8 +309,7 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
         || o.centerlineStepMeters !== defaults.observation.centerlineStepMeters
         || ![o.velocityScale, o.speedScale, o.gearScale, o.rpmScale, o.yawRateScale, o.gForceScale, o.centerlineScale,
             l.discountIntervalSeconds, l.weightLimit, l.policyGradientLimit,
-            l.demonstrationGradientLimit, l.gradientNormLimit, c.reward.totalLimit,
-            c.reward.speedTolerance].every((n) => n > 0)
+            l.demonstrationGradientLimit, l.gradientNormLimit].every((n) => n > 0)
         || c.aggression > 100 || l.discount > 1 || drivingExplorationSigmas(c).some((sigma) => sigma < 1e-6)
         || l.entropyTemperature <= 0 || l.targetTau <= 0 || l.targetTau > 1
         || !integer(l.replayCapacity, 1, 2048) || !integer(l.replayBatchSize, 1, 64) || l.replayBatchSize > l.replayCapacity
@@ -330,7 +319,6 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
         || l.reverseExplorationDurationSeconds < MIN_REVERSE_EXPLORATION_DURATION_SECONDS
         || l.reverseExplorationDurationSeconds > MAX_REVERSE_EXPLORATION_DURATION_SECONDS
         || l.reverseSteeringExploration > 1
-        || c.reward.steeringChangeWeight > 1 || c.reward.pedalChangeWeight > 1 || c.reward.pedalReversalWindowMs <= 0
         || l.sequenceSeconds <= 0 || l.sequenceSeconds > 30
         || c.network.initialActionBias.some((n) => Math.abs(n) > l.weightLimit)
         || c.network.initialOutputWeightScale > l.weightLimit
@@ -342,5 +330,5 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
         || ![c.runtime.telemetryMaxAgeMs, c.runtime.visionMaxAgeMs, c.runtime.maxTransitionSeconds,
             c.runtime.controlIntervalMs, c.runtime.manualControlIntervalMs].every((n) => n > 0)
         || c.runtime.controlIntervalMs > 250 || c.runtime.manualControlIntervalMs > 250
-        || c.runtime.maxPositionJump <= 0 || c.runtime.maxPositionJump > 0.5 || c.reward.progressLimit > 0.5) invalid();
+        || c.runtime.maxPositionJump <= 0 || c.runtime.maxPositionJump > 0.5) invalid();
 }

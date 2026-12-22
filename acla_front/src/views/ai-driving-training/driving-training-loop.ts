@@ -434,7 +434,7 @@ export class DrivingTrainingLoop {
     }
 
     private get timedSwaps() {
-        return this.state.mode === 'evaluation' && this.config.runtime.inferencePlanSwapIntervalSeconds > 0;
+        return this.config.runtime.inferencePlanSwapIntervalSeconds > 0;
     }
 
     private swapDue(plan: ExecutedPlan, now: number) {
@@ -521,8 +521,7 @@ export class DrivingTrainingLoop {
         if (!await lease.apply(controls) || plan !== this.activePlan) return false;
         const appliedAt = this.now();
         if (this.lastCommand) {
-            const changes = this.controlChanges.record(this.lastCommand.controls, controls,
-                appliedAt - this.lastCommand.at, this.config.reward.pedalReversalWindowMs);
+            const changes = this.controlChanges.record(this.lastCommand.controls, controls, appliedAt - this.lastCommand.at);
             if (changes.steering || changes.pedal) this.pendingChanges.push({ at: appliedAt, ...changes });
         }
         this.lastCommand = { at: appliedAt, controls };
@@ -565,8 +564,19 @@ export class DrivingTrainingLoop {
             const forecastAt = sample.observation.capturedAt + (decision.forecastLeadMs ?? 0);
             const plan: ExecutedPlan = { steps: decision.plan, mpcPlan: decision.mpcPlan, forecastAt, startedAt: now };
             const outgoing = this.activePlan;
+            if (outgoing?.reverseIntervalSeconds === undefined && this.shouldExploreReverse(now)) {
+                const { reverseExplorationDurationSeconds, reverseSteeringExploration } = this.config.learning;
+                const steering = (2 * Math.random() - 1) * reverseSteeringExploration;
+                plan.steps = decision.plan.map((step) => ({ ...step, action: { pedal: 0.35, steering, gear: DRIVING_MIN_GEAR } }));
+                plan.reverseIntervalSeconds = reverseExplorationDurationSeconds;
+                this.forwardBlockHandled = true;
+            } else if (exploring) {
+                plan.explorationGearAt = decision.explorationGearAt;
+            }
+
+            // Blocked-car recovery starts immediately and ends on its own reverse timer.
             const tolerance = this.config.runtime.inferencePlanTolerance;
-            if (this.timedSwaps && outgoing) {
+            if (this.timedSwaps && outgoing && outgoing.reverseIntervalSeconds === undefined && plan.reverseIntervalSeconds === undefined) {
                 // Only the newest completed forecast matters. A late result can take over immediately.
                 if (!this.swapDue(outgoing, now)) {
                     this.pendingPlan = plan;
@@ -580,15 +590,6 @@ export class DrivingTrainingLoop {
                     outgoing.lastStep, elapsed)) {
                     return true;
                 }
-            }
-            if (outgoing?.reverseIntervalSeconds === undefined && this.shouldExploreReverse(now)) {
-                const { reverseExplorationDurationSeconds, reverseSteeringExploration } = this.config.learning;
-                const steering = (2 * Math.random() - 1) * reverseSteeringExploration;
-                plan.steps = decision.plan.map((step) => ({ ...step, action: { pedal: 0.35, steering, gear: DRIVING_MIN_GEAR } }));
-                plan.reverseIntervalSeconds = reverseExplorationDurationSeconds;
-                this.forwardBlockHandled = true;
-            } else if (exploring) {
-                plan.explorationGearAt = decision.explorationGearAt;
             }
             this.pendingPlan = undefined;
             this.activePlan = plan;

@@ -142,9 +142,7 @@ it('migrates empty, active and retained IQL checkpoints and validates all the le
     const { cql, ...model } = saved.model;
     const valueWeights = [new Array<number>(drivingCqlWeightCount(saved.configuration)).fill(0.25)];
     const iql = { ...cql!, valueWeights };
-    const learning: Partial<typeof saved.configuration.learning> = { ...saved.configuration.learning };
-    delete learning.cqlAlpha;
-    const legacy = { ...saved, algorithm: 'iql', configuration: { ...saved.configuration, learning }, model: { ...model, iql } };
+    const legacy = { ...saved, algorithm: 'iql', model: { ...model, iql } };
     expect(readTrainingDocument({ ...legacy, model: null })).toMatchObject({ algorithm: 'cql', model: null });
     expect(readTrainingDocument(legacy)).toEqual(saved);
     expect(DrivingPolicy.restore(legacy).checkpoint().model.cql).toEqual(cql);

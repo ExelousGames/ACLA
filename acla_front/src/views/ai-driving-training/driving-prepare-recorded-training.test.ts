@@ -164,6 +164,25 @@ it('aligns all measured imitation steps without scoring rewards or building boot
     } finally { reward.mockRestore(); }
 });
 
+it.each(['qr-sac', 'cql'] as const)('weights the speed gap through the final %s plan step', method => {
+    const { add, prepared, config, consecutive } = fixture();
+    config.learning.discount = 1;
+    // Each interval advances 0.001 lap at 0.01 lap/s, earning half of the distance bonus.
+    const progress = 0.25 * 100 * 0.001 * 0.5;
+    // The target stays at 80 km/h. After 3 seconds the speed rises by 1 km/h every 100 ms.
+    add('late acceleration', index => {
+        const speed = 80 + Math.max(0, index - 30);
+        return { normalizedPosition: 0.4 + index / 1000, speed, localVelocity: [0, speed / 3.6, 0], offTrack: null };
+    });
+    const [sample] = prepareRecordedTraining(prepared, config, consecutive, method);
+    expect(sample.stepRewards).toHaveLength(HORIZON);
+    sample.stepRewards.forEach((reward, step) => {
+        const speedCost = step < 30 ? 0 : 0.01 * (step - 30 + 0.5) * 0.1;
+        expect(reward).toBeCloseTo(progress - speedCost, 8);
+    });
+    expect(sample.reward).toBeCloseTo(HORIZON * progress - 0.01 * 21 * 2.1 / 2, 8);
+});
+
 it.each(['qr-sac', 'cql'] as const)('keeps all 51 %s interval targets and stops a measured prefix before held-out frames', method => {
     const { add, prepared, config, consecutive } = fixture();
     add('complete', index => ({ offTrack: index === HORIZON }));

@@ -68,6 +68,15 @@ it('restores scored observations across storage batches with the original refere
     expect(after.reference).not.toBe(loaded.frames[17].observation!.reference);
     expect(isConsecutiveRecordedObservation(before, after, config)).toBe(true);
     expect(drivingReward(before, after, config)).toEqual(drivingReward(frames[15].observation!, frames[16].observation!, config));
+
+    const legacyKey = JSON.parse(key);
+    legacyKey.splice(5, 0, { timingWeight: 1, speedTolerance: 20 });
+    mockBinaryStorage();
+    await savePreparedRecordedSamples(folder, JSON.stringify(legacyKey), { labels, frames, partitions, samples });
+    await expect(readPreparedRecordedSamplesSummary(folder, key)).resolves.toEqual({ labels, sampleCount: 1 });
+    await expect(loadPreparedRecordedSamples(folder, key)).resolves.toMatchObject({ samples });
+    const otherKey = recordedPreparationKey({ ...config, aggression: config.aggression + 1 });
+    await expect(loadPreparedRecordedSamples(folder, otherKey)).rejects.toThrow(/different settings/);
 });
 
 it('restores current frames and their three preceding captures in order with shared binary vision', async () => {
@@ -250,6 +259,6 @@ it('requires preparation again when the forecast or frame alignment settings cha
     for (const changes of [{ controlIntervalMs: 200 }, { maxTransitionSeconds: 0.4 }, { maxPositionJump: 0.2 }]) {
         expect(recordedPreparationKey({ ...config, runtime: { ...config.runtime, ...changes } })).not.toBe(initial);
     }
-    expect(recordedPreparationKey({ ...config, reward: { ...config.reward, timingWeight: config.reward.timingWeight + 1 } })).not.toBe(initial);
+    expect(initial).not.toContain('timingWeight');
     expect(recordedPreparationKey({ ...config, learning: { ...config.learning, discount: config.learning.discount / 2 } })).not.toBe(initial);
 });

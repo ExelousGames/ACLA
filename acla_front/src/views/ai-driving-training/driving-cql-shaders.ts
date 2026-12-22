@@ -1,5 +1,6 @@
 import type { DrivingModelConfig } from './driving-model-config';
 import { drivingPlanStepOutputCount } from './driving-plan-state';
+import { CQL_PENALTY_WEIGHT } from './driving-reward-settings';
 
 // Compare replay with the policy and four uniformly sampled plans. Each has
 // two online Q scores. The last pair holds target values or actor gradients.
@@ -17,7 +18,7 @@ const READOUT = H * COLS;
 const SIZE = READOUT + HEADS * (H + 1u);
 const TEMP = ${config.learning.shiftTemperature.toExponential()}f;
 const LIMIT = ${config.learning.policyGradientLimit.toExponential()}f;
-const ALPHA = ${config.learning.cqlAlpha.toExponential()}f;
+const ALPHA = ${CQL_PENALTY_WEIGHT.toExponential()}f;
 const CANDIDATES = ${CQL_CANDIDATES}u;
 const ONLINE = CANDIDATES * 2u;
 const CHANNELS = ONLINE + 2u;

@@ -1,3 +1,4 @@
+import { readDrivingConfig } from './driving-model-config';
 import { DrivingTrainingDocument, readTrainingDocument } from './driving-policy';
 
 export interface DrivingModelFiles {
@@ -42,5 +43,6 @@ export async function loadDrivingModel(filePath: string): Promise<DrivingTrainin
 }
 
 export async function saveDrivingModel(filePath: string, document: DrivingTrainingDocument): Promise<void> {
-    await drivingModelFiles().write(filePath, JSON.stringify(document));
+    const configuration = readDrivingConfig(document.configuration, { allowLegacyBlank: document.model === null });
+    await drivingModelFiles().write(filePath, JSON.stringify({ ...document, configuration }));
 }

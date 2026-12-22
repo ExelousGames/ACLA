@@ -2,6 +2,7 @@ import type { DrivingPolicyInput } from './driving-memory';
 import { DRIVING_MAX_GEAR, drivingFeatureEncoding, drivingFeatureSizes, drivingObservationInputs, isDrivingGear, isDrivingTargetGear, MAX_DRIVING_PLAN_STEPS,
     type DrivingModelConfig } from './driving-model-config';
 import type { DrivingAction } from './driving-observation';
+import { DRIVING_REWARD } from './driving-reward-settings';
 import type { PlannedAction } from './driving-policy';
 
 type TimedDrivingAction = Pick<PlannedAction, 'timeSeconds' | 'action'>;
@@ -251,7 +252,7 @@ export class DrivingDynamicsModel {
         const { inputs, hidden, encoded, outputs } = this.predict(current, action);
         const duration = elapsedSeconds / DRIVING_MPC_STEP_SECONDS;
         const targets = following.motion.map((value, index) => value - current.motion[index]);
-        targets.push(clamp(reward, -this.config.reward.totalLimit, this.config.reward.totalLimit));
+        targets.push(clamp(reward, -DRIVING_REWARD.totalLimit, DRIVING_REWARD.totalLimit));
         const errors = outputs.map((value, index) => duration * value - targets[index]);
         // Normalize the gradient for long or dense transitions. Short samples
         // naturally have less influence on rates and are more sensitive to jitter.
@@ -272,7 +273,7 @@ export class DrivingDynamicsModel {
     private fitCommandSequence(current: DrivingDynamicsObservation, commands: readonly DrivingDynamicsCommand[],
         following: DrivingDynamicsObservation, reward: number, elapsedSeconds: number): boolean {
         const motionSize = current.motion.length;
-        const rewardLimit = this.config.reward.totalLimit;
+        const rewardLimit = DRIVING_REWARD.totalLimit;
         const frames: DynamicsTrainingFrame[] = [];
         let motion = current.motion, predictedReward = 0, inputEnergy = 1;
         for (const { action, durationSeconds } of commands) {
@@ -383,7 +384,7 @@ export class DrivingDynamicsModel {
             // ending partway through this same substep.
             if (reference && forecast.rewardRate + 1e-9 < reference[i]) return { value: -Infinity, rewardRates };
             rewardRates.push(forecast.rewardRate);
-            const reward = clamp(forecast.rewardRate * scale, -this.config.reward.totalLimit, this.config.reward.totalLimit);
+            const reward = clamp(forecast.rewardRate * scale, -DRIVING_REWARD.totalLimit, DRIVING_REWARD.totalLimit);
             const penalty = CONTROL_PENALTY * scale * ((action.pedal - preferred.pedal) ** 2 + (action.steering - preferred.steering) ** 2);
             motion = forecast.motion;
             value += discount * (reward - penalty);

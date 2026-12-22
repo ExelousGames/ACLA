@@ -7,6 +7,8 @@ import { circuitMapFixture, referenceLapFixture, trainingFixture, withFixtureVis
 import { DrivingPolicy, emptyTrainingDocument, type PolicyCheckpoint } from './driving-policy';
 import { DrivingTrainingLoop } from './driving-training-loop';
 import { cloneConfig, DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, drivingGearIndex } from './driving-model-config';
+import { DRIVING_REWARD } from './driving-reward-settings';
+import { saveDrivingModel } from './driving-model-storage';
 import { drivingPlanStepOutputCount, encodeDrivingPlanState } from './driving-plan-state';
 import { liveTelemetryStore } from 'views/live-session/live-telemetry-store';
 import { LiveDrivingVisionReader } from './live-driving-vision';
@@ -212,13 +214,25 @@ it('shows a GPU startup failure without starting AI controls', async () => {
     expect(window.virtualController!.apply).not.toHaveBeenCalled();
 });
 
-it('shows control-change penalties without charging for a pending gear change', async () => {
+it.each([false, true])('writes model files without legacy scoring settings (trained=%s)', async trained => {
+    const original = trained ? JSON.parse(files.get(MODEL_PATH)!) : emptyTrainingDocument();
+    const learning = { ...original.configuration.learning, cqlAlpha: 0.5 };
+    const configuration = { ...original.configuration, learning, reward: { timingWeight: 1, totalLimit: 20 } };
+    await saveDrivingModel(MODEL_PATH, { ...original, configuration });
+    const saved = JSON.parse(files.get(MODEL_PATH)!);
+    expect(saved.configuration).not.toHaveProperty('reward');
+    expect(saved.configuration.learning).not.toHaveProperty('cqlAlpha');
+    expect(saved).toEqual(original);
+});
+
+it('uses app scoring for speed and controls even when the checkpoint contains old penalties', async () => {
     const { observation } = trainingFixture(Date.now()), config = cloneConfig();
     config.network.hiddenUnits = 2;
     config.network.cameraProjectionUnits = 2;
 
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, () => 0.5, withFixtureVision(config)).checkpoint();
-    files.set(MODEL_PATH, JSON.stringify(checkpoint));
+    const reward = { timingWeight: 1, totalLimit: 0.1, pedalReversalWindowMs: 1, steeringChangeWeight: 0 };
+    files.set(MODEL_PATH, JSON.stringify({ ...checkpoint, configuration: { ...checkpoint.configuration, reward } }));
     mockInput = { observation };
     const infer = DrivingPolicy.prototype.decideAsync;
     const pedalValues = [0.8, -0.6, 0.4];
@@ -250,12 +264,13 @@ it('shows control-change penalties without charging for a pending gear change', 
     mockInput = { observation: { ...observation, capturedAt: Date.now(), measuredAt: Date.now() } };
     act(() => { jest.advanceTimersByTime(20); }); await flush();
     expect(getDefinition('Normalized position progress').textContent).toBe('0');
-    expect(Number(getDefinition('Acceleration / deceleration').textContent)).toBeCloseTo(-2);
+    expect(Number(getDefinition('Acceleration / deceleration').textContent)).toBeCloseTo(-0.4);
     expect(screen.getByText(/Scored speed gap 40\.00/)).toBeInTheDocument();
     expect(Number(getDefinition('Steering-change penalty').textContent)).toBeCloseTo(-0.032);
     expect(Number(getDefinition('Pedal-change penalty').textContent)).toBeCloseTo(-0.05);
     expect(learn).not.toHaveBeenCalled();
-    expect(Number(screen.getByText('Episode reward').previousElementSibling?.textContent)).toBeCloseTo(-2.082);
+    const driver = within(screen.getByRole('region', { name: 'AI driver' }));
+    expect(Number(driver.getByText(/^-/, { selector: 'strong' }).textContent)).toBeCloseTo(-0.482, 6);
     expect(screen.getByText(/Turning the wheel in one direction costs zero/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
 });
@@ -430,7 +445,7 @@ it.each([
     }
     const rewardBreakdown = within(screen.getByRole('region', { name: 'Reward signal' })).getAllByRole('definition')
         .reduce((total, entry) => total + Number(entry.textContent), 0);
-    const { totalLimit } = cloneConfig().reward;
+    const { totalLimit } = DRIVING_REWARD;
     const total = Math.max(-totalLimit, Math.min(totalLimit, rewardBreakdown));
     expect(episodeReward() - previousTotal).toBeCloseTo(total, 9);
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
@@ -483,7 +498,7 @@ it('keeps the longitudinal blocking penalty through live and scored rebound moti
     expect(blockingPenalty()).toBeLessThan(0);
     const rewardBreakdown = within(screen.getByRole('region', { name: 'Reward signal' })).getAllByRole('definition')
         .reduce((total, entry) => total + Number(entry.textContent), 0);
-    const { totalLimit } = cloneConfig().reward;
+    const { totalLimit } = DRIVING_REWARD;
     const total = Math.max(-totalLimit, Math.min(totalLimit, rewardBreakdown));
     expect(episodeReward()).not.toBe(stationaryReward);
     expect(episodeReward() - stationaryReward).toBeCloseTo(total, 9);
@@ -1577,6 +1592,40 @@ it('saves exploration settings with an empty model and discards temporary weight
     expect(files.get(MODEL_PATH)).toBe(saved);
     fireEvent.click(restored.getByRole('button', { name: 'Reset exploration' })); await flush();
     expect(JSON.parse(files.get(MODEL_PATH)!)).toMatchObject({ model: null, configuration: { learning: config.learning } });
+});
+
+it('keeps the random exploration plan on screen for four seconds before switching to the newest prediction', async () => {
+    const { observation } = trainingFixture(Date.now());
+    mockInput = { observation };
+    const infer = DrivingPolicy.prototype.decideAsync;
+    let generated = 0;
+    jest.spyOn(DrivingPolicy.prototype, 'decideAsync').mockImplementation(async function (this: DrivingPolicy, ...args) {
+        const decision = await infer.apply(this, args);
+        const steering = ++generated / 10;
+        decision.plan.forEach(({ action }) => { action.steering = steering; });
+        return decision;
+    });
+    await renderTraining();
+    const interval = screen.getByRole('spinbutton', { name: 'Plan swap interval (s)' });
+    fireEvent.change(interval, { target: { value: '4' } });
+    fireEvent.blur(interval); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Run with random exploration' })); await flush();
+    const table = within(screen.getByRole('table', { name: 'Planned driving actions' }));
+    expect(table.getAllByText('0.100')).toHaveLength(51);
+    for (const ms of [1000, 1000, 1000, 980]) {
+        const capturedAt = Date.now() + ms;
+        mockInput = { observation: { ...observation, capturedAt, measuredAt: capturedAt } };
+        act(() => { jest.advanceTimersByTime(ms); }); await flush();
+        expect(table.getAllByText('0.100')).toHaveLength(51);
+        expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ steering: 0.1 }));
+    }
+    expect(generated).toBe(5);
+    // No new camera frame arrives on the tick at four seconds.
+    act(() => { jest.advanceTimersByTime(20); }); await flush();
+    expect(table.getAllByText('0.500')).toHaveLength(51);
+    expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ steering: 0.5 }));
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
 });
 
 it('saves the trained model’s swap interval and restores its tolerance when timed swaps are off', async () => {

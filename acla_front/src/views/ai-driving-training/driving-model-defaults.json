@@ -58,7 +58,6 @@
     "criticRate": 0.001,
     "demonstrationRate": 0.001,
     "entropyTemperature": 0.02,
-    "cqlAlpha": 1,
     "targetTau": 0.005,
     "replayCapacity": 128,
     "replayBatchSize": 4,
@@ -87,17 +86,6 @@
     "Switch lane left": 0,
     "Switch lane right": 0,
     "Unlabeled": 45
-  },
-  "reward": {
-    "referenceTiming": "live-phrase-speed-profile",
-    "progressLimit": 0.02,
-    "timingWeight": 1,
-    "speedTolerance": 20,
-    "progressWeight": 100,
-    "steeringChangeWeight": 0.05,
-    "pedalChangeWeight": 0.05,
-    "pedalReversalWindowMs": 500,
-    "totalLimit": 10
   },
   "runtime": {
     "telemetryMaxAgeMs": 500,

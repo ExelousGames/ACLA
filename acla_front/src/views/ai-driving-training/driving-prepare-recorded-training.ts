@@ -56,7 +56,7 @@ function recordedRewards(frames: PreparedRecordedSamples['frames'], nextFrame: R
         }
         const elapsed = observation.measuredAt - prior.measuredAt;
         blocked.observe(observation);
-        const movement = changes.record(prior.controls, observation.controls, elapsed, config.reward.pedalReversalWindowMs);
+        const movement = changes.record(prior.controls, observation.controls, elapsed);
         const penalty = blocked.penaltyBetween(prior.measuredAt, observation.measuredAt);
         rewards.set(to, drivingReward(prior, observation, config, undefined, movement, penalty).total);
         previous = to;

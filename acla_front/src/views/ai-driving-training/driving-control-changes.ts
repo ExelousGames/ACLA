@@ -1,5 +1,5 @@
 import type { ControllerAction } from './virtual-controller';
-import { DEFAULT_DRIVING_CONFIG } from './driving-model-config';
+import { DRIVING_REWARD } from './driving-reward-settings';
 
 export type ControlChanges = { steering: number; pedal: number };
 export const NO_CONTROL_CHANGES: Readonly<ControlChanges> = { steering: 0, pedal: 0 };
@@ -37,14 +37,14 @@ class PedalMovement {
     private sinceReversalMs = Infinity;
     private cost = 0;
 
-    record(delta: number, elapsedMs: number, reversalWindowMs: number) {
+    record(delta: number, elapsedMs: number) {
         this.sinceReversalMs += Math.max(0, elapsedMs);
         const direction = Math.sign(delta);
         if (direction === 0) return 0;
 
         let charge = 0;
         if (this.direction !== 0 && direction !== this.direction) {
-            if (this.sinceReversalMs < reversalWindowMs) charge = this.cost;
+            if (this.sinceReversalMs < DRIVING_REWARD.pedalReversalWindowMs) charge = this.cost;
             this.sinceReversalMs = 0;
             this.cost = 0;
         }
@@ -59,11 +59,10 @@ export class DrivingControlChanges {
     private steering = new SteeringMovement();
     private pedal = new PedalMovement();
 
-    record(previous: ControllerAction, current: ControllerAction, elapsedMs: number,
-        pedalReversalWindowMs = DEFAULT_DRIVING_CONFIG.reward.pedalReversalWindowMs): ControlChanges {
+    record(previous: ControllerAction, current: ControllerAction, elapsedMs: number): ControlChanges {
         return {
             steering: this.steering.record(previous.steering, current.steering, elapsedMs),
-            pedal: this.pedal.record(signedPedalValue(current) - signedPedalValue(previous), elapsedMs, pedalReversalWindowMs),
+            pedal: this.pedal.record(signedPedalValue(current) - signedPedalValue(previous), elapsedMs),
         };
     }
 }

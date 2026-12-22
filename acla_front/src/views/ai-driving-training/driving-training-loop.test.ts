@@ -75,21 +75,23 @@ it.each(['stop', 'invalid', 'handoff', 'gap'] as const)('keeps live weights froz
 it('scores off-track penalties and on-track rewards once per fresh observation', async () => {
     const run = setup();
     await run.loop.start(run.policy); await flush();
-    run.input({ observation: { ...run.fixture.observation, capturedAt: 1200, offTrack: true } }, 1200);
+    run.input({ observation: { ...run.fixture.observation, capturedAt: 1200, normalizedPosition: 0.252, offTrack: true } }, 1200);
     jest.advanceTimersByTime(100); await flush();
     const reward = run.loop.state.reward!;
     expect(reward.offTrack).toBe(-1);
     expect(reward.onTrack).toBe(0);
-    expect(reward.total).toBeCloseTo(-2);
+    expect(reward.timing).toBeCloseTo(-0.0168, 6);
+    expect(reward.total).toBeCloseTo(-0.0168 + 0.025 - 1, 6);
     expect(run.loop.state.episodeReward).toBe(reward.total);
     jest.advanceTimersByTime(100); await flush();
     expect(run.loop.state.episodeReward).toBe(reward.total);
-    run.input({ observation: { ...run.fixture.observation, capturedAt: 1400, normalizedPosition: 0.252, offTrack: false } }, 1400);
+    run.input({ observation: { ...run.fixture.observation, capturedAt: 1400, normalizedPosition: 0.254, offTrack: false } }, 1400);
     jest.advanceTimersByTime(100); await flush();
     const onTrackReward = run.loop.state.reward!;
     expect(onTrackReward.offTrack).toBe(0);
     expect(onTrackReward.onTrack).toBeCloseTo(0.2);
-    expect(onTrackReward.total).toBeCloseTo(0.141);
+    expect(onTrackReward.timing).toBeCloseTo(-0.0184, 6);
+    expect(onTrackReward.total).toBeCloseTo(-0.0184 + 0.025 + 0.2, 6);
     expect(run.loop.state.episodeReward).toBeCloseTo(reward.total + onTrackReward.total);
     jest.advanceTimersByTime(100); await flush();
     expect(run.loop.state.episodeReward).toBeCloseTo(reward.total + onTrackReward.total);
@@ -403,8 +405,10 @@ it('keeps scoring fresh consequences during evaluation inference without changin
         run.input({ observation: { ...run.fixture.observation, capturedAt: at, offTrack: true } }, at);
         jest.advanceTimersByTime(100); await flush();
         expect(run.loop.state.reward?.offTrack).toBe(-1);
+        expect(run.loop.state.reward?.timing).toBeCloseTo(-0.2, 6);
+        expect(run.loop.state.reward?.total).toBeCloseTo(-1.2, 6);
     }
-    expect(run.loop.state.episodeReward).toBeCloseTo(-8);
+    expect(run.loop.state.episodeReward).toBeCloseTo(-4.8, 6);
     expect(learn).not.toHaveBeenCalled();
     finish(); await flush();
     expect(await run.policy.checkpointAsync()).toEqual(before);
@@ -597,10 +601,9 @@ it('samples full plans in random mode across a handoff without training or retai
     expect(await policy.checkpointAsync()).toEqual(before);
 });
 
-it('replaces a random plan on every fresh frame, even if the plans agree', async () => {
+it('replaces a random plan on every fresh frame when timed swaps are off, even if the plans agree', async () => {
     const run = setup();
     run.policy.configuration.runtime.inferencePlanTolerance = 0.5;
-    run.policy.configuration.runtime.inferencePlanSwapIntervalSeconds = 1;
     const decision = await plannedDecision(run);
     const decide = jest.spyOn(run.policy, 'decideAsync').mockResolvedValue(decision);
     await run.loop.start(run.policy, 'random'); await flush();
@@ -619,6 +622,38 @@ it('replaces a random plan on every fresh frame, even if the plans agree', async
     await tick(1060);
     expect(decide.mock.calls.map(([input]) => input.recurrent?.capturedAt)).toEqual([1000, 1020, 1060]);
     expect(run.loop.state.plan).not.toBe(second);
+    await run.loop.stop();
+});
+
+it('holds a random plan for four seconds and swaps to the latest forecast with its sampled direction', async () => {
+    const run = setup();
+    run.fixture.observation.gear = 1;
+    run.policy.configuration.runtime.inferencePlanSwapIntervalSeconds = 4;
+    const first = await plannedDecision(run), older = await plannedDecision(run), latest = await plannedDecision(run, -1);
+    latest.forecastLeadMs = 100;
+    latest.explorationGearAt = elapsed => elapsed < 0.35 ? 1 : -1;
+    latest.plan.slice(4).forEach(({ action }) => { action.gear = -1; });
+    const decide = jest.spyOn(run.policy, 'decideAsync').mockResolvedValueOnce(first)
+        .mockResolvedValueOnce(older).mockResolvedValueOnce(latest);
+    await run.loop.start(run.policy, 'random'); await flush();
+    const original = run.loop.state.plan;
+    const tick = async (capturedAt: number, now = capturedAt) => {
+        run.input({ observation: { ...run.fixture.observation, capturedAt } }, now);
+        jest.advanceTimersByTime(20); await flush();
+    };
+    await tick(1100);
+    await tick(4550);
+    await tick(4550, 4999);
+    expect(decide).toHaveBeenCalledTimes(3);
+    expect(run.loop.state.plan).toBe(original);
+    expect(run.loop.state.action.steering).toBeCloseTo(first.plan[40].action.steering);
+    expect(run.loop.state.action.shiftDown).toBe(false);
+
+    // The newest forecast is 350 ms old. Its sampled direction changes between steps 3 and 4.
+    await tick(4550, 5000);
+    expect(run.loop.state.plan?.map(({ action }) => action)).toEqual(latest.plan.map(({ action }) => action));
+    expect(run.loop.state.action.steering).toBeCloseTo(-0.09);
+    expect(run.loop.state.action.shiftDown).toBe(true);
     await run.loop.stop();
 });
 
@@ -927,11 +962,13 @@ it('keeps a retimed gear target pending when inference finishes before the next 
 });
 
 it.each([
-    { mode: false, reverse: true },
-    { mode: 'random', reverse: false },
-    { mode: 'random', reverse: true },
-] as const)('only reverses for a forward block with both opt-ins (mode $mode, reverse $reverse)', async ({ mode, reverse }) => {
+    { mode: false, reverse: true, interval: 0 },
+    { mode: 'random', reverse: false, interval: 0 },
+    { mode: 'random', reverse: true, interval: 0 },
+    { mode: 'random', reverse: true, interval: 4 },
+] as const)('only reverses for a forward block with both opt-ins (mode $mode, reverse $reverse, interval $interval)', async ({ mode, reverse, interval }) => {
     const run = setup(), { observation } = run.fixture;
+    run.policy.configuration.runtime.inferencePlanSwapIntervalSeconds = interval;
     Object.assign(run.policy.configuration.learning, {
         reverseExplorationEnabled: reverse,
         reverseExplorationDurationSeconds: 0.3, reverseSteeringExploration: 0.25,
@@ -1201,9 +1238,10 @@ it.each([20, 100])('scores steering and repeated pedal reversals between camera 
     const reward = run.loop.state.reward!;
     expect(reward.steeringChange).toBeCloseTo(-0.032);
     // Only the second reversal charges, for the 100 ms sweep from -0.6 to 0.8.
-    const pedalPenalty = -((0.8 + 0.6) ** 2) * run.policy.configuration.reward.pedalChangeWeight;
+    const pedalPenalty = -((0.8 + 0.6) ** 2) * 0.05;
     expect(reward.pedalChange).toBeCloseTo(pedalPenalty);
-    expect(reward.total).toBeCloseTo(-2 - 0.032 + pedalPenalty);
+    expect(reward.timing).toBeCloseTo(-0.4, 6);
+    expect(reward.total).toBeCloseTo(-0.4 - 0.032 + pedalPenalty, 6);
     expect(run.loop.state.episodeReward).toBe(reward.total);
     jest.advanceTimersByTime(100); await flush();
     expect(run.loop.state.reward).toBe(reward);
@@ -1218,14 +1256,12 @@ it.each([20, 100])('scores steering and repeated pedal reversals between camera 
 });
 
 it.each([
-    { turn: 'none', pedals: [-0.6, -0.3, 0, 0.3, 0.9], windowMs: 500, steeringCost: 0, pedalCost: 0 },
-    { turn: 'first on replacement', pedals: [-0.6, -0.3, 0, 0.3, -0.5], windowMs: 500, steeringCost: -0.032, pedalCost: 0 },
-    { turn: 'repeat on replacement', pedals: [-0.6, -0.3, -0.5, -0.8, 0.4], windowMs: 500, steeringCost: -0.032, pedalCost: -0.0065 },
-    { turn: 'repeat at window boundary', pedals: [-0.6, -0.3, -0.5, -0.8, 0.4], windowMs: 100, steeringCost: -0.032, pedalCost: 0 },
-    { turn: 'repeat before replacement', pedals: [-0.6, -0.3, -0.5, 0, 0.4], windowMs: 500, steeringCost: -0.018, pedalCost: -0.002 },
-])('tracks steering and signed pedal movement across a plan replacement (reversal=$turn)', async ({ turn, pedals, windowMs, steeringCost, pedalCost }) => {
+    { turn: 'none', pedals: [-0.6, -0.3, 0, 0.3, 0.9], steeringCost: 0, pedalCost: 0 },
+    { turn: 'first on replacement', pedals: [-0.6, -0.3, 0, 0.3, -0.5], steeringCost: -0.032, pedalCost: 0 },
+    { turn: 'repeat on replacement', pedals: [-0.6, -0.3, -0.5, -0.8, 0.4], steeringCost: -0.032, pedalCost: -0.0065 },
+    { turn: 'repeat before replacement', pedals: [-0.6, -0.3, -0.5, 0, 0.4], steeringCost: -0.018, pedalCost: -0.002 },
+])('tracks steering and signed pedal movement across a plan replacement (reversal=$turn)', async ({ turn, pedals, steeringCost, pedalCost }) => {
     const run = setup(), first = await plannedDecision(run), second = await plannedDecision(run);
-    run.policy.configuration.reward.pedalReversalWindowMs = windowMs;
     const steering = [-0.4, -0.1, 0.2, turn === 'repeat before replacement' ? -0.1 : 0.4];
     first.plan.forEach((slot, step) => {
         const index = Math.min(step, 3);
@@ -1483,9 +1519,7 @@ it('keeps a failed model cycle incomplete and clears its running stage', async (
 
 it('scores progress once per fresh frame without reference-line rewards', async () => {
     const run = setup();
-    const config = cloneConfig();
-    config.reward.progressWeight = 200;
-    run.policy = new DrivingPolicy(run.fixture.observation.context, run.fixture.observation.features.length, () => 0.1, config);
+    run.policy = new DrivingPolicy(run.fixture.observation.context, run.fixture.observation.features.length, () => 0.1);
     run.input({ observation: run.fixture.observation }, 1000);
     run.loop.start(run.policy); await flush();
     let episodeReward = 0;
@@ -1494,11 +1528,11 @@ it('scores progress once per fresh frame without reference-line rewards', async 
         run.input({ observation: { ...run.fixture.observation, capturedAt,
             normalizedPosition: 0.25 + (capturedAt - 1000) / 100000 } }, capturedAt);
         jest.advanceTimersByTime(200); await flush();
-        expect(run.loop.state.reward?.progress).toBeCloseTo(0.05);
+        expect(run.loop.state.reward?.progress).toBeCloseTo(0.025);
         expect(run.loop.state.reward).not.toHaveProperty('line');
         expect(run.loop.state.reward).not.toHaveProperty('approach');
         const scored = run.loop.state.reward!;
-        expect(scored.total).toBeCloseTo(scored.timing + 0.05 + scored.steeringChange + scored.pedalChange);
+        expect(scored.total).toBeCloseTo(scored.timing + 0.025 + scored.steeringChange + scored.pedalChange);
         episodeReward += run.loop.state.reward!.total;
         expect(run.loop.state.episodeReward).toBeCloseTo(episodeReward);
         const reward = run.loop.state.reward;
@@ -1559,7 +1593,7 @@ it('reports reward without a yaw reversal penalty', async () => {
         const reward = run.loop.state.reward!;
         expect(reward).not.toHaveProperty('instability');
         expect(reward.progress).toBe(0);
-        expect(reward.timing).toBeCloseTo(-1);
+        expect(reward.timing).toBeCloseTo(-0.2, 6);
         expect(reward.total).toBeCloseTo(reward.timing + reward.steeringChange + reward.pedalChange);
     }
     await run.loop.stop();
@@ -2112,9 +2146,10 @@ it('scores each newly captured image once without updating the policy', async ()
     jest.advanceTimersByTime(100); await flush();
     expect(run.policy.steps).toBe(0);
     const reward = run.loop.state.reward!;
-    expect(reward.timing).toBeCloseTo(-0.084);
-    expect(reward.progress).toBeGreaterThan(0);
-    expect(reward.total).toBeCloseTo(-0.059 + reward.steeringChange + reward.pedalChange);
+    expect(reward.speedComparison?.speedGapTime).toBeCloseTo(1.68);
+    expect(reward.timing).toBeCloseTo(-0.0168, 6);
+    expect(reward.progress).toBeCloseTo(0.025);
+    expect(reward.total).toBeCloseTo(-0.0168 + 0.025 + reward.steeringChange + reward.pedalChange, 6);
     expect(run.loop.state.episodeReward).toBe(reward.total);
     jest.advanceTimersByTime(100); await flush();
     expect(run.loop.state.episodeReward).toBe(reward.total);
@@ -2131,13 +2166,13 @@ it.each([0.248, 0.25])('includes backward or low-speed progress penalties in epi
     jest.advanceTimersByTime(200); await flush();
     const reward = run.loop.state.reward!;
     expect(reward.progress).toBeLessThan(0);
-    expect(reward.timing).toBeCloseTo(normalizedPosition === 0.25 ? -1 : -1.004, 6);
+    expect(reward.timing).toBeCloseTo(normalizedPosition === 0.25 ? -0.2 : -0.2008, 6);
     expect(reward.total).toBeCloseTo(reward.progress + reward.timing + reward.steeringChange + reward.pedalChange);
     expect(run.loop.state.episodeReward).toBe(reward.total);
     await run.loop.stop();
 });
 
-it.each([40, 160])('accumulates the speed gap across scored observations (speed=%s)', async (speed) => {
+it.each([40, 80, 120, 160])('accumulates the speed gap across scored observations (speed=%s)', async (speed) => {
     const run = setup();
     const observation = { ...run.fixture.observation, speed };
     run.input({ observation }, 1000);
@@ -2155,10 +2190,13 @@ it.each([40, 160])('accumulates the speed gap across scored observations (speed=
         jest.advanceTimersByTime(200); await flush();
         const reward = run.loop.state.reward!;
         const gap = Math.abs(speed + direction * corrections[index] - (99.2 - index * 0.8));
-        expect(reward.timing).toBeCloseTo(-(previousGap + gap) / 200);
+        const timing = -0.01 * (previousGap + gap) / 2 * 0.2;
+        expect(reward.timing).toBeCloseTo(timing, 6);
         previousGap = gap;
-        expect(reward.progress).toBeGreaterThan(0);
-        episodeReward += reward.total;
+        expect(reward.progress).toBeCloseTo(0.025);
+        const total = Math.max(-10, timing + 0.025 + reward.steeringChange + reward.pedalChange);
+        expect(reward.total).toBeCloseTo(total);
+        episodeReward += total;
         expect(run.loop.state.episodeReward).toBeCloseTo(episodeReward);
     }
     await run.loop.stop();
@@ -2297,7 +2335,7 @@ it('starts and continues without position-model output', async () => {
     run.input(observationAt(1000), 1000);
     await run.loop.start(run.policy); await flush();
     // Holding 108 km/h leaves average gaps of 8.4 and 9.2 km/h over the intervals.
-    for (const [capturedAt, timing] of [[1200, -0.084], [1400, -0.092]]) {
+    for (const [capturedAt, timing] of [[1200, -0.0168], [1400, -0.0184]]) {
         run.input(observationAt(capturedAt), capturedAt);
         jest.advanceTimersByTime(100); await flush();
         expect(run.loop.state.mode).toBe('evaluation');
@@ -2490,7 +2528,7 @@ it('attributes reward to the action’s aggression while the next policy input f
     jest.advanceTimersByTime(100); await flush();
     expect(run.loop.state.reward!.speedComparison?.aggression).toBe(100);
     expect(run.loop.state.reward!.speedComparison?.target).toBeCloseTo(147.6);
-    expect(run.loop.state.reward!.timing).toBeCloseTo(-0.486);
+    expect(run.loop.state.reward!.timing).toBeCloseTo(-0.0972, 6);
     expect(run.policy.steps).toBe(0);
     expect((await run.policy.checkpointAsync())).toEqual(before);
     await run.loop.stop();

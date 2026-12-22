@@ -9,6 +9,7 @@ import { DrivingGpuModel } from './driving-gpu-model';
 import { DRIVING_CAMERA_CONV_OUTPUTS, drivingCameraConvInputs, DRIVING_CAMERA_FILTERS, DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH } from './driving-vision-frame';
 import { DrivingPolicy, emptyTrainingDocument, readTrainingDocument, RECORDED_PLAN_RETRAINING_REQUIRED, type PolicyCheckpoint } from './driving-policy';
 import { drivingReward, readDrivingObservation, NEUTRAL } from './driving-observation';
+import { DRIVING_REWARD } from './driving-reward-settings';
 import { RecordedPlanAlignment } from './driving-plan-training';
 import { DrivingTrainingLoop } from './driving-training-loop';
 import { DrivingControlOutput } from './driving-control-output';
@@ -41,25 +42,20 @@ it.each([-1, 101, 60.5, '40', NaN, null])('rejects unsupported outcome mix %s', 
         configuration: { ...blank.configuration, recordedSuccessPercent } })).toThrow(/configuration/);
 });
 
-it('defaults the CQL penalty on older files and preserves custom values including zero', () => {
-    const document = emptyTrainingDocument();
-    expect(document.configuration.learning.cqlAlpha).toBe(1);
-    const legacy = JSON.parse(JSON.stringify(document));
-    delete legacy.configuration.learning.cqlAlpha;
-    const restored = readTrainingDocument(legacy);
-    expect(restored).toEqual(document);
-    expect(legacy.configuration.learning).not.toHaveProperty('cqlAlpha');
-
-    for (const alpha of [0, 0.25, 2]) {
-        restored.configuration.learning.cqlAlpha = alpha;
-        expect(readTrainingDocument(JSON.parse(JSON.stringify(restored)))).toEqual(restored);
-    }
+it('saves CQL models without a penalty setting', () => {
+    const document = emptyTrainingDocument(cloneConfig(), 'cql');
+    expect(document.configuration.learning).not.toHaveProperty('cqlAlpha');
+    expect(readTrainingDocument(JSON.parse(JSON.stringify(document)))).toEqual(document);
 });
 
-it.each([-0.1, Infinity, NaN, '1', null])('rejects invalid CQL penalty %s', (cqlAlpha) => {
-    const document = emptyTrainingDocument();
+it.each([0, 0.25, 2, -0.1, Infinity, NaN, '1', null])('drops legacy CQL penalty %s and preserves other learning settings', (cqlAlpha) => {
+    const document = emptyTrainingDocument(cloneConfig(), 'cql');
+    document.configuration.learning.actorRate = 0.0005;
     const learning = { ...document.configuration.learning, cqlAlpha };
-    expect(() => readTrainingDocument({ ...document, configuration: { ...document.configuration, learning } })).toThrow(/configuration/);
+    const restored = readTrainingDocument({ ...document, configuration: { ...document.configuration, learning } });
+    expect(restored.configuration.learning).not.toHaveProperty('cqlAlpha');
+    expect(restored).toEqual(document);
+    expect(learning.cqlAlpha).toBe(cqlAlpha);
 });
 
 it('defaults older model files to zero plan difference tolerance and preserves a saved tolerance', () => {
@@ -576,7 +572,6 @@ it('rebuilds the observation, network and plan from a non-default JSON document'
     config.network.hiddenUnits = 7;
     config.actions.planTimesSeconds = [0, 0.3, 1.2];
     config.aggression = 75;
-    config.reward.progressWeight = 200;
     const fixture = trainingFixture();
     const observation = readDrivingObservation(fixture.live, fixture.vision, fixture.referenceLap, config.aggression, 1000, config, circuitMapFixture(fixture.referenceLap)).observation!;
     expect(observation.features).toHaveLength(drivingObservationInputs(config));
@@ -675,18 +670,24 @@ it('uses saved plan spacing and the fixed 100 ms late tolerance for future targe
     ]);
 });
 
-it('uses configured reward coefficients and accepts delayed pairs with legacy age settings', () => {
+it('uses the app speed weight even when a checkpoint specified a different weight', () => {
+    const document = emptyTrainingDocument();
+    const configuration = { ...document.configuration, reward: { timingWeight: 3, speedTolerance: 20 } };
+    const saved = readTrainingDocument({ ...document, configuration }).configuration;
+    const { observation: before } = trainingFixture();
+    const after = { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.255, speed: 106, controls: NEUTRAL };
+    const reward = drivingReward(before, after, saved);
+    expect(DRIVING_REWARD.timingWeight).toBe(0.01);
+    expect(reward.speedComparison!.speedGapTime).toBeGreaterThan(0);
+    expect(reward.timing).toBeCloseTo(-0.01 * reward.speedComparison!.speedGapTime, 8);
+});
+
+it('accepts delayed pairs with legacy age settings', () => {
     const fixture = trainingFixture();
     const config = cloneConfig();
-    config.reward.timingWeight *= 3;
     config.runtime.visionMaxAgeMs = 50;
     config.runtime.telemetryMaxAgeMs = 50;
     const before = fixture.observation;
-    const after = { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.255, speed: 106, controls: NEUTRAL };
-    const normal = drivingReward(before, after);
-    const changed = drivingReward(before, after, config);
-    expect(normal.timing).not.toBe(0);
-    expect(changed.timing).toBeCloseTo(normal.timing * 3);
     const saved = readTrainingDocument(emptyTrainingDocument(config)).configuration;
     expect(saved.runtime).toEqual(config.runtime);
     expect(readDrivingObservation(fixture.live, fixture.vision, fixture.referenceLap, 50, 1100, saved, fixture.circuitMap).observation).toEqual(before);
@@ -835,108 +836,49 @@ it('rejects old pedal-target models even though the number of inputs is unchange
     const legacy: any = emptyTrainingDocument();
     legacy.configuration.observation.features.splice(-2, 2, 'targetPedals');
     expect(() => readTrainingDocument(legacy)).toThrow(/unsupported/);
-    const oldReward: any = emptyTrainingDocument();
-    delete oldReward.configuration.reward.timingWeight;
-    oldReward.configuration.reward.speedWeight = 1;
-    oldReward.configuration.reward.pedalWeight = 100;
-    expect(() => readTrainingDocument(oldReward)).toThrow(/unsupported/);
 });
 
-it.each([false, true])('rejects legacy steering penalty settings without changing weights (trained=%s)', (trained) => {
+it.each([false, true])('rejects obsolete learning settings alongside ignored reward settings (trained=%s)', (trained) => {
     const { observation } = trainingFixture(), config = cloneConfig();
-    config.network.hiddenUnits = 2;
-    config.network.cameraProjectionUnits = 2;
-    const legacy: any = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
+    config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
+    const document = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
-    delete legacy.configuration.reward.steeringChangeWeight;
-    const before = JSON.stringify(legacy);
-    expect(() => readTrainingDocument(legacy)).toThrow(/configuration/);
-    expect(JSON.stringify(legacy)).toBe(before);
-    for (const weight of [0, 0.1]) {
-        const current = emptyTrainingDocument();
-        current.configuration.reward.steeringChangeWeight = weight;
-        expect(readTrainingDocument(current)).toEqual(current);
-        legacy.configuration.learning.steeringSmoothnessWeight = weight;
+    for (const steeringSmoothnessWeight of [0, 0.1]) {
+        const learning = { ...config.learning, steeringSmoothnessWeight };
+        const legacy = { ...document, configuration: { ...document.configuration, learning, reward: { steeringChangeWeight: 0.05 } } };
         expect(() => readTrainingDocument(legacy)).toThrow(/configuration/);
-        expect(legacy.configuration.learning.steeringSmoothnessWeight).toBe(weight);
+        expect(legacy.configuration.learning.steeringSmoothnessWeight).toBe(steeringSmoothnessWeight);
     }
 });
 
-it.each([-1, 1.01, Infinity, NaN, '0.05', null])('rejects an invalid steering-change reward weight %s', (weight) => {
-    const config: any = cloneConfig();
-    config.reward.steeringChangeWeight = weight;
-    expect(() => validateDrivingConfig(config)).toThrow(/configuration/);
-});
-
-it.each([false, true])('updates previous speed reward settings without changing checkpoint weights (trained=%s)', (trained) => {
+it.each([false, true])('omits driving rewards from saved models and drops old settings on load (trained=%s)', (trained) => {
     const { observation } = trainingFixture(), config = cloneConfig();
-    config.network.hiddenUnits = 2;
-    config.network.cameraProjectionUnits = 2;
-    const legacy: any = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
+    config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
+    config.aggression = 75;
+    config.learning.discount = 0.95;
+    const current = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
-    delete legacy.configuration.reward.pedalChangeWeight;
-    delete legacy.configuration.reward.pedalReversalWindowMs;
-    legacy.configuration.reward.accelerationTolerance = 3;
-    legacy.configuration.reward.timingWeight = 175;
-    const before = JSON.stringify(legacy);
-    const migrated = readTrainingDocument(legacy);
-    expect(migrated.model).toEqual(legacy.model);
-    expect(migrated.configuration.reward).toEqual({ ...config.reward, timingWeight: 1.75 });
-    expect(readTrainingDocument(migrated)).toEqual(migrated);
-    expect(JSON.stringify(legacy)).toBe(before);
-});
-
-it.each([false, true])('migrates separate pedal reward settings without changing checkpoint weights (trained=%s)', (trained) => {
-    const { observation } = trainingFixture(), config = cloneConfig();
-    config.network.hiddenUnits = 2;
-    config.network.cameraProjectionUnits = 2;
-    const legacy: any = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
-        : emptyTrainingDocument(config);
-    const throttleChangeWeight = trained ? 0 : 0.175;
-    delete legacy.configuration.reward.pedalChangeWeight;
-    delete legacy.configuration.reward.pedalReversalWindowMs;
-    legacy.configuration.reward.throttleChangeWeight = throttleChangeWeight;
-    legacy.configuration.reward.brakeChangeWeight = 0.25;
-    const before = JSON.stringify(legacy);
-    const migrated = readTrainingDocument(legacy);
-    expect(migrated.model).toEqual(legacy.model);
-    expect(migrated.configuration.reward).toEqual({ ...config.reward, pedalChangeWeight: throttleChangeWeight });
-    expect(readTrainingDocument(migrated)).toEqual(migrated);
-    expect(JSON.stringify(legacy)).toBe(before);
-});
-
-it('requires a valid pedal-change weight in new checkpoints', () => {
-    const document = emptyTrainingDocument();
-    for (const weight of [-1, 1.01, Infinity, NaN]) {
-        document.configuration.reward.pedalChangeWeight = weight;
-        expect(() => readTrainingDocument(document)).toThrow(/configuration/);
+    expect(current.configuration).not.toHaveProperty('reward');
+    expect(current.configuration.learning).not.toHaveProperty('cqlAlpha');
+    expect(readTrainingDocument(JSON.parse(JSON.stringify(current)))).toEqual(current);
+    for (const reward of [
+        { referenceTiming: 'live-phrase-speed-profile', timingWeight: 1, speedTolerance: 20, progressWeight: 100,
+            progressLimit: 0.02, steeringChangeWeight: 0.05, pedalChangeWeight: 0.05, pedalReversalWindowMs: 500, totalLimit: 10 },
+        { speedTolerance: 20, accelerationTolerance: 3, timingWeight: 175 },
+        { throttleChangeWeight: 0.175, brakeChangeWeight: 0.25, timingWeight: 0 },
+        { speedWeight: 1, pedalWeight: 100, yawWindowMs: 1000, yawDeadband: 0.05, yawPenalty: 0.4 },
+        { proximityScale: 3, lineWeight: 100, lineDistanceTolerance: 10, lineSmoothingMs: 500 },
+        { timingWeight: 'invalid', speedTolerance: 0, steeringChangeWeight: -1, pedalReversalWindowMs: null, customPenalty: 100 },
+        null,
+    ]) {
+        const learning = { ...current.configuration.learning, cqlAlpha: 0.25 };
+        const legacy = { ...current, configuration: { ...current.configuration, learning, reward } };
+        const before = JSON.stringify(legacy);
+        const migrated = readTrainingDocument(legacy);
+        expect(migrated.configuration).not.toHaveProperty('reward');
+        expect(migrated).toEqual(current);
+        expect(JSON.stringify(legacy)).toBe(before);
     }
-    delete (document.configuration.reward as Partial<typeof document.configuration.reward>).pedalChangeWeight;
-    expect(() => readTrainingDocument(document)).toThrow(/configuration/);
-});
-
-it.each(['throttleChangeWeight', 'brakeChangeWeight'])('rejects an invalid legacy %s', (key) => {
-    const document = emptyTrainingDocument();
-    const { pedalChangeWeight, pedalReversalWindowMs, ...settings } = document.configuration.reward;
-    const reward = { ...settings, throttleChangeWeight: pedalChangeWeight, brakeChangeWeight: pedalChangeWeight, [key]: -1 };
-    expect(() => readTrainingDocument({ ...document, configuration: { ...document.configuration, reward } })).toThrow(/configuration/);
-});
-
-it('defaults the pedal reversal window to 500 ms and preserves a configured value', () => {
-    const document = emptyTrainingDocument();
-    expect(document.configuration.reward.pedalReversalWindowMs).toBe(500);
-    document.configuration.reward.pedalReversalWindowMs = 270.5;
-    expect(readTrainingDocument(document)).toEqual(document);
-});
-
-it('requires a positive finite pedal reversal window in new checkpoints', () => {
-    const document = emptyTrainingDocument();
-    for (const windowMs of [0, -1, Infinity, NaN, 1e6 + 1]) {
-        document.configuration.reward.pedalReversalWindowMs = windowMs;
-        expect(() => readTrainingDocument(document)).toThrow(/configuration/);
-    }
-    delete (document.configuration.reward as Partial<typeof document.configuration.reward>).pedalReversalWindowMs;
-    expect(() => readTrainingDocument(document)).toThrow(/configuration/);
 });
 
 it.each([false, true])('loads a model saved before the throttle exploration speed limit (trained=%s)', (trained) => {
@@ -1080,24 +1022,10 @@ it.each([false, true])('rejects legacy shift cooldown settings (trained=%s)', (t
     expect(() => readTrainingDocument(document)).toThrow(/configuration/);
 });
 
-it('requires the Live Phrases reward encoding and rejects earlier aggression calculations without migration', () => {
-    const document: any = emptyTrainingDocument();
-    expect(document.configuration.reward.referenceTiming).toBe('live-phrase-speed-profile');
-    delete document.configuration.reward.referenceTiming;
-    expect(() => readTrainingDocument(document)).toThrow(/configuration/);
-    for (const encoding of ['speed-window', 'pedal-event-speed-profile']) {
-        document.configuration.reward.referenceTiming = encoding;
-        expect(() => readTrainingDocument(document)).toThrow(/configuration/);
-    }
-});
-
-it('omits instability settings and rejects model JSON that still includes them', () => {
+it.each(['speed-window', 'pedal-event-speed-profile', null])('rejects an incompatible legacy speed encoding %s', (referenceTiming) => {
     const document = emptyTrainingDocument();
-    for (const key of ['yawWindowMs', 'yawDeadband', 'yawPenalty']) {
-        expect(document.configuration.reward).not.toHaveProperty(key);
-    }
-    Object.assign(document.configuration.reward, { yawWindowMs: 1000, yawDeadband: 0.05, yawPenalty: 0.4 });
-    expect(() => readTrainingDocument(document)).toThrow(/configuration/);
+    const configuration = { ...document.configuration, reward: { referenceTiming } };
+    expect(() => readTrainingDocument({ ...document, configuration })).toThrow(/configuration/);
 });
 
 it.each([
@@ -1105,10 +1033,6 @@ it.each([
     (c: any) => { c.memory.features = ['referenceOffset']; },
     (c: any) => { c.observation.referenceFrame = 'car-local-right-forward-up'; },
     (c: any) => { c.observation.referenceOffsetScale = 20; },
-    (c: any) => { c.reward.proximityScale = 3; },
-    (c: any) => { c.reward.lineWeight = c.reward.progressWeight; delete c.reward.progressWeight; },
-    (c: any) => { c.reward.lineDistanceTolerance = 10; },
-    (c: any) => { c.reward.lineSmoothingMs = 500; },
 ])('rejects removed reference-error model settings without migration %#', (change) => {
     const document = emptyTrainingDocument();
     expect(document.configuration.observation.features).not.toContain('referenceOffset');
@@ -1141,9 +1065,6 @@ it.each([
     (c: any) => { c.actions.planTimesSeconds = [0, 1, 0.5]; },
     (c: any) => { c.actions.outputs.reverse(); },
     (c: any) => { c.learning.pedalExplorationSigma = 0; },
-    (c: any) => { c.reward.speedTolerance = 0; },
-    (c: any) => { c.reward.accelerationTolerance = 3; },
-    (c: any) => { c.reward.progressWeight = -1; },
     (c: any) => { c.learning.steeringExplorationSigma = Number.MIN_VALUE; },
     (c: any) => { c.learning.actorRate = NaN; },
     (c: any) => { c.aggression = 101; },

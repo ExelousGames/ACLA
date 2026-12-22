@@ -2,7 +2,6 @@ import type { CircuitMapBinSample, CircuitMapDto } from 'views/circuit-maps/circ
 import type { StandardTelemetrySample } from 'views/live-session/live-session-types';
 import { detectDrivingOffTrack } from './driving-off-track';
 import { drivingReward, readDrivingObservation } from './driving-observation';
-import { cloneConfig } from './driving-model-config';
 import { circuitMapFixture, trainingFixture } from './training-fixtures';
 
 const wheels = ['front_left', 'front_right', 'rear_left', 'rear_right'] as const;
@@ -155,17 +154,17 @@ it.each([
     expect(reward.onTrack).toBe(0);
 });
 
-it('awards on-track lap crossings and clamps the combined positive reward', () => {
+it('awards on-track credit and forward progress when crossing the finish line', () => {
     const { observation } = trainingFixture();
-    const before = { ...observation, normalizedPosition: 0.999, offTrack: false };
-    const after = { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.001, speed: 110 };
-    expect(drivingReward(before, after).onTrack).toBeCloseTo(0.2);
-    const config = cloneConfig();
-    config.reward.totalLimit = 0.1;
-    expect(drivingReward(before, after, config).total).toBe(0.1);
+    const before = { ...observation, normalizedPosition: 0.999, offTrack: false, speed: 120 };
+    const after = { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.001 };
+    const reward = drivingReward(before, after);
+    expect(reward.onTrack).toBeCloseTo(0.2);
+    expect(reward.progress).toBeCloseTo(0.025);
+    expect(reward.total).toBeCloseTo(0.225, 6);
 });
 
-it('stops charging on re-entry or unavailable detection, and respects the total reward limit', () => {
+it('stops charging on re-entry or unavailable detection', () => {
     const { observation } = trainingFixture();
     const before = { ...observation, offTrack: true };
     for (const offTrack of [false, null]) {
@@ -173,7 +172,17 @@ it('stops charging on re-entry or unavailable detection, and respects the total 
         expect(reward.offTrack).toBe(0);
         expect(reward.offTrackDetected).toBe(offTrack);
     }
-    const config = cloneConfig();
-    config.reward.totalLimit = 0.5;
-    expect(drivingReward(before, { ...before, capturedAt: 1200, measuredAt: 1200 }, config).total).toBe(-0.5);
+});
+
+it('caps the combined penalty at −10 while preserving each cost when blocked off track', () => {
+    const { observation } = trainingFixture();
+    const before = { ...observation, offTrack: true, speed: 0, localVelocity: [0, 0, 0] as [number, number, number] };
+    const after = { ...before, capturedAt: 2500, measuredAt: 2500 };
+    const blockedMotion = { vertical: -2.55, horizontal: 0 };
+    const reward = drivingReward(before, after, undefined, undefined, undefined, blockedMotion);
+    expect(reward.offTrack).toBeCloseTo(-7.5);
+    expect(reward.timing).toBeCloseTo(-1.5);
+    expect(reward.progress).toBeCloseTo(-0.375);
+    expect(reward.blockedMotion).toEqual(blockedMotion);
+    expect(reward.total).toBe(-10);
 });
