@@ -6,13 +6,13 @@ import { drivingCameraShaders } from './driving-camera-shaders';
 import { drivingLearningShaders, drivingPlanStateTargetStride } from './driving-learning-shaders';
 import { drivingSacShaders, sacCurrentGearLimitOffset, sacPolicySampleFloats } from './driving-sac-shaders';
 import { drivingQrSacShaders, QR_SAMPLE_FLOATS } from './driving-qr-sac-shaders';
-import { CQL_CANDIDATES, CQL_CHANNELS, drivingCqlShaders } from './driving-cql-shaders';
+import { drivingIqlShaders, iqlHiddenFloats } from './driving-iql-shaders';
 import { drivingRecordedImitationShaders } from './driving-recorded-imitation-shaders';
 import { drivingNormalizationShaders } from './driving-normalization-shaders';
 import { drivingUpdateShaders } from './driving-update-shaders';
 import type { DrivingPlanStateTarget, GearAvailability, PlanStepCredit, PolicyModelState, PolicyWeights, RecordedImitationTransition, RecordedRewardedTransition } from './driving-policy';
 import { DRIVING_PLAN_STATE_OUTPUTS, drivingMotionControlWeightRows, drivingPlanControlCount, drivingPlanOutputCount, drivingPlanStepOutputCount,
-    DRIVING_QR_QUANTILES, drivingCqlWeightCount, drivingQrCriticWeightCount, drivingQrPlanCriticWeightCount, drivingQrStepUnits,
+    DRIVING_QR_QUANTILES, drivingIqlWeightCount, drivingQrCriticWeightCount, drivingQrPlanCriticWeightCount, drivingQrStepUnits,
     encodeDrivingPlanState, recordedPlanOrigin, type RecordedPlanCalibration } from './driving-plan-state';
 import { assembleDrivingInput } from './driving-policy-input';
 import type { DrivingAction } from './driving-observation';
@@ -35,10 +35,10 @@ export interface GpuPolicyPass {
 }
 
 type GpuWorkspace = Map<string, GPUBuffer>;
-type CqlBuffers = { online: GPUBuffer; targets: GPUBuffer };
+type IqlBuffers = { online: GPUBuffer; targets: GPUBuffer };
 type GradientBatch = { samples: number; mode: 'live' }
     | { samples: number; mode: 'recorded-imitation'; trainEncoder: boolean; pending: RecordedImitationTransition[] }
-    | { samples: number; mode: 'cql'; cql: CqlBuffers; pending: RecordedRewardedTransition[] }
+    | { samples: number; mode: 'iql'; iql: IqlBuffers; pending: RecordedRewardedTransition[] }
     | { samples: number; mode: 'qr-sac'; critics: GPUBuffer; targets: GPUBuffer; pending: RecordedRewardedTransition[] };
 type GradientBatchMode = GradientBatch['mode'];
 type RecordedBatch = Exclude<GradientBatch, { mode: 'live' }>;
@@ -66,8 +66,6 @@ export class DrivingGpuModel {
     private training: GpuWorkspace = new Map();
     // Recorded training reuses packed buffers. Live decisions need their own single-sample leases.
     private recordedCurrent: GpuWorkspace = new Map();
-    private recordedNext: GpuWorkspace = new Map();
-    private recordedTarget: GpuWorkspace = new Map();
     private recordedOriginTarget: GpuWorkspace = new Map();
     private sequence?: GradientBatch;
     private readbacks = new Map<number, GPUBuffer>();
@@ -82,7 +80,7 @@ export class DrivingGpuModel {
     private logStds: GPUBuffer;
     private criticWeights: GPUBuffer;
     private targetCriticWeights: GPUBuffer;
-    private cql?: CqlBuffers;
+    private iql?: IqlBuffers;
     private recordedMotionWeights?: GPUBuffer;
     private recordedCalibration?: RecordedPlanCalibration;
     private recordedScales?: GPUBuffer;
@@ -112,9 +110,9 @@ export class DrivingGpuModel {
         this.logStds = this.upload(state.sac.logStds);
         this.criticWeights = this.upload(state.sac.criticWeights.flat());
         this.targetCriticWeights = this.upload(state.sac.targetCriticWeights.flat());
-        if (state.cql) {
-            const { qWeights, targetQWeights } = state.cql;
-            this.cql = { online: this.upload(qWeights.flat()), targets: this.upload(targetQWeights.flat()) };
+        if (state.iql) {
+            const { qWeights, targetQWeights, valueWeights } = state.iql;
+            this.iql = { online: this.upload([...qWeights, ...valueWeights].flat()), targets: this.upload(targetQWeights.flat()) };
         }
         if (state.recordedMotionWeights && state.recordedPlanCalibration) {
             this.recordedMotionWeights = this.upload(state.recordedMotionWeights.flat());
@@ -209,7 +207,7 @@ export class DrivingGpuModel {
     private async compile() {
         const shaders = { ...drivingGruShaders(this.config), ...drivingCameraShaders(this.config),
             ...drivingLearningShaders(this.config), ...drivingSacShaders(this.config), ...drivingUpdateShaders(this.config),
-            ...drivingRecordedImitationShaders(this.config), ...drivingQrSacShaders(this.config), ...drivingCqlShaders(this.config),
+            ...drivingRecordedImitationShaders(this.config), ...drivingQrSacShaders(this.config), ...drivingIqlShaders(this.config),
             ...(this.cameraNormWeights ? drivingNormalizationShaders(this.config) : {}) };
         if (!this.motionControlWeights) {
             delete shaders.planForecastActions;
@@ -363,8 +361,8 @@ export class DrivingGpuModel {
         this.beginGradientBatch({ mode: 'live', samples: 0 });
     }
 
-    private seedRecordedNetworks(size: number, planOutputs: number, stepUnits = 0) {
-        const initial = new Array<number>(2 * size);
+    private seedRecordedNetworks(count: number, size: number, planOutputs: number, stepUnits = 0) {
+        const initial = new Array<number>(count * size);
         const limit = this.config.learning.weightLimit;
         let offset = 0;
         const layer = (inputs: number, outputs: number) => {
@@ -374,7 +372,7 @@ export class DrivingGpuModel {
                 initial[offset++] = 0;
             }
         };
-        for (let twin = 0; twin < 2; twin++) {
+        for (let network = 0; network < count; network++) {
             layer(this.hidden + drivingPlanControlCount(this.config), this.hidden);
             layer(this.hidden, planOutputs);
             if (stepUnits) {
@@ -387,15 +385,16 @@ export class DrivingGpuModel {
         return initial;
     }
 
-    private createCql(): CqlBuffers {
-        const size = drivingCqlWeightCount(this.config);
-        const initial = this.seedRecordedNetworks(size, 1 + this.config.actions.planTimesSeconds.length);
-        return { online: this.upload(initial), targets: this.upload(initial) };
+    private createIql(): IqlBuffers {
+        const size = drivingIqlWeightCount(this.config);
+        const initial = this.seedRecordedNetworks(3, size, 1 + this.config.actions.planTimesSeconds.length);
+        // Only the two Q networks have Polyak targets. V follows them by expectile regression.
+        return { online: this.upload(initial), targets: this.upload(initial.slice(0, 2 * size)) };
     }
 
-    beginRecordedCqlSequence(calibration: RecordedPlanCalibration) {
+    beginRecordedIqlSequence(calibration: RecordedPlanCalibration) {
         this.configureRecordedPlan(calibration);
-        this.beginGradientBatch({ mode: 'cql', samples: 0, cql: this.cql ?? this.createCql(), pending: [] });
+        this.beginGradientBatch({ mode: 'iql', samples: 0, iql: this.iql ?? this.createIql(), pending: [] });
     }
 
     beginRecordedQrSacSequence(calibration: RecordedPlanCalibration) {
@@ -403,7 +402,7 @@ export class DrivingGpuModel {
         const size = drivingQrCriticWeightCount(this.config);
         let critics = this.criticWeights, targets = this.targetCriticWeights;
         if (critics.size !== 2 * size * 4) {
-            const initial = this.seedRecordedNetworks(size, DRIVING_QR_QUANTILES, drivingQrStepUnits(this.config));
+            const initial = this.seedRecordedNetworks(2, size, DRIVING_QR_QUANTILES, drivingQrStepUnits(this.config));
             critics = this.upload(initial);
             targets = this.upload(initial);
             // Upgrade a plan-only QR checkpoint on the GPU. Keep both originals intact until commit.
@@ -439,7 +438,7 @@ export class DrivingGpuModel {
     private parameters(batch: GradientBatch) {
         if (batch.mode === 'live') return this.liveParameters();
         if (batch.mode === 'recorded-imitation') return this.recordedPlanParameters(batch.trainEncoder);
-        if (batch.mode === 'cql') return [...this.recordedPlanParameters(true), this.parameter('cqlCriticGradient', batch.cql.online)];
+        if (batch.mode === 'iql') return [...this.recordedPlanParameters(true), this.parameter('iqlCriticGradient', batch.iql.online)];
         return [...this.recordedPlanParameters(true), this.parameter('qrCriticGradient', batch.critics),
             this.parameter('logStdGradient', this.logStds)];
     }
@@ -460,9 +459,9 @@ export class DrivingGpuModel {
         if (commit && sequence.mode !== 'live' && sequence.pending.length) this.submitRecordedBatch(sequence);
         this.sequence = undefined;
         if (!commit || !sequence.samples) {
-            if (sequence.mode === 'cql' && sequence.cql !== this.cql) {
-                this.destroy(sequence.cql.online);
-                this.destroy(sequence.cql.targets);
+            if (sequence.mode === 'iql' && sequence.iql !== this.iql) {
+                this.destroy(sequence.iql.online);
+                this.destroy(sequence.iql.targets);
             }
             if (sequence.mode === 'qr-sac' && sequence.critics !== this.criticWeights) {
                 this.destroy(sequence.critics);
@@ -473,9 +472,9 @@ export class DrivingGpuModel {
         this.assertReady();
         const commands = this.device.createCommandEncoder();
         const stats = this.applyGradients(commands, this.parameters(sequence), sequence.samples, sequence.mode);
-        if (sequence.mode === 'cql') {
-            // CQL has its own target critics and leaves the SAC checkpoint untouched.
-            const { online, targets } = sequence.cql;
+        if (sequence.mode === 'iql') {
+            // IQL has its own target critics and leaves the SAC checkpoint untouched.
+            const { online, targets } = sequence.iql;
             this.dispatch(commands, 'sacTargetUpdate', [online, targets, stats], Math.ceil(targets.size / (4 * 64)));
         } else if (sequence.mode !== 'recorded-imitation') {
             const [critics, targets] = sequence.mode === 'qr-sac'
@@ -483,7 +482,7 @@ export class DrivingGpuModel {
             this.updateTargets(commands, stats, critics, targets);
         }
         this.device.queue.submit([commands.finish()]);
-        if (sequence.mode === 'cql') this.cql = sequence.cql;
+        if (sequence.mode === 'iql') this.iql = sequence.iql;
         if (sequence.mode === 'qr-sac' && sequence.critics !== this.criticWeights) {
             this.destroy(this.criticWeights);
             this.destroy(this.targetCriticWeights);
@@ -606,8 +605,8 @@ export class DrivingGpuModel {
         this.queueRecordedSample(this.sequence, sample);
     }
 
-    learnRecordedCql(sample: RecordedRewardedTransition) {
-        if (this.sequence?.mode !== 'cql') throw new Error('Begin a recorded CQL batch before training.');
+    learnRecordedIql(sample: RecordedRewardedTransition) {
+        if (this.sequence?.mode !== 'iql') throw new Error('Begin a recorded IQL batch before training.');
         this.queueRecordedSample(this.sequence, sample);
     }
 
@@ -618,9 +617,8 @@ export class DrivingGpuModel {
         // Keep collecting across CPU decode chunks, but never across optimizer updates.
         sequence.pending.push(sample);
         let capacity = this.config.recordedGpuBatchSize;
-        if (sequence.mode === 'cql') {
-            // Each candidate needs a projection per head. Split large dispatches without changing the optimizer batch.
-            const bytes = CQL_CHANNELS * (this.config.actions.planTimesSeconds.length + 1) * this.hidden * 4;
+        if (sequence.mode === 'iql') {
+            const bytes = iqlHiddenFloats(this.config) * 4;
             capacity = Math.min(capacity, Math.floor(this.device.limits.maxStorageBufferBindingSize / bytes));
         }
         if (sequence.pending.length >= capacity) this.submitRecordedBatch(sequence);
@@ -668,7 +666,7 @@ export class DrivingGpuModel {
                 this.recordedScales!, controlOutputGradient], Math.ceil(this.outputs / 64), samples);
         }
         const criticGradient = sequence.mode === 'qr-sac' ? this.qrGradients(commands, pass, sequence, targets, controlOutputGradient, inputs)
-            : sequence.mode === 'cql' ? this.cqlGradients(commands, pass, sequence, targets, controlOutputGradient) : undefined;
+            : sequence.mode === 'iql' ? this.iqlGradients(commands, pass, sequence, targets, controlOutputGradient) : undefined;
         if (sequence.mode !== 'recorded-imitation' || sequence.trainEncoder) {
             const upstream = this.scratch(this.training, 'upstream', samples * this.hidden * 4);
             this.dispatch(commands, 'recordedPlanHiddenGradient', [control.weights, motion.weights,
@@ -693,67 +691,43 @@ export class DrivingGpuModel {
         }));
     }
 
-    private packRecordedReturns(data: Float32Array, stride: number, pending: readonly RecordedRewardedTransition[]) {
-        const steps = this.config.actions.planTimesSeconds.length;
-        const endpoints = pending.map(({ reward, discount, next, stepRewards, stepDiscounts }, index) => {
+    private packRecordedReturns(stride: number, pending: readonly RecordedRewardedTransition[]) {
+        const data = new Float32Array(pending.length * stride);
+        pending.forEach(({ reward, stepRewards, stepDiscounts }, index) => {
             const start = index * stride;
-            // A long plan's discount can underflow even when the last interval still bootstraps.
-            const endpoint = stepRewards.length === steps && (discount || stepDiscounts[steps - 1]) ? next : undefined;
-            data.set([reward, endpoint ? discount : 0], start);
+            // Each head gets [reward, discount]. Only interior steps have a successor.
+            data[start] = reward;
             stepRewards.forEach((r, step) => {
                 data[start + 2 + step * 2] = r;
-                data[start + 3 + step * 2] = step + 1 === stepRewards.length && !endpoint ? 0 : stepDiscounts[step];
+                if (step + 1 < stepRewards.length) data[start + 3 + step * 2] = stepDiscounts[step];
             });
-            return endpoint;
         });
-        // Pad terminal rows with their own inputs only if another row needs a bootstrap.
-        return endpoints.some(Boolean)
-            ? endpoints.map((next, i) => assembleDrivingInput(next ?? pending[i].input, this.config)) : undefined;
+        return data;
     }
 
-    private cqlGradients(commands: GPUCommandEncoder, pass: GpuPolicyPass,
-        { cql, pending }: Extract<GradientBatch, { mode: 'cql' }>, measured: GPUBuffer, control: GPUBuffer) {
-        const { online, targets } = cql;
+    private iqlGradients(commands: GPUCommandEncoder, pass: GpuPolicyPass,
+        { iql, pending }: Extract<GradientBatch, { mode: 'iql' }>, measured: GPUBuffer, control: GPUBuffer) {
+        const { online, targets } = iql;
         const steps = this.config.actions.planTimesSeconds.length, heads = 1 + steps, samples = pending.length;
         const buffer = (name: string, count: number) => this.scratch(this.training, name, samples * count * 4);
-        const states = buffer('cqlStates', this.hidden * 2);
-        const planStride = (CQL_CANDIDATES + 1) * steps * 4;
-        const plans = buffer('cqlPlans', planStride);
-        const proposals = new Float32Array(samples * planStride);
-        const hidden = buffer('cqlHidden', CQL_CHANNELS * heads * this.hidden);
-        const values = buffer('cqlValues', CQL_CHANNELS * heads);
-        const errors = buffer('cqlErrors', CQL_CHANNELS * heads);
-        const deltas = buffer('cqlDeltas', CQL_CHANNELS * heads * this.hidden);
-        const transition = buffer('cqlTransition', 2 * heads);
-        const data = new Float32Array(samples * 2 * heads);
-        const following = this.packRecordedReturns(data, 2 * heads, pending);
-        pending.forEach(({ plan }, index) => {
-            // Slots 0 and 1 are replay and policy. Draw independent uniform alternatives
-            // only over measured controls. The final slot is the next observation's policy.
-            for (let p = 2; p < CQL_CANDIDATES; p++) {
-                for (let step = 0; step < plan.length; step++) {
-                    const offset = index * planStride + (p * steps + step) * 4;
-                    proposals[offset] = this.random() * 2 - 1;
-                    proposals[offset + 1] = this.random() * 2 - 1;
-                    proposals[offset + 2] = Number(this.random() < 0.5);
-                    proposals[offset + 3] = 1 - proposals[offset + 2];
-                }
-            }
-        });
-        this.device.queue.writeBuffer(plans, 0, proposals);
-        this.device.queue.writeBuffer(transition, 0, data);
-        // The endpoint contributes detached target Q estimates only. Terminal rows ignore it.
-        const endpoint = following ? this.encodeForward(commands, this.recordedNext, following) : pass;
-        this.copyRecordedStates(commands, states, pass, endpoint);
-        this.dispatch(commands, 'cqlPlans', [pass.outputs, endpoint.outputs, measured, plans], Math.ceil(steps / 64), samples);
-        this.dispatch(commands, 'cqlHidden', [online, targets, states, plans, hidden], Math.ceil(CQL_CHANNELS * this.hidden / 64), samples);
-        this.dispatch(commands, 'cqlValues', [online, targets, hidden, values], Math.ceil(CQL_CHANNELS * heads / 64), samples);
-        this.dispatch(commands, 'cqlLoss', [values, transition, measured, errors], Math.ceil(heads / 64), samples);
-        this.dispatch(commands, 'cqlDeltas', [online, hidden, errors, deltas], Math.ceil(CQL_CHANNELS * this.hidden / 64), samples);
-        this.dispatch(commands, 'cqlCriticGradient', [states, plans, hidden, errors, deltas,
-            this.parameter('cqlCriticGradient', online).gradient, pass.count], Math.ceil(online.size / (64 * 4)));
-        this.dispatch(commands, 'cqlActorGradient', [online, plans, deltas, control], Math.ceil(steps / 64), samples);
-        return { critics: online, deltas, shader: 'cqlEncoderGradient' };
+        const states = buffer('iqlStates', this.hidden);
+        const policy = buffer('iqlPolicyPlan', steps * 4);
+        const hidden = buffer('iqlHidden', iqlHiddenFloats(this.config));
+        const values = buffer('iqlValues', 7 * heads);
+        const errors = buffer('iqlErrors', 5 * heads);
+        const deltas = buffer('iqlDeltas', 5 * heads * this.hidden);
+        const transition = buffer('iqlTransition', 2 * heads);
+        this.device.queue.writeBuffer(transition, 0, this.packRecordedReturns(2 * heads, pending));
+        this.copyRecordedStates(commands, states, pass);
+        this.dispatch(commands, 'iqlPolicyPlan', [pass.outputs, measured, policy], Math.ceil(steps / 64), samples);
+        this.dispatch(commands, 'iqlHidden', [online, targets, states, measured, policy, hidden], Math.ceil(7 * this.hidden / 64), samples);
+        this.dispatch(commands, 'iqlValues', [online, targets, hidden, values], Math.ceil(7 * heads / 64), samples);
+        this.dispatch(commands, 'iqlLoss', [values, transition, measured, errors], Math.ceil(heads / 64), samples);
+        this.dispatch(commands, 'iqlDeltas', [online, hidden, errors, deltas], Math.ceil(5 * this.hidden / 64), samples);
+        this.dispatch(commands, 'iqlCriticGradient', [states, measured, hidden, errors, deltas,
+            this.parameter('iqlCriticGradient', online).gradient, pass.count], Math.ceil(online.size / (64 * 4)));
+        this.dispatch(commands, 'iqlActorGradient', [online, policy, deltas, control], Math.ceil(steps / 64), samples);
+        return { critics: online, deltas, shader: 'iqlEncoderGradient' };
     }
 
     private qrGradients(commands: GPUCommandEncoder, pass: GpuPolicyPass,
@@ -762,33 +736,28 @@ export class DrivingGpuModel {
         const steps = this.config.actions.planTimesSeconds.length, samples = pending.length;
         const heads = steps + 1, units = this.hidden + steps * drivingQrStepUnits(this.config);
         const buffer = (name: string, count: number) => this.scratch(this.training, name, samples * count * 4);
-        const states = buffer('qrStates', this.hidden * 3);
-        const plans = buffer('qrPlans', steps * QR_SAMPLE_FLOATS * 3);
+        const states = buffer('qrStates', this.hidden * 2);
+        const plans = buffer('qrPlans', steps * QR_SAMPLE_FLOATS * 2);
         const hidden = buffer('qrHidden', 6 * units);
         const values = buffer('qrValues', heads * 6 * DRIVING_QR_QUANTILES);
         const errors = buffer('qrErrors', heads * (2 * DRIVING_QR_QUANTILES + 2));
         const deltas = buffer('qrDeltas', 3 * units);
-        const stride = 2 * heads + 6 * steps;
-        const data = new Float32Array(samples * stride);
-        const following = this.packRecordedReturns(data, stride, pending);
+        const stride = 2 * heads + 3 * steps;
+        const data = this.packRecordedReturns(stride, pending);
         for (let index = 0; index < samples; index++) {
             const start = index * stride + 2 * heads;
-            for (let step = 0; step < steps; step++) {
-                const [a, b, c, d] = this.sacPolicyNoise();
+            for (let step = 0; step < pending[index].plan.length; step++) {
+                const [a, b] = this.sacPolicyNoise(1);
                 data.set([a, b, this.random()], start + step * 3);
-                data.set([c, d, this.random()], start + (steps + step) * 3);
             }
         }
         const transition = buffer('qrTransition', stride);
         this.device.queue.writeBuffer(transition, 0, data);
-        const next = following ? this.encodeForward(commands, this.recordedNext, following) : pass;
-        // Interior continuations use the target encoding at the origin and the replay prefix.
-        // Both target passes reuse the corresponding online pass's raw images.
-        const endpoint = following ? this.encodeForward(commands, this.recordedTarget, following, { target: true }, next) : pass;
+        // Interior steps use the target encoder on the same observation and replay prefix.
         const origin = pending.some(sample => sample.plan.length > 1)
             ? this.encodeForward(commands, this.recordedOriginTarget, inputs, { target: true }, pass) : pass;
-        this.copyRecordedStates(commands, states, pass, endpoint, origin);
-        this.dispatch(commands, 'qrSample', [pass.outputs, next.outputs, this.logStds, measured, transition, plans], 1, samples);
+        this.copyRecordedStates(commands, states, pass, origin);
+        this.dispatch(commands, 'qrSample', [pass.outputs, this.logStds, measured, transition, plans], 1, samples);
         this.dispatch(commands, 'qrHidden', [critics, targets, states, plans, hidden], Math.ceil(6 * units / 64), samples);
         this.dispatch(commands, 'qrValues', [critics, targets, hidden, values], Math.ceil(heads * 6 * DRIVING_QR_QUANTILES / 64), samples);
         this.dispatch(commands, 'qrLoss', [values, plans, transition, errors, measured], heads, samples);
@@ -810,8 +779,8 @@ export class DrivingGpuModel {
         this.learnSacTransition(pass, next, target);
     }
 
-    private sacPolicyNoise() {
-        return Array.from({ length: 2 * DRIVING_ANALOG_AXES }, () => {
+    private sacPolicyNoise(actionCount: number) {
+        return Array.from({ length: actionCount * DRIVING_ANALOG_AXES }, () => {
             const radius = Math.sqrt(-2 * Math.log(Math.max(1e-12, this.random())));
             return radius * Math.cos(2 * Math.PI * this.random());
         });
@@ -853,7 +822,7 @@ export class DrivingGpuModel {
                     weight * sampleWeight, gearWeight * sampleWeight, criticShare * sampleWeight,
                     drivingGearIndex(samplingGears.max) + 1, drivingGearIndex(target.nextGears.max) + 1,
                     action.pedal, action.steering, drivingGearIndex(action.gear),
-                    ...this.sacPolicyNoise()]);
+                    ...this.sacPolicyNoise(2)]);
                 const values = this.scratch(this.training, `sacTransition${index}`, data.byteLength);
                 this.device.queue.writeBuffer(values, 0, data);
                 return { values, step, gears };
@@ -1054,11 +1023,11 @@ export class DrivingGpuModel {
     async weights(): Promise<PolicyWeights> {
         const target = this.targetEncoder;
         const recordedMotionWeights = this.recordedPlanTrained ? this.recordedMotionWeights : undefined;
-        const cql = this.cql;
+        const iql = this.iql;
         const values = await this.download([this.cameraConvolutionWeights, this.cameraProjectionWeights, this.gruWeights, this.outputWeights,
             ...(this.cameraNormWeights ? [this.cameraNormWeights] : []), ...(this.gruNormWeights ? [this.gruNormWeights] : []),
             ...(this.motionControlWeights ? [this.motionControlWeights] : []), ...(recordedMotionWeights ? [recordedMotionWeights] : []),
-            ...(cql ? [cql.online, cql.targets] : []), this.logStds, this.criticWeights, this.targetCriticWeights,
+            ...(iql ? [iql.online, iql.targets] : []), this.logStds, this.criticWeights, this.targetCriticWeights,
             target.cameraConvolutionWeights, target.cameraProjectionWeights, target.gruWeights,
             ...(target.cameraNormWeights ? [target.cameraNormWeights] : []), ...(target.gruNormWeights ? [target.gruNormWeights] : [])]);
         if (!values.every(Number.isFinite)) throw new Error('Invalid GPU model weights; the checkpoint was not saved.');
@@ -1077,11 +1046,11 @@ export class DrivingGpuModel {
         const motionControlWeights = this.motionControlWeights
             ? matrix(drivingMotionControlWeightRows(this.config), drivingPlanControlCount(this.config)) : undefined;
         const recordedMotion = recordedMotionWeights ? matrix(drivingMotionControlWeightRows(this.config), this.hidden + 1) : undefined;
-        const cqlSize = drivingCqlWeightCount(this.config);
-        const cqlWeights = cql && { qWeights: matrix(2, cqlSize), targetQWeights: matrix(2, cqlSize) };
+        const iqlSize = drivingIqlWeightCount(this.config);
+        const iqlWeights = iql && { qWeights: matrix(2, iqlSize), valueWeights: matrix(1, iqlSize), targetQWeights: matrix(2, iqlSize) };
         const logStds = Array.from(values.subarray(offset, offset + this.logStds.size / 4)); offset += logStds.length;
         const criticSize = this.criticWeights.size / 8;
-        return { ...encoder, ...(motionControlWeights && { motionControlWeights }), ...(cqlWeights && { cql: cqlWeights }),
+        return { ...encoder, ...(motionControlWeights && { motionControlWeights }), ...(iqlWeights && { iql: iqlWeights }),
             ...(recordedMotion && this.recordedCalibration && {
                 recordedMotionWeights: recordedMotion, recordedPlanCalibration: [...this.recordedCalibration] as const,
             }),
@@ -1098,8 +1067,7 @@ export class DrivingGpuModel {
         this.disposed = true;
         this.buffers.forEach((buffer) => buffer.destroy()); this.buffers.clear();
         this.bindGroups.clear(); this.idlePasses = []; this.training.clear(); this.readbacks.clear();
-        this.recordedCurrent.clear(); this.recordedNext.clear(); this.recordedTarget.clear();
-        this.recordedOriginTarget.clear();
+        this.recordedCurrent.clear(); this.recordedOriginTarget.clear();
         this.passWorkspaces = new WeakMap();
         this.sequence = undefined;
         this.device.destroy();

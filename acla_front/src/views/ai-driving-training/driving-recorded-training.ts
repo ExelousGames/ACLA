@@ -4,7 +4,7 @@ import type { PreparedRecordedManeuver, RecordedTrainingMethod } from './driving
 import { calibrateRecordedPlan } from './driving-plan-state';
 import { readPreparedRecordedInput, type PreparedRecordedSamples } from './driving-prepared-samples';
 import type { RecordedInputReads } from './driving-recorded-input-archive';
-import { eligibleRecordedSamples, interleaveRecordedSamples, recordedLabelBalance, recordedSamplingCategory,
+import { eligibleRecordedSamples, interleaveRecordedSamples, recordedLabelBalance, recordedSamplingCategories, recordedSampleWeight,
     type RecordedLabelBalance } from './recorded-driving-balance';
 
 export { prepareRecordedTraining, type PreparedRecordedManeuver, type RecordedTrainingMethod } from './driving-prepare-recorded-training';
@@ -19,9 +19,8 @@ const readRecordedPlan: Decode<RecordedImitationTransition> = async (frames, { i
 
 const readRewardedPlan: Decode<RecordedRewardedTransition> = async (frames, maneuver, reads) => {
     if (!('reward' in maneuver)) throw new Error('Recorded reinforcement learning needs measured returns for each plan.');
-    const { next, reward, discount, stepRewards, stepDiscounts } = maneuver;
-    return { ...await readRecordedPlan(frames, maneuver, reads), reward, discount, stepRewards, stepDiscounts,
-        ...(next && { next: await readPreparedRecordedInput(frames, next, reads) }) };
+    const { reward, discount, stepRewards, stepDiscounts } = maneuver;
+    return { ...await readRecordedPlan(frames, maneuver, reads), reward, discount, stepRewards, stepDiscounts };
 };
 
 function decodeChunk<T>(frames: Frames, maneuvers: readonly PreparedRecordedManeuver[], decode: Decode<T>) {
@@ -37,22 +36,23 @@ function successPercent(config: DrivingModelConfig, method: RecordedTrainingMeth
 export function eligibleRecordedManeuvers(frames: Frames, maneuvers: readonly PreparedRecordedManeuver[],
     config: DrivingModelConfig, method: RecordedTrainingMethod, onBalance?: (balance: RecordedLabelBalance) => void) {
     const candidates = maneuvers.map(maneuver => {
-        const { clipLabel, clipId, recordingId, clipOutcome } = frames[maneuver.input.frame];
-        return { ...maneuver, clipOutcome, category: recordedSamplingCategory(clipLabel), clipId: clipId ?? recordingId };
+        const { clipLabels, clipLabel, clipId, recordingId, clipOutcome } = frames[maneuver.input.frame];
+        return { ...maneuver, clipOutcome, categories: recordedSamplingCategories(clipLabels, clipLabel), clipId: clipId ?? recordingId };
     });
     const { recordedSamplingWeights } = config;
+    const labeled = candidates.some(sample => sample.clipOutcome !== undefined);
+    const percent = successPercent(config, method, labeled);
     let selected: typeof candidates | undefined;
     try {
-        const labeled = candidates.some(sample => sample.clipOutcome !== undefined);
         if (method === 'direct-imitation' && labeled && !candidates.some(sample =>
-            sample.clipOutcome === 'success' && recordedSamplingWeights[sample.category] > 0)) {
+            sample.clipOutcome === 'success' && recordedSampleWeight(sample, recordedSamplingWeights) > 0)) {
             throw new Error('Imitation learning needs a successful clip with a positive sampling weight. Label a successful clip and prepare the samples again.');
         }
-        selected = eligibleRecordedSamples(candidates, recordedSamplingWeights, successPercent(config, method, labeled));
+        selected = eligibleRecordedSamples(candidates, recordedSamplingWeights, percent);
         return selected;
     } finally {
         // Keep the available counts visible even if the requested outcome mix cannot be selected.
-        onBalance?.(recordedLabelBalance(candidates, selected, recordedSamplingWeights));
+        onBalance?.(recordedLabelBalance(candidates, selected, recordedSamplingWeights, percent));
     }
 }
 
@@ -106,8 +106,8 @@ export class RecordedPlanTraining {
             const committed = this.method === 'direct-imitation'
                 ? await this.trainBatch(batch, active, readRecordedPlan, (initial, remaining) =>
                     this.policy.trainRecordedImitationAsync(initial, active, remaining, this.calibration))
-                : await this.trainBatch(batch, active, readRewardedPlan, (initial, remaining) => this.method === 'cql'
-                    ? this.policy.trainRecordedCqlAsync(initial, active, remaining, this.calibration)
+                : await this.trainBatch(batch, active, readRewardedPlan, (initial, remaining) => this.method === 'iql'
+                    ? this.policy.trainRecordedIqlAsync(initial, active, remaining, this.calibration)
                     : this.policy.trainRecordedQrSacAsync(initial, active, remaining, this.calibration));
             if (!active()) return;
             if (!committed) throw new Error('Could not finish a recorded plan training batch.');

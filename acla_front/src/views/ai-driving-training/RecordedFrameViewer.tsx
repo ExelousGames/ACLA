@@ -3,7 +3,9 @@ import { createPortal } from 'react-dom';
 import type { VideoSample } from 'mediabunny';
 import { isDesktopGame, type DesktopGame } from 'contexts/DesktopGameContext';
 import { recordedReplayIntervalMs, type DrivingModelConfig } from './driving-model-config';
-import type { OpenPreparedClipWriter } from './driving-prepared-clips';
+import type { OpenPreparedClipWriter, PreparedClipSelection } from './driving-prepared-clips';
+import { recordedClipLabels, type RecordedClipLabels } from './recorded-clip-labels';
+import { recordedSamplingCategories } from './recorded-driving-balance';
 import { extractRecordings, type RecordedExtractionPosition } from './recorded-extraction-pool';
 import { DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH, RecordedDrivingVision,
     type DrivingVisionFrame } from './driving-vision';
@@ -37,6 +39,7 @@ export interface RecordedReplayFrame {
     telemetrySourceId?: string;
     startsRange?: boolean;
     clipLabel?: string;
+    clipLabels?: RecordedClipLabels;
     clipOutcome?: RecordedClipOutcome;
     /** Identifies the original video interval, including across replay gaps. */
     clipId?: string;
@@ -60,8 +63,8 @@ export interface RecordedReplayPosition {
 export type { RecordedExtractionPosition } from './recorded-extraction-pool';
 export interface RecordedFrameViewerHandle {
     countTrainingClips(): number;
-    trainingClipLabels(): (string | null)[];
-    extractionSelection(): { sessions: string[]; excluded: string[] };
+    trainingClipLabels(): string[];
+    extractionSelection(): PreparedClipSelection;
     replay(consume: (frame: RecordedDrivingFrame) => Promise<void>, signal: AbortSignal,
         onProgress?: (position: RecordedReplayPosition) => void): Promise<void>;
     extract(openWriter: OpenPreparedClipWriter, signal: AbortSignal,
@@ -98,6 +101,9 @@ const fileLabel = (file: File) => file.webkitRelativePath || file.name;
 const folderRelativePath = (file: File) => fileLabel(file).replace(/^[^/]+\//, '');
 const annotationLabel = (item: ListedAnnotation) => item.folderPath ?? item.name;
 const sessionKey = (item: TrainingAnnotation) => item.sessionKey ?? item.id;
+const clipAnnotations = (selection: TrainingSelection) => selection.ranges ?? [{
+    labels: selection.fullRecordingLabels, label: selection.fullRecordingLabel, outcome: selection.fullRecordingOutcome,
+}];
 function outcomeSummary({ ranges, fullRecordingOutcome }: TrainingSelection) {
     const counts = { success: 0, failed: 0, unspecified: 0 };
     for (const { outcome } of ranges ?? [{ outcome: fullRecordingOutcome }]) counts[outcome ?? 'unspecified']++;
@@ -465,7 +471,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                 checkAbort(active);
                 const item = queued[recordingIndex];
                 const { telemetryUrl, videoUrl, selection } = item;
-                const { ranges, fullRecordingLabel, fullRecordingOutcome } = selection;
+                const { ranges, fullRecordingLabels, fullRecordingLabel, fullRecordingOutcome } = selection;
                 const replayGame = selection.game ?? inferRecordedGame(selection.telemetryFileName);
                 const name = annotationLabel(item);
                 try {
@@ -486,7 +492,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                         const scheduled = new Map<number, ScheduledReplayFrame>();
                         const inclusiveEnd = Math.min(videoDuration, recording.durationSeconds);
                         const clips = (ranges ?? [{ start: overlap.start, end: inclusiveEnd, label: fullRecordingLabel,
-                            outcome: fullRecordingOutcome }]).map((range) => {
+                            labels: fullRecordingLabels, outcome: fullRecordingOutcome }]).map((range) => {
                             const start = Math.max(range.start, overlap.start), end = Math.min(range.end, inclusiveEnd);
                             const clipId = JSON.stringify([videoUrl, telemetryUrl,
                                 ranges === null ? null : [range.start, range.end]]);
@@ -497,7 +503,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                                 if (target) target.count++;
                                 else scheduled.set(time, { count: 1, rowIndex });
                             }
-                            return { requests, clipLabel: range.label, clipOutcome: range.outcome, clipId, ...bounds };
+                            return { requests, clipLabel: range.label, clipLabels: range.labels, clipOutcome: range.outcome, clipId, ...bounds };
                         });
                         const totalFrames = clips.reduce((total, clip) => total + clip.requests.length, 0);
                         let processedFrames = 0;
@@ -590,9 +596,10 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
     useImperativeHandle(ref, () => ({
         countTrainingClips,
         trainingClipLabels: () => Array.from(new Set(queued.flatMap(({ selection }) =>
-            (selection.ranges ?? [{ label: selection.fullRecordingLabel }]).map(({ label }) => label?.trim() || null)))),
+            clipAnnotations(selection).flatMap(({ labels, label }) => recordedSamplingCategories(labels, label))))),
         extractionSelection: () => ({
             sessions: queued.map(sessionKey),
+            annotations: new Map(queued.map(item => [sessionKey(item), clipAnnotations(item.selection)])),
             excluded: annotations.filter(item => !included.includes(item.id)).map(sessionKey),
         }),
         replay,
@@ -740,9 +747,13 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
     const saveSelection = async () => {
         const bridge = window.recordedTrainingRanges;
         if (!canSave || !bridge || !selectionKey || !draft) return;
-        const fullRecordingLabel = draft.ranges === null ? draft.fullRecordingLabel?.trim() : undefined;
+        const fullRecordingLabels = draft.ranges === null ? recordedClipLabels(draft.fullRecordingLabels, draft.fullRecordingLabel) : {};
         const fullRecordingOutcome = draft.ranges === null ? draft.fullRecordingOutcome : undefined;
-        const changes: TrainingRangeDraft = { ranges: draft.ranges, ...(fullRecordingLabel ? { fullRecordingLabel } : {}),
+        const ranges = draft.ranges?.map(({ label, labels, ...range }) => {
+            const normalized = recordedClipLabels(labels, label);
+            return Object.keys(normalized).length ? { ...range, labels: normalized } : range;
+        }) ?? null;
+        const changes: TrainingRangeDraft = { ranges, ...(Object.keys(fullRecordingLabels).length && { fullRecordingLabels }),
             ...(fullRecordingOutcome && { fullRecordingOutcome }),
             ...(draft.game !== undefined ? { game: draft.game } : {}) };
         const persist = annotation ? () => bridge.update(annotation.id, changes)
@@ -915,7 +926,8 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                 overlap={session ? alignedRange(duration, session) : null} gearShifts={gearShifts}
                 disabled={locked || !duration} dirty={dirty} canSave={canSave}
                 playhead={playhead} seek={seek}
-                change={({ ranges, fullRecordingLabel, fullRecordingOutcome }) => editSelection({ ranges, fullRecordingLabel, fullRecordingOutcome })}
+                change={({ ranges, fullRecordingLabels, fullRecordingOutcome }) =>
+                    editSelection({ ranges, fullRecordingLabels, fullRecordingLabel: undefined, fullRecordingOutcome })}
                 save={() => { void saveSelection(); }} />}
             <h3>Driving vision inspection</h3>
             <div className="recorded-settings">

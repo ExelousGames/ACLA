@@ -1,6 +1,8 @@
-import type { DrivingObservationMetadata } from './driving-observation';
+import { signedPedalValue } from './driving-control-changes';
+import { drivingControllerAction, type DrivingObservationMetadata } from './driving-observation';
 import { RECORDED_PLAN_TARGET_TOLERANCE_MS } from './driving-plan-training';
 import type { DrivingPolicy } from './driving-policy';
+import type { RecordedClipLabels } from './recorded-clip-labels';
 import { recordedForecastTimes, recordedReplayIntervalMs,
     type DrivingModelConfig } from './driving-model-config';
 
@@ -31,9 +33,15 @@ export function isConsecutiveRecordedObservation(previous: DrivingObservationMet
 }
 
 type RecordedTiming = Pick<DrivingObservationMetadata, 'capturedAt' | 'measuredAt' | 'normalizedPosition'>;
-export function isConsecutiveRecordedTiming(previous: RecordedTiming, current: RecordedTiming, { runtime }: DrivingModelConfig): boolean {
+export function isConsecutiveRecordedTiming(previous: RecordedTiming, current: RecordedTiming, config: DrivingModelConfig): boolean {
+    const captureLimit = recordedReplayIntervalMs(config.runtime.controlIntervalMs) + RECORDED_PLAN_TARGET_TOLERANCE_MS;
+    return validRecordedTransition(previous, current, config, captureLimit);
+}
+
+function validRecordedTransition(previous: RecordedTiming, current: RecordedTiming, { runtime }: DrivingModelConfig,
+    captureLimit = Infinity): boolean {
     const maxTransitionMs = runtime.maxTransitionSeconds * 1000;
-    const maxCaptureGapMs = Math.min(maxTransitionMs, recordedReplayIntervalMs(runtime.controlIntervalMs) + RECORDED_PLAN_TARGET_TOLERANCE_MS);
+    const maxCaptureGapMs = Math.min(maxTransitionMs, captureLimit);
     const elapsed = current.capturedAt - previous.capturedAt;
     const telemetryGap = current.measuredAt - previous.measuredAt;
     const roundoff = 4 * Number.EPSILON * Math.max(Math.abs(current.capturedAt), Math.abs(previous.capturedAt));
@@ -49,13 +57,14 @@ export interface RecordedPlanOrigin {
     observation: Pick<DrivingObservationMetadata, 'capturedAt'>;
     consecutive: boolean;
     clipLabel?: string;
+    clipLabels?: RecordedClipLabels;
     recordingId?: string;
     clipId?: string;
     videoSeconds?: number;
     sampleSeconds?: number;
     clipStartSeconds?: number;
     clipEndSeconds?: number;
-    /** Null marks a current capture without three consecutive predecessors. */
+    /** Only real captures with three consecutive predecessors can start a plan. */
     historyStart: number | null;
 }
 
@@ -64,6 +73,54 @@ type RecordedReplayFrame = { replayRole: 'history' } | RecordedPlanOrigin;
 const RECORDED_SAMPLE_SECONDS = 5;
 export const RECORDED_SAMPLE_STRIDE_SECONDS = 0.1;
 const SAMPLE_TIME_TOLERANCE_SECONDS = 1e-7;
+
+type TrainingTarget = { sampleSeconds?: number; observation: DrivingObservationMetadata };
+
+/** An empty list means no ticks were skipped. Null breaks the plan at an unfillable gap. */
+export function interpolateRecordedTrainingTargets(from: TrainingTarget, to: TrainingTarget, config: DrivingModelConfig): TrainingTarget[] | null {
+    const start = from.sampleSeconds, end = to.sampleSeconds;
+    if (start === undefined || end === undefined || end - start <= RECORDED_SAMPLE_STRIDE_SECONDS + SAMPLE_TIME_TOLERANCE_SECONDS) return [];
+    const a = from.observation, b = to.observation;
+    if (a.session !== b.session || a.reference !== b.reference || !validRecordedTransition(a, b, config)
+        || a.gearAvailable === false || b.gearAvailable === false) return null;
+
+    const targets: TrainingTarget[] = [];
+    const ticks = Math.round((end - start) / RECORDED_SAMPLE_STRIDE_SECONDS);
+    const fromPedal = signedPedalValue(a.controls), toPedal = signedPedalValue(b.controls);
+    for (let tick = 1; tick < ticks; tick++) {
+        const sampleSeconds = start + tick * RECORDED_SAMPLE_STRIDE_SECONDS;
+        const at = sampleSeconds * 1000;
+        if (at <= a.measuredAt || at >= b.measuredAt) return null;
+        const t = (at - a.measuredAt) / (b.measuredAt - a.measuredAt);
+        // Cubic smoothstep stays between the measured endpoints. Blend the signed
+        // pedal so a throttle-to-brake transition passes through coasting.
+        const weight = t * t * (3 - 2 * t);
+        const blend = (left: number, right: number) => left + (right - left) * weight;
+        const vector = (left: number[], right: number[]): [number, number, number] =>
+            [blend(left[0], right[0]), blend(left[1], right[1]), blend(left[2], right[2])];
+        let normalizedPosition = null;
+        if (a.normalizedPosition !== null && b.normalizedPosition !== null) {
+            // Preserve the rate of lap progress through the start/finish line.
+            let delta = b.normalizedPosition - a.normalizedPosition;
+            if (Math.abs(delta) > 0.5) delta -= Math.sign(delta);
+            normalizedPosition = a.normalizedPosition + delta * t;
+            if (normalizedPosition < 0) normalizedPosition++;
+            if (normalizedPosition >= 1) normalizedPosition--;
+        }
+        targets.push({ sampleSeconds, observation: {
+            session: a.session, context: a.context, reference: a.reference, aggression: a.aggression,
+            featureEncoding: a.featureEncoding, features: [], speedTargets: null,
+            capturedAt: at, measuredAt: at, normalizedPosition,
+            // Keep the last measured gear until an actual change is observed.
+            gear: a.gear, gearAvailable: a.gearAvailable,
+            controls: drivingControllerAction({ pedal: blend(fromPedal, toPedal), steering: blend(a.controls.steering, b.controls.steering) }),
+            speed: blend(a.speed, b.speed), localVelocity: vector(a.localVelocity, b.localVelocity),
+            gForce: vector(a.gForce, b.gForce), yawRate: blend(a.yawRate, b.yawRate), rpm: blend(a.rpm, b.rpm),
+            offTrack: a.offTrack === b.offTrack ? a.offTrack : null,
+        } });
+    }
+    return targets;
+}
 
 type WindowOrigin = { index: number; frame: RecordedPlanOrigin };
 type RecordedSampleWindow = {

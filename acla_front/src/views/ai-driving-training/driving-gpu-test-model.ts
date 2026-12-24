@@ -1,6 +1,6 @@
 import { DrivingGpuModel, GpuPolicyPass } from './driving-gpu-model';
 import type { DrivingPolicyInput } from './driving-memory';
-import { drivingCqlWeightCount, drivingQrCriticWeightCount, DRIVING_PLAN_STATE_OUTPUTS, drivingPlanStepOutputCount, recordedPlanOrigin, type RecordedPlanCalibration } from './driving-plan-state';
+import { drivingIqlWeightCount, drivingQrCriticWeightCount, DRIVING_PLAN_STATE_OUTPUTS, drivingPlanStepOutputCount, recordedPlanOrigin, type RecordedPlanCalibration } from './driving-plan-state';
 import type { PolicyWeights } from './driving-policy';
 
 /** GPU boundary stub for UI/coordination tests in jsdom. Returns preset output
@@ -19,7 +19,7 @@ export function mockDrivingGpu() {
             ...(state.recordedPlanCalibration && { recordedPlanCalibration: state.recordedPlanCalibration }),
             ...(state.motionControlWeights && { motionControlWeights: state.motionControlWeights }),
             sac: state.sac,
-            ...(state.cql && { cql: state.cql }),
+            ...(state.iql && { iql: state.iql }),
         };
         const bias = config.network.hiddenUnits;
         const stride = drivingPlanStepOutputCount(config);
@@ -28,7 +28,7 @@ export function mockDrivingGpu() {
         const pendingControlSteps = new Set<number>();
         let pendingRecorded: number | undefined;
         let pendingQr = false;
-        let pendingCql = false;
+        let pendingIql = false;
         let pendingCalibration: RecordedPlanCalibration;
         const decode = (input: DrivingPolicyInput, recordedPlan: boolean) => {
             const output = weights.outputWeights.map((row) => row[bias]);
@@ -72,12 +72,12 @@ export function mockDrivingGpu() {
                 pendingCalibration = calibration;
             }),
             learnRecordedQrSac: jest.fn(() => { if (pendingRecorded !== undefined) pendingRecorded++; }),
-            beginRecordedCqlSequence: jest.fn((calibration: RecordedPlanCalibration) => {
-                pendingCql = true;
+            beginRecordedIqlSequence: jest.fn((calibration: RecordedPlanCalibration) => {
+                pendingIql = true;
                 pendingRecorded = 0;
                 pendingCalibration = calibration;
             }),
-            learnRecordedCql: jest.fn(() => { if (pendingRecorded !== undefined) pendingRecorded++; }),
+            learnRecordedIql: jest.fn(() => { if (pendingRecorded !== undefined) pendingRecorded++; }),
             beginRecordedImitationSequence: jest.fn((calibration: RecordedPlanCalibration) => {
                 pendingRecorded = 0;
                 pendingCalibration = calibration;
@@ -89,10 +89,10 @@ export function mockDrivingGpu() {
                     pendingControlSteps.forEach(changeLiveControl);
                 }
                 if (commit && pendingRecorded) {
-                    if (pendingCql) {
-                        const row = () => new Array<number>(drivingCqlWeightCount(config)).fill(0);
-                        weights.cql ??= { qWeights: [row(), row()], targetQWeights: [row(), row()] };
-                        weights.cql.qWeights[0][0] += pendingRecorded * 0.00001;
+                    if (pendingIql) {
+                        const row = () => new Array<number>(drivingIqlWeightCount(config)).fill(0);
+                        weights.iql ??= { qWeights: [row(), row()], targetQWeights: [row(), row()], valueWeights: [row()] };
+                        weights.iql.qWeights[0][0] += pendingRecorded * 0.00001;
                     }
                     if (pendingQr) {
                         const size = drivingQrCriticWeightCount(config);
@@ -112,7 +112,7 @@ export function mockDrivingGpu() {
                 pendingControlSteps.clear();
                 pendingRecorded = undefined;
                 pendingQr = false;
-                pendingCql = false;
+                pendingIql = false;
             }),
             release: jest.fn((pass: GpuPolicyPass) => { pass.released = true; }),
             finishTraining: jest.fn(async () => undefined),

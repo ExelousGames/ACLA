@@ -2,7 +2,7 @@ const fs = require('fs/promises');
 const path = require('path');
 const { randomUUID } = require('crypto');
 
-// A 64-step model with independent QR critics, targets and retained CQL weights can exceed 96 MiB.
+// A 64-step model with independent QR critics, targets and retained IQL weights can exceed 96 MiB.
 const MAX_MODEL_BYTES = 128 * 1024 * 1024;
 
 function validateDocument(json) {

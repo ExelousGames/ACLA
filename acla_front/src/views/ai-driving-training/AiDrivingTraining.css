@@ -53,8 +53,15 @@
 .driving-settings legend { padding: 0 6px; font-size: 14px; }
 .driving-settings input:disabled { opacity: .4; }
 .driving-settings > .driving-settings-fields { max-width: 432px; }
-.driving-sampling-fields, .driving-settings-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr)); gap: 12px; }
-.driving-sampling-fields label, .driving-recorded-batch label, .driving-settings-fields label { display: grid; grid-template-rows: 1fr auto; gap: 6px; font-size: 12px; }
+.driving-settings-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr)); gap: 12px; }
+.driving-recorded-batch label, .driving-settings-fields label { display: grid; grid-template-rows: 1fr auto; gap: 6px; font-size: 12px; }
+.driving-sampling-weights h3 { margin: 18px 0 0; font-size: 15px; }
+.driving-sampling-group { min-width: 0; border: 0; border-top: 1px solid #3a414d; margin: 14px 0 0; padding: 10px 0 0; }
+.driving-sampling-group legend { padding: 0 10px 0 0; color: #c1cad4; font-size: 13px; font-weight: 600; }
+.driving-sampling-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 235px), 1fr)); gap: 6px 24px; }
+.driving-sampling-fields label { display: grid; align-items: center; grid-template-columns: 1fr 72px auto; gap: 6px; font-size: 12px; }
+.driving-sampling-fields label span:last-child { color: #a3adb7; }
+.driving-sampling-fields input[aria-invalid="true"] { border-color: #ed9d76; }
 .driving-sampling-fields input, .driving-recorded-batch input, .driving-settings-fields input { box-sizing: border-box; min-width: 0; width: 100%; padding: 8px; border: 1px solid #3a414d; border-radius: 6px; background: #232934; color: #edf3f2; color-scheme: dark; }
 .driving-sampling-fields input:focus-visible, .driving-recorded-batch input:focus-visible, .driving-settings-fields input:focus-visible { outline: 2px solid #00e676; outline-offset: 3px; }
 .driving-option { display: flex; align-items: center; gap: 11px; width: fit-content; min-height: 32px; margin-top: 8px; font-size: 15px; font-weight: 600; cursor: pointer; }
@@ -164,6 +171,8 @@
 .driving-label-balance { margin-top: 18px; padding: 14px; border: 1px solid #3a414d; border-radius: 8px; font-size: 12px; }
 .driving-label-balance[data-warning="true"] { border-color: #d5a34570; background: #d5a34508; }
 .driving-label-balance h3 { margin: 0; font-size: 15px; }
+.driving-label-total { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
+.driving-label-total span { color: #c1cad4; font-variant-numeric: tabular-nums; }
 .driving-label-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-top: 8px; line-height: 1.5; }
 .driving-label-summary strong { border-radius: 20px; padding: 2px 10px; color: #321d02; background: #f4ad40; font-size: 11px; }
 .driving-training .driving-label-scroll { margin-top: 10px; max-height: min(18rem, 45vh); overflow: auto; color-scheme: dark; }
@@ -174,8 +183,11 @@
 .driving-label-scroll th { font-weight: 500; }
 .driving-label-scroll th:first-child { text-align: left; }
 .driving-label-scroll td:last-child { white-space: nowrap; color: #a3adb7; }
+.driving-label-category { background: #1b212c; }
+.driving-label-category th { font-weight: 600; color: #edf3f2; }
+.driving-label-category td:last-child { color: #f7c574; white-space: normal; }
 .driving-label-scroll [data-status="ok"] td:last-child { color: #61e8a3; }
-.driving-label-scroll :is([data-status="missing"], [data-status="low"]) td:last-child span {
+.driving-label-scroll :is([data-status="missing"], [data-status="filtered"], [data-status="low"]) td:last-child span {
     display: inline-block; padding: 1px 8px; border-radius: 20px; background: #d5a34520; color: #f7c574;
 }
 .driving-training button { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; border: 1px solid #3a414d; border-radius: 6px; background: #232934; color: #edf3f2; font-size: 12px; padding: 9px 13px; cursor: pointer; line-height: 1.4; }

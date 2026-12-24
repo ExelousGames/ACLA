@@ -10,9 +10,11 @@ const { registerSessionVideo } = require('../../../electron/session-video');
 // Jest 27 defaults to the browser bundle. Electron resolves the Node export with FilePathSource.
 jest.mock('mediabunny', () => jest.requireActual('mediabunny/dist/bundles/mediabunny.node.cjs'));
 
-jest.mock('../../data/recorded-training-labels.json', () => [
-    'Warmup', 'Configured corner', 'Switch lane left', 'Switch lane right', 'Decreasing radius corner',
-]);
+jest.mock('../../data/recorded-training-labels.json', () => ({
+    cornerType: ['Configured corner', 'Multi-apex corner'],
+    cornerAngle: ['Decreasing radius corner'],
+    action: ['Warmup', 'Switch lane left', 'Switch lane right', 'Recover from wall contact'],
+}));
 
 let directory;
 let handlers;
@@ -231,13 +233,13 @@ it('saves and reloads independent annotations with both filenames', async () => 
     const second = path.join(directory, 'second.mp4');
     await Promise.all([fs.writeFile(first, 'video one'), fs.writeFile(second, 'video two')]);
     const selected = { version: 2, videoFileName: 'first.webm', telemetryFileName: 'acc.jsonl', game: 'acc',
-        ranges: [{ start: 1, end: 3, label: 'Configured corner' }, { start: 1, end: 3 },
-            { start: 2, end: 3.5, label: 'Switch lane left' }, { start: 3.5, end: 5, label: 'Switch lane right' },
+        ranges: [{ start: 1, end: 3, labels: { cornerType: 'Configured corner' } }, { start: 1, end: 3 },
+            { start: 2, end: 3.5, labels: { action: 'Switch lane left' } }, { start: 3.5, end: 5, labels: { action: 'Switch lane right' } },
             { start: 5, end: 6 }] };
-    const other = { ...selected, videoFileName: 'second.mp4', game: 'iracing', ranges: null, fullRecordingLabel: 'Warmup' };
+    const other = { ...selected, videoFileName: 'second.mp4', game: 'iracing', ranges: null, fullRecordingLabels: { action: 'Warmup' } };
     await expect(call('training-read', first)).resolves.toBeNull();
     const draft = { ...selected,
-        ranges: [{ ...selected.ranges[0], label: '  configured corner ' },
+        ranges: [{ start: 1, end: 3, label: '  configured corner ' },
             { ...selected.ranges[1], label: ' ' }, ...selected.ranges.slice(2, 4), { ...selected.ranges[4], label: 'Shift down' }] };
     await expect(call('training-write', first, telemetry, draft)).resolves.toMatchObject({ selection: selected });
     await call('training-write', second, telemetry, other);
@@ -254,16 +256,25 @@ it('saves and reloads independent annotations with both filenames', async () => 
         .rejects.toThrow('Training range labels must be text');
     await expect(call('training-write', first, telemetry, { ...selected, game: 'unknown' }))
         .rejects.toThrow('Choose a recognized simulator');
-    const largeRanges = Array.from({ length: 2000 }, () => ({
-        start: 1.2345678901234567e-100, end: 2.3456789012345678e-100, label: 'Decreasing radius corner',
-    }));
-    await expect(call('training-write', first, telemetry, { ranges: largeRanges }))
-        .rejects.toThrow('Training annotation is too large');
     expect(JSON.parse(await fs.readFile(`${first}.training-ranges.json`, 'utf8'))).toEqual(selected);
     expect(await fs.readFile(first, 'utf8')).toBe('video one');
     expect(await fs.readFile(second, 'utf8')).toBe('video two');
     await expect(call('training-write', telemetry, telemetry, selected)).rejects.toThrow('Choose a local video');
     await expect(handlers['session-video-training-write']({ ...event, senderFrame: {} }, first, telemetry, selected)).rejects.toThrow('main workspace');
+});
+
+it('supports 2,000 fully labeled clips and rejects excess ranges and oversized files', async () => {
+    const video = path.join(directory, 'long.mp4');
+    await fs.writeFile(video, 'video');
+    const labels = { cornerType: 'Multi-apex corner', cornerAngle: 'Decreasing radius corner', action: 'Recover from wall contact' };
+    const ranges = Array.from({ length: 2000 }, () => ({
+        start: 1.2345678901234567e-100, end: 2.3456789012345678e-100, labels, outcome: 'success',
+    }));
+    await call('training-write', video, telemetry, { ranges });
+    await expect(call('training-write', video, telemetry, { ranges: [...ranges, ranges[0]] })).rejects.toThrow('Invalid training range file');
+    expect((await call('training-read', video)).ranges).toEqual(ranges);
+    await fs.appendFile(`${video}.training-ranges.json`, ' '.repeat(1024 * 1024));
+    await expect(call('training-read', video)).rejects.toThrow('Invalid training range file');
 });
 
 it('keeps session keys across restarts and source edits while renewing media access', async () => {
@@ -308,7 +319,7 @@ it('edits renamed annotations in place and streams byte ranges for video seeking
     expect(name).toBe('turns.json');
     expect(selection).toMatchObject({ videoFileName: 'camera.webm', telemetryFileName: 'acc.jsonl', game: 'iracing',
         ranges: [{ start: 1, end: 2 }] });
-    expect(selection.ranges[0]).not.toHaveProperty('label');
+    expect(selection.ranges[0]).not.toHaveProperty('labels');
     expect(JSON.parse(await fs.readFile(annotation, 'utf8')).ranges[0].label).toBe('Clean corner');
     const ranges = [{ start: 2, end: 3, label: 'Clean corner' }, { start: 2.5, end: 3.5 }];
     const updated = { ...selection, ranges: [{ start: 2, end: 3 }, ranges[1]] };
@@ -337,27 +348,32 @@ it('edits renamed annotations in place and streams byte ranges for video seeking
     }
 });
 
-it('persists a full recording label and clears it when clips are selected', async () => {
+it('migrates a full recording label and clears it when clips are selected', async () => {
     const video = path.join(directory, 'aligned.mp4');
     await fs.writeFile(video, 'video');
     await expect(call('training-write', video, telemetry, { ranges: null, fullRecordingLabel: 'Cornering' }))
         .resolves.toHaveProperty('selection', { version: 2, videoFileName: 'aligned.mp4', telemetryFileName: 'acc.jsonl', ranges: null });
     const { id, selection } = await call('training-write', video, telemetry, { ranges: null, fullRecordingLabel: '  Warmup ' });
-    expect(selection.fullRecordingLabel).toBe('Warmup');
+    expect(selection.fullRecordingLabels).toEqual({ action: 'Warmup' });
+    expect(selection).not.toHaveProperty('fullRecordingLabel');
     await expect(call('training-read', video)).resolves.toEqual(selection);
     await expect(call('training-update', id, { ranges: null })).resolves.toMatchObject({ selection: { ranges: null } });
-    expect(await call('training-read', video)).not.toHaveProperty('fullRecordingLabel');
-    await call('training-update', id, { ranges: null, fullRecordingLabel: selection.fullRecordingLabel });
-    await call('training-update', id, { ranges: [{ start: 0, end: 1 }], fullRecordingLabel: selection.fullRecordingLabel });
-    expect(await call('training-read', video)).not.toHaveProperty('fullRecordingLabel');
+    expect(await call('training-read', video)).not.toHaveProperty('fullRecordingLabels');
+    await call('training-update', id, { ranges: null, fullRecordingLabels: selection.fullRecordingLabels });
+    await call('training-update', id, { ranges: [{ start: 0, end: 1 }], fullRecordingLabels: selection.fullRecordingLabels });
+    expect(await call('training-read', video)).not.toHaveProperty('fullRecordingLabels');
 });
 
 it('round-trips independent clip outcomes and rejects invalid changes without replacing the saved selection', async () => {
     const video = path.join(directory, 'outcomes.mp4');
     await fs.writeFile(video, 'video');
-    const ranges = [{ start: 0, end: 1, label: 'Warmup', outcome: 'success' },
+    const labels = { cornerType: 'Configured corner', cornerAngle: 'Decreasing radius corner', action: 'Switch lane right' };
+    const ranges = [{ start: 0, end: 1, labels, outcome: 'success' },
         { start: 1, end: 2, outcome: 'failed' }, { start: 2, end: 3 }];
-    const { id, selection } = await call('training-write', video, telemetry, { ranges });
+    const { id, selection } = await call('training-write', video, telemetry, { ranges: [
+        { ...ranges[0], label: 'Warmup', labels: { ...labels, action: '  switch LANE right  ' } },
+        { ...ranges[1], labels: { cornerAngle: ' ' } }, ranges[2],
+    ] });
     expect(selection.ranges).toEqual(ranges);
     await expect(call('training-read', video)).resolves.toEqual(selection);
     await expect(call('training-write', video, telemetry, { ranges: [{ start: 1, end: 2, outcome: 'maybe' }] }))
@@ -365,7 +381,7 @@ it('round-trips independent clip outcomes and rejects invalid changes without re
     await expect(call('training-update', id, { ranges: null, fullRecordingOutcome: 1 })).rejects.toThrow('Training clip outcome');
     await expect(call('training-read', video)).resolves.toEqual(selection);
 
-    const full = { ranges: null, fullRecordingLabel: 'Warmup', fullRecordingOutcome: 'failed' };
+    const full = { ranges: null, fullRecordingLabels: labels, fullRecordingOutcome: 'failed' };
     await call('training-update', id, full);
     await expect(call('training-read', video)).resolves.toEqual({ ...selection, ...full });
     await call('training-update', id, { ranges: null });
@@ -376,12 +392,25 @@ it('round-trips independent clip outcomes and rejects invalid changes without re
     await expect(call('training-read', video)).resolves.toEqual(selection);
 });
 
-it('keeps training ranges when ignoring obsolete timing metadata', async () => {
+it('rejects misplaced and malformed clip labels without overwriting valid annotations', async () => {
+    const video = path.join(directory, 'categories.mp4');
+    await fs.writeFile(video, 'video');
+    const { id, selection } = await call('training-write', video, telemetry, { ranges: null, fullRecordingLabels: { action: 'Warmup' } });
+    for (const labels of [{ action: 'Configured corner' }, { cornerType: 'Warmup' }, { cornerAngle: 'Unknown' },
+        { action: 42 }, { outcome: 'success' }, ['Warmup'], null]) {
+        await expect(call('training-update', id, { ranges: null, fullRecordingLabels: labels })).rejects.toThrow(/label/);
+        await expect(call('training-write', video, telemetry, { ranges: [{ start: 0, end: 1, labels }] })).rejects.toThrow(/label/);
+    }
+    await expect(call('training-read', video)).resolves.toEqual(selection);
+});
+
+it('migrates legacy clip labels and drops obsolete timing metadata only on save', async () => {
     const video = path.join(directory, 'camera.webm');
     const annotation = `${video}.training-ranges.json`;
-    const ranges = [{ start: 1, end: 2, label: 'Warmup' }];
+    const ranges = [{ start: 1, end: 2, labels: { cornerAngle: 'Decreasing radius corner' }, outcome: 'failed' }];
     const selection = { version: 2, videoFileName: 'camera.webm', telemetryFileName: 'acc.jsonl', ranges };
-    const legacy = { ...selection, offsetSeconds: -0.2, timerAlignment: { field: 'Graphics_current_time' } };
+    const legacy = { ...selection, ranges: [{ start: 1, end: 2, label: 'Decreasing radius corner', outcome: 'failed' }],
+        offsetSeconds: -0.2, timerAlignment: { field: 'Graphics_current_time' } };
     await Promise.all([fs.writeFile(video, 'video'), fs.writeFile(annotation, JSON.stringify(legacy))]);
 
     await expect(call('training-read', video)).resolves.toEqual(selection);

@@ -45,7 +45,7 @@ export async function extractRecording(job: ExtractionJob, models: RecordedDrivi
         const videoDuration = await track.computeDuration();
         const recordingEnd = Math.max(videoDuration, session.durationSeconds);
         const ranges = selection.ranges ?? [{ start: 0, end: recordingEnd,
-            label: selection.fullRecordingLabel, outcome: selection.fullRecordingOutcome }];
+            label: selection.fullRecordingLabel, labels: selection.fullRecordingLabels, outcome: selection.fullRecordingOutcome }];
         const sink = new VideoSampleSink(track);
         let canvas: OffscreenCanvas | undefined;
         for (let index = 0; index < ranges.length; index++) {
@@ -58,7 +58,8 @@ export async function extractRecording(job: ExtractionJob, models: RecordedDrivi
             // Media grants change on restart. Keep overlapping clips linked across extraction runs.
             await writer.beginClip({ recordingId: id, recordingName: name,
                 sourceId: job.videoSourceId ?? videoUrl, telemetrySourceId: job.telemetrySourceId ?? telemetryUrl,
-                clipId: JSON.stringify([id, index]), clipLabel: range.label, clipOutcome: range.outcome, startSeconds, endSeconds,
+                clipId: JSON.stringify([id, index]), clipLabel: range.label, clipLabels: range.labels, clipOutcome: range.outcome,
+                startSeconds, endSeconds,
                 session: { ...session, id, rows } });
             if (startSeconds > videoDuration) continue;
             const duration = Math.min(endSeconds, videoDuration) - startSeconds;

@@ -70,23 +70,6 @@
   "recordedBatchSize": 8,
   "recordedGpuBatchSize": 1,
   "recordedEpochCount": 10,
-  "recordedSamplingWeights": {
-    "Warmup": 4,
-    "Shift down": 7.5,
-    "Shift up": 7.5,
-    "Overtake": 4,
-    "Defend": 4,
-    "Traffic": 4,
-    "Recover from wall contact": 4,
-    "Recover off track": 4,
-    "Avoid wall": 4,
-    "Reverse back": 4,
-    "Pit entry": 4,
-    "Pit exit": 4,
-    "Switch lane left": 0,
-    "Switch lane right": 0,
-    "Unlabeled": 45
-  },
   "runtime": {
     "telemetryMaxAgeMs": 500,
     "visionMaxAgeMs": 1500,

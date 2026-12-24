@@ -1,24 +1,30 @@
-[
-  "Warmup",
-  "Overtake",
-  "Defend",
-  "Traffic",
-  "Recover from wall contact",
-  "Recover off track",
-  "Avoid wall",
-  "Reverse back",
-  "Pit entry",
-  "Pit exit",
-  "Switch lane left",
-  "Switch lane right",
-  "Straight",
-  "Hairpin",
-  "Chicane",
-  "Esses",
-  "Kink",
-  "Sweeper",
-  "Multi-apex corner",
-  "Constant radius corner",
-  "Increasing radius corner",
-  "Decreasing radius corner"
-]
+{
+  "cornerType": [
+    "Straight",
+    "Hairpin",
+    "Chicane",
+    "Esses",
+    "Kink",
+    "Sweeper",
+    "Multi-apex corner"
+  ],
+  "cornerAngle": [
+    "Constant radius corner",
+    "Increasing radius corner",
+    "Decreasing radius corner"
+  ],
+  "action": [
+    "Warmup",
+    "Overtake",
+    "Defend",
+    "Traffic",
+    "Recover from wall contact",
+    "Recover off track",
+    "Avoid wall",
+    "Reverse back",
+    "Pit entry",
+    "Pit exit",
+    "Switch lane left",
+    "Switch lane right"
+  ]
+}

@@ -1,7 +1,7 @@
 import { DrivingGpuModel, GpuPolicyPass } from './driving-gpu-model';
 import { DrivingPolicy } from './driving-policy';
 import { cloneConfig, drivingPolicyInputs, drivingObservationInputs } from './driving-model-config';
-import { CQL_CANDIDATES, CQL_CHANNELS } from './driving-cql-shaders';
+import { iqlHiddenFloats } from './driving-iql-shaders';
 import { drivingPlanStateTargetStride } from './driving-learning-shaders';
 import { DRIVING_PLAN_STATE_OUTPUTS, DRIVING_QR_QUANTILES, drivingMotionControlWeightRows, drivingPlanControlCount,
     drivingPlanOutputCount, drivingQrCriticWeightCount, drivingQrPlanCriticWeightCount, drivingQrStepUnits } from './driving-plan-state';
@@ -289,7 +289,7 @@ it.each([
     model.release(live.pass);
 });
 
-it.each(['imitation', 'qr-sac', 'cql'])('packs %s samples across decode chunks and commits once per update', async method => {
+it.each(['imitation', 'qr-sac', 'iql'])('packs %s samples across decode chunks and commits once per update', async method => {
     const { input, device, config, compute, groups } = await setup();
     config.recordedBatchSize = 9;
     config.recordedGpuBatchSize = 5;
@@ -300,9 +300,9 @@ it.each(['imitation', 'qr-sac', 'cql'])('packs %s samples across decode chunks a
         plan: config.actions.planTimesSeconds.slice(0, index === 0 ? 2 : undefined).map((_, step) => ({
             step, ...motion, action: { pedal: index / 10, steering: -0.25, gear: 1 },
         })),
-        reward: index, discount: index % 2 ? 0.8 : 0, next: index % 2 ? input(3) : undefined,
+        reward: index, discount: 0,
     })).map(sample => ({ ...sample, stepRewards: sample.plan.map(({ step }) => step === 0 ? sample.reward : 0),
-        stepDiscounts: sample.plan.map(({ step }) => step + 1 === sample.plan.length ? sample.discount : 1) }));
+        stepDiscounts: sample.plan.map(({ step }) => step + 1 === sample.plan.length ? 0 : 1) }));
     const buffers = (name: string, binding: number) => compute.setPipeline.mock.calls.flatMap(([pipeline], i) =>
         pipeline.label === 'Driving ' + name ? [compute.setBindGroup.mock.calls[i][1].entries[binding].resource.buffer] : []);
     const values = (buffer: GPUBuffer) => device.queue.writeBuffer.mock.calls
@@ -316,7 +316,7 @@ it.each(['imitation', 'qr-sac', 'cql'])('packs %s samples across decode chunks a
     const initial = samples.slice(0, 8);
     const committed = method === 'qr-sac'
         ? await policy.trainRecordedQrSacAsync(initial, () => true, remaining)
-        : method === 'cql' ? await policy.trainRecordedCqlAsync(initial, () => true, remaining)
+        : method === 'iql' ? await policy.trainRecordedIqlAsync(initial, () => true, remaining)
             : await policy.trainRecordedImitationAsync(initial, () => true, remaining);
     expect(committed).toBe(true);
     expect(policy.steps).toBe(9);
@@ -325,14 +325,14 @@ it.each(['imitation', 'qr-sac', 'cql'])('packs %s samples across decode chunks a
     expect(groups('recordedImitationGradient')).toEqual(method === 'imitation' ? [5, 4] : []);
     expect(groups('qrLoss')).toEqual(method === 'qr-sac' ? [5, 4] : []);
     expect(groups('qrActorGradient')).toEqual(method === 'qr-sac' ? [5, 4] : []);
-    expect(groups('cqlActorGradient')).toEqual(method === 'cql' ? [5, 4] : []);
-    expect(groups('cqlLoss')).toEqual(method === 'cql' ? [5, 4] : []);
-    expect(groups('cqlEncoderGradient')).toEqual(method === 'cql' ? [5, 4] : []);
+    expect(groups('iqlActorGradient')).toEqual(method === 'iql' ? [5, 4] : []);
+    expect(groups('iqlLoss')).toEqual(method === 'iql' ? [5, 4] : []);
+    expect(groups('iqlEncoderGradient')).toEqual(method === 'iql' ? [5, 4] : []);
     expect(groups('recordedPlanHiddenGradient')).toEqual([5, 4]);
     expect(groups('advanceRecordedAdam')).toEqual([1]);
-    // Both reward-based methods upload a second history for the bootstrap observation.
+    // Every method uses just the current observation and its history.
     const frames = Array.from(new Set(buffers('cameraConvolve', 0)));
-    expect(frames).toHaveLength(method === 'imitation' ? 4 : 8);
+    expect(frames).toHaveLength(4);
     for (const frame of frames) expect(values(frame)).toHaveLength(9);
     const count = buffers(method === 'imitation' ? 'gradientGlobalNormRecordedImitation' : 'gradientGlobalNormRecordedRl', 1)[0];
     expect(values(count)).toEqual([new Uint32Array([9])]);
@@ -350,98 +350,82 @@ it.each(['imitation', 'qr-sac', 'cql'])('packs %s samples across decode chunks a
     policy.dispose();
 });
 
-it('discards new CQL critics and actor gradients when the first update is canceled', async () => {
+it('discards new IQL critics and actor gradients when the first update is canceled', async () => {
     const { model, input, groups, mapping } = await setup();
-    model.beginRecordedCqlSequence([1, 1, 1, 1, 1, 1]);
-    model.learnRecordedCql({ input: input(), plan: [{ step: 0, ...motion, action: { pedal: 0.5, steering: 0.25, gear: 1 } }],
+    model.beginRecordedIqlSequence([1, 1, 1, 1, 1, 1]);
+    model.learnRecordedIql({ input: input(), plan: [{ step: 0, ...motion, action: { pedal: 0.5, steering: 0.25, gear: 1 } }],
         reward: 1, discount: 0, stepRewards: [1], stepDiscounts: [0] });
     model.endSequence(false);
-    expect(groups('cqlActorGradient')).toEqual([1]);
-    expect(groups('cqlCriticGradient')).toEqual([1]);
+    expect(groups('iqlActorGradient')).toEqual([1]);
+    expect(groups('iqlCriticGradient')).toEqual([1]);
     expect(groups('advanceRecordedAdam')).toEqual([]);
     expect(mapping).not.toHaveBeenCalled();
-    expect((await model.weights()).cql).toBeUndefined();
+    expect((await model.weights()).iql).toBeUndefined();
 });
 
-it('splits CQL projections at the GPU binding limit while keeping one optimizer update', async () => {
+it('splits IQL projections at the GPU binding limit while keeping one optimizer update', async () => {
     const { model, input, device, config, groups } = await setup({ hiddenUnits: 32 });
-    const bytes = CQL_CHANNELS * (config.actions.planTimesSeconds.length + 1) * config.network.hiddenUnits * 4;
+    const bytes = iqlHiddenFloats(config) * 4;
     device.limits.maxStorageBufferBindingSize = 2.5 * bytes;
     config.recordedGpuBatchSize = 5;
     const sample = { input: input(0), plan: [{ step: 0, ...motion, action: { pedal: 0.5, steering: 0.25, gear: 1 } }],
         reward: 1, discount: 0, stepRewards: [1], stepDiscounts: [0] };
-    model.beginRecordedCqlSequence([1, 1, 1, 1, 1, 1]);
-    for (let i = 0; i < 5; i++) model.learnRecordedCql(sample);
+    model.beginRecordedIqlSequence([1, 1, 1, 1, 1, 1]);
+    for (let i = 0; i < 5; i++) model.learnRecordedIql(sample);
     model.endSequence(true);
-    expect(groups('cqlHidden')).toEqual([2, 2, 1]);
-    expect(groups('cqlDeltas')).toEqual([2, 2, 1]);
+    expect(groups('iqlHidden')).toEqual([2, 2, 1]);
+    expect(groups('iqlDeltas')).toEqual([2, 2, 1]);
     expect(groups('advanceRecordedAdam')).toEqual([1]);
     expect(groups('sacTargetUpdate')).toEqual([1]);
 });
 
-it('packs CQL proposals and returns for measured steps and binds both policies and target critics', async () => {
-    const draws = [0.125, 0.75, 0.25, 0.625, 0, 0.875];
-    let draw = 0;
-    const { model, input, device, config, compute, groups } = await setup({ random: () => draws[draw++ % draws.length] });
+it('uses recorded returns and a single actor plan for IQL without drawing random controls', async () => {
+    const random = jest.fn(() => 0.25);
+    const { model, input, device, config, compute, groups } = await setup({ random });
     config.recordedGpuBatchSize = 2;
     const plan = config.actions.planTimesSeconds.map((_, step) => ({ step, ...motion,
         action: { pedal: 0.5, steering: 0.25, gear: 1 },
     }));
-    model.beginRecordedCqlSequence([1, 1, 1, 1, 1, 1]);
-    draw = 0; // Exclude critic initialization.
-    model.learnRecordedCql({ input: input(), plan: plan.slice(0, 2), reward: 1, discount: 0,
+    model.beginRecordedIqlSequence([1, 1, 1, 1, 1, 1]);
+    random.mockClear(); // Exclude network initialization.
+    model.learnRecordedIql({ input: input(), plan: plan.slice(0, 2), reward: 1, discount: 0,
         stepRewards: [2, -2], stepDiscounts: [0.5, 0] });
-    model.learnRecordedCql({ input: input(), plan, reward: 5, discount: 0.8, next: input(),
+    model.learnRecordedIql({ input: input(), plan, reward: 5, discount: 0,
         stepRewards: plan.map(({ step }) => step === plan.length - 1 ? 5 : 0),
-        stepDiscounts: plan.map(({ step }) => step === plan.length - 1 ? 0.8 : 1) });
+        stepDiscounts: plan.map(({ step }) => step === plan.length - 1 ? 0 : 1) });
     model.endSequence(true);
     expect(groups('qrSample')).toEqual([]);
     expect(groups('applyQrSpreadAdam')).toEqual([]);
     expect(groups('sacTargetUpdate')).toEqual([1]);
     expect(groups('recordedImitationGradient')).toEqual([]);
-    expect(groups('cqlActorGradient')).toEqual([2]);
-    const bindings = (name: string, occurrence = 0): GPUBuffer[] => {
-        const calls = compute.setBindGroup.mock.calls.filter((_, i) => compute.setPipeline.mock.calls[i][0].label === 'Driving ' + name);
-        return calls[occurrence][1].entries.map(({ resource }: GPUBindGroupEntry) => (resource as GPUBufferBinding).buffer);
+    expect(groups('iqlActorGradient')).toEqual([2]);
+    expect(groups('output')).toEqual([2, 2]); // Current controls and motion only.
+    const bindings = (name: string): GPUBuffer[] => {
+        const call = compute.setBindGroup.mock.calls.find((_, i) => compute.setPipeline.mock.calls[i][0].label === 'Driving ' + name)!;
+        return call[1].entries.map(({ resource }: GPUBindGroupEntry) => (resource as GPUBufferBinding).buffer);
     };
-    const [outputs, nextOutputs, measured, plans] = bindings('cqlPlans');
+    expect(random).not.toHaveBeenCalled();
+    const [outputs, measured, policy] = bindings('iqlPolicyPlan');
     expect(outputs).toBe(bindings('output')[3]);
-    expect(nextOutputs).toBe(bindings('output', 2)[3]);
-    expect(nextOutputs).not.toBe(outputs);
     expect(measured).toBe(bindings('recordedMotionGradient')[1]);
-    const [online, targets, states, candidates, hidden] = bindings('cqlHidden');
-    expect(candidates).toBe(plans);
-    expect(targets).not.toBe(online);
+    expect(policy.size).toBe(2 * plan.length * 4 * Float32Array.BYTES_PER_ELEMENT);
+    const [online, targets, states, replay, actorPlan, hidden] = bindings('iqlHidden');
+    expect(states.size).toBe(2 * config.network.hiddenUnits * 4);
+    expect(replay).toBe(measured);
+    expect(actorPlan).toBe(policy);
+    expect(online.size).toBe(3 * targets.size / 2); // Online Q1, Q2 and V vs. target Q1 and Q2.
     expect(bindings('sacTargetUpdate').slice(0, 2)).toEqual([online, targets]);
-    expect(bindings('cqlValues').slice(0, 3)).toEqual([online, targets, hidden]);
-    expect(bindings('cqlCriticGradient').slice(0, 3)).toEqual([states, plans, hidden]);
-    const actor = bindings('cqlActorGradient');
-    expect(actor).toEqual([online, plans, bindings('cqlDeltas')[3], bindings('recordedPlanHiddenGradient')[2]]);
-
-    const [, , proposals] = device.queue.writeBuffer.mock.calls.find(([buffer]) => buffer === plans)!;
-    const stride = 4 * plan.length;
-    expect(proposals).toHaveLength(2 * (CQL_CANDIDATES + 1) * stride);
-    expect(draw).toBe(3 * (CQL_CANDIDATES - 2) * (2 + plan.length));
-    const actions = [[-0.75, 0.5, 1, 0], [0.25, -1, 0, 1]];
-    let action = 0;
-    for (const [sample, length] of [[0, 2], [1, plan.length]]) {
-        for (let slot = 0; slot <= CQL_CANDIDATES; slot++) {
-            const start = (sample * (CQL_CANDIDATES + 1) + slot) * stride;
-            const expected = new Float32Array(stride);
-            // Replay and both policy slots are populated by cqlPlans on the GPU.
-            if (slot >= 2 && slot < CQL_CANDIDATES) {
-                for (let step = 0; step < length; step++) expected.set(actions[action++ % 2], 4 * step);
-            }
-            expect(proposals.slice(start, start + stride)).toEqual(expected);
-        }
-    }
-    const transition = bindings('cqlLoss')[1];
+    expect(bindings('iqlValues').slice(0, 3)).toEqual([online, targets, hidden]);
+    expect(bindings('iqlCriticGradient').slice(0, 3)).toEqual([states, measured, hidden]);
+    const actor = bindings('iqlActorGradient');
+    expect(actor).toEqual([online, policy, bindings('iqlDeltas')[3], bindings('recordedPlanHiddenGradient')[2]]);
+    const transition = bindings('iqlLoss')[1];
     const [, , intervals] = device.queue.writeBuffer.mock.calls.find(([buffer]) => buffer === transition);
     const row = 2 * (plan.length + 1);
     expect(intervals).toHaveLength(2 * row);
     expect(intervals.slice(0, row)).toEqual(new Float32Array([1, 0, 2, 0.5, -2, 0, ...Array(row - 6).fill(0)]));
-    expect(intervals.slice(row, row + 4)).toEqual(new Float32Array([5, 0.8, 0, 1]));
-    expect(intervals.slice(-2)).toEqual(new Float32Array([5, 0.8]));
+    expect(intervals.slice(row, row + 4)).toEqual(new Float32Array([5, 0, 0, 1]));
+    expect(intervals.slice(-2)).toEqual(new Float32Array([5, 0]));
 });
 
 it('drops pending and submitted samples on cancellation and flushes a smaller next update', async () => {
@@ -474,7 +458,7 @@ it.each([[1, 1], [51, 128], [64, 256]])('packs independent QR networks for %i st
     expect(drivingQrCriticWeightCount(config)).toBe(stepSizes.reduce((sum, n) => sum + n, plan));
 });
 
-it('keeps QR-SAC actor gradients separate and resets optimizer history across imitation and CQL', async () => {
+it('keeps QR-SAC actor gradients separate and resets optimizer history across imitation and IQL', async () => {
     const { model, input, device, config, compute } = await setup();
     const calibration = [0.5, 0.25, 0.25, 0.125, 0.25, 0.5] as const;
     const plan = config.actions.planTimesSeconds.map((_, step) => ({ step, ...motion,
@@ -482,9 +466,9 @@ it('keeps QR-SAC actor gradients separate and resets optimizer history across im
     }));
     const sample = input();
     model.beginRecordedQrSacSequence(calibration);
-    model.learnRecordedQrSac({ input: sample, plan, reward: 1, discount: 0.5, next: input(),
+    model.learnRecordedQrSac({ input: sample, plan, reward: 1, discount: 0,
         stepRewards: plan.map(({ step }) => Number(step === plan.length - 1)),
-        stepDiscounts: plan.map(({ step }) => step === plan.length - 1 ? 0.5 : 1) });
+        stepDiscounts: plan.map(({ step }) => step === plan.length - 1 ? 0 : 1) });
     model.learnRecordedQrSac({ input: sample, plan: plan.slice(0, 3), reward: -1, discount: 0,
         stepRewards: [1, -2, -4], stepDiscounts: [0.5, 0.5, 0.5] });
     model.endSequence(true);
@@ -500,16 +484,16 @@ it('keeps QR-SAC actor gradients separate and resets optimizer history across im
     expect(bindings('recordedPlanHiddenGradient').slice(2, 4)).toEqual([actor[4], forecast[2]]);
     const transitionBuffer = bindings('qrLoss')[2];
     const heads = plan.length + 1;
-    expect(transitionBuffer.size).toBe((2 * heads + 6 * plan.length) * 4);
+    expect(transitionBuffer.size).toBe((2 * heads + 3 * plan.length) * 4);
     const returns = device.queue.writeBuffer.mock.calls
         .filter(([buffer]) => buffer === transitionBuffer)
         .map(([, , data]) => data.slice(0, 2 * heads));
-    expect(returns[0]).toEqual(new Float32Array([1, 0.5, ...plan.slice(1).flatMap(() => [0, 1]), 1, 0.5]));
+    expect(returns[0]).toEqual(new Float32Array([1, 0, ...plan.slice(1).flatMap(() => [0, 1]), 1, 0]));
     expect(returns[1]).toEqual(new Float32Array([-1, 0, 1, 0.5, -2, 0.5, -4, 0, ...Array(2 * heads - 8).fill(0)]));
     const [online, targets, states, , hidden] = bindings('qrHidden');
     expect(online.size).toBe(2 * drivingQrCriticWeightCount(config) * 4);
     expect(targets.size).toBe(online.size);
-    expect(states.size).toBe(3 * config.network.hiddenUnits * 4);
+    expect(states.size).toBe(2 * config.network.hiddenUnits * 4);
     expect(hidden.size).toBe(6 * (config.network.hiddenUnits + plan.length * drivingQrStepUnits(config)) * 4);
     expect(bindings('qrLoss')[0].size).toBe(6 * heads * DRIVING_QR_QUANTILES * 4);
     expect(bindings('qrLoss')[4]).toBe(forecast[1]);
@@ -529,11 +513,11 @@ it('keeps QR-SAC actor gradients separate and resets optimizer history across im
     expect(clears()).toEqual(expect.arrayContaining([first, second]));
     expect(device.queue.writeBuffer).toHaveBeenCalledWith(decay, 0, new Float32Array([1, 1]));
 
-    // Do not carry imitation momentum into a CQL actor update.
+    // Do not carry imitation momentum into a IQL actor update.
     device.createCommandEncoder.mockClear();
     device.queue.writeBuffer.mockClear();
-    model.beginRecordedCqlSequence(calibration);
-    model.learnRecordedCql({ input: sample, plan, reward: 1, discount: 0,
+    model.beginRecordedIqlSequence(calibration);
+    model.learnRecordedIql({ input: sample, plan, reward: 1, discount: 0,
         stepRewards: plan.map(() => 1), stepDiscounts: plan.map(() => 0) });
     model.endSequence(true);
     expect(clears()).toEqual(expect.arrayContaining([first, second]));

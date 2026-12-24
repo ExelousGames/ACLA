@@ -1,3 +1,4 @@
+import { ACC_STATUS } from 'data/live-analysis/live-map-data';
 import type { RecordedReplayFrame } from './RecordedFrameViewer';
 import type { PreparedClipFrameMetadata, PreparedRecordedClip } from './driving-prepared-clips';
 import type { RecordedEpochPartition } from './driving-recorded-epochs';
@@ -26,6 +27,7 @@ export async function replayPreparedClip(clip: PreparedRecordedClip, frames: Asy
     const end = partitionAt(clip.endSeconds) === partition ? clip.endSeconds : last.timeSeconds;
     const requests = recordedFrameRequests(session, start, end);
     let next = 0;
+    let checkedRows = 0;
     let startsRange = true;
     let previousSegment: number | undefined;
     for await (const frame of frames) {
@@ -40,10 +42,17 @@ export async function replayPreparedClip(clip: PreparedRecordedClip, frames: Asy
         }
         if (requests[next]?.rowIndex !== telemetry.index) continue;
         const { replayRole, sampleSeconds } = requests[next++];
+        // A recorded pause can fall between requested frames. Never fill through it.
+        if (partition === 'train') {
+            while (rows[checkedRows].index < telemetry.index) {
+                if (rows[checkedRows++].sample.Graphics_status !== ACC_STATUS.ACC_LIVE) startsRange = true;
+            }
+        }
         startsRange ||= previousSegment !== undefined && telemetry.segment !== previousSegment;
         await consume({ ...frame, session, telemetry, videoSeconds: telemetry.timeSeconds,
             recordingId: clip.recordingId, recordingName: clip.recordingName, sourceId: clip.sourceId,
-            telemetrySourceId: clip.telemetrySourceId, clipId: clip.clipId, clipLabel: clip.clipLabel, clipOutcome: clip.clipOutcome,
+            telemetrySourceId: clip.telemetrySourceId, clipId: clip.clipId, clipLabel: clip.clipLabel,
+            clipLabels: clip.clipLabels, clipOutcome: clip.clipOutcome,
             clipStartSeconds: start, clipEndSeconds: end, startsRange,
             replayRole, sampleSeconds });
         startsRange = false;

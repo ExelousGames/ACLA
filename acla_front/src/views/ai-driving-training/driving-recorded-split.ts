@@ -1,7 +1,7 @@
-import { DRIVING_HISTORY_FRAMES, recordedForecastTimes, UNLABELED_RECORDED_SAMPLING_CATEGORY,
-    type DrivingModelConfig } from './driving-model-config';
+import { DRIVING_HISTORY_FRAMES, recordedForecastTimes, type DrivingModelConfig } from './driving-model-config';
 import type { RecordedEpochPartition } from './driving-recorded-epochs';
-import { recordedSamplingCategory } from './recorded-driving-balance';
+import type { RecordedClipLabels } from './recorded-clip-labels';
+import { recordedSamplingCategories } from './recorded-driving-balance';
 import { isConsecutiveRecordedTiming, RECORDED_SAMPLE_STRIDE_SECONDS, recordedSampleWindows, type RecordedPlanOrigin } from './recorded-driving-replay';
 import { recordedFrameRequests, type RecordedClipOutcome, type RecordedDrivingRow } from './recorded-driving-session';
 
@@ -16,6 +16,7 @@ export interface RecordedSplitClip {
     sourceId: string;
     telemetrySourceId: string;
     label: string | null;
+    clipLabels?: RecordedClipLabels;
     outcome?: RecordedClipOutcome;
     startSeconds: number;
     endSeconds: number;
@@ -54,7 +55,7 @@ function measuredSteps(clip: RecordedSplitClip, config: DrivingModelConfig, from
 type Entry = {
     clip: RecordedSplitClip;
     index: number;
-    category: string;
+    categories: string[];
     steps: number;
     start: number;
     end: number;
@@ -153,7 +154,7 @@ export function splitRecordedClips(clips: readonly RecordedSplitClip[], random: 
     const horizon = config.actions.planTimesSeconds.length;
     const splits = clips.map((): ClipSplit => ({ prefix: 'train' }));
     const entries = clips.map((clip, index): Entry => ({
-        clip, index, category: recordedSamplingCategory(clip.label ?? undefined), steps: measuredSteps(clip, config),
+        clip, index, categories: recordedSamplingCategories(clip.clipLabels, clip.label), steps: measuredSteps(clip, config),
         start: clip.rows[0]?.timeSeconds ?? clip.startSeconds,
         end: clip.rows[clip.rows.length - 1]?.timeSeconds ?? clip.endSeconds,
     }));
@@ -166,10 +167,10 @@ export function splitRecordedClips(clips: readonly RecordedSplitClip[], random: 
     const training = new Map<string, number>();
     const evaluated = new Map<string, number>();
     const categories = new Set<string>();
-    const keys = ({ category, clip }: Entry) => clip.outcome ? [category, clip.outcome] : [category];
+    const keys = ({ categories, clip }: Entry) => clip.outcome ? [...categories, clip.outcome] : categories;
     for (const entry of entries) {
         if (!entry.steps) continue;
-        categories.add(entry.category);
+        for (const category of entry.categories) categories.add(category);
         for (const key of keys(entry)) training.set(key, (training.get(key) ?? 0) + 1);
     }
 
@@ -303,8 +304,7 @@ export function splitRecordedClips(clips: readonly RecordedSplitClip[], random: 
         }
         // With two sources, prefer keeping some of each in training. Two short
         // recordings of the same maneuver can still be split one per side.
-        if (remaining.length === 2 && categories.has(label) && label !== UNLABELED_RECORDED_SAMPLING_CATEGORY
-            && !options.some(option => option.score >= bestPossible)) {
+        if (remaining.length === 2 && categories.has(label) && !options.some(option => option.score >= bestPossible)) {
             for (const block of relevant) consider(block, 'validation');
         }
         const best = options.sort((a, b) => b.newLabels - a.newLabels || b.score - a.score

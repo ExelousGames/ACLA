@@ -13,7 +13,7 @@ import { DrivingPolicy, DrivingTrainingDocument, emptyTrainingDocument, RECORDED
 import { cloneConfig, DEFAULT_DRIVING_CONFIG, DRIVING_HISTORY_FRAMES,
     MIN_REVERSE_EXPLORATION_DURATION_SECONDS, MAX_REVERSE_EXPLORATION_DURATION_SECONDS,
     MAX_INFERENCE_PLAN_TOLERANCE, MAX_RECORDED_EPOCH_COUNT, MAX_RECORDED_BATCH_SIZE,
-    RECORDED_SAMPLING_CATEGORIES, recordedReplayIntervalMs, validRecordedBatchSize,
+    RECORDED_SAMPLING_CATEGORIES, RECORDED_SAMPLING_GROUPS, recordedReplayIntervalMs, validRecordedBatchSize,
     validRecordedEpochCount, validRecordedSamplingWeights,
     validRecordedSuccessPercent, type DrivingModelConfig, type RecordedSamplingCategory } from './driving-model-config';
 import { discardBrowserModels, drivingModelFiles, loadDrivingModel, saveDrivingModel, trackDrivingModelSave } from './driving-model-storage';
@@ -31,6 +31,7 @@ import RecordedClipEvaluationPanel from './RecordedClipEvaluationPanel';
 import RecordedLabelBalancePanel from './RecordedLabelBalancePanel';
 import RecordedTrainingProgress, { useRecordedTrainingProgress, type RecordedRunMode } from './RecordedTrainingProgress';
 import type { RecordedLabelBalance } from './recorded-driving-balance';
+import { recordedClipLabelText } from './recorded-clip-labels';
 import type { RecordedEpochPartition } from './driving-recorded-epochs';
 import { loadRecordedTrainingSeed, MAX_RECORDED_TRAINING_SEED, recordedTrainingRandom, RECORDED_TRAINING_SEED_KEY,
     validRecordedTrainingSeed } from './driving-recorded-random';
@@ -47,7 +48,7 @@ import { eligibleRecordedManeuvers, prepareRecordedTraining, RecordedPlanTrainin
 import { previousRecordedDrivingRow, readRecordedDrivingObservation,
     type RecordedObservationMetadataResult, type RecordedObservationResult } from './recorded-driving-session';
 import { loadRecordedDrivingReferences, RecordedDrivingReferences, recordedTrackKey } from './recorded-driving-reference';
-import { isConsecutiveRecordedObservation, recordedSampleWindows, trainRecordedEpochs,
+import { interpolateRecordedTrainingTargets, isConsecutiveRecordedObservation, recordedSampleWindows, trainRecordedEpochs,
     type RecordedEpochProgress } from './recorded-driving-replay';
 import { selectLiveMapReference } from 'views/live-session/live-map-reference';
 import './AiDrivingTraining.css';
@@ -161,7 +162,7 @@ function RandomExplorationSettings({ exploration, disabled, changeExploration }:
                 <p id="driving-throttle-exploration-speed-limit-meaning">At or above this speed, exploration adds no extra throttle.</p>
             </div>
             <button onClick={() => changeExploration(explorationSettings(DEFAULT_DRIVING_CONFIG.learning))}>Reset exploration</button>
-            <p className="driving-note">Settings save with this model. The three exploration strengths also control sampling during recorded QR-SAC training. Direction exploration sets the forward and reverse probabilities used in CQL training.</p>
+            <p className="driving-note">Settings save with this model. The three exploration strengths also control sampling during recorded QR-SAC training. Direction exploration sets the forward and reverse probabilities used in IQL training.</p>
         </fieldset>
     </details>;
 }
@@ -175,9 +176,9 @@ const RECORDED_METHODS: Record<RecordedTrainingMethod, { label: string; name: st
         label: 'QR-SAC', name: 'QR-SAC',
         description: 'QR-SAC learns from driving rewards and penalties across the full plan. Separate pairs of critics score the whole plan and each step using the controls up to that step.',
     },
-    cql: {
-        label: 'Combined plan and per-step CQL', name: 'CQL',
-        description: 'Conservative Q-learning (CQL) trains two critics on recorded rewards. It penalizes high scores for proposed and random actions relative to recorded actions. The actor learns from the critics’ scores for its own full plan and each step.',
+    iql: {
+        label: 'Combined plan and per-step IQL', name: 'IQL',
+        description: 'Implicit Q-learning (IQL) uses recorded actions and rewards to train the critics. The actor learns from the critics’ scores for its own full plan and each step.',
     },
 };
 const RECORDED_TRAINING_FIELDS = [
@@ -200,7 +201,7 @@ type RecordedTrainingField = typeof RECORDED_TRAINING_FIELDS[number] | typeof ou
 type RecordedTrainingDrafts = Partial<Record<RecordedTrainingField['key'], number | ''>>;
 type RecordedManeuverSummary = { samples: number; fullPlans: number; skipped: number };
 type CollectedRecordedFrameBase = Pick<PreparedRecordedFrame,
-    'recordingId' | 'clipId' | 'clipLabel' | 'telemetryIndex' | 'videoSeconds' | 'sampleSeconds' | 'clipStartSeconds' | 'clipEndSeconds'> & {
+    'recordingId' | 'clipId' | 'telemetryIndex' | 'videoSeconds' | 'sampleSeconds' | 'clipStartSeconds' | 'clipEndSeconds'> & {
     sampleIndex: number;
 };
 type CollectedRecordedTarget = CollectedRecordedFrameBase & {
@@ -737,7 +738,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     const collectRecordedPlans = async (folder: string, config: DrivingModelConfig, partition: RecordedEpochPartition,
         referencesByTrackSet: Map<string, RecordedDrivingReferences>, active: () => boolean,
         onProgress: (completed: number, total: number) => void) => {
-        const frames: PreparedRecordedFrame[] = [];
+        const recorded: PreparedRecordedFrame[] = [];
         const summary = await forEachPreparedRecordedClip(folder, async (clip, archived, partitionAt) => {
             let references: RecordingReferences | undefined;
             setReplayStatus(`${partition === 'train' ? 'Preparing training samples' : 'Building held-out evaluation plans'} · ${clip.recordingName}`);
@@ -773,7 +774,8 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 const trajectoryLocalVelocity = partition === 'validation' && observation && telemetry
                     ? recordedTrajectoryVelocity(session.game, previousRecordedDrivingRow(session, telemetry), telemetry,
                         config.runtime.maxTransitionSeconds) ?? undefined : undefined;
-                frames.push({ recordingId, recordingName, sourceId, telemetrySourceId, clipId, clipLabel, clipOutcome: clip.clipOutcome,
+                recorded.push({ recordingId, recordingName, sourceId, telemetrySourceId, clipId, clipLabel,
+                    clipLabels: clip.clipLabels, clipOutcome: clip.clipOutcome,
                     videoSeconds, videoSampleTime, sampleSeconds, clipStartSeconds, clipEndSeconds,
                     telemetryIndex: telemetry?.index, startsRange: Boolean(frame.startsRange), historyOnly, observation,
                     trajectoryLocalVelocity, history, vision: visual.observation ? vision : undefined, error, visionError });
@@ -784,41 +786,57 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         if (!preparedRecordedLabelsMatch(labels, config.segmentationLabels)) {
             throw new Error('Prepared segmentation labels or their order differ from this model.');
         }
-        const { collected, lastError } = buildVisualReplay(frames, config);
-        const samples: PreparedRecordedSample[] = recordedSampleWindows(collected, config).map(({ index, historyStart, startSeconds, endSeconds, targets }) => ({
-            partition, input: { frame: collected[index].sampleIndex, history: collected.slice(historyStart, index).map(({ sampleIndex }) => sampleIndex) },
-            startSeconds, endSeconds, targets: targets.map(({ step, index }) => ({ step, frame: collected[index].sampleIndex })),
+        const { frames, captures, timeline, lastError } = buildVisualReplay(recorded, config, partition === 'train');
+        const samples: PreparedRecordedSample[] = recordedSampleWindows(timeline, config).map(({ index, historyStart, startSeconds, endSeconds, targets }) => ({
+            partition, input: { frame: timeline[index].sampleIndex,
+                history: captures.slice(historyStart, historyStart + DRIVING_HISTORY_FRAMES).map(({ sampleIndex }) => sampleIndex) },
+            startSeconds, endSeconds, targets: targets.map(({ step, index }) => ({ step, frame: timeline[index].sampleIndex })),
         }));
         if (!samples.length && (partition === 'train' || lastError)) {
             throw new Error(lastError || 'The training clips need consecutive aligned controls and observation history to build a plan.');
         }
         const prepared: PreparedRecordedSamples = { frames, labels, clipLabels, partitions: frames.map(() => partition), samples };
-        const consecutive = partition === 'train' ? consecutiveRecordedFrames(collected) : undefined;
+        const consecutive = partition === 'train' ? consecutiveRecordedFrames(timeline) : undefined;
         setPreparedSelection({ summary, folder });
         return { prepared, consecutive };
     };
 
-    const buildVisualReplay = (frames: readonly PreparedRecordedFrame[], config: DrivingModelConfig) => {
-        const collected: CollectedRecordedFrame[] = [];
+    const buildVisualReplay = (recorded: readonly PreparedRecordedFrame[], config: DrivingModelConfig, fillTrainingGaps = false) => {
+        const frames: PreparedRecordedFrame[] = [];
+        // Only real captures can supply an input or its three predecessors.
+        const captures: CollectedRecordedFrame[] = [];
+        const timeline: CollectedRecordedTarget[] = [];
         let lastError: string | undefined;
         let previousTarget: CollectedRecordedTarget | undefined;
         let rangeStart = 0;
-        for (let sampleIndex = 0; sampleIndex < frames.length; sampleIndex++) {
-            const frame = frames[sampleIndex];
-            if (frame.startsRange) { previousTarget = undefined; rangeStart = collected.length; }
-            const { observation, history, vision, recordingId, clipId, clipLabel, videoSeconds, telemetryIndex,
+        for (const frame of recorded) {
+            if (frame.startsRange) { previousTarget = undefined; rangeStart = captures.length; }
+            const { observation, history, vision, recordingId, clipId, videoSeconds, telemetryIndex,
                 sampleSeconds, clipStartSeconds, clipEndSeconds } = frame;
-            const base = { sampleIndex, recordingId, clipId, clipLabel, videoSeconds, telemetryIndex,
+            const base = { recordingId, clipId, videoSeconds, telemetryIndex,
                 sampleSeconds, clipStartSeconds, clipEndSeconds };
             if (frame.historyOnly && history && vision) {
-                collected.push({ ...base, replayRole: 'history', observation: history });
+                captures.push({ ...base, sampleIndex: frames.length, replayRole: 'history', observation: history });
             } else if (!frame.historyOnly && observation && vision && policy.current?.matches(observation) !== false) {
-                const consecutive = previousTarget?.recordingId === recordingId && previousTarget.clipId === clipId
-                    && isConsecutiveRecordedObservation(previousTarget.observation, observation, config);
-                const first = collected.length - DRIVING_HISTORY_FRAMES;
+                if (previousTarget?.recordingId !== recordingId || previousTarget.clipId !== clipId) previousTarget = undefined;
+                if (fillTrainingGaps && previousTarget) {
+                    const missing = interpolateRecordedTrainingTargets(previousTarget, { sampleSeconds, observation }, config);
+                    for (const target of missing ?? []) {
+                        const gap = { recordingId, clipId, clipStartSeconds, clipEndSeconds, ...target,
+                            videoSeconds: target.observation.capturedAt / 1000 };
+                        previousTarget = { ...gap, sampleIndex: frames.length, replayRole: 'origin', historyStart: null,
+                            consecutive: isConsecutiveRecordedObservation(previousTarget.observation, gap.observation, config) };
+                        timeline.push(previousTarget);
+                        frames.push({ ...gap, sourceId: frame.sourceId, startsRange: false, historyOnly: false });
+                    }
+                    // A late measurement must not take the place of a missing action.
+                    if (missing === null) previousTarget = undefined;
+                }
+                const consecutive = previousTarget !== undefined && isConsecutiveRecordedObservation(previousTarget.observation, observation, config);
+                const first = captures.length - DRIVING_HISTORY_FRAMES;
                 let historyStart: number | null = null;
                 if (first >= rangeStart && telemetryIndex !== undefined) {
-                    const prior = collected.slice(first);
+                    const prior = captures.slice(first);
                     const sameSequence = prior.every((row, index) => {
                         const next = prior[index + 1]?.observation ?? observation;
                         return row.telemetryIndex === telemetryIndex - DRIVING_HISTORY_FRAMES + index
@@ -829,18 +847,20 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     });
                     if (sameSequence) historyStart = first;
                 }
-                previousTarget = { ...base, historyStart, replayRole: 'origin', observation, consecutive };
-                collected.push(previousTarget);
+                previousTarget = { ...base, sampleIndex: frames.length, historyStart, replayRole: 'origin', observation, consecutive };
+                captures.push(previousTarget);
+                timeline.push(previousTarget);
             } else {
-                if (!frame.historyOnly) { previousTarget = undefined; rangeStart = collected.length; }
+                if (!frame.historyOnly) { previousTarget = undefined; rangeStart = captures.length; }
                 lastError = frame.visionError || frame.error || 'Recorded inputs do not match this model.';
             }
+            frames.push(frame);
         }
-        return { collected, lastError };
+        return { frames, captures, timeline, lastError };
     };
 
-    const consecutiveRecordedFrames = (collected: readonly CollectedRecordedFrame[]) => new Set(collected.flatMap(frame =>
-        frame.replayRole === 'origin' && frame.consecutive ? [frame.sampleIndex] : []));
+    const consecutiveRecordedFrames = (timeline: readonly CollectedRecordedTarget[]) =>
+        new Set(timeline.flatMap(frame => frame.consecutive ? [frame.sampleIndex] : []));
 
     const withRecordedRun = async (mode: RecordedRunMode, status: string, failureStatus: () => string,
         run: (signal: AbortSignal, active: () => boolean) => Promise<void>) => {
@@ -933,7 +953,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             throw new Error('Prepared segmentation labels or their order differ from this model.');
         }
         const consecutive = collected?.consecutive ?? (partition === 'train'
-            ? consecutiveRecordedFrames(buildVisualReplay(samples.frames, config).collected) : undefined);
+            ? consecutiveRecordedFrames(buildVisualReplay(samples.frames, config).timeline) : undefined);
         return { samples, consecutive };
     };
 
@@ -1097,7 +1117,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 const id = frame.clipId ?? frame.recordingId;
                 let clip = clips.get(id);
                 if (!clip) {
-                    const label = [frame.clipLabel?.trim() || 'Unlabeled', frame.clipOutcome].filter(Boolean).join(' · ');
+                    const label = [recordedClipLabelText(frame.clipLabels, frame.clipLabel), frame.clipOutcome].filter(Boolean).join(' · ');
                     const title = frame.recordingName ? `${frame.recordingName} · ${label} · Clip ${clips.size + 1}` : `Clip ${clips.size + 1} · ${label}`;
                     clips.set(id, clip = { title, times: new Set() });
                 }
@@ -1111,7 +1131,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     const { pedal, steering } = encodeDrivingAction(controls, gear);
                     return { step, pedal, steering, speedKmh: speed, trajectoryLocalVelocity: target.trajectoryLocalVelocity };
                 });
-                await evaluator.consume(input, recorded, { id, title: clip.title, label: frame.clipLabel, outcome: frame.clipOutcome,
+                await evaluator.consume(input, recorded, { id, title: clip.title, label: frame.clipLabel, clipLabels: frame.clipLabels, outcome: frame.clipOutcome,
                     issuedAtSeconds: frame.videoSeconds, game }, active);
                 if (active() && ++count % 8 === 0) {
                     setReplayStatus(`Evaluating held-out clips… ${count.toLocaleString()} plans compared`);
@@ -1268,12 +1288,12 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     const evaluationDisabled = recordedRunUnavailable || !policy.current || requiresRecordedPlanRetraining;
     const keepRecordedDrafts = { weights: samplingWeightsChanged, training: recordedTrainingSettingsChanged || outcomeMixChanged, method: true };
     const successPercent = recordedTrainingDrafts.recordedSuccessPercent ?? config.recordedSuccessPercent;
-    const samplingTotal = RECORDED_SAMPLING_CATEGORIES.reduce((sum, key) => sum + Number(samplingWeights[key]), 0);
+    const validWeights = validRecordedSamplingWeights(samplingWeights);
     return <section className="driving-training" aria-label="AI Self-Driving Training">
         <header className="driving-training-header">
             <div><span className="driving-eyebrow">SIMULATOR LAB</span><h1>AI Self-Driving Training</h1>
                 <p>{inputSource === 'live' ? 'Drive manually, evaluate a trained model or explore while recording. Learning stays off during live driving.'
-                    : 'Train from recorded clips with imitation learning, QR-SAC or CQL. Compare complete plans against held-out driving.'}</p></div>
+                    : 'Train from recorded clips with imitation learning, QR-SAC or IQL. Compare complete plans against held-out driving.'}</p></div>
             <button onClick={onOpenLiveSession}>Open Live Session</button>
         </header>
         <section className="driving-card driving-source-picker" aria-label="Observation input source">
@@ -1432,6 +1452,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                         <p id="driving-seed-description" className="driving-note">This seed controls batch shuffling and the evaluation split when you prepare clips.</p>
                         <p id="driving-batch-description" className="driving-note">Recorded batch size sets how many samples contribute to each weight update. GPU batch size limits how many of those samples the GPU processes at once.</p>
                         {usesRewards && <>
+                            <h3>Clip outcome</h3>
                             <p id="driving-outcome-description">Success and Failed control how often {method.name} samples each group. Both use the same driving score.</p>
                             <div className="driving-buttons driving-recorded-batch">
                                 {(['Success', 'Failed'] as const).map(outcome => <label key={outcome}>{outcome} clips (%)
@@ -1449,28 +1470,44 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                             </div>
                             <p className="driving-note">Use whole percentages. Set a missing outcome to 0%. Unmarked clips are skipped unless all clips are unmarked. In that case, keep 50/50 to use all eligible clips.</p>
                         </>}
-                        <p id="driving-sampling-description">Sampling weights guide how labels are mixed across training batches. A weight of zero excludes that label from training.</p>
-                        <div className="driving-sampling-fields">
-                            {RECORDED_SAMPLING_CATEGORIES.map((category) => <label key={category}>
-                                {category} (%)
-                                <input type="number" min="0" max="100" step="any" value={samplingWeights[category]}
-                                    onChange={({ target }) => {
-                                        setLabelBalance(null);
-                                        setSamplingWeights({ ...samplingWeights, [category]: target.value === '' ? '' : target.valueAsNumber });
-                                    }} />
-                            </label>)}
-                        </div>
+                        <h3>Sampling weights</h3>
+                        <p id="driving-sampling-description">Each blank field uses its category’s Unspecified weight.
+                            Within each outcome, all three weights multiply. A 2× hairpin with a 3× overtake and a 1× unspecified
+                            corner angle gives each plan 6× the weight. Set a weight to 0 to exclude matching clips.</p>
+                        {RECORDED_SAMPLING_GROUPS.map(({ title, labels }) => <fieldset key={title} className="driving-sampling-group">
+                            <legend>{title}</legend>
+                            {labels.every(label => samplingWeights[label] === 0) && <p className="driving-note" role="status">
+                                All {title.toLowerCase()} weights are zero. Give at least one label a positive weight to allow training.
+                            </p>}
+                            <div className="driving-sampling-fields">
+                                {labels.map(category => <label key={category}>
+                                    <span>{category}</span>
+                                    <input type="number" min="0" max="100" step="any" value={samplingWeights[category]}
+                                        aria-label={`${category} (×)`} aria-invalid={samplingWeights[category] === ''
+                                            || Number(samplingWeights[category]) < 0 || Number(samplingWeights[category]) > 100}
+                                        onChange={({ target }) => {
+                                            setLabelBalance(null);
+                                            setSamplingWeights({ ...samplingWeights, [category]: target.value === '' ? '' : target.valueAsNumber });
+                                        }} />
+                                    <span aria-hidden="true">×</span>
+                                </label>)}
+                            </div>
+                        </fieldset>)}
                         <div className="driving-buttons">
-                            <button type="button" disabled={!samplingWeightsChanged || !validRecordedSamplingWeights(samplingWeights)}
+                            <button type="button" disabled={!samplingWeightsChanged || !validWeights}
                                 onClick={() => { void saveSamplingWeights(); }}>Save sampling weights</button>
-                            <p className="driving-note" aria-live="polite">Total {Math.abs(samplingTotal - 100) < 1e-9 ? 100 : samplingTotal}% · Must add up to 100%.</p>
+                            <button type="button" onClick={() => {
+                                setLabelBalance(null);
+                                setSamplingWeights({ ...DEFAULT_DRIVING_CONFIG.recordedSamplingWeights });
+                            }}>Reset all to 1×</button>
+                            {!validWeights && <p className="driving-note" role="status">Use weights from 0 to 100 with at least one positive value.</p>}
                         </div>
                     </fieldset>
                     <div>
                         <p className="driving-note">{!window.preparedDrivingSamples
                             ? 'Open the Kestrel desktop app to save or reuse prepared samples.'
                             : !workingFolder ? 'Choose a working folder above to save or reuse training samples.'
-                            : 'Start extracts telemetry and frames only for sessions without a saved file. It reuses saved sessions in this folder and skips unchecked annotations.'}</p>
+                            : 'Start extracts new sessions and sessions with changed labels or outcomes. It reuses other saved sessions and skips unchecked annotations.'}</p>
                         <div className="driving-output-options">
                             <label htmlFor="driving-extraction-workers">Extraction workers</label>
                             <select id="driving-extraction-workers" value={extractionWorkers} aria-describedby="driving-workers-description"

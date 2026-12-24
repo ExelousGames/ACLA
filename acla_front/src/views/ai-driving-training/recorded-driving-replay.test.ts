@@ -2,7 +2,7 @@ import { DrivingMemory } from './driving-memory';
 import { cloneConfig, emptyRecordedSamplingWeights } from './driving-model-config';
 import type { DrivingObservation } from './driving-observation';
 import { assembleDrivingInput } from './driving-policy-input';
-import { isConsecutiveRecordedObservation, recordedSampleWindows, trainRecordedEpochs,
+import { interpolateRecordedTrainingTargets, isConsecutiveRecordedObservation, recordedSampleWindows, trainRecordedEpochs,
     type RecordedEpochProgress } from './recorded-driving-replay';
 import { parseRecordedDrivingSession, readRecordedDrivingObservation } from './recorded-driving-session';
 import { trainingFixture } from './training-fixtures';
@@ -115,6 +115,52 @@ function replayOrigins() {
         historyStart: index >= 3 ? index - 3 : null, ...patch,
     });
 }
+
+it('smooths only missing training ticks using the measured clock and wraps lap progress', () => {
+    const frame = timedObservations();
+    const from = frame(975, { normalizedPosition: 0.98, gear: 3, controls: { throttle: 1, brake: 0, steering: -1 },
+        speed: 100, localVelocity: [1, 20, -2] });
+    const to = frame(1375, { normalizedPosition: 0.02, gear: 4, controls: { throttle: 0.8, brake: 1, steering: 1 },
+        speed: 60, localVelocity: [-1, 10, 2] });
+    const targets = interpolateRecordedTrainingTargets({ observation: from, sampleSeconds: 1 },
+        { observation: to, sampleSeconds: 1.4 }, cloneConfig());
+
+    expect(targets).toHaveLength(3);
+    targets!.forEach(({ sampleSeconds, observation }, index) => {
+        const at = 1100 + index * 100;
+        const t = (at - 975) / 400;
+        const weight = t * t * (3 - 2 * t);
+        expect(sampleSeconds).toBeCloseTo(at / 1000);
+        expect(observation.measuredAt).toBeCloseTo(at);
+        expect(observation.capturedAt).toBeCloseTo(at);
+        expect(observation.normalizedPosition).toBeCloseTo((0.98 + 0.04 * t) % 1);
+        expect(observation.gear).toBe(3);
+        expect(observation.controls.steering).toBeCloseTo(2 * weight - 1);
+        expect(observation.controls.throttle).toBeCloseTo(Math.max(0, 1 - 2 * weight));
+        expect(observation.controls.brake).toBeCloseTo(Math.max(0, 2 * weight - 1));
+        expect(observation.speed).toBeCloseTo(100 - 40 * weight);
+        [1 - 2 * weight, 20 - 10 * weight, 4 * weight - 2].forEach((value, axis) =>
+            expect(observation.localVelocity[axis]).toBeCloseTo(value));
+    });
+});
+
+it('requires a bounded, continuous pair and never extrapolates a training target', () => {
+    const frame = timedObservations();
+    const config = cloneConfig();
+    config.runtime.maxTransitionSeconds = 0.4;
+    const from = { observation: frame(1000), sampleSeconds: 1 };
+    const fill = (observation: DrivingObservation, sampleSeconds = 1.4) =>
+        interpolateRecordedTrainingTargets(from, { observation, sampleSeconds }, config);
+    expect(fill(frame(1400))).toHaveLength(3);
+    expect(fill(frame(1401))).toBeNull();
+    expect(fill(frame(1400, { normalizedPosition: 0.6 }))).toBeNull();
+    expect(fill(frame(1400, { session: 'new session' }))).toBeNull();
+    expect(fill(frame(1400, { reference: { ...from.observation.reference } }))).toBeNull();
+    expect(fill(frame(1400, { gearAvailable: false }))).toBeNull();
+    expect(fill(frame(1000))).toBeNull();
+    expect(fill(frame(1290))).toBeNull();
+    expect(fill(frame(1090), 1.1)).toEqual([]);
+});
 
 it('starts plans every 100 ms and aligns all measured steps despite frame timestamp jitter', () => {
     const observationAt = timedObservations();

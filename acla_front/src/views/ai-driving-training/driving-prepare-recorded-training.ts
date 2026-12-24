@@ -1,44 +1,20 @@
 import { DrivingBlockedMotionMonitor } from './driving-blocked-motion';
 import { DrivingControlChanges } from './driving-control-changes';
-import { type DrivingModelConfig, DRIVING_HISTORY_FRAMES } from './driving-model-config';
+import type { DrivingModelConfig } from './driving-model-config';
 import { drivingReward, encodeDrivingAction } from './driving-observation';
 import type { RecordedManeuverStep, RecordedRewardedTransition } from './driving-policy';
-import type { PreparedRecordedFrame, PreparedRecordedInput, PreparedRecordedSamples } from './driving-prepared-samples';
+import type { PreparedRecordedInput, PreparedRecordedSamples } from './driving-prepared-samples';
 import { resolveRecordedDriveDirections } from './driving-recorded-directions';
 
-export type RecordedTrainingMethod = 'direct-imitation' | 'qr-sac' | 'cql';
+export type RecordedTrainingMethod = 'direct-imitation' | 'qr-sac' | 'iql';
 
 type PreparedDemonstration = {
     input: PreparedRecordedInput;
     plan: readonly RecordedManeuverStep[];
 };
 type PreparedRewardedManeuver = PreparedDemonstration & Pick<RecordedRewardedTransition,
-    'reward' | 'discount' | 'stepRewards' | 'stepDiscounts'> & {
-    next?: PreparedRecordedInput;
-};
+    'reward' | 'discount' | 'stepRewards' | 'stepDiscounts'>;
 export type PreparedRecordedManeuver = PreparedDemonstration | PreparedRewardedManeuver;
-
-/** The critic uses the same native vision and telemetry history at the next state as the policy uses at the origin. */
-function bootstrapInput(frames: PreparedRecordedSamples['frames'], partitions: PreparedRecordedSamples['partitions'],
-    frame: number): PreparedRecordedInput | undefined {
-    const end = frames[frame];
-    if (frame < DRIVING_HISTORY_FRAMES || !end.vision || !end.observation) return;
-    const history: number[] = [];
-    let next: NonNullable<PreparedRecordedFrame['history']> = end.observation;
-    for (let i = frame - 1; i >= frame - DRIVING_HISTORY_FRAMES; i--) {
-        const prior = frames[i];
-        const capture = prior.history ?? prior.observation;
-        if (partitions[i] !== 'train' || frames[i + 1].startsRange || !prior.vision || !capture
-            || prior.recordingId !== end.recordingId || prior.clipId !== end.clipId
-            || capture.session !== end.observation.session || capture.reference !== end.observation.reference
-            || capture.capturedAt >= next.capturedAt || capture.measuredAt > next.measuredAt
-            || capture.context.game !== next.context.game || capture.context.car !== next.context.car || capture.context.map !== next.context.map
-            || (end.telemetryIndex !== undefined && prior.telemetryIndex !== end.telemetryIndex - (frame - i))) return;
-        history.unshift(i);
-        next = capture;
-    }
-    return { frame, history };
-}
 
 /** Score only the consecutive transitions available to the training partition. */
 function recordedRewards(frames: PreparedRecordedSamples['frames'], nextFrame: ReadonlyMap<number, number>, config: DrivingModelConfig) {
@@ -66,7 +42,7 @@ function recordedRewards(frames: PreparedRecordedSamples['frames'], nextFrame: R
 
 /** Reconstruct the measured plan and, for reward-based methods, its discounted return. */
 export function prepareRecordedTraining(prepared: PreparedRecordedSamples, config: DrivingModelConfig,
-    consecutive: ReadonlySet<number>, method: 'qr-sac' | 'cql'): PreparedRewardedManeuver[];
+    consecutive: ReadonlySet<number>, method: 'qr-sac' | 'iql'): PreparedRewardedManeuver[];
 export function prepareRecordedTraining(prepared: PreparedRecordedSamples, config: DrivingModelConfig,
     consecutive: ReadonlySet<number>, method: RecordedTrainingMethod): PreparedRecordedManeuver[];
 export function prepareRecordedTraining({ frames, partitions, samples }: PreparedRecordedSamples, config: DrivingModelConfig,
@@ -141,10 +117,9 @@ export function prepareRecordedTraining({ frames, partitions, samples }: Prepare
             reward += factor * subtotal;
             factor *= intervalFactor;
         }
-        const next = plan.length === stepCount && nextFrame.has(current) ? bootstrapInput(frames, partitions, current) : undefined;
-        // The last measured interval earns its reward even when there is no following value to bootstrap.
-        if (!next) stepDiscounts[plan.length - 1] = 0;
-        maneuvers.push({ input, plan, reward, stepRewards, stepDiscounts, discount: next ? factor : 0, ...(next && { next }) });
+        // The last measured interval earns its reward and ends the return, even if the clip continues.
+        stepDiscounts[plan.length - 1] = 0;
+        maneuvers.push({ input, plan, reward, stepRewards, stepDiscounts, discount: 0 });
     }
     return maneuvers;
 }

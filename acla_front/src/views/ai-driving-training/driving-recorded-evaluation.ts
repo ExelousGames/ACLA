@@ -1,8 +1,9 @@
 import type { DesktopGame } from 'contexts/DesktopGameContext';
 import type { DrivingPolicyInput } from './driving-memory';
-import { DEFAULT_DRIVING_CONFIG } from './driving-model-config';
+import { DEFAULT_DRIVING_CONFIG, RECORDED_SAMPLING_CATEGORIES } from './driving-model-config';
 import type { DrivingPolicy } from './driving-policy';
-import { recordedSamplingCategory } from './recorded-driving-balance';
+import type { RecordedClipLabels } from './recorded-clip-labels';
+import { recordedSamplingCategories } from './recorded-driving-balance';
 import { recordedPlayerTrajectory, type RecordedClipOutcome, type RecordedDrivingRow } from './recorded-driving-session';
 
 /** Right, forward and up in the car's frame, in metres per second. */
@@ -26,11 +27,15 @@ export interface RecordedClipPlan {
     steps: readonly RecordedClipPlanStep[];
 }
 
-export interface RecordedClipForecasts {
+interface RecordedEvaluationClip {
     id: string;
     label?: string;
+    clipLabels?: RecordedClipLabels;
     outcome?: RecordedClipOutcome;
     title: string;
+}
+
+export interface RecordedClipForecasts extends RecordedEvaluationClip {
     plans: readonly RecordedClipPlan[];
 }
 
@@ -38,11 +43,7 @@ export interface RecordedClipEvaluation {
     clips: readonly RecordedClipForecasts[];
 }
 
-export interface RecordedClipEvaluationOrigin {
-    id: string;
-    label?: string;
-    outcome?: RecordedClipOutcome;
-    title: string;
+export interface RecordedClipEvaluationOrigin extends RecordedEvaluationClip {
     issuedAtSeconds: number;
     game: DesktopGame;
 }
@@ -92,7 +93,12 @@ function predictedLocalVelocity(game: DesktopGame, [x, y, z]: EvaluationLocalVel
 }
 
 function labelCoverage(preparedLabels: readonly (string | null)[], evaluated: Set<string>, complete: Set<string>) {
-    const labels = Array.from(new Set(preparedLabels.map(label => recordedSamplingCategory(label ?? undefined))));
+    // Summaries already list individual labels. Only a legacy blank or unknown entry represents an entirely unlabeled clip.
+    const labels = Array.from(new Set(preparedLabels.flatMap(label => {
+        const name = label?.trim().toLowerCase();
+        const category = RECORDED_SAMPLING_CATEGORIES.find(key => key.toLowerCase() === name);
+        return category ? [category] : recordedSamplingCategories();
+    })));
     const missing = labels.filter(label => !evaluated.has(label));
     const partial = labels.filter(label => evaluated.has(label) && !complete.has(label));
     return ` Evaluated ${labels.length - missing.length} of ${labels.length} prepared maneuver ${labels.length === 1 ? 'label' : 'labels'}.`
@@ -110,9 +116,10 @@ export function recordedEvaluationSummary({ clips }: RecordedClipEvaluation, hor
     const summaries = Array.from(groups, outcome => {
         const fullPlans = clips.filter(clip => clip.outcome === outcome).flatMap(clip => {
             const plans = clip.plans.filter(({ steps }) => steps.length === horizon && steps.every(({ recorded }) => recorded !== null));
-            const category = recordedSamplingCategory(clip.label);
-            if (clip.plans.length) evaluated.add(category);
-            if (plans.length) complete.add(category);
+            for (const category of recordedSamplingCategories(clip.clipLabels, clip.label)) {
+                if (clip.plans.length) evaluated.add(category);
+                if (plans.length) complete.add(category);
+            }
             return plans;
         });
         const label = outcome === 'failed' ? ' Failed clips.' : outcome === 'success' ? ' Successful clips.'
@@ -143,17 +150,14 @@ export function recordedEvaluationSummary({ clips }: RecordedClipEvaluation, hor
 
 /** Compare deterministic forecasts with the aligned samples from the same clip. */
 export class RecordedDrivingEvaluation {
-    private readonly clips = new Map<string, { title: string; label?: string; outcome?: RecordedClipOutcome; plans: RecordedClipPlan[] }>();
+    private readonly clips = new Map<string, RecordedEvaluationClip & { plans: RecordedClipPlan[] }>();
 
     constructor(private readonly policy: Pick<DrivingPolicy, 'predictRecordedPlanAsync'>) {}
 
     get result(): RecordedClipEvaluation {
-        return { clips: Array.from(this.clips, ([id, { title, label, outcome, plans }]) => ({
-            id,
-            title,
-            label,
-            outcome,
-            plans: plans.slice().sort((a, b) => a.issuedAtSeconds - b.issuedAtSeconds),
+        return { clips: Array.from(this.clips.values(), clip => ({
+            ...clip,
+            plans: clip.plans.slice().sort((a, b) => a.issuedAtSeconds - b.issuedAtSeconds),
         })) };
     }
 
@@ -177,8 +181,9 @@ export class RecordedDrivingEvaluation {
                 } : null,
             };
         });
-        const clip = this.clips.get(origin.id) ?? { title: origin.title, label: origin.label, outcome: origin.outcome, plans: [] };
+        const { id, title, label, clipLabels, outcome } = origin;
+        const clip = this.clips.get(id) ?? { id, title, label, clipLabels, outcome, plans: [] };
         clip.plans.push({ issuedAtSeconds: origin.issuedAtSeconds, steps });
-        this.clips.set(origin.id, clip);
+        this.clips.set(id, clip);
     }
 }

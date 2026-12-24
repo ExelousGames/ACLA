@@ -94,8 +94,8 @@ export function drivingQrCriticWeightCount(config: DrivingModelConfig): number {
         + steps * (units * (config.network.hiddenUnits + 1) + DRIVING_QR_QUANTILES * (units + 1));
 }
 
-/** Each CQL network shares a prefix projection across the plan and all step readouts. */
-export function drivingCqlWeightCount(config: DrivingModelConfig): number {
+/** Each IQL network shares a prefix projection across the plan and all step readouts. */
+export function drivingIqlWeightCount(config: DrivingModelConfig): number {
     const hidden = config.network.hiddenUnits;
     return hidden * (hidden + drivingPlanControlCount(config) + 1) + (1 + config.actions.planTimesSeconds.length) * (hidden + 1);
 }

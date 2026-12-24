@@ -72,9 +72,14 @@ it('restores scored observations across storage batches with the original refere
     const legacyKey = JSON.parse(key);
     legacyKey.splice(5, 0, { timingWeight: 1, speedTolerance: 20 });
     mockBinaryStorage();
-    await savePreparedRecordedSamples(folder, JSON.stringify(legacyKey), { labels, frames, partitions, samples });
+    const legacyFrames = frames.map(frame => ({ ...frame, clipLabel: 'Hairpin' }));
+    await savePreparedRecordedSamples(folder, JSON.stringify(legacyKey), {
+        labels, frames: legacyFrames, partitions, samples, clipLabels: ['Hairpin', 'Straight'],
+    });
     await expect(readPreparedRecordedSamplesSummary(folder, key)).resolves.toEqual({ labels, sampleCount: 1 });
-    await expect(loadPreparedRecordedSamples(folder, key)).resolves.toMatchObject({ samples });
+    await expect(loadPreparedRecordedSamples(folder, key)).resolves.toMatchObject({
+        samples, clipLabels: ['Hairpin', 'Straight', 'Unspecified corner angle', 'Unspecified action'],
+    });
     const otherKey = recordedPreparationKey({ ...config, aggression: config.aggression + 1 });
     await expect(loadPreparedRecordedSamples(folder, otherKey)).rejects.toThrow(/different settings/);
 });
@@ -87,7 +92,9 @@ it('restores current frames and their three preceding captures in order with sha
     const { capturedAt, measuredAt, session, context, reference } = observation;
     const features = observation.features.map(value => value * 0.5);
     const labels = [...vision.classNames];
-    const base = { recordingId: 'lap', sourceId: 'lap', clipOutcome: 'failed' as const, vision: archiveRecordedVisionFrame(vision) };
+    const dimensions = { cornerType: 'Kink', cornerAngle: 'Constant radius corner', action: 'Traffic' };
+    const base = { recordingId: 'lap', sourceId: 'lap', clipLabels: dimensions, clipOutcome: 'failed' as const,
+        vision: archiveRecordedVisionFrame(vision) };
     const frames: PreparedRecordedFrame[] = [
         { ...base, videoSeconds: 1, telemetryIndex: 10, startsRange: true, historyOnly: true,
             history: { capturedAt, measuredAt, session, context, reference, features } },
@@ -101,7 +108,7 @@ it('restores current frames and their three preceding captures in order with sha
             trajectoryLocalVelocity: [0.1, 25, -0.01],
             observation: { ...observation, capturedAt: 1160, measuredAt: 1160 } },
     ];
-    const clipLabels = ['Traffic', null];
+    const clipLabels = ['Kink', 'Constant radius corner', 'Traffic', null];
     const partitions: PreparedRecordedSamples['partitions'] = frames.map(() => 'validation');
     const samples: PreparedRecordedSamples['samples'] = [{ partition: 'validation', input: { frame: 3, history: [0, 1, 2] },
         startSeconds: 1.06, endSeconds: 1.16, targets: [{ step: 0, frame: 4 }] }];
@@ -115,6 +122,7 @@ it('restores current frames and their three preceding captures in order with sha
     expect(loaded.partitions).toEqual(partitions);
     expect(loaded.frames[3].videoSampleTime).toBe(1.065);
     expect(loaded.frames[3].clipOutcome).toBe('failed');
+    expect(loaded.frames[3].clipLabels).toEqual(dimensions);
     expect(loaded.frames[3].trajectoryLocalVelocity).toBeUndefined();
     expect(loaded.frames[4]).toMatchObject({ recordingName: 'Test lap', trajectoryLocalVelocity: [0.1, 25, -0.01] });
     expect(loaded.frames[4].observation).not.toHaveProperty('trajectoryLocalVelocity');
@@ -126,6 +134,7 @@ it('restores current frames and their three preceding captures in order with sha
     const input = await readPreparedRecordedInput(loaded.frames, loaded.samples[0].input);
     expect(input.features).toEqual(observation.features);
     expect(input).not.toHaveProperty('clipOutcome');
+    expect(input).not.toHaveProperty('clipLabels');
     expect(input.history.map(frame => frame.capturedAt)).toEqual([capturedAt, 1020, 1040]);
     expect(input.history.map(frame => frame.features)).toEqual([features, observation.features, observation.features]);
     expect(input.history[0].features).not.toBe(loaded.frames[0].history!.features);
@@ -139,6 +148,8 @@ it('restores current frames and their three preceding captures in order with sha
     await expect(savePreparedRecordedSamples(folder, key, { frames, labels, samples,
         partitions: ['validation', 'validation', 'validation', 'validation', 'train'] })).rejects.toThrow(/incomplete or unsupported/);
     const savedFrame = batches[0][1] as object;
+    batches[0][1] = { ...savedFrame, clipLabels: { cornerAngle: 'Traffic' } };
+    await expect(loadPreparedRecordedSamples(folder, key)).rejects.toThrow(/incomplete or unsupported/);
     batches[0][1] = { ...savedFrame, clipOutcome: 'invalid' };
     await expect(loadPreparedRecordedSamples(folder, key)).rejects.toThrow(/incomplete or unsupported/);
     batches[0][1] = { ...savedFrame, vision: 2 };

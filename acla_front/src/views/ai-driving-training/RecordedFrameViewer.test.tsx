@@ -63,10 +63,10 @@ function presentFrame(player: HTMLVideoElement, mediaTime: number | null | undef
 }
 
 const originalFetch = window.fetch;
-const configuredLabels = [...trainingLabels];
+const configuredActions = [...trainingLabels.action];
 function enableShiftLabels() {
     for (const name of ['Shift up', 'Shift down']) {
-        if (!trainingLabels.includes(name)) trainingLabels.push(name);
+        if (!trainingLabels.action.includes(name)) trainingLabels.action.push(name);
     }
 }
 
@@ -120,7 +120,7 @@ afterEach(() => {
     delete window.recordedTrainingRanges;
     delete window.preparedDrivingSamples;
     window.fetch = originalFetch;
-    trainingLabels.splice(0, trainingLabels.length, ...configuredLabels);
+    trainingLabels.action.splice(0, trainingLabels.action.length, ...configuredActions);
     jest.restoreAllMocks();
 });
 
@@ -560,7 +560,9 @@ it('uses the shared clock after editing a saved clip', async () => {
     fireEvent.click(screen.getByRole('button', { name: 'Add range' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save training annotation' }));
     await screen.findByText('Saved drive.json beside the video.');
-    expect(update).toHaveBeenLastCalledWith(annotation.id, { ranges: [...ranges, { start: 0.15, end: 0.35 }] });
+    expect(update).toHaveBeenLastCalledWith(annotation.id, { ranges: [
+        { start: 0.1, end: 0.3, labels: { action: 'Warmup' } }, { start: 0.15, end: 0.35 },
+    ] });
     expect(onFrame.mock.lastCall?.[0].telemetry).toBe(recording.rows[2]);
 
     const consume = jest.fn(async (_frame: RecordedReplayFrame) => undefined);
@@ -775,24 +777,34 @@ it('marks, edits and removes saved ranges on the timeline, and restores each vid
     await loadTelemetry();
     const start = () => screen.getByLabelText('Range start (seconds)');
     const end = () => screen.getByLabelText('Range end (seconds)');
-    const label = () => screen.getByRole('combobox', { name: 'Clip label (optional)' });
+    const label = () => screen.getByRole('combobox', { name: 'Corner type' });
     const outcome = () => screen.getByRole('combobox', { name: 'Clip outcome' });
     for (const select of [outcome(), screen.getByRole('combobox', { name: 'Full recording outcome' })]) {
         expect(within(select).getAllByRole<HTMLOptionElement>('option').map((option) => option.value)).toEqual(['', 'success', 'failed']);
     }
-    expect(screen.queryByRole('combobox', { name: /Full recording label/i })).not.toBeInTheDocument();
-    expect(within(label()).getAllByRole<HTMLOptionElement>('option').map((option) => option.value)).toEqual(['', ...trainingLabels]);
+    const table = within(screen.getByRole('table', { name: 'Clip labels' }));
+    expect(table.getAllByRole('columnheader').map(header => header.textContent))
+        .toEqual(['Clip', 'Corner type', 'Corner angle', 'Action', 'Clip outcome']);
+    for (const [name, labels] of [['Corner type', trainingLabels.cornerType], ['Corner angle', trainingLabels.cornerAngle],
+        ['Action', trainingLabels.action]] as const) {
+        const select = table.getByRole('combobox', { name });
+        expect(within(select).getAllByRole<HTMLOptionElement>('option').map((option) => option.value)).toEqual(['', ...labels]);
+    }
     for (const direction of ['up', 'down']) {
         expect(Boolean(screen.queryByRole('button', { name: `Add shift ${direction}` })))
-            .toBe(trainingLabels.some((name) => name.trim().toLowerCase() === `shift ${direction}`));
+            .toBe(trainingLabels.action.some((name) => name.trim().toLowerCase() === `shift ${direction}`));
     }
     fireEvent.click(screen.getByRole('button', { name: 'Mark start here' }));
     await act(async () => { video.currentTime = 0.4; });
     fireEvent.click(screen.getByRole('button', { name: 'Mark end here' }));
     fireEvent.change(label(), { target: { value: 'Hairpin' } });
+    fireEvent.change(table.getByRole('combobox', { name: 'Corner angle' }), { target: { value: 'Decreasing radius corner' } });
+    fireEvent.change(table.getByRole('combobox', { name: 'Action' }), { target: { value: 'Overtake' } });
     fireEvent.change(outcome(), { target: { value: 'success' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add range' }));
     expect(label()).toHaveValue('');
+    expect(table.getByRole('combobox', { name: 'Corner angle' })).toHaveValue('');
+    expect(table.getByRole('combobox', { name: 'Action' })).toHaveValue('');
     expect(outcome()).toHaveValue('');
     fireEvent.click(screen.getByRole('button', { name: 'Mark start here' }));
     fireEvent.change(end(), { target: { value: '1.5' } });
@@ -800,9 +812,11 @@ it('marks, edits and removes saved ranges on the timeline, and restores each vid
     const timeline = () => within(screen.getByRole('region', { name: 'Label timeline' }));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     await act(async () => { fireEvent.click(timeline().getByRole('button', { name: 'Range 2: Unlabeled, 0:00.40 – 0:01.50' })); });
-    fireEvent.click(screen.getByRole('button', { name: 'Edit range 2' }));
     expect(start()).toHaveValue(0.4);
+    expect(end()).toHaveValue(1.5);
     fireEvent.change(start(), { target: { value: '0.3' } });
+    await act(async () => { fireEvent.click(timeline().getByRole('button', { name: /^Range 2:/ })); });
+    expect(start()).toHaveValue(0.3);
     fireEvent.click(screen.getByRole('button', { name: 'Update range' }));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     const save = () => screen.getByRole('button', { name: 'Save training annotation' });
@@ -810,8 +824,9 @@ it('marks, edits and removes saved ranges on the timeline, and restores each vid
     fireEvent.click(save());
     await waitFor(() => expect(screen.queryByText('Unsaved annotation changes')).not.toBeInTheDocument());
     expect(props.onAnnotationSaved).toHaveBeenCalledTimes(1);
+    const labels = { cornerType: 'Hairpin', cornerAngle: 'Decreasing radius corner', action: 'Overtake' };
     expect(write).toHaveBeenCalledWith(expect.objectContaining({ name: 'drive.mp4' }), expect.objectContaining({ name: 'drive.jsonl' }), {
-        ranges: [{ start: 0, end: 0.4, label: 'Hairpin', outcome: 'success' }, { start: 0.3, end: 1.5 }] });
+        ranges: [{ start: 0, end: 0.4, labels, outcome: 'success' }, { start: 0.3, end: 1.5 }] });
     expect(screen.getByText('Outcomes · 1 success · 1 unspecified')).toBeVisible();
     expect(screen.getByRole('checkbox', { name: /drive.mp4.training-ranges.json/ })).toBeChecked();
     view.unmount();
@@ -819,16 +834,31 @@ it('marks, edits and removes saved ranges on the timeline, and restores each vid
     render(<RecordedFrameViewer {...props} />);
     const reopenedVideo = await loadVideo();
     await loadTelemetry();
-    const hairpin = timeline().getByRole('button', { name: 'Range 1: Hairpin, success, 0:00.00 – 0:00.40' });
+    const hairpin = timeline().getByRole('button', { name: 'Range 1: Hairpin · Decreasing radius corner · Overtake, success, 0:00.00 – 0:00.40' });
     const unlabeled = timeline().getByRole('button', { name: 'Range 2: Unlabeled, 0:00.30 – 0:01.50' });
     expect(hairpin).toBeVisible();
     expect(parseFloat(hairpin.style.left)).toBe(0);
     expect(parseFloat(hairpin.style.width)).toBeCloseTo(16);
     expect(parseFloat(unlabeled.style.left)).toBeCloseTo(12);
     expect(parseFloat(unlabeled.style.width)).toBeCloseTo(48);
+    expect(timeline().queryByText(/Hairpin|Overtake|Decreasing radius corner/)).not.toBeInTheDocument();
+    fireEvent.mouseEnter(hairpin);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Hairpin · Decreasing radius corner · Overtake, success, 0:00.00 – 0:00.40');
+    fireEvent.mouseLeave(hairpin);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    fireEvent.focus(unlabeled);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Unlabeled, 0:00.30 – 0:01.50');
+    fireEvent.blur(unlabeled);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
 
+    await act(async () => { fireEvent.click(hairpin); });
+    expect(label()).toHaveValue(labels.cornerType);
     await act(async () => { fireEvent.click(unlabeled); });
     expect(unlabeled).toHaveAttribute('aria-pressed', 'true');
+    expect(start()).toHaveValue(0.3);
+    expect(end()).toHaveValue(1.5);
+    expect(label()).toHaveValue('');
+    expect(outcome()).toHaveValue('');
     expect(reopenedVideo.currentTime).toBeCloseTo(0.3);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Jump to end of range 2' })); });
     expect(reopenedVideo.currentTime).toBeCloseTo(1.5);
@@ -836,11 +866,16 @@ it('marks, edits and removes saved ranges on the timeline, and restores each vid
     expect(reopenedVideo.currentTime).toBeCloseTo(0.3);
     fireEvent.click(screen.getByRole('button', { name: 'Remove range 2' }));
     await act(async () => { fireEvent.click(hairpin); });
-    fireEvent.click(screen.getByRole('button', { name: 'Edit range 1' }));
+    expect(start()).toHaveValue(0);
+    expect(end()).toHaveValue(0.4);
+    expect(label()).toHaveValue(labels.cornerType);
+    expect(screen.getByRole('combobox', { name: 'Corner angle' })).toHaveValue(labels.cornerAngle);
+    expect(screen.getByRole('combobox', { name: 'Action' })).toHaveValue(labels.action);
     expect(outcome()).toHaveValue('success');
+    fireEvent.change(screen.getByRole('combobox', { name: 'Action' }), { target: { value: '' } });
     fireEvent.change(outcome(), { target: { value: 'failed' } });
     fireEvent.click(screen.getByRole('button', { name: 'Update range' }));
-    expect(hairpin).toHaveAccessibleName('Range 1: Hairpin, failed, 0:00.00 – 0:00.40');
+    expect(timeline().getByRole('button', { name: 'Range 1: Hairpin · Decreasing radius corner, failed, 0:00.00 – 0:00.40' })).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Remove range 1' }));
     expect(screen.getByText(/No footage selected/)).toBeInTheDocument();
     fireEvent.click(save());
@@ -896,9 +931,9 @@ it.each([
     fireEvent.click(screen.getByRole('button', { name: 'Save training annotation' }));
     await screen.findByText('Saved drive.json beside the video.');
     expect(update).toHaveBeenCalledWith(annotation.id, { ranges: [
-        { start: 0, end: 1.75, label: `Shift ${direction}`, outcome: 'failed' },
-        hairpin,
-        { start: 1.75, end: 2.75, label: `Shift ${direction}` },
+        { start: 0, end: 1.75, labels: { action: `Shift ${direction}` }, outcome: 'failed' },
+        { start: 0.5, end: 1.75, labels: { cornerType: 'Hairpin' } },
+        { start: 1.75, end: 2.75, labels: { action: `Shift ${direction}` } },
     ] });
 });
 
@@ -932,15 +967,15 @@ it('quick shift labels stop at saved shift clips and manual ranges can still ove
 
     fireEvent.change(screen.getByLabelText('Range start (seconds)'), { target: { value: '1' } });
     fireEvent.change(screen.getByLabelText('Range end (seconds)'), { target: { value: '1.5' } });
-    fireEvent.change(screen.getByRole('combobox', { name: 'Clip label (optional)' }), { target: { value: 'Shift up' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Action' }), { target: { value: 'Shift up' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add range' }));
     expect(timeline.getByRole('button', { name: 'Range 2: Shift down, 0:01.00 – 0:01.50' })).toBeVisible();
     expect(timeline.getByRole('button', { name: 'Range 3: Shift up, 0:01.00 – 0:01.50' })).toBeVisible();
 });
 
 it('replays the new gear when the shift is at the end of the aligned recording', async () => {
-    const otherLabels = configuredLabels.filter((name) => !/^shift (up|down)$/i.test(name.trim()));
-    trainingLabels.splice(0, trainingLabels.length, ...otherLabels, 'SHIFT UP');
+    const otherLabels = configuredActions.filter((name) => !/^shift (up|down)$/i.test(name.trim()));
+    trainingLabels.action.splice(0, trainingLabels.action.length, ...otherLabels, 'SHIFT UP');
     const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', []);
     mockAnnotationPicker([annotation]);
     jest.mocked(window.recordedTrainingRanges!.update).mockImplementation(async (_, draft) => ({
@@ -965,11 +1000,11 @@ it('replays the new gear when the shift is at the end of the aligned recording',
     await act(async () => ref.current!.replay(async (frame) => { frames.push(frame); },
         new AbortController().signal));
     expect(frames.map(({ videoSeconds }) => videoSeconds)).toEqual([0, 1, 1.1]);
-    expect(frames[0]).toMatchObject({ startsRange: true, clipLabel: 'SHIFT UP' });
+    expect(frames[0]).toMatchObject({ startsRange: true, clipLabels: { action: 'SHIFT UP' } });
     expect(frames.slice(-2).map(({ telemetry }) => telemetry?.sample.Physics_gear)).toEqual([3, 4]);
 });
 
-it('groups clips by label while keeping identical ranges independently selectable', async () => {
+it('shows all labels in one timeline lane and keeps identical ranges independently selectable', async () => {
     const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', [
         { start: 0.1, end: 0.3, label: 'Hairpin' },
         { start: 0.1, end: 0.3, label: 'Hairpin' },
@@ -988,16 +1023,21 @@ it('groups clips by label while keeping identical ranges independently selectabl
 
     const ruler = within(timeline.getByRole('group', { name: 'Elapsed video time' }));
     expect(ruler.getByText('0:02.50')).toBeVisible();
-    expect(firstCorner.parentElement).toBe(duplicate.parentElement);
-    expect(firstCorner.parentElement).toBe(laterCorner.parentElement);
-    expect(firstCorner.parentElement).not.toBe(straight.parentElement);
+    expect(timeline.queryByText('Label')).not.toBeInTheDocument();
+    expect(timeline.queryByText(/Hairpin|Straight/)).not.toBeInTheDocument();
+    // The shared lane is a layout container with no accessible role.
+    // eslint-disable-next-line testing-library/no-node-access
+    expect(new Set([firstCorner, duplicate, straight, laterCorner].map(clip => clip.parentElement)).size).toBe(1);
     expect(firstCorner.style.getPropertyValue('--clip-row')).toBe('0');
     expect(duplicate.style.getPropertyValue('--clip-row')).toBe('1');
+    expect(straight.style.getPropertyValue('--clip-row')).toBe('0');
     expect(laterCorner.style.getPropertyValue('--clip-row')).toBe('0');
 
     await act(async () => { fireEvent.click(duplicate); });
     expect(duplicate).toHaveAttribute('aria-pressed', 'true');
     expect(firstCorner).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel edit' }));
+    expect(screen.getByLabelText('Range end (seconds)')).toHaveValue(null);
     fireEvent.click(screen.getByRole('button', { name: 'Edit range 2' }));
     fireEvent.change(screen.getByLabelText('Range end (seconds)'), { target: { value: '0.5' } });
     fireEvent.click(screen.getByRole('button', { name: 'Update range' }));
@@ -1005,10 +1045,11 @@ it('groups clips by label while keeping identical ranges independently selectabl
     expect(duplicate).toHaveAccessibleName('Range 2: Hairpin, 0:00.10 – 0:00.50');
     fireEvent.click(screen.getByRole('button', { name: 'Remove range 2' }));
     expect(firstCorner).toBeInTheDocument();
-    expect(duplicate).not.toBeInTheDocument();
+    expect(timeline.queryByRole('button', { name: /^Range 2: Hairpin/ })).not.toBeInTheDocument();
+    expect(timeline.getByRole('button', { name: /^Range 2: Straight/ })).toBeVisible();
 });
 
-it('drag-selects clips across label lanes and removes them as one annotation change', async () => {
+it('drag-selects stacked clips with different labels and removes them as one annotation change', async () => {
     const hairpin = { start: 0.5, end: 1, label: 'Hairpin' };
     const straight = { start: 0.7, end: 1.1, label: 'Straight' };
     const chicane = { start: 0.8, end: 1.2, label: 'Chicane' };
@@ -1024,6 +1065,7 @@ it('drag-selects clips across label lanes and removes them as one annotation cha
     const first = timeline.getByRole('button', { name: /^Range 1: Hairpin/ });
     const second = timeline.getByRole('button', { name: /^Range 2: Straight/ });
     const third = timeline.getByRole('button', { name: /^Range 3: Chicane/ });
+    expect([first, second, third].map(clip => clip.style.getPropertyValue('--clip-row'))).toEqual(['0', '1', '2']);
     // The layout surfaces and visual marquee have no accessible identities of their own.
     /* eslint-disable testing-library/no-node-access */
     const lane = first.parentElement!;
@@ -1036,30 +1078,38 @@ it('drag-selects clips across label lanes and removes them as one annotation cha
         });
     };
     mockBounds(grid, 0, 0, 500, 137);
-    mockBounds(first, 196, 38, 272, 61);
-    mockBounds(second, 226, 73, 287, 96);
-    mockBounds(third, 242, 108, 302, 131);
+    mockBounds(first, 100, 38, 200, 61);
+    mockBounds(second, 140, 73, 220, 96);
+    mockBounds(third, 160, 108, 240, 131);
 
     fireEvent.click(third);
     await waitFor(() => expect(video.currentTime).toBe(chicane.start));
     const selectedClips = () => timeline.getAllByRole('button', { name: /^Range \d+:/, pressed: true });
-    for (const [target, clientX, button, buttons] of [[first, 255, 0, 1], [lane, 285, 2, 2]] as const) {
+    for (const [target, clientX, button, buttons] of [[first, 190, 0, 1], [lane, 230, 2, 2]] as const) {
         pointer(target, 'pointerdown', clientX, 'mouse', { clientY: 50, button, buttons });
-        pointer(grid, 'pointermove', 225, 'mouse', { clientY: 88, buttons });
-        pointer(grid, 'pointerup', 225, 'mouse', { clientY: 88, button });
+        pointer(grid, 'pointermove', 150, 'mouse', { clientY: 88, buttons });
+        pointer(grid, 'pointerup', 150, 'mouse', { clientY: 88, button });
         expect(selectedClips()).toEqual([third]);
     }
 
-    pointer(lane, 'pointerdown', 285, 'mouse', { clientY: 50, buttons: 1 });
-    pointer(grid, 'pointermove', 225, 'mouse', { clientY: 88, buttons: 1 });
+    pointer(lane, 'pointerdown', 230, 'mouse', { clientY: 50, buttons: 1 });
+    pointer(grid, 'pointermove', 150, 'mouse', { clientY: 88, buttons: 1 });
     expect(marquee()).toBeVisible();
-    pointer(grid, 'pointercancel', 225, 'mouse', { clientY: 88 });
+    pointer(grid, 'pointercancel', 150, 'mouse', { clientY: 88 });
     expect(marquee()).not.toBeInTheDocument();
     expect(selectedClips()).toEqual([third]);
 
-    pointer(lane, 'pointerdown', 285, 'mouse', { clientY: 50, buttons: 1 });
-    pointer(grid, 'pointermove', 225, 'mouse', { clientY: 88, buttons: 1 });
-    pointer(grid, 'pointerup', 225, 'mouse', { clientY: 88 });
+    pointer(lane, 'pointerdown', 230, 'mouse', { clientY: 50, buttons: 1 });
+    pointer(grid, 'pointerup', 150, 'mouse', { clientY: 60 });
+    expect(selectedClips()).toEqual([first]);
+    expect(screen.getByLabelText('Range start (seconds)')).toHaveValue(hairpin.start);
+    expect(screen.getByRole('combobox', { name: 'Corner type' })).toHaveValue(hairpin.label);
+    expect(screen.getByRole('button', { name: 'Update range' })).toBeEnabled();
+    expect(video.currentTime).toBe(chicane.start);
+
+    pointer(lane, 'pointerdown', 230, 'mouse', { clientY: 50, buttons: 1 });
+    pointer(grid, 'pointermove', 150, 'mouse', { clientY: 88, buttons: 1 });
+    pointer(grid, 'pointerup', 150, 'mouse', { clientY: 88 });
 
     expect(first).toHaveAttribute('aria-pressed', 'true');
     expect(second).toHaveAttribute('aria-pressed', 'true');
@@ -1067,6 +1117,8 @@ it('drag-selects clips across label lanes and removes them as one annotation cha
     expect(video.currentTime).toBe(chicane.start);
     expect(timeline.getByText('2 clips selected')).toBeVisible();
     expect(timeline.queryByRole('button', { name: /^Edit range/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Add range' })).toBeDisabled();
+    expect(screen.getByLabelText('Range start (seconds)')).toHaveValue(null);
 
     fireEvent.click(timeline.getByRole('button', { name: 'Remove 2 selected ranges' }));
     expect(timeline.queryByRole('button', { name: /^Range \d+: (Hairpin|Straight)/ })).not.toBeInTheDocument();
@@ -1076,7 +1128,7 @@ it('drag-selects clips across label lanes and removes them as one annotation cha
     fireEvent.click(screen.getByRole('button', { name: 'Save training annotation' }));
     await screen.findByText('Saved drive.json beside the video.');
     expect(update).toHaveBeenCalledTimes(1);
-    expect(update).toHaveBeenCalledWith(annotation.id, { ranges: [chicane] });
+    expect(update).toHaveBeenCalledWith(annotation.id, { ranges: [{ start: 0.8, end: 1.2, labels: { cornerType: 'Chicane' } }] });
 });
 
 it('zooms and fits the clip timeline without changing clip times', async () => {
@@ -1098,10 +1150,7 @@ it('zooms and fits the clip timeline without changing clip times', async () => {
     const clip = timeline.getByRole('button', { name: 'Range 1: Hairpin, 0:00.50 – 0:01.00' });
     const grid = clip.closest<HTMLElement>('.recorded-label-timeline-grid');
     Object.defineProperty(viewport, 'clientWidth', { value: 600 });
-    Object.defineProperties(axis, {
-        offsetLeft: { value: 160 },
-        offsetWidth: { get: () => 440 * Number(grid?.style.getPropertyValue('--timeline-zoom')) },
-    });
+    Object.defineProperty(axis, 'offsetWidth', { get: () => viewport.clientWidth * Number(grid?.style.getPropertyValue('--timeline-zoom')) });
     await act(async () => { fireEvent.click(clip); });
 
     expect(zoomLevel).toHaveTextContent('1×');
@@ -1113,7 +1162,7 @@ it('zooms and fits the clip timeline without changing clip times', async () => {
     expect(grid?.style.getPropertyValue('--timeline-zoom')).toBe('2');
     expect(ruler.getByText('0:00.31')).toBeVisible();
     expect(clip).toHaveStyle({ left: '20%', width: '20%' });
-    expect(viewport.scrollLeft).toBeCloseTo(88);
+    expect(viewport.scrollLeft).toBeCloseTo(120);
 
     for (const level of [4, 8, 16, 32]) {
         fireEvent.click(zoomIn);
@@ -1135,7 +1184,7 @@ it('updates a clip label in a saved annotation and preserves its training checkb
         [{ start: 0.2, end: 0.4 }]);
     const second: TrainingAnnotation = { ...prior, selection: { ...prior.selection, game: 'iracing' } };
     const resized = { ...second, selection: { ...second.selection, ranges: [{ start: 0.2, end: 0.5 }] } };
-    const edited = { ...second, selection: { ...second.selection, ranges: [{ start: 0.2, end: 0.5, label: 'Switch lane left' }] } };
+    const edited = { ...second, selection: { ...second.selection, ranges: [{ start: 0.2, end: 0.5, labels: { action: 'Switch lane left' } }] } };
     mockAnnotationPicker([first, second]);
     const update = jest.mocked(window.recordedTrainingRanges!.update).mockResolvedValueOnce(resized).mockResolvedValueOnce(edited);
     render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
@@ -1146,12 +1195,11 @@ it('updates a clip label in a saved annotation and preserves its training checkb
     fireEvent.click(screen.getByRole('button', { name: 'Edit second.json' }));
     await loadAnnotationPreview(2.5);
     expect(screen.getByLabelText('Recorded video')).not.toBeVisible();
-    const label = () => screen.getByRole('combobox', { name: 'Clip label (optional)' });
+    const label = () => screen.getByRole('combobox', { name: 'Action' });
     const timeline = within(screen.getByRole('region', { name: 'Label timeline' }));
     const editRange = async () => {
         const unlabeled = timeline.getByRole('button', { name: /^Range 1: Unlabeled/ });
         await act(async () => { fireEvent.click(unlabeled); });
-        fireEvent.click(screen.getByRole('button', { name: 'Edit range 1' }));
     };
     await editRange();
     expect(label()).toHaveValue('');
@@ -1173,33 +1221,53 @@ it('updates a clip label in a saved annotation and preserves its training checkb
     expect(screen.getByRole('button', { name: 'Save training annotation' })).toBeDisabled();
 });
 
-it('preserves an existing full recording label when setting and clearing the outcome', async () => {
+it('adds dimensions to a legacy full recording, replays them and clears only the outcome', async () => {
     const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', null);
     const labeled = { ...annotation, selection: { ...annotation.selection, fullRecordingLabel: 'Warmup' } };
-    const failed: TrainingAnnotation = { ...labeled, selection: { ...labeled.selection, fullRecordingOutcome: 'failed' } };
     mockAnnotationPicker([labeled]);
-    const update = jest.mocked(window.recordedTrainingRanges!.update).mockResolvedValueOnce(failed).mockResolvedValueOnce(labeled);
+    const update = jest.mocked(window.recordedTrainingRanges!.update).mockImplementation(async (_, draft) => ({
+        ...annotation, selection: { ...annotation.selection, ...draft },
+    }));
     const onAnnotationSaved = jest.fn();
-    render(<RecordedFrameViewer configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} onAnnotationSaved={onAnnotationSaved} />);
+    const ref = React.createRef<RecordedFrameViewerHandle>();
+    render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} onAnnotationSaved={onAnnotationSaved} />);
     await editAnnotationFromFolder(annotation.name);
     await loadAnnotationPreview(2.5);
     const outcome = screen.getByRole('combobox', { name: 'Full recording outcome' });
     const save = screen.getByRole('button', { name: 'Save training annotation' });
     const timeline = within(screen.getByRole('region', { name: 'Label timeline' }));
     expect(timeline.getByRole('img', { name: 'Full aligned recording: Warmup, 0:00.00 – 0:00.30' })).toBeVisible();
+    const fullRecordingLabels = { cornerType: 'Sweeper', cornerAngle: 'Increasing radius corner', action: 'Warmup' };
+    expect(screen.getByRole('combobox', { name: 'Full recording action' })).toHaveValue('Warmup');
+    fireEvent.change(screen.getByRole('combobox', { name: 'Full recording corner type' }), { target: { value: 'Sweeper' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Full recording corner angle' }), { target: { value: 'Increasing radius corner' } });
     fireEvent.change(outcome, { target: { value: 'failed' } });
     expect(outcome).toHaveValue('failed');
+    expect(screen.getByRole('combobox', { name: 'Corner type' })).toHaveValue('');
+    expect(screen.getByRole('combobox', { name: 'Clip outcome' })).toHaveValue('');
     fireEvent.click(save);
     await screen.findByText('Saved drive.json beside the video.');
-    expect(update).toHaveBeenLastCalledWith(annotation.id, { ranges: null, fullRecordingLabel: 'Warmup', fullRecordingOutcome: 'failed' });
+    expect(update).toHaveBeenLastCalledWith(annotation.id, { ranges: null, fullRecordingLabels, fullRecordingOutcome: 'failed' });
     expect(onAnnotationSaved).toHaveBeenCalledTimes(1);
-    expect(timeline.getByRole('img', { name: 'Full aligned recording: Warmup, failed, 0:00.00 – 0:00.30' })).toBeVisible();
+    const full = timeline.getByRole('img', { name: 'Full aligned recording: Sweeper · Increasing radius corner · Warmup, failed, 0:00.00 – 0:00.30' });
+    expect(full).toBeVisible();
+    expect(timeline.queryByText(/Sweeper|Warmup/)).not.toBeInTheDocument();
+    fireEvent.mouseEnter(full);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Sweeper · Increasing radius corner · Warmup, failed, 0:00.00 – 0:00.30');
+    fireEvent.mouseLeave(full);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
     expect(timeline.queryByRole('button', { name: /^Range / })).not.toBeInTheDocument();
+    expect(ref.current!.countTrainingClips()).toBe(1);
+    expect(ref.current!.trainingClipLabels()).toEqual(['Sweeper', 'Increasing radius corner', 'Warmup']);
+    const frames: RecordedReplayFrame[] = [];
+    await act(async () => ref.current!.replay(async (frame) => { frames.push(frame); }, new AbortController().signal));
+    expect(frames).toHaveLength(4);
+    for (const frame of frames) expect(frame).toMatchObject({ clipLabels: fullRecordingLabels, clipOutcome: 'failed' });
 
     fireEvent.change(outcome, { target: { value: '' } });
     fireEvent.click(save);
     await screen.findByText('Saved drive.json beside the video.');
-    expect(update).toHaveBeenLastCalledWith(annotation.id, { ranges: null, fullRecordingLabel: 'Warmup' });
+    expect(update).toHaveBeenLastCalledWith(annotation.id, { ranges: null, fullRecordingLabels });
     expect(onAnnotationSaved).toHaveBeenCalledTimes(2);
 });
 
@@ -1285,7 +1353,7 @@ it('decodes and replays the clips from each checked annotation in one pass, incl
     const extra = await aiDriver.findByRole('checkbox', { name: /^extra\.json/ });
     expect(extra).toBeChecked();
     expect(ref.current!.countTrainingClips()).toBe(1);
-    expect(ref.current!.trainingClipLabels()).toEqual([null]);
+    expect(ref.current!.trainingClipLabels()).toEqual(['Unspecified corner type', 'Unspecified corner angle', 'Unspecified action']);
     expect(onReplayReadyChange).toHaveBeenLastCalledWith(true);
     onReplayReadyChange.mockClear();
     onReplaySelectionChange.mockClear();
@@ -1297,7 +1365,9 @@ it('decodes and replays the clips from each checked annotation in one pass, incl
     expect(extra).not.toBeChecked();
     expect(aiDriver.getByRole('checkbox', { name: /^empty\.json/ })).toBeDisabled();
     expect(ref.current!.countTrainingClips()).toBe(4);
-    expect(ref.current!.trainingClipLabels()).toEqual(['Traffic', 'Hairpin', null, 'Overtake']);
+    expect(ref.current!.trainingClipLabels()).toEqual([
+        'Unspecified corner type', 'Unspecified corner angle', 'Traffic', 'Hairpin', 'Unspecified action', 'Overtake',
+    ]);
     expect(aiDriver.getByRole('alert')).toHaveTextContent('missing.json: Put the video in the same folder');
     expect(open).toHaveBeenCalledTimes(5);
     expect(screen.queryByLabelText('Original recorded video')).not.toBeInTheDocument();
@@ -1527,6 +1597,10 @@ it('reports selected sessions and extracts only missing ones with stable recordi
         ...savedAnnotation(name + '.json', name + '.mp4', name + '.jsonl', name === 'empty' ? [] : null),
         sessionKey: name, videoSourceId: 'video-' + name, telemetrySourceId: 'telemetry-' + name,
     }));
+    const labels = { cornerType: 'Chicane', action: 'Traffic' };
+    annotations[0].selection.ranges = [{ start: 0, end: 0.2, labels: { action: 'Overtake' } }];
+    annotations[1].selection.fullRecordingLabels = labels;
+    annotations[1].selection.fullRecordingOutcome = 'success';
     mockAnnotationPicker(annotations);
     const open = setupExtraction();
     parse.mockResolvedValue({ ...recording, rows: extractionRows() });
@@ -1536,10 +1610,13 @@ it('reports selected sessions and extracts only missing ones with stable recordi
         files: annotations.map(({ name }) => new File(['{}'], name)),
     } });
     fireEvent.click(await screen.findByRole('checkbox', { name: /^unchecked\.json/ }));
-    expect(ref.current!.extractionSelection()).toEqual({
-        sessions: ['cached', 'new'],
-        excluded: ['unchecked', 'empty'],
-    });
+    const selected = ref.current!.extractionSelection();
+    expect(selected.sessions).toEqual(['cached', 'new']);
+    expect(selected.excluded).toEqual(['unchecked', 'empty']);
+    expect(Array.from(selected.annotations ?? [])).toEqual([
+        ['cached', annotations[0].selection.ranges],
+        ['new', [{ labels, outcome: 'success' }]],
+    ]);
     const signal = new AbortController().signal;
     const progress = jest.fn();
     await act(async () => ref.current!.extract(open, signal, progress, 3, new Set()));
@@ -1554,7 +1631,7 @@ it('reports selected sessions and extracts only missing ones with stable recordi
     const output = await open.mock.results[0].value;
     expect(output.append.mock.calls[0][0][0]).toMatchObject({
         recordingId: 'new', session: { id: 'new' }, clipId: JSON.stringify(['new', 0]),
-        sourceId: 'video-new', telemetrySourceId: 'telemetry-new',
+        sourceId: 'video-new', telemetrySourceId: 'telemetry-new', clipLabels: labels, clipOutcome: 'success',
     });
 });
 
@@ -1599,7 +1676,8 @@ it('tracks extraction across clips and recordings even when a range has no video
 });
 
 it('extracts every native frame and complete telemetry row in the clip, including unmatched data', async () => {
-    const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', [{ start: 0.1, end: 0.45, outcome: 'failed' }]);
+    const labels = { cornerType: 'Kink', cornerAngle: 'Constant radius corner', action: 'Defend' };
+    const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', [{ start: 0.1, end: 0.45, labels, outcome: 'failed' }]);
     const rows = [0, 0.1, 0.2, 0.3, 0.6].map((time, index) => {
         const row = recordedRow(index, time, 0.5, 0, 2);
         return { ...row, sample: { ...row.sample, Graphics_analyst_session_time: time, Graphics_car_coordinates: Array.from({ length: 60 }, () => ({ x: 1, y: 2, z: 3 })) } };
@@ -1620,7 +1698,7 @@ it('extracts every native frame and complete telemetry row in the clip, includin
     expect(parse).toHaveBeenCalledWith(telemetryStream('drive.jsonl'), 'acc', undefined, { fullRows: true });
     const { append, finishRecording } = await openWriter.mock.results[0].value;
     const [[header], savedRows, frames, images] = append.mock.calls.map(([batch]: [unknown[]]) => batch);
-    expect(header).toMatchObject({ recordingId: annotation.id, startSeconds: 0.1, endSeconds: 0.45, clipOutcome: 'failed' });
+    expect(header).toMatchObject({ recordingId: annotation.id, startSeconds: 0.1, endSeconds: 0.45, clipLabels: labels, clipOutcome: 'failed' });
     expect(savedRows).toEqual(rows.slice(1, 4));
     expect(frames.map((entry: any) => entry.videoSampleTime)).toEqual([0.1, 0.13, 0.3, 0.44, 0.45]);
     expect(frames.every((entry: any) => entry.vision instanceof ArrayBuffer)).toBe(true);

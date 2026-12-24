@@ -234,7 +234,7 @@ in forward gear. It uses its own reverse duration, then starts a new plan interv
 The three strength
 settings also control action sampling in recorded QR-SAC training. **Direction
 exploration** sets the temperature for forward and reverse probabilities in
-CQL training. The timing, speed limit and reverse maneuver settings apply only
+IQL training. The timing, speed limit and reverse maneuver settings apply only
 to live exploration.
 
 The live controller executes the timed plan on the control timer.
@@ -306,7 +306,7 @@ with frozen weights during driving training. Live driving waits for a complete c
 all segmentation layers and relative depth.
 
 A 128-unit GRU processes the observation sequence from oldest to newest, starting
-from zero hidden state for every prediction. Recorded QR-SAC and CQL backpropagate
+from zero hidden state for every prediction. Recorded QR-SAC and IQL backpropagate
 through the sequence, updating the convolution, projection and GRU parameters.
 WebGPU runs the encoder, actor, critics, gradient calculations and
 weight updates. The CPU supplies aligned measurements and discounted rewards.
@@ -470,17 +470,18 @@ All three local velocity and g-force components and yaw rate must be present in 
 ### Train full plans from a recorded session
 
 1. In **Recorded session**, choose the **Working folder** with your video
-   and telemetry JSONL. Add ranges or use the full aligned recording. Select
-   a maneuver label and set **Clip outcome** or **Full recording outcome**
-   to **Success** or **Failed**. Save the annotation and select it for training.
+   and telemetry JSONL. In the **Clip labels** table, use the **Full recording**
+   row or set a start and end for a **New range**. Choose up to one value each
+   for **Corner type**, **Corner angle** and **Action**, then set **Clip outcome**
+   to **Success** or **Failed**. Leave any unknown fields unspecified. For a range,
+   click **Add range** or **Update range**. Save the annotation and select it for training.
 2. Choose **New model** and a JSON path for fresh weights, or **Open model**
    to continue a saved run. Under **Recorded training settings**, choose a
    **Recorded training method**. **Imitation learning** copies successful
    demonstrations. **QR-SAC** learns from the driving rewards and penalties
-   calculated from recorded telemetry. **Combined plan and per-step CQL**
-   uses those rewards and penalizes high scores for alternative controls
-   relative to the recorded controls.
-   For QR-SAC or CQL, edit either outcome percentage and choose **Save outcome mix**.
+   calculated from recorded telemetry. **Combined plan and per-step IQL**
+   uses the same rewards to learn the value of recorded plans and individual steps.
+   For QR-SAC or IQL, edit either outcome percentage and choose **Save outcome mix**.
    The other percentage adjusts automatically.
 3. Set **Extraction workers** to choose how many recordings to process at once.
    The app remembers this setting on this computer. The default is 2,
@@ -488,25 +489,40 @@ All three local velocity and g-force components and yaw rate must be present in 
    Each worker loads its own segmentation and depth models. Use fewer workers
    to reduce GPU memory use.
 4. Click **Start**. Kestrel checks the working folder for saved sessions and
-   extracts only sessions without a usable saved file. Each completed session has its own
+   extracts sessions without a usable saved file or with changed labels or outcomes.
+   Each completed session has its own
    file in `prepared-driving-samples` with telemetry, frames, segmentation and
    depth. If you stop, the next run reuses completed sessions. Training includes
    previously saved sessions even when their original files are no longer in
    the folder. Uncheck an annotation to exclude it without deleting its file.
    A small index stores the training and evaluation split across the included
-   sessions. Kestrel updates the split when the dataset changes.
-5. **Label balance** shows distinct clips and plan samples for every label in
-   the training split. **Eligible** counts samples that pass the training method,
-   outcome and sampling weight filters. A warning appears when an enabled label has
-   no eligible samples or fewer than half as many as the largest eligible group.
-   This check leaves sampling and training unchanged.
+   sessions. Kestrel updates the split when the dataset changes. The first run
+   with an older session index also rebuilds the split to cover unspecified
+   labels, reusing the saved frames.
+5. **Label balance** groups training samples by **Corner type**, **Corner angle**,
+   **Action** and **Clip outcome**. The totals count each distinct clip and each
+   plan once, before repeated draws. Each plan appears once in each category.
+   For example, a successful Hairpin with an Overtake and no corner angle counts
+   toward **Hairpin**, **Unspecified corner angle**, **Overtake** and **Success**.
+   **Eligible** counts plans that pass the training method, outcome mix and all
+   three maneuver weights.
+
+   **Missing** means an enabled label has no samples in the training split.
+   **Filtered** means it has samples but none are eligible. **Low** means its
+   eligible count is below half the largest count in the same category.
+   Each **Unspecified** maneuver label participates in these checks within
+   its own category. Zero-weight labels and excluded outcomes do not trigger
+   warnings. For older data with no outcomes, the default mix shows
+   **Unspecified** counts and marks Success and Failed as **Unused**.
+   The warning check leaves sampling and training unchanged.
 6. Kestrel trains with the selected method, saves after each completed epoch and evaluates
    the full plans when separate held-out footage is available. Stopping during
    an epoch preserves the last completed checkpoint.
 
 Use **Prepare samples** to extract missing sessions and rebuild the split without
 training, even before choosing a model. Both **Start** and **Prepare samples**
-reuse the saved data even if you edit the annotation, video or telemetry later.
+reuse the saved data when the selected clip counts, labels and outcomes match.
+Changes to the source video or telemetry alone do not refresh the saved data.
 The training seed controls each new split and the order of training batches.
 Reselect the working folder to pick up new recordings.
 An older single-file archive remains usable on its own. The first run with its
@@ -520,10 +536,19 @@ telemetry file remains available and the app discards the incomplete video.
 Keep the video and its telemetry JSONL together when creating an annotation.
 Preview and sample preparation read the recorded pair directly.
 Training and evaluation align the prepared video and telemetry every 100 ms and start
-a new plan at each aligned frame where the window fits. A short clip can train and evaluate
-the forecast steps covered by its consecutive aligned measurements. Each model input
+a new plan at each aligned frame where the window fits. Each model input
 uses the current frame and the three immediately preceding source frames. Each
 source frame uses its own paired telemetry, even between 100 ms plan starts.
+
+During **Prepare training data**, Kestrel fills missing 100 ms training targets
+between two readings in the same training range. It smoothly interpolates signed
+pedal, steering, speed and local velocity and keeps the last measured gear.
+The readings must be within `runtime.maxTransitionSeconds` (1.5 s by default)
+and `runtime.maxPositionJump` (0.1 lap by default). A pause, a session change
+or the end of a clip stops the plan. The fill runs in memory each time you
+choose **Start**. Saved recordings, camera history and held-out measurements
+stay unchanged.
+
 The recorded models use a 0.5
 segmentation confidence threshold and 518-pixel depth input, matching the Live
 Session defaults. The car's world XYZ coordinates are excluded from model inputs.
@@ -537,24 +562,40 @@ cannot improve the error reported for successful examples.
 
 #### Outcome mix and label weights
 
-For QR-SAC and CQL, **Success** and **Failed** control only how often clips are sampled.
+For QR-SAC and IQL, **Success** and **Failed** control only how often clips are sampled.
 Relabeling the same driving leaves its reward, penalties and discount unchanged.
 The default mix is 50% success and 50% failed. Use whole percentages from 0 to
 100. If only one outcome is available, give it 100%.
 A requested outcome with no eligible training clips blocks training
 until you adjust the mix or prepare more footage. When outcomes are present,
-unspecified clips are excluded. Older datasets with no outcomes can still train
+clips with an unspecified outcome are excluded. Older datasets with no outcomes can still train
 at the default mix. Imitation learning uses
 successful clips and ignores the saved outcome mix. If the entire training set
 has no outcome labels, imitation learning treats it as demonstration footage.
 
 An epoch draws as many plan windows as there are eligible training windows.
-Percentages control draws from each outcome, independent of clip length. Kestrel
-cycles through shuffled clips within each outcome, repeating windows as needed.
-Rounding carries across batches and epochs. Separately, **Sampling weights**
-guide how maneuver labels are interleaved within each outcome. They must add up
-to 100%. A zero weight excludes a label. Select **Save sampling weights** to
-apply them. New models default to 10 epochs.
+Percentages control draws from each outcome, independent of clip length.
+Outcome rounding carries across batches and epochs.
+
+**Sampling weights** are multipliers from 0 to 100. New models start at 1× for
+every label. Within each outcome, each eligible plan gets the product of its
+three maneuver weights. Blank fields use **Unspecified corner type**,
+**Unspecified corner angle** or **Unspecified action** independently.
+For example, Hairpin at 2×, Unspecified corner angle at 0.5× and Overtake at
+3× give a plan 3× the weight of a plan with neutral labels.
+Zero excludes any clip carrying that label. Setting every weight in one
+category to zero excludes all plans. Kestrel shuffles clips within each
+combination and can repeat windows to reach the requested mix.
+Select **Save sampling weights** to apply the changes. New models default to 10 epochs.
+
+Older single labels migrate into their matching category when opened. The next
+annotation save writes the grouped fields. Existing outcomes, clip times and
+unrelated categories are preserved. Prepared clips with the same labels can
+be reused directly. Models with a single **Unlabeled** multiplier keep their
+named weights and start the three new weights at 1×. Review these settings
+if you previously excluded fully blank clips. Older action-only percentage
+settings assign the unrecognized and unlabeled share to **Unspecified action**.
+Use **Reset all to 1×** and **Save sampling weights** for a neutral starting point.
 
 **Recorded batch size** sets the number of samples per weight update (default
 8). **GPU batch size** sets how many of those samples WebGPU processes together
@@ -562,19 +603,21 @@ apply them. New models default to 10 epochs.
 with the model. For example, with a recorded batch of 8 and a GPU batch of 3,
 the GPU processes 3, 3 and 2 samples, then applies one update using all 8.
 The last update of an epoch uses the remaining samples. A larger GPU batch
-uses more GPU memory and never crosses an update boundary. CQL can split GPU
-batches further to keep its candidate projections within the device's buffer limit.
+uses more GPU memory and never crosses an update boundary. IQL can split GPU
+batches further to keep its projections within the device's buffer limit.
 
 Use **Count training clips** to count the saved ranges in the selected annotations.
-An annotation set to use the full recording counts as one clip. Ranges with an
-unrecognized label use **Unlabeled**. Available labels are listed in
+An annotation set to use the full recording counts as one clip. A clip with
+an unrecognized legacy label counts as unspecified in all three maneuver
+categories. Available labels are listed in
 [`recorded-training-labels.json`](src/data/recorded-training-labels.json).
 
 The training panel shows the current stage, with recording progress during sample
 preparation and epoch and batch progress during training.
 
 Preparation aims to hold out about 20% of recorded time and include every recorded
-maneuver label in evaluation. It prefers separate recordings and complete forecasts.
+maneuver label in evaluation, including the three distinct **Unspecified** labels.
+It prefers separate recordings and complete forecasts.
 To cover more labels it can reserve disjoint ranges within a recording or split a
 long clip in time. Overlapping clips that share video or telemetry use the same
 partition at each timestamp. Training and evaluation build their histories and
@@ -584,8 +627,9 @@ Kestrel keeps usable footage for each label and outcome in training. A single
 short clip may therefore stay entirely in training. The evaluation summary lists
 labels with no aligned plans and labels with only partial forecasts. Only complete
 forecasts contribute to the reported errors. **Prepare samples** rebuilds the split.
-Reusing a prepared archive keeps its original split. For an independent comparison
-after changing the split, train a fresh model so it has never seen the new holdout.
+**Start** reuses the split once the session index is current. Standalone
+legacy archives keep their saved split. For an independent comparison after
+changing the split, train a fresh model so it has never seen the new holdout.
 Choose **Evaluate clips** to run evaluation on its own with the saved model and
 held-out split. Select a clip and a plan issue time to see predicted and recorded
 pedal, steering, speed, and car-local velocity across the forecast. Expand the action
@@ -600,11 +644,23 @@ data can still be evaluated for pedal, steering, and speed.
 #### Recorded imitation learning
 
 Imitation learning fits the recorded pedal, steering, direction, speed and
-car-local velocity at every measured step of the plan. It uses
+car-local velocity at every prepared step of the plan. It uses
 `learning.demonstrationRate` for supervised updates. It skips reward calculations,
 next-state sampling and critic updates. A new model learns the visual encoder
 and driving outputs together. When continuing a trained checkpoint, imitation
 updates the output layers while preserving the learned encoder.
+
+#### Finite-horizon rewards for QR-SAC and IQL
+
+Each training sample starts at the current observation and ends at its last
+prepared plan step, even when the recording continues. The whole-plan target
+sums the driving scores through that step, including intermediate telemetry,
+with each score capped at ±10 and discounted by elapsed time. An unfilled gap,
+clip end or partition boundary can shorten the plan.
+
+Only steps with another target in the same sample use a continuation
+value. The last step earns its full interval reward. Neither the last step nor
+the whole plan adds any value from a new plan at the endpoint.
 
 #### Recorded QR-SAC
 
@@ -616,15 +672,11 @@ units), 32 return quantiles per critic and slowly updated target networks.
 The full-plan pair sees all measured controls and uses the configured hidden
 width. Each pair trains with pairwise quantile Huber loss.
 
-The plan target sums driving scores discounted by elapsed time.
-Kestrel caps each individual score at ±10. Each step target starts with
-its own interval's discounted scores. Inside the plan, it continues with the
-next step's target critics evaluating the recorded controls so far followed
-by the next sampled policy action. At the end of a complete window, the next
-observation supplies a new plan for the plan target and its first action for
-the final step target. Each continuation uses the entire distribution from
-the target critic with the lower mean and the entropy of the corresponding
-plan or action. Clip ends, gaps and partition boundaries stop the return.
+Each step target starts with its own interval's discounted scores. For an
+interior step, the next step's target critics evaluate the recorded controls
+so far followed by the next sampled policy action, using the original
+observation. The discounted continuation uses the entire distribution from
+the target critic with the lower mean and the sampled action's entropy.
 
 The actor optimizes the lower mean of each online pair for its sampled
 controls, plus an entropy bonus averaged over the plan horizon. Each action
@@ -639,27 +691,18 @@ available step. Outcome labels stay out of the model inputs. Adam uses
 `learning.actorRate` for the policy and `learning.criticRate` for the critics,
 encoder and motion forecast.
 
-#### Combined plan and per-step CQL
+#### Combined plan and per-step IQL
 
-Kestrel adapts [Conservative Q-Learning](https://arxiv.org/abs/2006.04779)
-to recorded driving plans. Two critics each score the recorded plan, the
-actor's proposed plan and four random plans. Each critic also scores all
-controls through each measured step. Random plans sample pedal and steering
-uniformly from −1 to 1 and choose forward or reverse with equal probability.
+Kestrel uses the critic and value updates from [Implicit Q-Learning](https://arxiv.org/abs/2110.06169)
+with its existing actor objective. Two critics learn from recorded controls
+and rewards. A value network fits the 0.7 expectile of the lower target
+critic score for the plan and each measured step. The plan value uses the
+starting observation. Each step value also uses the recorded controls
+preceding that step. Training requires no random action plans.
 
-For each critic, the plan and each step have their own Bellman error and
-conservative penalty. Kestrel computes the penalty as
-`CQL_PENALTY_WEIGHT × (logsumexp(six candidate scores) − recorded score)`.
-It discourages the critic from assigning high scores to alternatives without
-support in the recordings. The weight is 1 for all models.
-
-The plan target uses the discounted rewards over the measured window. Within
-the window, each step target adds the interval reward to the discounted score
-of the next policy action after the preceding recorded controls. At the end
-of a complete window, the next observation supplies the new policy plan and
-its first interval for the two returns. Each continuation uses the lower score
-from two slowly updated target critics. Clip ends, gaps and partition boundaries
-stop the return.
+Each interior step target adds its interval reward to the discounted value
+of the next measured step. The value network uses the starting observation
+and the recorded controls through the current step.
 
 The actor maximizes the lower online critic score for its own plan and each
 of its prefixes. The actor and critics give half the weight to the plan and
@@ -669,15 +712,15 @@ predicts all 51 steps at the default timing. The motion forecast learns speed
 and car-local velocity across the plan.
 
 Training uses forward and reverse probabilities at `learning.shiftTemperature`.
-Inference chooses the more probable direction. CQL keeps QR-SAC exploration
+Inference chooses the more probable direction. IQL keeps QR-SAC exploration
 parameters unchanged. Adam uses `learning.actorRate` for the controls and
-`learning.criticRate` for the critics, encoder and motion forecast. Control
+`learning.criticRate` for the critics, value network, encoder and motion forecast. Control
 updates use only the actor objective and are independent of `learning.demonstrationRate`.
 
 ### Model JSON
 
-Kestrel uses the same driving rewards, penalties and CQL penalty weight for
-all models. The app defines these values in
+Kestrel uses the same driving rewards and penalties for all models.
+The app defines these values in
 [`driving-reward-settings.ts`](src/views/ai-driving-training/driving-reward-settings.ts).
 Opening a compatible older model ignores its scoring settings. Saving it omits
 `configuration.reward` and `configuration.learning.cqlAlpha` and preserves the learned weights.
@@ -704,13 +747,14 @@ offsets (`gruNormWeights`) and full-plan control weights (`outputWeights`).
 The checkpoint records the last completed training method. Reopening a file
 selects that method. Changing the selector leaves the trained weights untouched
 until you start training. Imitation checkpoints use `algorithm: "direct-imitation"`.
-After a switch from QR-SAC to imitation or CQL, `model.retainedQrCritics` marks the
+After a switch from QR-SAC to imitation or IQL, `model.retainedQrCritics` marks the
 saved quantile critics so you can resume QR-SAC later.
-CQL checkpoints use `algorithm: "cql"`. The `model.cql` field stores both Q
-networks and their slowly updated targets. Switching to another recorded method
-preserves these weights. Older IQL checkpoints open with CQL selected. Kestrel
-keeps the actor, encoder, motion forecast and both pairs of Q weights, validates
-and discards the old value network, and writes the new format on the next save.
+IQL checkpoints use `algorithm: "iql"`. The `model.iql` field stores both Q
+networks, their slowly updated targets and the value network. Switching to
+another recorded method preserves these weights. Older CQL checkpoints open
+with IQL selected. Kestrel preserves the learned weights, initializes the
+value network from a copy of the first target critic and writes the IQL
+format on the next save.
 Recorded QR-SAC checkpoints use `algorithm: "qr-sac"` and store motion weights
 (`recordedMotionWeights`), target scales (`recordedPlanCalibration`), both
 online and target quantile critics, the target encoder and policy log spreads

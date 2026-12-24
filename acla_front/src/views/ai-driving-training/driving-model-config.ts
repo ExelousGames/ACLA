@@ -1,16 +1,22 @@
-import trainingLabels from 'data/recorded-training-labels.json';
+import { RECORDED_LABEL_DIMENSIONS, RECORDED_LABEL_OPTIONS, RECORDED_LABEL_TITLES } from './recorded-clip-labels';
 import defaults from './driving-model-defaults.json';
 import { validDrivingVisionLabels } from './driving-vision-frame';
 
-export const UNLABELED_RECORDED_SAMPLING_CATEGORY = 'Unlabeled';
-export const RECORDED_SAMPLING_CATEGORIES: readonly string[] = [...trainingLabels, UNLABELED_RECORDED_SAMPLING_CATEGORY];
+// Sampling keys are persisted in a flat map, so blank fields need distinct names.
+export const RECORDED_SAMPLING_GROUPS = RECORDED_LABEL_DIMENSIONS.map(dimension => {
+    const title = RECORDED_LABEL_TITLES[dimension];
+    const unspecified = `Unspecified ${title.toLowerCase()}`;
+    return { dimension, title, unspecified, labels: [...RECORDED_LABEL_OPTIONS[dimension], unspecified] };
+});
+export const RECORDED_SAMPLING_CATEGORIES: readonly string[] = RECORDED_SAMPLING_GROUPS.flatMap(group => group.labels);
+const legacySamplingCategories = [...Object.values(RECORDED_LABEL_OPTIONS).flat(), 'Unlabeled'];
 export const MAX_RECORDED_EPOCH_COUNT = 1_000;
 export const MAX_RECORDED_BATCH_SIZE = 256;
 export const MAX_INFERENCE_PLAN_TOLERANCE = 2; // Difference between two controls in [-1, 1].
 export type RecordedSamplingCategory = typeof RECORDED_SAMPLING_CATEGORIES[number];
 export type RecordedSamplingWeights = Record<RecordedSamplingCategory, number>;
 export type DrivingExplorationMode = 'random' | 'mpc';
-export type DrivingModelConfig = Omit<typeof defaults, 'segmentationLabels' | 'recordedSamplingWeights' | 'learning'> & {
+export type DrivingModelConfig = Omit<typeof defaults, 'segmentationLabels' | 'learning'> & {
     /** Class names in segmentation layer order, then class ID order within each layer. Empty until bound. */
     segmentationLabels: string[];
     recordedSamplingWeights: RecordedSamplingWeights;
@@ -18,20 +24,25 @@ export type DrivingModelConfig = Omit<typeof defaults, 'segmentationLabels' | 'r
 };
 
 export const emptyRecordedSamplingWeights = (): RecordedSamplingWeights =>
-    Object.fromEntries(RECORDED_SAMPLING_CATEGORIES.map((label) => [label, 0]));
+    Object.fromEntries(RECORDED_SAMPLING_CATEGORIES.map(label => [label, 0]));
 
-function normalizeRecordedSamplingWeights(saved: RecordedSamplingWeights): RecordedSamplingWeights {
+function migrateActionPercentages(saved: RecordedSamplingWeights): RecordedSamplingWeights {
+    // The original percentage format only distinguished actions. Other fields
+    // must stay neutral so a single action keeps its original sampling weight.
     const weights = emptyRecordedSamplingWeights();
+    let unassigned = 0;
     for (const [label, percentage] of Object.entries(saved)) {
-        const category = Object.prototype.hasOwnProperty.call(weights, label) ? label : UNLABELED_RECORDED_SAMPLING_CATEGORY;
-        weights[category] += percentage;
+        if (Object.prototype.hasOwnProperty.call(weights, label)) weights[label] = percentage;
+        else unassigned += percentage;
     }
-    weights.Unlabeled = Math.min(100, weights.Unlabeled);
+    for (const { dimension, unspecified } of RECORDED_SAMPLING_GROUPS) {
+        weights[unspecified] = dimension === 'action' ? Math.min(100, unassigned) : 1;
+    }
     return weights;
 }
 
 export const DEFAULT_DRIVING_CONFIG: DrivingModelConfig = {
-    ...defaults, recordedSamplingWeights: normalizeRecordedSamplingWeights(defaults.recordedSamplingWeights),
+    ...defaults, recordedSamplingWeights: Object.fromEntries(RECORDED_SAMPLING_CATEGORIES.map(label => [label, 1])),
     learning: { ...defaults.learning, explorationMode: defaults.learning.explorationMode as DrivingExplorationMode },
 };
 export const cloneConfig = (config = DEFAULT_DRIVING_CONFIG): DrivingModelConfig => JSON.parse(JSON.stringify(config));
@@ -48,21 +59,38 @@ export function validRecordedEpochCount(value: unknown): value is number {
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= MAX_RECORDED_EPOCH_COUNT;
 }
 
+function validSamplingWeight(value: unknown): value is number {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
+}
+
 function validSamplingPercentages(values: unknown[]): values is number[] {
-    return values.every((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100)
+    return values.every(validSamplingWeight)
         && Math.abs(values.reduce((sum, value) => sum + value, 0) - 100) < 1e-9;
 }
 
-export function validRecordedSamplingWeights(weights: Record<RecordedSamplingCategory, number | ''>): weights is RecordedSamplingWeights {
-    return validSamplingPercentages(RECORDED_SAMPLING_CATEGORIES.map((label) => weights[label]));
+function validWeightMap(weights: Record<string, unknown>, labels: readonly string[]): weights is RecordedSamplingWeights {
+    const values = labels.map(label => weights[label]);
+    return Object.keys(weights).length === values.length && values.every(validSamplingWeight) && values.some(value => value > 0);
+}
+
+export function validRecordedSamplingWeights(weights: Record<string, unknown>): weights is RecordedSamplingWeights {
+    return validWeightMap(weights, RECORDED_SAMPLING_CATEGORIES);
 }
 
 function migrateRecordedSamplingWeights(value: unknown): RecordedSamplingWeights | undefined {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
     const saved = value as Record<string, unknown>;
-    if (Object.prototype.hasOwnProperty.call(saved, UNLABELED_RECORDED_SAMPLING_CATEGORY)) {
+    if (validRecordedSamplingWeights(saved)) return saved;
+    if (Object.prototype.hasOwnProperty.call(saved, 'Unlabeled')) {
+        if (RECORDED_SAMPLING_GROUPS.some(({ unspecified }) => unspecified in saved)) return undefined;
+        // The previous multiplier map applied Unlabeled only to entirely blank
+        // clips. Copying it to each field could exclude partially labeled clips.
+        if (validWeightMap(saved, legacySamplingCategories)) {
+            const { Unlabeled: _, ...named } = saved;
+            return { ...DEFAULT_DRIVING_CONFIG.recordedSamplingWeights, ...named };
+        }
         if (!validSamplingPercentages(Object.values(saved))) return undefined;
-        return normalizeRecordedSamplingWeights(saved as RecordedSamplingWeights);
+        return migrateActionPercentages(saved as RecordedSamplingWeights);
     }
 
     // The original grouped format stored General, Cornering and Shifting separately.
@@ -70,19 +98,17 @@ function migrateRecordedSamplingWeights(value: unknown): RecordedSamplingWeights
     const percentages = [saved.general, saved.cornering, saved.shifting];
     if (!validSamplingPercentages(percentages)) return undefined;
     const [general, cornering, shifting] = percentages;
-    const generalLabels = RECORDED_SAMPLING_CATEGORIES.filter((label) => label !== 'Shift down'
-        && label !== 'Shift up' && label !== UNLABELED_RECORDED_SAMPLING_CATEGORY);
-    const defaultWeights = DEFAULT_DRIVING_CONFIG.recordedSamplingWeights;
-    // Preserve the old General split, before Cornering's weight moved to Unlabeled.
-    const generalDefault = generalLabels.reduce((sum, label) => sum + defaultWeights[label], 20);
+    // General originally assigned 4 of 60 parts to each of these ten actions.
+    const generalLabels = ['Warmup', 'Overtake', 'Defend', 'Traffic', 'Recover from wall contact',
+        'Recover off track', 'Avoid wall', 'Reverse back', 'Pit entry', 'Pit exit'];
     const weights = emptyRecordedSamplingWeights();
     let remaining = general;
     for (const label of generalLabels) {
-        const share = generalDefault > 0 ? Number((general * defaultWeights[label] / generalDefault).toPrecision(3)) : 0;
+        const share = Number((general / 15).toPrecision(3));
         weights[label] = Math.min(remaining, share);
         remaining -= weights[label];
     }
-    return normalizeRecordedSamplingWeights({ ...weights, Unlabeled: Number(remaining.toPrecision(15)) + cornering + shifting });
+    return migrateActionPercentages({ ...weights, Unlabeled: Number(remaining.toPrecision(15)) + cornering + shifting });
 }
 
 export const DRIVING_ANALOG_AXES = 2;

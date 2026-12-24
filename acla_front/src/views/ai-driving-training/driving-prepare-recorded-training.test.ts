@@ -39,46 +39,56 @@ function nativeCaptures() {
     return { config, prepared, consecutive, train: () => prepareRecordedTraining(prepared, config, consecutive, 'qr-sac')[0] };
 }
 
-it.each([true, false])('scores only recorded driving regardless of outcome (bootstrapping = %s)', bootstrap => {
-    const { train, config, consecutive, prepared: { frames } } = nativeCaptures();
-    if (!bootstrap) consecutive.delete(15);
+it('scores only recorded driving regardless of outcome', () => {
+    const { train, config, prepared: { frames } } = nativeCaptures();
     const first = drivingReward(frames[3].observation!, frames[7].observation!, config).total;
     const second = drivingReward(frames[7].observation!, frames[11].observation!, config);
     expect(second.offTrack).toBeLessThan(0);
     const neutral = train();
     expect(neutral.reward).toBeCloseTo(first + 0.8 * second.total);
-    expect(neutral.discount).toBeCloseTo(bootstrap ? 0.64 : 0);
+    expect(neutral.discount).toBe(0);
     for (const outcome of ['success', 'failed'] as const) {
         frames.forEach(frame => { frame.clipOutcome = outcome; });
         expect(train()).toStrictEqual(neutral);
     }
 });
 
-it('bootstraps from the three native frames before the last plan target', async () => {
-    const { train, prepared: { frames } } = nativeCaptures();
-    const { next } = train();
-    expect(next).toEqual({ frame: 11, history: [8, 9, 10] });
-    const input = await readPreparedRecordedInput(frames, next!);
-    expect(input.history.map(frame => frame.capturedAt)).toEqual([200, 225, 250]);
-    expect(input.history.map(frame => frame.features[3])).toEqual([8 / 16, 9 / 16, 10 / 16]);
-    expect(input.features[3]).toBe(11 / 16);
-    expect(input.recurrent?.capturedAt).toBe(275);
+it.each(['qr-sac', 'iql'] as const)('uses only the origin observation and ends %s returns inside a continuing clip', async method => {
+    const { config, prepared, consecutive } = nativeCaptures();
+    const { frames } = prepared;
+    const train = () => prepareRecordedTraining(prepared, config, consecutive, method)[0];
+    const sample = train();
+    expect(sample).not.toHaveProperty('next');
+    expect(sample.discount).toBe(0);
+    expect(sample.stepDiscounts).toEqual([0.8, 0]);
+    expect(sample.input).toEqual({ frame: 3, history: [0, 1, 2] });
+    const input = await readPreparedRecordedInput(frames, sample.input);
+    expect(input.history.map(frame => frame.capturedAt)).toEqual([0, 25, 50]);
+    expect(input.history.map(frame => frame.features[3])).toEqual([0, 1 / 16, 2 / 16]);
+    expect(input.features[3]).toBe(3 / 16);
+    expect(input.recurrent?.capturedAt).toBe(75);
+
+    // The last target is frame 11. The next measured frame is still in this training clip.
+    frames[15].observation = { ...frames[15].observation!, offTrack: true, speed: 0,
+        controls: { throttle: 0, brake: 1, steering: -1 } };
+    expect(train()).toStrictEqual(sample);
+    consecutive.delete(15);
+    expect(train()).toStrictEqual(sample);
 });
 
-it.each(['qr-sac', 'cql'] as const)('keeps the interval and plan returns aligned for %s, including intermediate telemetry', method => {
+it.each(['qr-sac', 'iql'] as const)('keeps the interval and plan returns aligned for %s, including intermediate telemetry', method => {
     const { config, prepared, consecutive } = nativeCaptures();
     const { frames } = prepared;
     const reward = (from: number, to: number) => drivingReward(frames[from].observation!, frames[to].observation!, config).total;
     const train = () => prepareRecordedTraining(prepared, config, consecutive, method)[0];
     const complete = train();
-    expect(complete.next).toEqual({ frame: 11, history: [8, 9, 10] });
-    expect(complete.discount).toBeCloseTo(0.64);
-    expect(complete.stepDiscounts).toEqual([0.8, 0.8]);
+    expect(complete.stepDiscounts).toEqual([0.8, 0]);
     expect(complete.stepRewards).toEqual([reward(3, 7), reward(7, 11)]);
+    expect(complete.reward).toBeCloseTo(reward(3, 7) + 0.8 * reward(7, 11));
 
     prepared.samples[0].targets = [{ step: 0, frame: 11 }, { step: 1, frame: 15 }];
     const terminal = train();
-    expect(terminal.next).toBeUndefined();
+    expect(terminal).not.toHaveProperty('next');
     expect(terminal.discount).toBe(0);
     expect(terminal.stepDiscounts).toEqual([0.64, 0]);
     expect(terminal.stepRewards).toEqual([reward(3, 7) + 0.8 * reward(7, 11), reward(11, 15)]);
@@ -86,7 +96,7 @@ it.each(['qr-sac', 'cql'] as const)('keeps the interval and plan returns aligned
 });
 
 it.each(['missing vision', 'skipped frame', 'next clip', 'validation', 'capture gap', 'end of range', 'new session'])(
-    'ends the return without bootstrapping across %s', boundary => {
+    'preserves a complete return despite %s near the sample boundary', boundary => {
         const { train, prepared: { frames, partitions }, consecutive } = nativeCaptures();
         const { reward, plan } = train();
         if (boundary === 'missing vision') frames[9].vision = undefined;
@@ -98,7 +108,7 @@ it.each(['missing vision', 'skipped frame', 'next clip', 'validation', 'capture 
         if (boundary === 'new session') frames[15].observation!.session = 'other';
         const terminal = train();
         expect(terminal).toMatchObject({ reward, plan, discount: 0, stepDiscounts: [0.8, 0] });
-        expect(terminal.next).toBeUndefined();
+        expect(terminal).not.toHaveProperty('next');
     },
 );
 
@@ -111,7 +121,7 @@ it('stops before held-out history and excludes its following rewards and control
     expect(transition.stepRewards).toEqual([transition.reward]);
     expect(transition.stepDiscounts).toEqual([0]);
     expect(transition.discount).toBe(0);
-    expect(transition.next).toBeUndefined();
+    expect(transition).not.toHaveProperty('next');
 });
 
 function fixture() {
@@ -147,7 +157,7 @@ function controls(index: number, release: number): Pick<DrivingObservationMetada
     return { controls: { brake, throttle: index > release ? 0.5 : 0, steering: index <= 20 ? index / 40 : (HORIZON - index) / 62 } };
 }
 
-it('aligns all measured imitation steps without scoring rewards or building bootstrap states', () => {
+it('aligns all measured imitation steps without scoring rewards', () => {
     const { add, prepared, config, consecutive, train } = fixture();
     add('complete', index => controls(index, 21));
     const gap = add('gap', index => controls(index, 32));
@@ -164,7 +174,7 @@ it('aligns all measured imitation steps without scoring rewards or building boot
     } finally { reward.mockRestore(); }
 });
 
-it.each(['qr-sac', 'cql'] as const)('weights the speed gap through the final %s plan step', method => {
+it.each(['qr-sac', 'iql'] as const)('weights the speed gap through the final %s plan step', method => {
     const { add, prepared, config, consecutive } = fixture();
     config.learning.discount = 1;
     // Each interval advances 0.001 lap at 0.01 lap/s, earning half of the distance bonus.
@@ -183,7 +193,7 @@ it.each(['qr-sac', 'cql'] as const)('weights the speed gap through the final %s 
     expect(sample.reward).toBeCloseTo(HORIZON * progress - 0.01 * 21 * 2.1 / 2, 8);
 });
 
-it.each(['qr-sac', 'cql'] as const)('keeps all 51 %s interval targets and stops a measured prefix before held-out frames', method => {
+it.each(['qr-sac', 'iql'] as const)('keeps all 51 %s interval targets and stops a measured prefix before held-out frames', method => {
     const { add, prepared, config, consecutive } = fixture();
     add('complete', index => ({ offTrack: index === HORIZON }));
     const split = add('split', index => ({ offTrack: index === HORIZON }));
@@ -197,7 +207,7 @@ it.each(['qr-sac', 'cql'] as const)('keeps all 51 %s interval targets and stops 
         expect(sample.stepDiscounts).toHaveLength(sample.plan.length);
         expect(sample.stepDiscounts[sample.plan.length - 1]).toBe(0);
         expect(sample.discount).toBe(0);
-        expect(sample.next).toBeUndefined();
+        expect(sample).not.toHaveProperty('next');
     }
 });
 

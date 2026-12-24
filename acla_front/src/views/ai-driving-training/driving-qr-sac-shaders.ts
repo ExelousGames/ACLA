@@ -2,7 +2,7 @@ import { drivingExplorationSigmas, type DrivingModelConfig } from './driving-mod
 import { DRIVING_QR_QUANTILES, drivingPlanStepOutputCount, drivingQrCriticWeightCount, drivingQrPlanCriticWeightCount,
     drivingQrStepUnits } from './driving-plan-state';
 
-// Replay, online policy and next policy each supply one plan for all critic pairs.
+// All critic pairs share the replay and sampled policy plans at the current observation.
 // The last four fields hold the analog perturbations, reverse probability and log density.
 export const QR_SAMPLE_FLOATS = 8;
 
@@ -30,9 +30,9 @@ struct Sample {
 }
 // Head zero scores the plan. Head k owns an independent MLP for the first k controls.
 alias PlanRows = array<f32, STEPS * STRIDE + 1u>;
-alias Transition = array<f32, 2u * HEADS + 6u * STEPS>;
-alias States = array<f32, 3u * H>;
-alias Plans = array<Sample, 3u * STEPS>;
+alias Transition = array<f32, 2u * HEADS + 3u * STEPS>;
+alias States = array<f32, 2u * H>;
+alias Plans = array<Sample, 2u * STEPS>;
 alias Hidden = array<f32, 6u * UNITS>;
 alias Values = array<array<f32, 6u * M>, HEADS>;
 alias Errors = array<array<f32, 2u * M + 2u>, HEADS>;
@@ -57,16 +57,12 @@ fn readout(head: u32) -> u32 { return firstWeight(head) + width(head) * cols(hea
 `;
     const inputs = `
 fn feature(batch: u32, evaluation: u32, head: u32, col: u32) -> f32 {
-    // The plan and first interval restart at the endpoint. Interior targets
-    // take one policy action following the replay prefix at the origin.
-    let interior = evaluation == 2u && head > 1u;
-    if (col < H) {
-        let state = select(0u, select(1u, 2u, interior), evaluation == 2u);
-        return states[batch][state * H + col];
-    }
+    // Target critics take one sampled action after the replay prefix at the origin.
+    let useTarget = evaluation == 2u;
+    if (col < H) { return states[batch][select(0u, H, useTarget) + col]; }
     if (col == cols(head) - 1u) { return 1.0; }
     let step = (col - H) / 4u;
-    let plan = select(evaluation, select(0u, 1u, step + 1u == head), interior);
+    let plan = select(evaluation, select(0u, 1u, step + 1u == head), useTarget);
     return plans[batch][plan * STEPS + step].action[(col - H) % 4u];
 }`;
     const critics = `
@@ -78,52 +74,44 @@ fn weight(pair: u32, index: u32) -> f32 {
     return {
         qrSample: constants + `
 @group(0) @binding(0) var<storage, read> outputs: array<PlanRows>;
-@group(0) @binding(1) var<storage, read> nextOutputs: array<PlanRows>;
-@group(0) @binding(2) var<storage, read> logStds: array<f32>;
-@group(0) @binding(3) var<storage, read> measured: array<PlanRows>;
-@group(0) @binding(4) var<storage, read> transition: array<Transition>;
-@group(0) @binding(5) var<storage, read_write> plans: array<Plans>;
+@group(0) @binding(1) var<storage, read> logStds: array<f32>;
+@group(0) @binding(2) var<storage, read> measured: array<PlanRows>;
+@group(0) @binding(3) var<storage, read> transition: array<Transition>;
+@group(0) @binding(4) var<storage, read_write> plans: array<Plans>;
 const OFFSETS = vec2f(${drivingExplorationSigmas(config).map(sigma => Math.log(sigma / 0.05).toExponential() + 'f').join(', ')});
-fn output(batch: u32, next: bool, row: u32) -> f32 {
-    if (next) { return nextOutputs[batch][row]; }
-    return outputs[batch][row];
-}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     let step = id.x;
     if (step >= STEPS) { return; }
     let row = step * STRIDE;
     // Zero padding has no direction bit and cannot be confused with a measured action.
-    plans[id.y][step].action = vec4f(0.0);
-    if (step < u32(measured[id.y][0])) {
-        plans[id.y][step].action = vec4f(measured[id.y][row+1u], measured[id.y][row+2u],
-            measured[id.y][row+3u], measured[id.y][row+4u]);
-    }
-    for (var k = 0u; k < 2u; k++) {
-        let next = k == 1u;
-        let index = (1u + k) * STEPS + step;
+    let index = STEPS + step;
+    if (step >= u32(measured[id.y][0])) {
+        plans[id.y][step].action = vec4f(0.0);
         plans[id.y][index] = Sample(vec4f(0.0), vec2f(0.0), 0.0, 0.0);
-        if (!next && step >= u32(measured[id.y][0])) { continue; }
-        let base = 2u * HEADS + (k * STEPS + step) * 3u;
-        var logDensity = 0.0;
-        for (var axis = 0u; axis < 2u; axis++) {
-            let noise = transition[id.y][base + axis];
-            let logStd = clamp(logStds[step * 2u + axis], -7.0, 1.0) + OFFSETS[axis];
-            let perturbation = exp(logStd) * noise;
-            let latent = output(id.y, next, row + axis) + perturbation;
-            plans[id.y][index].perturbation[axis] = perturbation;
-            plans[id.y][index].action[axis] = tanh(clamp(latent, -10.0, 10.0));
-            let magnitude = abs(latent);
-            logDensity += -0.5 * noise * noise - logStd - 0.9189385332
-                - 2.0 * (0.6931471806 - magnitude - log(1.0 + exp(-2.0 * magnitude)));
-        }
-        let p = 1.0 / (1.0 + exp(clamp((output(id.y, next, row+3u) - output(id.y, next, row+2u)) / TEMP, -80.0, 80.0)));
-        let reverse = transition[id.y][base + 2u] < p;
-        plans[id.y][index].action.z = select(0.0, 1.0, reverse);
-        plans[id.y][index].action.w = select(1.0, 0.0, reverse);
-        plans[id.y][index].reverse = p;
-        plans[id.y][index].logDensity = logDensity + log(max(1e-30, select(1.0 - p, p, reverse)));
+        return;
     }
+    plans[id.y][step].action = vec4f(measured[id.y][row+1u], measured[id.y][row+2u],
+        measured[id.y][row+3u], measured[id.y][row+4u]);
+    let base = 2u * HEADS + step * 3u;
+    var logDensity = 0.0;
+    for (var axis = 0u; axis < 2u; axis++) {
+        let noise = transition[id.y][base + axis];
+        let logStd = clamp(logStds[step * 2u + axis], -7.0, 1.0) + OFFSETS[axis];
+        let perturbation = exp(logStd) * noise;
+        let latent = outputs[id.y][row + axis] + perturbation;
+        plans[id.y][index].perturbation[axis] = perturbation;
+        plans[id.y][index].action[axis] = tanh(clamp(latent, -10.0, 10.0));
+        let magnitude = abs(latent);
+        logDensity += -0.5 * noise * noise - logStd - 0.9189385332
+            - 2.0 * (0.6931471806 - magnitude - log(1.0 + exp(-2.0 * magnitude)));
+    }
+    let p = 1.0 / (1.0 + exp(clamp((outputs[id.y][row+3u] - outputs[id.y][row+2u]) / TEMP, -80.0, 80.0)));
+    let reverse = transition[id.y][base + 2u] < p;
+    plans[id.y][index].action.z = select(0.0, 1.0, reverse);
+    plans[id.y][index].action.w = select(1.0, 0.0, reverse);
+    plans[id.y][index].reverse = p;
+    plans[id.y][index].logDensity = logDensity + log(max(1e-30, select(1.0 - p, p, reverse)));
 }`,
         qrHidden: constants + `
 @group(0) @binding(0) var<storage, read> weights: array<f32>;
@@ -139,6 +127,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let pair = id.x / UNITS;
     let unit = id.x % UNITS;
     let head = headOf(unit);
+    // No step within this sample can continue into the plan or the first step.
+    if (pair >= 4u && head <= 1u) { return; }
     let row = firstWeight(head) + (unit - firstUnit(head)) * cols(head);
     var sum = 0.0;
     for (var col = 0u; col < cols(head); col++) {
@@ -157,6 +147,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let head = id.x / (6u * M);
     if (head >= HEADS) { return; }
     let pair = (id.x / M) % 6u;
+    if (pair >= 4u && head <= 1u) { return; }
     let row = readout(head) + (id.x % M) * (width(head) + 1u);
     var value = weight(pair, row + width(head));
     let offset = pair * UNITS + firstUnit(head);
@@ -196,22 +187,17 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) in
         errors[b][head][2u * M + 1u] = scale(head) * (min(first, second) - baseline);
     }
     if (index < M) {
-        var nextHead = 0u;
-        var logDensity = 0.0;
-        if (head == 0u) {
-            for (var step = 0u; step < STEPS; step++) { logDensity += plans[b][2u * STEPS + step].logDensity; }
-            logDensity /= f32(STEPS);
-        } else if (head < count) {
-            nextHead = head + 1u;
-            logDensity = plans[b][STEPS + head].logDensity;
-        } else {
-            nextHead = 1u;
-            logDensity = plans[b][2u * STEPS].logDensity;
+        // Only interior steps have a successor. The plan and the final step end here.
+        var backup = transition[b][2u * head];
+        if (head > 0u && head < count) {
+            let nextHead = head + 1u;
+            let logDensity = plans[b][STEPS + head].logDensity;
+            // Select one whole distribution by its mean, never mix individual quantiles.
+            let lower = select(4u, 5u, mean(b, nextHead, 5u) < mean(b, nextHead, 4u));
+            let next = values[b][nextHead][lower * M + index] - ALPHA * logDensity;
+            backup += transition[b][2u * head + 1u] * next;
         }
-        // Select one whole distribution by its mean, never mix individual quantiles.
-        let lower = select(4u, 5u, mean(b, nextHead, 5u) < mean(b, nextHead, 4u));
-        let next = values[b][nextHead][lower * M + index] - ALPHA * logDensity;
-        backups[index] = transition[b][2u * head] + transition[b][2u * head + 1u] * next;
+        backups[index] = backup;
     }
     workgroupBarrier();
     let tau = (f32(index % M) + 0.5) / f32(M);

@@ -10,7 +10,7 @@ import { DRIVING_CAMERA_CONV_OUTPUTS, drivingCameraConvInputs, DRIVING_CAMERA_FI
 import { DrivingDynamicsModel, readDrivingDynamicsState, type DrivingDynamicsState,
     type DrivingDynamicsCommand, type DrivingMpcLimits } from './driving-mpc';
 import { calibrateRecordedPlan, decodeDrivingPlanState, drivingMotionControlWeightRows, drivingPlanControlCount, drivingPlanOutputCount, drivingPlanStepOutputCount,
-    drivingCqlWeightCount, drivingQrCriticWeightCount, drivingQrPlanCriticWeightCount, drivingRecordedCriticWeightCount,
+    drivingIqlWeightCount, drivingQrCriticWeightCount, drivingQrPlanCriticWeightCount, drivingRecordedCriticWeightCount,
     encodeDrivingPlanState, validRecordedPlanCalibration, type DrivingPlanState, type RecordedPlanCalibration } from './driving-plan-state';
 
 type ObservationLayout = Pick<DrivingObservation, 'features' | 'featureEncoding'> & Partial<Pick<DrivingObservation, 'vision'>>;
@@ -61,16 +61,16 @@ export interface RecordedImitationTransition {
     plan: readonly RecordedManeuverStep[];
 }
 export interface RecordedRewardedTransition extends RecordedImitationTransition {
+    /** Discounted return through the last measured action, starting at input. */
     reward: number;
-    /** Elapsed-time discount for a same-clip bootstrap, zero at boundaries. */
+    /** Always zero. Every recorded sample ends its own horizon. */
     discount: number;
-    next?: DrivingPolicyInput;
-    /** One locally discounted reward and continuation factor per measured interval. */
+    /** Local rewards and discounts to the next measured step, ending with a zero discount. */
     stepRewards: readonly number[];
     stepDiscounts: readonly number[];
 }
 export type RecordedQrSacTransition = RecordedRewardedTransition;
-export type RecordedCqlTransition = RecordedRewardedTransition;
+export type RecordedIqlTransition = RecordedRewardedTransition;
 type RemainingRecorded<T> = () => AsyncIterable<readonly T[]>;
 export interface DrivingDynamicsSequence {
     input: Pick<DrivingPolicyInput, 'features'>;
@@ -116,7 +116,7 @@ export interface PolicyModelState {
     recordedPlanCalibration?: RecordedPlanCalibration;
     /** Other recorded methods retain a previous QR-SAC run's quantile critics. */
     retainedQrCritics?: true;
-    cql?: DrivingCqlWeights;
+    iql?: DrivingIqlWeights;
     /** Historical recorded SAC weights kept when reopening an older checkpoint. */
     recordedCriticWeights?: number[][];
     /** Legacy plan control coefficients used by the original recorded motion forecast. */
@@ -127,13 +127,18 @@ export interface PolicyModelState {
 
 export type DrivingEncoderWeights = Pick<PolicyModelState, 'cameraConvolutionWeights' | 'cameraProjectionWeights'
     | 'cameraNormWeights' | 'gruNormWeights' | 'gruWeights'>;
-export interface DrivingCqlWeights {
+interface TwinQWeights {
     qWeights: number[][];
     targetQWeights: number[][];
 }
 
-function copyCql({ qWeights, targetQWeights }: DrivingCqlWeights): DrivingCqlWeights {
-    return { qWeights: qWeights.map(row => row.slice()), targetQWeights: targetQWeights.map(row => row.slice()) };
+export interface DrivingIqlWeights extends TwinQWeights {
+    valueWeights: number[][];
+}
+
+function copyIql({ qWeights, targetQWeights, valueWeights }: DrivingIqlWeights): DrivingIqlWeights {
+    return { qWeights: qWeights.map(row => row.slice()), targetQWeights: targetQWeights.map(row => row.slice()),
+        valueWeights: valueWeights.map(row => row.slice()) };
 }
 
 export interface DrivingSacWeights {
@@ -168,7 +173,7 @@ export interface DrivingTrainingDocument {
 }
 export interface PolicyCheckpoint extends DrivingTrainingDocument { model: PolicyModelState }
 export type PolicyWeights = DrivingEncoderWeights & Pick<PolicyModelState,
-    'outputWeights' | 'recordedMotionWeights' | 'recordedPlanCalibration' | 'motionControlWeights' | 'sac' | 'cql'>;
+    'outputWeights' | 'recordedMotionWeights' | 'recordedPlanCalibration' | 'motionControlWeights' | 'sac' | 'iql'>;
 
 export function emptyTrainingDocument(configuration = DEFAULT_DRIVING_CONFIG,
     algorithm: DrivingLearningAlgorithm = 'qr-sac'): DrivingTrainingDocument {
@@ -179,8 +184,8 @@ const invalidCheckpoint = (): never => { throw new Error('Invalid or incompatibl
 
 function readTrainingHeader(value: unknown) {
     const data = value as Omit<DrivingTrainingDocument, 'algorithm' | 'model'> & {
-        algorithm: DrivingLearningAlgorithm | 'iql';
-        model: (PolicyModelState & { iql?: DrivingCqlWeights & { valueWeights: number[][] } }) | null;
+        algorithm: DrivingLearningAlgorithm | 'cql';
+        model: (PolicyModelState & { cql?: TwinQWeights }) | null;
     };
     if (!data || data.format !== 'kestrel-self-driving-model'
         || !['qr-sac', 'cql', 'iql', 'soft-actor-critic', 'direct-imitation'].includes(data.algorithm)
@@ -193,7 +198,7 @@ export function readTrainingDocument(value: unknown): DrivingTrainingDocument {
     const data = readTrainingHeader(value);
     if (data.model !== null) return DrivingPolicy.restore(data).checkpoint();
     return emptyTrainingDocument(readDrivingConfig(data.configuration, { allowLegacyBlank: true }),
-        data.algorithm === 'iql' ? 'cql' : data.algorithm);
+        data.algorithm === 'cql' ? 'iql' : data.algorithm);
 }
 
 /** Full action plans from paired Track Vision and telemetry history. */
@@ -473,7 +478,7 @@ export class DrivingPolicy {
         credits: PlanStepCredit[], terminal = false, nextGears: GearAvailability = allGears, originInput = decision.input,
         sampleWeight = 1, planStates?: readonly DrivingPlanStateTarget[]): Promise<void> {
         if (this.hasQrCritics) throw new Error('QR-SAC requires a recorded plan batch.');
-        if (this.algorithm === 'cql') throw new Error('CQL requires a recorded plan batch.');
+        if (this.algorithm === 'iql') throw new Error('IQL requires a recorded plan batch.');
         const gpu = this.requireGpu();
         const transition = this.transition(decision, reward, next, elapsedSeconds, credits, terminal, nextGears, originInput, planStates);
         if (!transition.actions.length && !transition.planStates?.length) return;
@@ -570,26 +575,25 @@ export class DrivingPolicy {
             (gpu, transition) => gpu.learnRecordedQrSac(this.validateRecordedReturn(transition, 'QR-SAC')));
     }
 
-    async trainRecordedCqlAsync(batch: readonly RecordedCqlTransition[], active: () => boolean,
-        remaining?: RemainingRecorded<RecordedCqlTransition>, calibration?: RecordedPlanCalibration): Promise<boolean> {
-        return this.trainRecordedBatch(batch, active, 'cql', remaining, calibration,
-            (gpu, transition) => gpu.learnRecordedCql(this.validateRecordedReturn(transition, 'CQL')));
+    async trainRecordedIqlAsync(batch: readonly RecordedIqlTransition[], active: () => boolean,
+        remaining?: RemainingRecorded<RecordedIqlTransition>, calibration?: RecordedPlanCalibration): Promise<boolean> {
+        return this.trainRecordedBatch(batch, active, 'iql', remaining, calibration,
+            (gpu, transition) => gpu.learnRecordedIql(this.validateRecordedReturn(transition, 'IQL')));
     }
 
     private validateRecordedReturn(transition: RecordedRewardedTransition, method: string): RecordedRewardedTransition {
-        const { input, plan, reward, discount, next, stepRewards, stepDiscounts } = transition;
-        if (!Number.isFinite(reward) || !Number.isFinite(Math.fround(reward)) || !Number.isFinite(discount)
-            || discount < 0 || discount > 1 || (discount > 0 && !next)) {
+        const { input, plan, reward, discount, stepRewards, stepDiscounts } = transition;
+        if (!Number.isFinite(reward) || !Number.isFinite(Math.fround(reward)) || discount !== 0) {
             throw new Error(`Invalid recorded ${method} transition.`);
         }
-        if ((discount > 0 && plan.length !== this.planTimes.length)
-            || !Array.isArray(stepRewards) || stepRewards.length !== plan.length
+        if (!Array.isArray(stepRewards) || stepRewards.length !== plan.length
             || !Array.isArray(stepDiscounts) || stepDiscounts.length !== plan.length
+            || stepDiscounts[plan.length - 1] !== 0
             || plan.some(({ step }) => !Number.isFinite(stepRewards[step]) || !Number.isFinite(Math.fround(stepRewards[step]))
                 || !Number.isFinite(stepDiscounts[step]) || stepDiscounts[step] < 0 || stepDiscounts[step] > 1)) {
             throw new Error(`Invalid recorded ${method} step returns.`);
         }
-        return { input, plan, reward, discount, next, stepRewards, stepDiscounts };
+        return { input, plan, reward, discount, stepRewards, stepDiscounts };
     }
 
     async trainRecordedImitationAsync(batch: readonly RecordedImitationTransition[], active: () => boolean,
@@ -632,7 +636,7 @@ export class DrivingPolicy {
             return true;
         };
         if (method === 'qr-sac') gpu.beginRecordedQrSacSequence(calibration);
-        else if (method === 'cql') gpu.beginRecordedCqlSequence(calibration);
+        else if (method === 'iql') gpu.beginRecordedIqlSequence(calibration);
         else gpu.beginRecordedImitationSequence(calibration, trainEncoder);
         let commit = false;
         try {
@@ -725,7 +729,7 @@ export class DrivingPolicy {
         return { ...emptyTrainingDocument(this.configuration, this.algorithm), model: {
             context: { ...this.context }, inputs: this.inputs, steps: this.steps,
             ...(this.hasQrCritics && this.algorithm !== 'qr-sac' && { retainedQrCritics: true }),
-            ...(this.initialWeights.cql && { cql: copyCql(this.initialWeights.cql) }),
+            ...(this.initialWeights.iql && { iql: copyIql(this.initialWeights.iql) }),
             ...(this.criticPretrainingSteps > 0 && { criticPretrainingSteps: this.criticPretrainingSteps }),
             ...(this.dynamicsTrainingSteps > 0 && { dynamics: this.dynamics.checkpoint() }),
             cameraConvolutionWeights: this.initialWeights.cameraConvolutionWeights.map((row) => row.slice()),
@@ -762,7 +766,7 @@ export class DrivingPolicy {
 
     static restore(value: unknown, random = Math.random): DrivingPolicy {
         const document = readTrainingHeader(value);
-        const algorithm = document.algorithm === 'iql' ? 'cql' : document.algorithm;
+        const algorithm = document.algorithm === 'cql' ? 'iql' : document.algorithm;
         const config = readDrivingConfig(document.configuration), data = document.model;
         const matrix = (rows: unknown, height: number, width: number, limit = config.learning.weightLimit) => Array.isArray(rows) && rows.length === height
             && rows.every((row) => Array.isArray(row) && row.length === width && row.every((v) => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= limit));
@@ -778,10 +782,9 @@ export class DrivingPolicy {
         const qrCritics = document.algorithm === 'qr-sac' || data?.retainedQrCritics === true;
         const criticSizes = qrCritics ? [drivingQrCriticWeightCount(config), drivingQrPlanCriticWeightCount(config)]
             : [units * (units + actionCount + 1) + units + 1];
-        const cqlSize = drivingCqlWeightCount(config);
-        // IQL used the same twin Q layout. Validate the retired value network before dropping it.
-        const validTwinQ = (weights: DrivingCqlWeights) =>
-            matrix(weights.qWeights, 2, cqlSize) && matrix(weights.targetQWeights, 2, cqlSize);
+        const iqlSize = drivingIqlWeightCount(config);
+        const validTwinQ = (weights: TwinQWeights) =>
+            matrix(weights.qWeights, 2, iqlSize) && matrix(weights.targetQWeights, 2, iqlSize);
         const calibration = data?.recordedPlanCalibration;
         const legacyRecordedPlan = data?.recordedMotionWeights === undefined && calibration === undefined
             && matrix(data?.recordedPlanWeights, LEGACY_RECORDED_PLAN_MODES * drivingPlanOutputCount(config), units + 1);
@@ -807,8 +810,8 @@ export class DrivingPolicy {
             || (document.algorithm === 'iql' && !data.iql)
             || (data.iql !== undefined && (!sharedRecordedPlan || !data.iql || data.cql !== undefined
                 || Object.keys(data.iql).some(key => !['qWeights', 'targetQWeights', 'valueWeights'].includes(key))
-                || !validTwinQ(data.iql) || !matrix(data.iql.valueWeights, 1, cqlSize)))
-            || (algorithm === 'qr-sac' || algorithm === 'cql' ? !sharedRecordedPlan : algorithm === 'direct-imitation'
+                || !validTwinQ(data.iql) || !matrix(data.iql.valueWeights, 1, iqlSize)))
+            || (algorithm === 'qr-sac' || algorithm === 'iql' ? !sharedRecordedPlan : algorithm === 'direct-imitation'
                 ? !legacyRecordedPlan && !sharedRecordedPlan
                 : data.recordedPlanWeights !== undefined || data.recordedMotionWeights !== undefined || calibration !== undefined)
             || (data.recordedCriticWeights !== undefined && !matrix(data.recordedCriticWeights, 2, drivingRecordedCriticWeightCount(config)))
@@ -829,7 +832,9 @@ export class DrivingPolicy {
             return copy;
         });
         const dynamics = data.dynamics === undefined ? undefined : readDrivingDynamicsState(data.dynamics, config);
-        const cql = data.cql ?? data.iql;
+        // Legacy CQL used the same projection and readouts. Seed V from a target Q
+        // so the existing controls and both pairs of critics survive the switch.
+        const iql = data.iql ?? (data.cql && { ...data.cql, valueWeights: [data.cql.targetQWeights[0]] });
         const policy = new DrivingPolicy(data.context, drivingObservationInputs(config), random, config, {
             cameraConvolutionWeights: data.cameraConvolutionWeights.map((row) => row.slice()),
             cameraProjectionWeights: data.cameraProjectionWeights.map((row) => row.slice()),
@@ -837,7 +842,7 @@ export class DrivingPolicy {
             ...(data.gruNormWeights && { gruNormWeights: data.gruNormWeights.map((row) => row.slice()) }),
             gruWeights: data.gruWeights.map((row) => row.slice()),
             outputWeights: data.outputWeights.map((row) => row.slice()),
-            ...(cql && { cql: copyCql(cql) }),
+            ...(iql && { iql: copyIql(iql) }),
             ...(data.recordedMotionWeights && data.recordedPlanCalibration && {
                 recordedMotionWeights: data.recordedMotionWeights.map((row) => row.slice()),
                 recordedPlanCalibration: [...data.recordedPlanCalibration] as const,

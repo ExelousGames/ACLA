@@ -21,6 +21,7 @@ afterEach(() => { jest.restoreAllMocks(); });
 
 const frequencyKeys = ['pedalExplorationUpdateHz', 'steeringExplorationUpdateHz', 'gearExplorationUpdateHz'];
 const defaultSamplingWeights = DEFAULT_DRIVING_CONFIG.recordedSamplingWeights;
+const neutralCorners = { 'Unspecified corner type': 1, 'Unspecified corner angle': 1 };
 
 it('opens old sampling settings with the default outcome mix and saves the exact percentage', () => {
     const blank = emptyTrainingDocument();
@@ -42,17 +43,17 @@ it.each([-1, 101, 60.5, '40', NaN, null])('rejects unsupported outcome mix %s', 
         configuration: { ...blank.configuration, recordedSuccessPercent } })).toThrow(/configuration/);
 });
 
-it('saves CQL models without a penalty setting', () => {
-    const document = emptyTrainingDocument(cloneConfig(), 'cql');
+it('saves IQL models without a penalty setting', () => {
+    const document = emptyTrainingDocument(cloneConfig(), 'iql');
     expect(document.configuration.learning).not.toHaveProperty('cqlAlpha');
     expect(readTrainingDocument(JSON.parse(JSON.stringify(document)))).toEqual(document);
 });
 
 it.each([0, 0.25, 2, -0.1, Infinity, NaN, '1', null])('drops legacy CQL penalty %s and preserves other learning settings', (cqlAlpha) => {
-    const document = emptyTrainingDocument(cloneConfig(), 'cql');
+    const document = emptyTrainingDocument(cloneConfig(), 'iql');
     document.configuration.learning.actorRate = 0.0005;
     const learning = { ...document.configuration.learning, cqlAlpha };
-    const restored = readTrainingDocument({ ...document, configuration: { ...document.configuration, learning } });
+    const restored = readTrainingDocument({ ...document, algorithm: 'cql', configuration: { ...document.configuration, learning } });
     expect(restored.configuration.learning).not.toHaveProperty('cqlAlpha');
     expect(restored).toEqual(document);
     expect(learning.cqlAlpha).toBe(cqlAlpha);
@@ -201,7 +202,7 @@ it.each([false, true])('loads older model files with default sampling weights (t
         'Save fuel': 5, Unlabeled: 2.5 };
     const migrated = readTrainingDocument({ ...restored, configuration: { ...restored.configuration, recordedSamplingWeights: retiredWeights } });
     expect(migrated.configuration.recordedSamplingWeights).toEqual({ ...emptyRecordedSamplingWeights(),
-        'Recover off track': 45, Unlabeled: 55 });
+        ...neutralCorners, 'Recover off track': 45, 'Unspecified action': 55 });
     expect(migrated.model).toEqual(document.model);
 });
 
@@ -270,24 +271,38 @@ it('combines weights from a wholly retired label set and accounts for rounding',
     const document = emptyTrainingDocument();
     const retiredWeights = { 'Stint management': 79.1, 'Scrub tires': 20.9, Unlabeled: 1e-10 };
     const migrated = readTrainingDocument({ ...document, configuration: { ...document.configuration, recordedSamplingWeights: retiredWeights } });
-    expect(migrated.configuration.recordedSamplingWeights).toEqual({ ...emptyRecordedSamplingWeights(), Unlabeled: 100 });
+    expect(migrated.configuration.recordedSamplingWeights).toEqual({ ...emptyRecordedSamplingWeights(),
+        ...neutralCorners, 'Unspecified action': 100 });
 });
 
-it('defines defaults for exactly the annotation labels and Unlabeled', () => {
-    const categories = [...trainingLabels, 'Unlabeled'];
+it('defines one neutral unspecified weight for each maneuver category alongside the annotation labels', () => {
+    const categories = [...trainingLabels.cornerType, 'Unspecified corner type', ...trainingLabels.cornerAngle,
+        'Unspecified corner angle', ...trainingLabels.action, 'Unspecified action'];
+    expect(new Set(categories).size).toBe(categories.length);
     expect(RECORDED_SAMPLING_CATEGORIES).toEqual(categories);
     expect(Object.keys(defaultSamplingWeights)).toEqual(categories);
     expect(defaultSamplingWeights).not.toHaveProperty('Cornering');
-    expect(defaultSamplingWeights.Hairpin).toBe(0);
-    expect(defaultSamplingWeights.Unlabeled).toBe(60);
-    expect(Object.values(defaultSamplingWeights).reduce((sum, value) => sum + value, 0)).toBe(100);
+    expect(Object.values(defaultSamplingWeights).every(weight => weight === 1)).toBe(true);
+});
+
+it.each([0, 1, 24])('loads previous multipliers with an all-blank weight of %i without scaling partially labeled clips', Unlabeled => {
+    const document = emptyTrainingDocument();
+    const named = Object.fromEntries(Object.values(trainingLabels).flat().map(label => [label, 1]));
+    const previous = { ...named, Hairpin: 0, Traffic: 2.5, Unlabeled };
+    const restored = readTrainingDocument({ ...document, configuration: { ...document.configuration, recordedSamplingWeights: previous } });
+    expect(restored.configuration.recordedSamplingWeights).toEqual({ ...defaultSamplingWeights, Hairpin: 0, Traffic: 2.5 });
+    const updated = { ...restored.configuration.recordedSamplingWeights,
+        'Unspecified corner type': 0, 'Unspecified corner angle': 0.25, 'Unspecified action': 8 };
+    restored.configuration.recordedSamplingWeights = updated;
+    expect(readTrainingDocument(restored).configuration.recordedSamplingWeights).toEqual(updated);
 });
 
 it('adds new labels to saved sampling weights without changing the saved percentages', () => {
     const document = emptyTrainingDocument();
     const savedWeights = { Warmup: 35, Traffic: 45, Unlabeled: 20 };
     const restored = readTrainingDocument({ ...document, configuration: { ...document.configuration, recordedSamplingWeights: savedWeights } });
-    expect(restored.configuration.recordedSamplingWeights).toEqual({ ...emptyRecordedSamplingWeights(), ...savedWeights });
+    expect(restored.configuration.recordedSamplingWeights).toEqual({ ...emptyRecordedSamplingWeights(),
+        ...neutralCorners, Warmup: 35, Traffic: 45, 'Unspecified action': 20 });
     expect(restored.configuration.recordedSamplingWeights.Hairpin).toBe(0);
 });
 
@@ -296,13 +311,22 @@ it('migrates a custom grouped mix to independent annotation percentages', () => 
     const document = emptyTrainingDocument();
     const restored = readTrainingDocument({ ...document, configuration: { ...document.configuration, recordedSamplingWeights: legacy } });
     const weights = restored.configuration.recordedSamplingWeights;
-    expect(weights).toMatchObject({ Warmup: 3.7, 'Recover off track': 3.7, Unlabeled: 63 });
+    expect(weights).toMatchObject({ ...neutralCorners, Warmup: 3.7, 'Recover off track': 3.7, 'Unspecified action': 63 });
     expect(weights).not.toHaveProperty('Cornering');
-    const formerGeneral = RECORDED_SAMPLING_CATEGORIES.filter((label) => label !== 'Shift down' && label !== 'Shift up');
+    const formerGeneral = [...trainingLabels.action, 'Unspecified action'];
     expect(formerGeneral.reduce((sum, label) => sum + weights[label], 0) - legacy.shifting - legacy.cornering).toBeCloseTo(legacy.general);
 });
 
 it.each([
+    emptyRecordedSamplingWeights(),
+    { ...defaultSamplingWeights, Hairpin: -1 },
+    { ...defaultSamplingWeights, Hairpin: 101 },
+    { ...defaultSamplingWeights, Hairpin: NaN },
+    { ...defaultSamplingWeights, Hairpin: '' },
+    { ...defaultSamplingWeights, 'Unspecified action': 101 },
+    { ...defaultSamplingWeights, 'Unspecified corner angle': NaN },
+    { ...defaultSamplingWeights, 'Unspecified corner type': -1 },
+    { ...defaultSamplingWeights, Unlabeled: 75 },
     { ...defaultSamplingWeights, Cornering: 20 },
     { ...defaultSamplingWeights, Warmup: -1, 'Shift down': 12.5 },
     { ...defaultSamplingWeights, Cornering: NaN },

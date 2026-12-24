@@ -7,6 +7,8 @@ import type { RecordedEpochPartition } from './driving-recorded-epochs';
 import { restoreRecordedVisionFrame, type ArchivedDrivingVisionFrame, type RecordedInputReads } from './driving-recorded-input-archive';
 import type { DrivingReference } from './driving-reference';
 import { drivingVisionInputs, sameDrivingVisionLabels, validDrivingVisionLabels } from './driving-vision-frame';
+import { isRecordedClipLabels, type RecordedClipLabels } from './recorded-clip-labels';
+import { recordedSamplingCategories } from './recorded-driving-balance';
 import { isRecordedClipOutcome, type RecordedClipOutcome } from './recorded-driving-session';
 
 type HistoryMetadata = Omit<DrivingHistoryCapture, 'vision'>;
@@ -18,6 +20,7 @@ export interface PreparedRecordedFrame {
     telemetrySourceId?: string;
     clipId?: string;
     clipLabel?: string;
+    clipLabels?: RecordedClipLabels;
     clipOutcome?: RecordedClipOutcome;
     videoSeconds: number;
     sampleSeconds?: number;
@@ -163,7 +166,8 @@ export async function savePreparedRecordedSamples(folder: string, key: string, s
     const { frames, labels, clipLabels, partitions, samples: windows } = samples;
     const sampleCount = windows.length;
     if (!validDrivingVisionLabels(labels) || !validPartitions(partitions, frames.length)
-        || frames.some(frame => frame.clipOutcome !== undefined && !isRecordedClipOutcome(frame.clipOutcome))
+        || frames.some(frame => (frame.clipOutcome !== undefined && !isRecordedClipOutcome(frame.clipOutcome))
+            || (frame.clipLabels !== undefined && !isRecordedClipLabels(frame.clipLabels)))
         || !validSamples(windows, partitions, frames)) throw invalidSamples();
     const visionIndices = new WeakMap<ArchivedDrivingVisionFrame, number>();
     const writeFrame = async (index: number): Promise<SavedFrame> => {
@@ -366,13 +370,14 @@ function restoreFrame(value: unknown, references: DrivingReference[], labels: st
         || (saved.videoSampleTime !== undefined && !finite(saved.videoSampleTime))
         || !optionalString(saved.recordingName) || !optionalString(saved.telemetrySourceId)
         || !optionalString(saved.clipId) || !optionalString(saved.clipLabel)
+        || (saved.clipLabels !== undefined && !isRecordedClipLabels(saved.clipLabels))
         || (saved.clipOutcome !== undefined && !isRecordedClipOutcome(saved.clipOutcome))
         || !optionalString(saved.error) || !optionalString(saved.visionError)
         || (saved.trajectoryLocalVelocity !== undefined
             && (!finiteArray(saved.trajectoryLocalVelocity) || saved.trajectoryLocalVelocity.length !== 3))
         || typeof saved.startsRange !== 'boolean' || typeof saved.historyOnly !== 'boolean'
         || (saved.telemetryIndex !== undefined && !count(saved.telemetryIndex))) throw invalidSamples();
-    const { recordingId, recordingName, sourceId, telemetrySourceId, clipId, clipLabel, clipOutcome, videoSeconds, videoSampleTime, telemetryIndex,
+    const { recordingId, recordingName, sourceId, telemetrySourceId, clipId, clipLabel, clipLabels, clipOutcome, videoSeconds, videoSampleTime, telemetryIndex,
         startsRange, historyOnly, observation, trajectoryLocalVelocity, history, vision, error, visionError } = saved as SavedFrame;
     let restoredVision: ArchivedDrivingVisionFrame | undefined;
     if (typeof vision === 'number') {
@@ -382,7 +387,7 @@ function restoreFrame(value: unknown, references: DrivingReference[], labels: st
         restoredVision = restoreVision(vision, labels);
     }
     if (history !== undefined && (!historyOnly || observation !== undefined || !restoredVision)) throw invalidSamples();
-    return { recordingId, recordingName, sourceId, telemetrySourceId, clipId, clipLabel, clipOutcome, videoSeconds, videoSampleTime, telemetryIndex,
+    return { recordingId, recordingName, sourceId, telemetrySourceId, clipId, clipLabel, clipLabels, clipOutcome, videoSeconds, videoSampleTime, telemetryIndex,
         startsRange, historyOnly, error, visionError, vision: restoredVision, trajectoryLocalVelocity,
         observation: observation === undefined ? undefined : restoreObservation(observation, references),
         history: history === undefined ? undefined : restoreObservation(history, references, true) };
@@ -424,7 +429,16 @@ export async function loadPreparedRecordedSamples(folder: string, key: string,
             onProgress?.(index + 1, file.batchCount);
         }
         if (!active()) return null;
-        return { labels, frames, sampleCount, clipLabels, partitions, samples };
+        // Older summaries omitted blank fields on partially labeled clips.
+        // Keep their entries for clips that have no aligned sample origins.
+        const coverage = clipLabels && new Set(clipLabels);
+        if (coverage) {
+            for (const { input } of samples) {
+                const frame = frames[input.frame];
+                for (const label of recordedSamplingCategories(frame.clipLabels, frame.clipLabel)) coverage.add(label);
+            }
+        }
+        return { labels, frames, sampleCount, clipLabels: coverage && Array.from(coverage), partitions, samples };
     } finally {
         await api.close(file.token);
     }

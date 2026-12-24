@@ -76,12 +76,46 @@ it('reports distinct evaluated labels and identifies missing and partial coverag
     expect(summary).toContain('Failed clips. 1 plan covers the full forecast horizon.');
 });
 
-it('counts absent and unknown labels under the same Unlabeled category used in training', async () => {
+it('expands blank and unknown legacy labels into the three unspecified categories once', async () => {
     const evaluation = new RecordedDrivingEvaluation({ predictRecordedPlanAsync: async () => plan });
     await evaluation.consume(input, targets, origin);
-    const summary = recordedEvaluationSummary(evaluation.result, plan.length, [null, 'Unknown']);
-    expect(summary).toContain('Evaluated 1 of 1 prepared maneuver label. Only partial plans for Unlabeled.');
+    const summary = recordedEvaluationSummary(evaluation.result, plan.length, [null, 'Unknown', 'Unlabeled']);
+    expect(summary).toContain('Evaluated 3 of 3 prepared maneuver labels. Only partial plans for Unspecified corner type, Unspecified corner angle, Unspecified action.');
     expect(summary).not.toContain('No evaluation plans');
+});
+
+it('distinguishes complete, partial and missing coverage for each unspecified category', async () => {
+    const evaluation = new RecordedDrivingEvaluation({ predictRecordedPlanAsync: async () => plan });
+    const full = plan.map(({ action, speedKmh }, step) => ({ step, ...action, speedKmh }));
+    await evaluation.consume(input, full, { ...origin, clipLabels: { cornerType: 'Hairpin', action: 'Overtake' } });
+    await evaluation.consume(input, targets, { ...origin, id: 'partial',
+        clipLabels: { cornerAngle: 'Constant radius corner', action: 'Overtake' } });
+    const prepared = ['Hairpin', 'Unspecified corner angle', 'Overtake', 'Unspecified corner type',
+        'Constant radius corner', 'Unspecified action'];
+    const summary = recordedEvaluationSummary(evaluation.result, plan.length, prepared);
+    expect(summary).toContain('Evaluated 5 of 6 prepared maneuver labels. No evaluation plans for Unspecified action.');
+    expect(summary).toContain('Only partial plans for Unspecified corner type, Constant radius corner.');
+    expect(summary).toContain('1 plan covers the full forecast horizon.');
+});
+
+it('counts each label for coverage and each full forecast once for driving error', async () => {
+    const evaluation = new RecordedDrivingEvaluation({ predictRecordedPlanAsync: async () => plan });
+    const full = plan.map(({ action, speedKmh }, step) => ({ step, ...action, speedKmh }));
+    const clipLabels = { cornerType: 'Hairpin', cornerAngle: 'Decreasing radius corner', action: 'Overtake' };
+    await evaluation.consume(input, full.map(target => target.step === 2 ? { ...target, steering: 0.6 } : target),
+        { ...origin, clipLabels, outcome: 'success' });
+    await evaluation.consume(input, full, { ...origin, id: 'legacy', label: 'Kink', outcome: 'success' });
+    await evaluation.consume(input, targets, { ...origin, id: 'partial', outcome: 'failed',
+        clipLabels: { cornerType: 'Hairpin', cornerAngle: 'Constant radius corner', action: 'Defend' } });
+
+    expect(evaluation.result.clips[0].clipLabels).toEqual(clipLabels);
+    const prepared = [...Object.values(clipLabels), 'Kink', 'Constant radius corner', 'Defend', 'Warmup'];
+    const summary = recordedEvaluationSummary(evaluation.result, plan.length, prepared);
+    expect(summary).toContain('3 plans across 3 clips');
+    expect(summary).toContain('Evaluated 6 of 7 prepared maneuver labels. No evaluation plans for Warmup.');
+    expect(summary).toContain('Only partial plans for Constant radius corner, Defend.');
+    expect(summary).toContain('Successful clips. 2 plans cover the full forecast horizon.');
+    expect(summary).toContain('10.0 percentage points for steering');
 });
 
 it('skips inputs without targets and discards a forecast interrupted by cancellation', async () => {

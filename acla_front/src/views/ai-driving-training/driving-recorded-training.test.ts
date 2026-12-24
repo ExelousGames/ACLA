@@ -1,7 +1,7 @@
-import { cloneConfig, emptyRecordedSamplingWeights } from './driving-model-config';
+import { cloneConfig } from './driving-model-config';
 import { mockDrivingGpu } from './driving-gpu-test-model';
 import { DrivingPolicy, type RecordedImitationTransition, type RecordedRewardedTransition } from './driving-policy';
-import type { PreparedRecordedSamples } from './driving-prepared-samples';
+import * as preparedSamples from './driving-prepared-samples';
 import { RecordedPlanTraining, eligibleRecordedManeuvers } from './driving-recorded-training';
 import { archiveRecordedVisionFrame } from './driving-recorded-input-archive';
 import { trainingFixture } from './training-fixtures';
@@ -9,10 +9,10 @@ import { trainingFixture } from './training-fixtures';
 function fixture() {
     const configuration = cloneConfig();
     configuration.recordedBatchSize = 9;
-    configuration.recordedSamplingWeights = { ...emptyRecordedSamplingWeights(), Warmup: 100 };
+    configuration.recordedSamplingWeights['Pit entry'] = 0;
     const { vision, ...observation } = trainingFixture().observation;
     const archive = archiveRecordedVisionFrame(vision);
-    const frames: PreparedRecordedSamples['frames'] = Array.from({ length: 15 }, (_, frame) => ({
+    const frames: preparedSamples.PreparedRecordedSamples['frames'] = Array.from({ length: 15 }, (_, frame) => ({
         sourceId: 'source', recordingId: 'recording', videoSeconds: frame / 10, clipLabel: frame === 14 ? 'Pit entry' : 'Warmup',
         historyOnly: frame < 3, startsRange: frame === 0, vision: archive,
         observation: { ...observation, capturedAt: frame * 100, measuredAt: frame * 100 },
@@ -23,13 +23,11 @@ function fixture() {
     const varied = plan.map((step) => ({ ...step, action: { ...step.action, pedal: 0.4 } }));
     const maneuvers = frames.slice(3).map((_, index) => {
         const measured = index === 11 ? varied : index === 9 ? varied.slice(0, 17) : plan;
-        const terminal = measured.length < plan.length || index === 11;
         const stepRewards = measured.map(({ step }) => step === measured.length - 1 ? index : 0);
-        const stepDiscounts = measured.map(({ step }) => terminal && step === measured.length - 1 ? 0 : 0.99);
+        const stepDiscounts = measured.map(({ step }) => step === measured.length - 1 ? 0 : 0.99);
         return {
             input: { frame: index + 3, history: [index, index + 1, index + 2] }, plan: measured, stepRewards, stepDiscounts,
-            reward: index * 0.99 ** (measured.length - 1), discount: terminal ? 0 : 0.99 ** measured.length,
-            next: terminal ? undefined : { frame: index + 4, history: [index + 1, index + 2, index + 3] },
+            reward: index * 0.99 ** (measured.length - 1), discount: 0,
         };
     });
     return { configuration, frames, maneuvers, plan };
@@ -59,7 +57,7 @@ it('calibrates on measured steps of eligible plans before streaming the first ba
     }
 });
 
-it.each(['qr-sac', 'cql'] as const)('streams %s plan and step returns across decode chunks using the saved outcome mix', async method => {
+it.each(['qr-sac', 'iql'] as const)('streams %s plan and step returns across decode chunks using the saved outcome mix', async method => {
     const { configuration, frames, maneuvers } = fixture();
     configuration.recordedSuccessPercent = 0;
     frames.forEach((frame, index) => { frame.clipOutcome = index === 13 ? 'success' : 'failed'; });
@@ -71,24 +69,28 @@ it.each(['qr-sac', 'cql'] as const)('streams %s plan and step returns across dec
         return active();
     });
     const policy = { configuration, trainBatchAsync: async (run: () => Promise<void>) => run(),
-        [method === 'qr-sac' ? 'trainRecordedQrSacAsync' : 'trainRecordedCqlAsync']: train };
+        [method === 'qr-sac' ? 'trainRecordedQrSacAsync' : 'trainRecordedIqlAsync']: train };
     const trainer = new RecordedPlanTraining(policy as unknown as DrivingPolicy, frames, maneuvers, () => 0.999, method);
     expect(trainer.trainingSamples).toBe(10);
     expect(trainer.fullPlans).toBe(9);
-    await trainer.trainEpoch(() => true, jest.fn());
+    const read = jest.spyOn(preparedSamples, 'readPreparedRecordedInput');
+    try {
+        await trainer.trainEpoch(() => true, jest.fn());
+        // One origin history per sample, including complete plans inside a longer clip.
+        expect(read).toHaveBeenCalledTimes(trainer.trainingSamples);
+    } finally { read.mockRestore(); }
     expect(train).toHaveBeenCalledTimes(2);
     expect(chunks.map(chunk => chunk.length)).toEqual([8, 1, 1]);
     const ordered = chunks.flat().sort((a, b) => a.input.recurrent!.capturedAt - b.input.recurrent!.capturedAt);
-    ordered.forEach(({ input, next, ...returns }, i) => {
+    ordered.forEach(({ input, ...returns }, i) => {
         const expected = maneuvers[i];
         expect(input.recurrent!.capturedAt).toBe(expected.input.frame * 100);
-        expect(next?.recurrent!.capturedAt).toBe(expected.next && expected.next.frame * 100);
-        expect(returns).toEqual({ plan: expected.plan, reward: expected.reward, discount: expected.discount,
+        expect(returns).toStrictEqual({ plan: expected.plan, reward: expected.reward, discount: 0,
             stepRewards: expected.stepRewards, stepDiscounts: expected.stepDiscounts });
     });
 });
 
-it('rolls back a canceled CQL batch between decode chunks and can retry the epoch', async () => {
+it('rolls back a canceled IQL batch between decode chunks and can retry the epoch', async () => {
     const { configuration, frames, maneuvers } = fixture();
     configuration.network.hiddenUnits = 3;
     const observation = frames[3].observation!;
@@ -97,9 +99,9 @@ it('rolls back a canceled CQL batch between decode chunks and can retry the epoc
     try {
         await policy.initializeGpu();
         const gpu = await create.mock.results[0].value;
-        const trainer = new RecordedPlanTraining(policy, frames, maneuvers, () => 0.999, 'cql');
+        const trainer = new RecordedPlanTraining(policy, frames, maneuvers, () => 0.999, 'iql');
         const onBatch = jest.fn();
-        await trainer.trainEpoch(() => jest.mocked(gpu.learnRecordedCql).mock.calls.length < 8, onBatch);
+        await trainer.trainEpoch(() => jest.mocked(gpu.learnRecordedIql).mock.calls.length < 8, onBatch);
         expect(gpu.endSequence).toHaveBeenCalledWith(false);
         expect(policy.steps).toBe(0);
         expect(onBatch).not.toHaveBeenCalled();
@@ -112,7 +114,7 @@ it('rolls back a canceled CQL batch between decode chunks and can retry the epoc
     }
 });
 
-it('trains CQL on measured prefixes without imitation and rejects nonconsecutive steps', async () => {
+it('trains IQL on measured prefixes without imitation and rejects nonconsecutive steps', async () => {
     const { configuration, frames, maneuvers } = fixture();
     configuration.network.hiddenUnits = 3;
     configuration.learning.demonstrationRate = 0;
@@ -123,14 +125,14 @@ it('trains CQL on measured prefixes without imitation and rejects nonconsecutive
         await policy.initializeGpu();
         const gpu = await create.mock.results[0].value;
         const prefix = maneuvers[9];
-        const train = (plan: typeof prefix.plan) => new RecordedPlanTraining(policy, frames, [{ ...prefix, plan }], () => 0.999, 'cql')
+        const train = (plan: typeof prefix.plan) => new RecordedPlanTraining(policy, frames, [{ ...prefix, plan }], () => 0.999, 'iql')
             .trainEpoch(() => true, jest.fn());
         const invalid = prefix.plan.map((step, i) => i === prefix.plan.length - 1 ? { ...step, step: 0 } : step);
         await expect(train(invalid)).rejects.toThrow(/consecutive/);
         expect(policy.steps).toBe(0);
         await train(prefix.plan);
-        expect(gpu.learnRecordedCql).toHaveBeenCalledTimes(1);
-        expect(gpu.learnRecordedCql).toHaveBeenCalledWith(expect.objectContaining({
+        expect(gpu.learnRecordedIql).toHaveBeenCalledTimes(1);
+        expect(gpu.learnRecordedIql).toHaveBeenCalledWith(expect.objectContaining({
             plan: prefix.plan, stepRewards: prefix.stepRewards, stepDiscounts: prefix.stepDiscounts,
         }));
         expect(gpu.beginRecordedImitationSequence).not.toHaveBeenCalled();
