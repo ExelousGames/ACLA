@@ -4,6 +4,7 @@ import type { RecordedTrainingMethod } from './driving-prepare-recorded-training
 import { cloneConfig, DEFAULT_DRIVING_CONFIG, DRIVING_ANALOG_AXES, DRIVING_CRITIC_RETURN_SCALE, DRIVING_FORWARD_TARGET, DRIVING_GRU_GATES, DRIVING_MIN_GEAR, DrivingModelConfig, drivingCameraInputs, drivingExplorationSigmas, drivingFeatureEncoding, drivingGearFromIndex, drivingGearIndex, drivingObservationInputs, drivingPolicyInputs, isDrivingTargetGear, readDrivingConfig, recordedForecastTimes, validateDrivingConfig } from './driving-model-config';
 import { DrivingExploration, DrivingExplorationSample, gearExplorationBucket } from './driving-exploration';
 import { DrivingGpuModel, GpuPolicyPass } from './driving-gpu-model';
+import { drivingPlanOrigin, drivingPlanScore, type DrivingPlanScore } from './driving-plan-costs';
 import { DrivingRolloutInterval, drivingSequenceTargets } from './driving-rollout';
 import { DRIVING_CAMERA_CONV_OUTPUTS, drivingCameraConvInputs, DRIVING_CAMERA_FILTERS,
     sameDrivingVisionLabels, validDrivingVisionLabels } from './driving-vision-frame';
@@ -39,6 +40,7 @@ export interface PolicyDecision {
     input: DrivingPolicyInput;
     value: number;
     plan: ActionDecision[];
+    planScore?: DrivingPlanScore;
     /** Time from the paired observation to the first forecast action, if trained with a lead. */
     forecastLeadMs?: number;
     /** Target for this plan's gear interval, measured from its first forecast action. */
@@ -55,13 +57,15 @@ export interface PlannedActionTarget extends DrivingPlanStateTarget {
 }
 export interface RecordedManeuverStep extends DrivingPlanStateTarget {
     action: DrivingAction;
+    /** Gear at the start of this interval, used only for the actor's control cost. */
+    measuredGear?: number;
 }
 export interface RecordedImitationTransition {
     input: DrivingPolicyInput;
     plan: readonly RecordedManeuverStep[];
 }
 export interface RecordedRewardedTransition extends RecordedImitationTransition {
-    /** Discounted return through the last measured action, starting at input. */
+    /** Discounted consequences only, through the last measured action. */
     reward: number;
     /** Always zero. Every recorded sample ends its own horizon. */
     discount: number;
@@ -397,6 +401,13 @@ export class DrivingPolicy {
                     decision.mpcPlan = true;
                 }
             }
+            const learned = this.algorithm === 'iql' || this.algorithm === 'qr-sac'
+                ? await gpu.planConsequence(pass, decision.plan, this.algorithm) : undefined;
+            // An explicitly unavailable live reading overrides any encoded gear feature.
+            const measuredGear = 'currentGear' in limits ? limits.currentGear ?? 0 : undefined;
+            decision.planScore = drivingPlanScore(decision.plan, this.configuration,
+                drivingPlanOrigin(this.configuration, input.features, measuredGear), learned);
+            if (decision.planScore.expectedReturn !== undefined) decision.value = decision.planScore.expectedReturn;
             return decision;
         } catch (error) {
             gpu.release(pass);
@@ -404,14 +415,32 @@ export class DrivingPolicy {
         }
     }
 
-    async predictRecordedPlanAsync(input: DrivingPolicyInput): Promise<PlannedAction[]> {
+    async predictRecordedPlanAsync(input: DrivingPolicyInput, onScore?: (score: DrivingPlanScore) => void): Promise<PlannedAction[]> {
         await this.gpuBatch;
         if (this.requiresRecordedPlanRetraining) throw new Error(RECORDED_PLAN_RETRAINING_REQUIRED);
         const gpu = this.requireGpu();
-        const outputs = await (this.hasRecordedPlan ? gpu.predictRecorded(input, true) : gpu.predictRecorded(input));
-        return this.recordedForecastTimes.map((timeSeconds, step) => {
+        const method = this.algorithm;
+        // Keep the encoder state only when evaluating a trained plan critic.
+        const forward = onScore && (method === 'iql' || method === 'qr-sac') ? await gpu.forward(input, true) : undefined;
+        try {
+            const outputs = forward?.outputs ?? await (this.hasRecordedPlan ? gpu.predictRecorded(input, true) : gpu.predictRecorded(input));
+            const plan = this.decodeRecordedPlan(outputs);
+            if (onScore) {
+                const learned = forward && (method === 'iql' || method === 'qr-sac')
+                    ? await gpu.planConsequence(forward.pass, plan, method) : undefined;
+                onScore(drivingPlanScore(plan, this.configuration, drivingPlanOrigin(this.configuration, input.features), learned));
+            }
+            // The public timeline includes capture lead. Costs start at the first control interval.
+            const times = this.recordedForecastTimes;
+            plan.forEach((step, index) => { step.timeSeconds = times[index]; });
+            return plan;
+        } finally { if (forward) gpu.release(forward.pass); }
+    }
+
+    private decodeRecordedPlan(outputs: number[] | Float32Array): PlannedAction[] {
+        return this.planTimes.map((timeSeconds, step) => {
             const offset = step * this.planStepOutputs;
-            const gearLogits = Array.from(outputs.subarray(offset + DRIVING_ANALOG_AXES, offset + this.actionOutputs));
+            const gearLogits = Array.from(outputs.slice(offset + DRIVING_ANALOG_AXES, offset + this.actionOutputs));
             return { timeSeconds,
                 action: { pedal: Math.tanh(outputs[offset]), steering: Math.tanh(outputs[offset + 1]),
                     gear: this.chooseGear(this.gearProbabilities(gearLogits, allGears)) },

@@ -3,7 +3,9 @@ import { DRIVING_REWARD } from './driving-reward-settings';
 
 export type ControlChanges = { steering: number; pedal: number };
 export const NO_CONTROL_CHANGES: Readonly<ControlChanges> = { steering: 0, pedal: 0 };
-export const PEDAL_CHANGE_REFERENCE_MS = 100;
+/** Reference interval for pedal travel and steering reversals per second. */
+export const CONTROL_CHANGE_REFERENCE_MS = 100;
+export { CONTROL_CHANGE_REFERENCE_MS as PEDAL_CHANGE_REFERENCE_MS };
 
 /** Brake takes priority when both physical pedals are pressed. */
 export function signedPedalValue({ throttle, brake }: Pick<ControllerAction, 'throttle' | 'brake'>): number {
@@ -50,7 +52,7 @@ class PedalMovement {
         }
         this.direction = direction;
         // Commands can be acknowledged in the same millisecond.
-        this.cost += delta ** 2 * PEDAL_CHANGE_REFERENCE_MS / (elapsedMs > 0 ? elapsedMs : 1);
+        this.cost += delta ** 2 * CONTROL_CHANGE_REFERENCE_MS / (elapsedMs > 0 ? elapsedMs : 1);
         return charge;
     }
 }
@@ -60,9 +62,13 @@ export class DrivingControlChanges {
     private pedal = new PedalMovement();
 
     record(previous: ControllerAction, current: ControllerAction, elapsedMs: number): ControlChanges {
+        return this.movement(previous.steering, current.steering, signedPedalValue(current) - signedPedalValue(previous), elapsedMs);
+    }
+
+    movement(fromSteering: number, steering: number, pedalDelta: number, elapsedMs: number): ControlChanges {
         return {
-            steering: this.steering.record(previous.steering, current.steering, elapsedMs),
-            pedal: this.pedal.record(signedPedalValue(current) - signedPedalValue(previous), elapsedMs),
+            steering: this.steering.record(fromSteering, steering, elapsedMs),
+            pedal: this.pedal.record(pedalDelta, elapsedMs),
         };
     }
 }

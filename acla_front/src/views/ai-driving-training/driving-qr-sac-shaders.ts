@@ -1,4 +1,5 @@
 import { drivingExplorationSigmas, type DrivingModelConfig } from './driving-model-config';
+import { drivingPlanCostShader } from './driving-plan-cost-shaders';
 import { DRIVING_QR_QUANTILES, drivingPlanStepOutputCount, drivingQrCriticWeightCount, drivingQrPlanCriticWeightCount,
     drivingQrStepUnits } from './driving-plan-state';
 
@@ -275,6 +276,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) group
 @group(0) @binding(3) var<storage, read> deltas: array<Deltas>;
 @group(0) @binding(4) var<storage, read_write> control: array<PlanRows>;
 @group(0) @binding(5) var<storage, read_write> spread: array<array<vec2f, STEPS>>;
+${drivingPlanCostShader(config, 'qr-sac')}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     let step = id.x;
@@ -300,6 +302,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         }
         advantage += errors[batch][head][2u * M + 1u];
     }
+    dq -= planCostGradient(batch, step + 1u);
     for (var axis = 0u; axis < 2u; axis++) {
         let a = sample.action[axis];
         let g = dq[axis] * (1.0 - a * a) - PLAN_ALPHA * 2.0 * a;
@@ -308,7 +311,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     let p = sample.reverse;
     let entropy = p * (1.0 - p) * log(max(1e-30, 1.0 - p) / max(1e-30, p));
-    let gear = clamp(((sample.action.z - p) * advantage + PLAN_ALPHA * entropy) / TEMP, -LIMIT, LIMIT);
+    let gear = clamp(((sample.action.z - p) * advantage + PLAN_ALPHA * entropy) / TEMP
+        - reverseLogitCostGradient(batch, step, p), -LIMIT, LIMIT);
     control[batch][row + 2u] = gear;
     control[batch][row + 3u] = -gear;
 }`,

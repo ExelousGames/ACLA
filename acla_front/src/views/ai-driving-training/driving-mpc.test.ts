@@ -1,6 +1,7 @@
 import { DrivingDynamicsModel, readDrivingDynamicsState } from './driving-mpc';
 import { DEFAULT_DRIVING_CONFIG, drivingFeatureSizes, drivingObservationInputs } from './driving-model-config';
 import type { DrivingAction } from './driving-observation';
+import { drivingPlanCosts } from './driving-plan-costs';
 
 const config = DEFAULT_DRIVING_CONFIG;
 const controls: DrivingAction = { pedal: 0, steering: 0, gear: 1 };
@@ -145,7 +146,9 @@ it('allows a first control change that only improves predicted reward in a later
     const actions = model.plan(modelInput, actorPlan, drivingLimits);
     expect(actions?.[0].steering).toBeGreaterThan(0);
     expect(actions?.[3].steering).toBeGreaterThan(0);
-    expect(actions?.[actorPlan.length - 1]).toEqual(controls);
+    // Holding the turn at the last knot now avoids a calculated reversal cost,
+    // even though no further learned reward is available after the final hold.
+    expect(actions?.[actorPlan.length - 1]).toEqual(actions?.[actorPlan.length - 2]);
     // No delayed gain is available when the direction change cuts the rollout after the first step.
     const shiftAtNextKnot = actorPlan.map((step, index) => index === 0 ? step : { ...step, action: { ...step.action, gear: -1 } });
     const shifted = model.plan(modelInput, shiftAtNextKnot, drivingLimits);
@@ -189,6 +192,49 @@ it('refines all 51 default steps, including the final hold and a singleton hold'
     expect(actions?.every(({ steering }) => steering > 0)).toBe(true);
     expect(actions?.[50].steering).toBeGreaterThan(0);
     expect(model.plan(input, actorPlan.slice(0, 1), trainingLimits)?.[0].steering).toBeGreaterThan(0);
+});
+
+it.each([false, true])('prefers lower full-plan control costs at equal predicted reward (interpolate=%s)', (interpolate) => {
+    const model = new DrivingDynamicsModel(config, readyCheckpoint());
+    const plan = config.actions.planTimesSeconds.map((timeSeconds, step) => ({
+        timeSeconds, action: { ...controls, steering: step < 48 ? 0 : step === 49 ? 1 : -1 },
+    }));
+    const actions = model.plan(observation(), plan, { ...drivingLimits, interpolate });
+    expect(actions).toHaveLength(51);
+    expect(actions![0]).toEqual(controls);
+    expect(actions![49].steering).toBeLessThan(1);
+    // The last reversal charges the preceding turn. The size of the final jump is free.
+    expect(actions![50].steering).toBe(-1);
+    const refined = plan.map(({ timeSeconds }, index) => ({ timeSeconds, action: actions![index] }));
+    expect(drivingPlanCosts(refined, config, controls).total).toBeLessThan(drivingPlanCosts(plan, config, controls).total);
+    expect(plan[49].action.steering).toBe(1);
+});
+
+it('accounts for a steering interruption after the local dynamics preview', () => {
+    const model = new DrivingDynamicsModel(config, readyCheckpoint());
+    const turn = { ...controls, steering: 0.32 };
+    const held = [...actorPlan, { timeSeconds: 0.6, action: turn }, { timeSeconds: 5, action: turn }];
+    const interrupted = held.slice();
+    interrupted[7] = { timeSeconds: 5, action: controls };
+    // Changing the 0.6 s knot reduces the movement charged only at 5 s.
+    expect(model.plan(observation(), held, drivingLimits)).toBeUndefined();
+    const actions = model.plan(observation(), interrupted, drivingLimits);
+    expect(actions?.[6].steering).toBeLessThan(turn.steering);
+    const refined = interrupted.map(({ timeSeconds }, index) => ({ timeSeconds, action: actions![index] }));
+    expect(drivingPlanCosts(refined, config).total).toBeLessThan(drivingPlanCosts(interrupted, config).total);
+});
+
+it('prices a reversal from current controls without overriding the direction-change guard', () => {
+    const model = new DrivingDynamicsModel(config, readyCheckpoint());
+    const input = observation({ controls: [0, 0, 1], gear: [0.25] });
+    expect(model.plan(input, actorPlan, drivingLimits)).toBeUndefined();
+    const reversal = actorPlan.map(({ timeSeconds }, i) => ({ timeSeconds, action: { ...controls, steering: i ? 0.5 : 0 } }));
+    const refined = model.plan(input, reversal, drivingLimits);
+    expect(model.plan(observation(), reversal, drivingLimits)).toBeUndefined();
+    expect(refined?.[0].steering).toBeGreaterThan(0);
+    expect(refined?.slice(1)).toEqual(reversal.slice(1).map(({ action }) => action));
+    expect(model.plan(input, reversal, {})).toBeUndefined();
+    expect(model.plan(input, reversal, { currentGear: -1 })).toBeUndefined();
 });
 
 it('scores the preceding interpolated span before changing a later knot', () => {

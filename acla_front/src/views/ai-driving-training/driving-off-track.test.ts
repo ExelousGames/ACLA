@@ -181,7 +181,7 @@ it('caps the combined penalty at −10 while preserving each cost when blocked o
     const blockedMotion = { vertical: -2.55, horizontal: 0 };
     const reward = drivingReward(before, after, undefined, undefined, undefined, blockedMotion);
     expect(reward.offTrack).toBeCloseTo(-7.5);
-    expect(reward.timing).toBeCloseTo(-1.5);
+    expect(reward.timing).toBeCloseTo(-0.75);
     expect(reward.progress).toBeCloseTo(-0.375);
     expect(reward.blockedMotion).toEqual(blockedMotion);
     expect(reward.total).toBe(-10);

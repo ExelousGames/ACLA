@@ -28,12 +28,14 @@ function bundleModule(id) {
 }
 bundleModule('views/ai-driving-training/driving-policy');
 bundleModule('views/ai-driving-training/driving-memory');
+bundleModule('views/ai-driving-training/driving-plan-costs');
 const bundle = `const modules = {${Array.from(modules, ([id, code]) => `${JSON.stringify(id)}: function(require, module, exports) {\n${code}\n}`).join(',')}}, cache = {};
 function require(id) { if (!cache[id]) { const module = cache[id] = { exports: {} }; modules[id](require, module, module.exports); } return cache[id].exports; }`;
 const server = http.createServer((_req, res) => res.end('<!doctype html><title>Driving GPU checks</title>'));
 
 async function checks(soakIterations, targetGearsOnly) {
     const { DrivingPolicy } = require('views/ai-driving-training/driving-policy');
+    const { drivingPlanCosts, drivingPlanOrigin, planCostTiming } = require('views/ai-driving-training/driving-plan-costs');
     const { cloneConfig: cloneModelConfig, DEFAULT_DRIVING_CONFIG, DRIVING_ANALOG_AXES, DRIVING_CRITIC_RETURN_SCALE,
         DRIVING_GEAR_COUNT, DRIVING_FORWARD_TARGET, DRIVING_HISTORY_FRAMES, DRIVING_MIN_GEAR,
         drivingCameraInputs, drivingGearIndex: gearIndex, drivingGearFromIndex,
@@ -168,8 +170,59 @@ async function checks(soakIterations, targetGearsOnly) {
     const motionTargets = config => config.actions.planTimesSeconds.map((_, step) => ({ step, ...planMotion }));
     const trainMotion = (policy, input, targets = motionTargets(policy.configuration)) =>
         policy.learnAsync({ input, plan: [] }, 0, input, 0.1, [], true, bothDirections, input, 1, targets);
-    const recordedPlan = (config, actionTaken = action) => motionTargets(config).map(step => ({ ...step, action: actionTaken }));
+    const recordedPlan = (config, actionTaken = action) => motionTargets(config).map((target, i, steps) => ({
+        ...target, action: actionTaken, measuredGear: i === 1 ? 4 : i === steps.length - 1 ? 2 : 1,
+    }));
     const recordedTransition = (config, input, plan = recordedPlan(config)) => ({ input, plan });
+    const derivative = (parameters, index, objective) => {
+        const original = parameters[index], epsilon = 1e-6;
+        parameters[index] = original + epsilon;
+        const plus = objective();
+        parameters[index] = original - epsilon;
+        const minus = objective();
+        parameters[index] = original;
+        return (plus - minus) / (2 * epsilon);
+    };
+    // Exercise steering and pedal costs in the tail while preserving ordinary small controls earlier.
+    const alternateTail = (gpu, config) => {
+        const h = config.network.hiddenUnits, n = config.actions.planTimesSeconds.length;
+        for (let step = n - 6; step < n; step++) {
+            const sign = step % 2 ? -1 : 1;
+            [0.9, -0.85, 0.18, -0.18].forEach((value, axis) => {
+                const bias = (step * planStride + axis) * (h + 1) + h;
+                gpu.device.queue.writeBuffer(gpu.outputWeights, bias * 4, new Float32Array([sign * value]));
+            });
+        }
+    };
+    const actorCosts = (config, item, actions) => {
+        // Integrate the expected reverse charge (one point per second) over the measured steps.
+        const times = config.actions.planTimesSeconds;
+        let highGearReverse = 0;
+        const plan = item.plan.map(({ step, measuredGear }) => {
+            const row = step * actionOutputs;
+            if (measuredGear > 1) {
+                const { elapsedMs, factor } = planCostTiming(config, times[step], times[step - 1]);
+                highGearReverse += actions[row + 2] * factor * elapsedMs / 1000;
+            }
+            return { timeSeconds: times[step],
+                action: { pedal: actions[row], steering: actions[row + 1], gear: DRIVING_FORWARD_TARGET } };
+        });
+        const costs = drivingPlanCosts(plan, config, drivingPlanOrigin(config, item.input.features));
+        return { ...costs, highGearReverse, total: costs.total + highGearReverse };
+    };
+    const assertCostCoverage = costs => {
+        for (const name of ['steeringChange', 'pedalChange', 'reversalHz', 'highGearReverse']) {
+            assert(costs[name] > 0, 'Alternating tail exercises ' + name);
+        }
+    };
+    // The live path must agree with the independently checked whole-plan replay heads.
+    const checkPlanScore = async (gpu, item, method, expected) => {
+        const pass = gpu.replay(item.input);
+        try {
+            const score = await gpu.planConsequence(pass, item.plan, method);
+            close([score], [expected], method + ' full-plan inference');
+        } finally { gpu.release(pass); }
+    };
     const trainRecorded = (policy, transitions) => policy.trainRecordedImitationAsync(transitions, () => true);
     const rewardedTransition = ({ input, plan }, gamma) => {
         const stepRewards = plan.map(({ step }) => 0.1 * Math.sin(step + 1));
@@ -217,6 +270,7 @@ async function checks(soakIterations, targetGearsOnly) {
         const sample = rewardedTransition(recordedTransition(config, input));
         const n = sample.plan.length, M = DRIVING_QR_QUANTILES;
         const policy = await create(config);
+        alternateTail(policy.gpu, config);
         let seed = 9;
         policy.gpu.random = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
         const fresh = await policy.checkpointAsync();
@@ -335,11 +389,19 @@ async function checks(soakIterations, targetGearsOnly) {
                     }
                 }
             }
+            // Differentiate the expected reverse charge even when the sampled direction is forward.
+            const actions = item.plan.flatMap(({ step }) => {
+                const row = (n + step) * 8;
+                return [plans[row], plans[row + 1], plans[row + 6], 1 - plans[row + 6]];
+            });
+            const costs = () => actorCosts(config, item, actions).total;
+            if (measured === n) assertCostCoverage(actorCosts(config, item, actions));
             for (const { step } of item.plan) {
                 const [a, b, reverse, , da, db, p] = plans.slice((n + step) * 8, (n + step + 1) * 8);
-                const [ga, gb] = [a, b].map((x, i) => dq[step][i] * (1 - x * x) - 2 * alpha / n * x);
+                const dc = [0, 1, 2].map(axis => derivative(actions, step * actionOutputs + axis, costs));
+                const [ga, gb] = [a, b].map((x, i) => (dq[step][i] - dc[i]) * (1 - x * x) - 2 * alpha / n * x);
                 const entropy = p * (1 - p) * Math.log(Math.max(1e-30, 1 - p) / Math.max(1e-30, p));
-                const gear = clip(((reverse - p) * dq[step][2] + alpha / n * entropy) / shiftTemperature);
+                const gear = clip(((reverse - p) * dq[step][2] + alpha / n * entropy - dc[2] * p * (1 - p)) / shiftTemperature);
                 const [start, end] = controlRows(step);
                 close(control.slice(start, end), [clip(ga), clip(gb), gear, -gear], 'QR-SAC actor step ' + step, 1e-6);
                 close(spread.slice(2 * step, 2 * step + 2), [clip(ga * da + alpha / n), clip(gb * db + alpha / n)], 'QR-SAC spread step ' + step, 1e-6);
@@ -362,10 +424,16 @@ async function checks(soakIterations, targetGearsOnly) {
         const inspect = async item => {
             seed = 137;
             policy.gpu.beginRecordedQrSacSequence(saved.model.recordedPlanCalibration);
+            let result;
             try {
                 policy.gpu.learnRecordedQrSac(item);
-                return await checkLoss(item);
+                result = await checkLoss(item);
             } finally { policy.gpu.endSequence(false); }
+            if (item.plan.length === n) {
+                const mean = twin => result.values.slice(twin * M, (twin + 1) * M).reduce((sum, x) => sum + x, 0) / M;
+                await checkPlanScore(policy.gpu, item, 'qr-sac', Math.min(mean(0), mean(1)));
+            }
+            return result;
         };
         // Hold actor noise and rewards fixed. Only the plan and final prefix see a changed final action.
         const left = await inspect(sample);
@@ -489,6 +557,7 @@ async function checks(soakIterations, targetGearsOnly) {
         const sample = rewardedTransition(recordedTransition(config, input));
         const n = sample.plan.length, heads = n + 1;
         const policy = await create(config);
+        alternateTail(policy.gpu, config);
         let seed = 137, checks = 0;
         policy.gpu.random = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
         const fresh = await policy.checkpointAsync();
@@ -514,15 +583,6 @@ async function checks(soakIterations, targetGearsOnly) {
         const networks = [...qWeights, ...valueWeights, ...targetQWeights];
         const gpu = resumed.gpu;
         gpu.random = () => { throw new Error('IQL must not sample random plans after initialization'); };
-        const derivative = (parameters, index, objective) => {
-            const original = parameters[index], epsilon = 1e-5;
-            parameters[index] = original + epsilon;
-            const plus = objective();
-            parameters[index] = original - epsilon;
-            const minus = objective();
-            parameters[index] = original;
-            return (plus - minus) / (2 * epsilon);
-        };
         const checkLoss = async item => {
             const read = name => gpu.download([gpu.training.get(name)]);
             const [states, values, errors, control, logits, gradients, plan] = await Promise.all([read('iqlStates'), read('iqlValues'),
@@ -552,6 +612,7 @@ async function checks(soakIterations, targetGearsOnly) {
                 return [Math.tanh(outputs[row]), Math.tanh(outputs[row + 1]), reverse, 1 - reverse];
             });
             const predicted = policyPlan();
+            if (item.plan.length === n) assertCostCoverage(actorCosts(config, item, predicted));
             close(plan.slice(0, predicted.length), predicted, 'IQL actor plan');
             assert(plan.slice(predicted.length).every(x => x === 0), 'IQL masks the unmeasured plan tail');
             const backups = [];
@@ -573,7 +634,8 @@ async function checks(soakIterations, targetGearsOnly) {
             const actorObjective = () => {
                 const actions = policyPlan();
                 const lower = head => Math.min(evaluate(0, head, actions), evaluate(1, head, actions));
-                return 0.5 * lower(0) + 0.5 / n * item.plan.reduce((sum, { step }) => sum + lower(step + 1), 0);
+                return 0.5 * lower(0) + 0.5 / n * item.plan.reduce((sum, { step }) => sum + lower(step + 1), 0)
+                    - actorCosts(config, item, actions).total;
             };
             for (const { step } of item.plan) {
                 const [start, end] = controlRows(step);
@@ -605,10 +667,15 @@ async function checks(soakIterations, targetGearsOnly) {
         };
         const checkItem = async item => {
             gpu.beginRecordedIqlSequence(saved.model.recordedPlanCalibration);
+            let result;
             try {
                 gpu.learnRecordedIql(item);
-                return await checkLoss(item);
+                result = await checkLoss(item);
             } finally { gpu.endSequence(false); }
+            if (item.plan.length === n) {
+                await checkPlanScore(gpu, item, 'iql', Math.min(result.replayQ[0], result.replayQ[heads]));
+            }
+            return result;
         };
         // Hold the state and weights fixed while changing every recorded control.
         const baseline = await checkItem(sample);
@@ -634,12 +701,34 @@ async function checks(soakIterations, targetGearsOnly) {
         const imitation = await resumed.checkpointAsync();
         assert(imitation.algorithm === 'direct-imitation' && JSON.stringify(imitation.model.iql) === JSON.stringify(updated.model.iql),
             'Imitation preserves IQL critics and values');
-        // Flat critics give the actor no direction, even immediately after an imitation update.
+        // With flat critics, only the analytic costs should move the controls.
+        const freshOptimizer = await create(config, JSON.parse(JSON.stringify(imitation)));
+        freshOptimizer.gpu.device.queue.writeBuffer(freshOptimizer.gpu.iql.online, 0, new Float32Array(2 * qWeights[0].length));
         gpu.device.queue.writeBuffer(gpu.iql.online, 0, new Float32Array(2 * qWeights[0].length));
         await resumed.trainRecordedIqlAsync([sample], () => true);
+        await freshOptimizer.trainRecordedIqlAsync([sample], () => true);
         const flat = await resumed.checkpointAsync();
+        compare(flat, await freshOptimizer.checkpointAsync(), 'No imitation momentum reaches the IQL actor');
+        freshOptimizer.dispose();
         assert(flat.model.iql.qWeights.flat().some(x => x !== 0), 'Flat IQL critics learn from recorded returns');
-        assert(!changed(imitation.model.outputWeights, flat.model.outputWeights), 'No imitation loss or momentum reaches the IQL actor');
+        // The final reversal charges the preceding movement, independent of the size of the last jump.
+        const peak = (n - 2) * planStride + 1;
+        assert(Math.abs(flat.model.outputWeights[peak][h]) < Math.abs(imitation.model.outputWeights[peak][h]),
+            'Calculated costs reduce the last steering peak even with flat critics');
+        const finalSteering = (n - 1) * planStride + 1;
+        assert(flat.model.outputWeights[finalSteering][h] === imitation.model.outputWeights[finalSteering][h],
+            'The final steering jump alone adds no gradient');
+        for (const { step, measuredGear } of sample.plan) {
+            const [start, end] = controlRows(step, DRIVING_ANALOG_AXES);
+            if (measuredGear > 1) {
+                assert(flat.model.outputWeights[start][h] < imitation.model.outputWeights[start][h]
+                    && flat.model.outputWeights[start + 1][h] > imitation.model.outputWeights[start + 1][h],
+                    'Reverse cost favors forward with flat critics at step ' + step);
+            } else {
+                assert(!changed(imitation.model.outputWeights.slice(start, end), flat.model.outputWeights.slice(start, end)),
+                    'First gear leaves direction logits unchanged with flat critics at step ' + step);
+            }
+        }
         resumed.dispose();
         console.log('Recorded IQL passed for plan and step backups, expectiles, masked prefixes and critic-driven actor gradients.');
     }

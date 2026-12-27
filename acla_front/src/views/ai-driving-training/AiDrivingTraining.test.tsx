@@ -2,6 +2,7 @@ import { mockDrivingGpu } from './driving-gpu-test-model';
 import React from 'react';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import AiDrivingTraining from './AiDrivingTraining';
+import { DrivingPlanScorePanel } from './DrivingPlanScorePanel';
 import { readDrivingTelemetry, type ObservationResult } from './driving-observation';
 import { circuitMapFixture, referenceLapFixture, trainingFixture, withFixtureVision } from './training-fixtures';
 import { DrivingPolicy, emptyTrainingDocument, type PolicyCheckpoint } from './driving-policy';
@@ -253,6 +254,7 @@ it('uses app scoring for speed and controls even when the checkpoint contains ol
     await renderTraining();
     expect(getDefinition('Steering-change penalty').textContent).toBe('0');
     expect(getDefinition('Pedal-change penalty').textContent).toBe('0');
+    expect(getDefinition('Reverse request penalty').textContent).toBe('0');
     expect(screen.queryByText('Direction mismatch penalty')).not.toBeInTheDocument();
     expect(screen.queryByText('Throttle-change penalty')).not.toBeInTheDocument();
     expect(screen.queryByText('Brake-change penalty')).not.toBeInTheDocument();
@@ -264,10 +266,11 @@ it('uses app scoring for speed and controls even when the checkpoint contains ol
     mockInput = { observation: { ...observation, capturedAt: Date.now(), measuredAt: Date.now() } };
     act(() => { jest.advanceTimersByTime(20); }); await flush();
     expect(getDefinition('Normalized position progress').textContent).toBe('0');
-    expect(Number(getDefinition('Acceleration / deceleration').textContent)).toBeCloseTo(-0.4);
+    expect(Number(getDefinition('Acceleration / deceleration').textContent)).toBeCloseTo(-0.2);
     expect(screen.getByText(/Scored speed gap 40\.00/)).toBeInTheDocument();
     expect(Number(getDefinition('Steering-change penalty').textContent)).toBeCloseTo(-0.032);
     expect(Number(getDefinition('Pedal-change penalty').textContent)).toBeCloseTo(-0.05);
+    expect(Number(getDefinition('Reverse request penalty').textContent)).toBeCloseTo(-0.2);
     expect(learn).not.toHaveBeenCalled();
     const driver = within(screen.getByRole('region', { name: 'AI driver' }));
     expect(Number(driver.getByText(/^-/, { selector: 'strong' }).textContent)).toBeCloseTo(-0.482, 6);
@@ -677,6 +680,24 @@ it('shows input layout mismatches and recovers on another combination without re
     expect(JSON.parse(files.get(MODEL_PATH)!)).toEqual(checkpoint);
 });
 
+it('shows the reverse request cost separately and includes reversal frequency in the steering cost', () => {
+    const costs = { steeringChange: 0.0106, pedalChange: 0.02, highGearReverse: 0.2, total: 0.2306, reversals: 3, reversalHz: 0.6 };
+    const view = render(<DrivingPlanScorePanel score={{ costs, learned: 0.02, expectedReturn: -0.2106 }} />);
+    expect(getDefinition('Critic estimate')).toHaveTextContent('0.0200');
+    expect(getDefinition('Calculated costs')).toHaveTextContent('0.2306');
+    expect(getDefinition('Expected return')).toHaveTextContent('-0.2106');
+    expect(within(screen.getByLabelText('Discounted control costs')).getAllByRole('term')).toHaveLength(3);
+    expect(getDefinition('Steering movement')).toHaveTextContent('0.0106');
+    expect(getDefinition('Pedal reversals')).toHaveTextContent('0.0200');
+    expect(getDefinition('Reverse request in second gear or higher')).toHaveTextContent('0.2000');
+    expect(screen.getByText(/using the starting gear for every step/)).toBeInTheDocument();
+    expect(screen.getByText(/Steering reversals · 3/)).toHaveTextContent('(0.60/s) · Steering cost includes a 1.06× multiplier.');
+    view.rerender(<DrivingPlanScorePanel score={{ costs }} />);
+    expect(getDefinition('Critic estimate')).toHaveTextContent('—');
+    expect(getDefinition('Calculated costs')).toHaveTextContent('0.2306');
+    expect(getDefinition('Expected return')).toHaveTextContent('—');
+});
+
 it('displays the complete action plan in a focusable scroll region and clears it on Stop', async () => {
     const { observation } = trainingFixture(Date.now());
     const config = cloneConfig();
@@ -697,11 +718,13 @@ it('displays the complete action plan in a focusable scroll region and clears it
     expect(planRegion).toHaveAttribute('tabindex', '0');
     const table = within(planRegion).getByRole('table', { name: 'Planned driving actions' });
     expect(table).toHaveAccessibleDescription(/The plan selects reverse \(-1\) or forward \(1\)/);
-    expect(within(table).getByText('Waiting for AI control and valid inputs.')).toBeInTheDocument();
+    expect(within(table).getByText('Start an AI run to see its plan.')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     act(() => { jest.advanceTimersByTime(250); });
     fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(within(table).getAllByRole('row')).toHaveLength(52);
+    const score = screen.getByRole('region', { name: 'Proposed plan score' });
+    expect(score).toHaveTextContent('Calculated costs');
     expect(within(table).getByRole('columnheader', { name: 'Drive direction' })).toBeInTheDocument();
     expect(within(table).getByRole('columnheader', { name: 'Speed (km/h)' })).toBeInTheDocument();
     expect(within(table).getByRole('columnheader', { name: 'Local velocity XYZ (m/s)' })).toBeInTheDocument();
@@ -713,7 +736,8 @@ it('displays the complete action plan in a focusable scroll region and clears it
     expect(within(table).getAllByRole('rowheader').map((cell) => cell.textContent))
         .toEqual(Array.from({ length: 51 }, (_, step) => `${(step / 10).toFixed(1)} s`));
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
-    expect(within(table).getByText('Waiting for AI control and valid inputs.')).toBeInTheDocument();
+    expect(within(table).getByText('Start an AI run to see its plan.')).toBeInTheDocument();
+    expect(score).not.toBeInTheDocument();
 });
 
 it('waits for same-frame live segmentation and depth and drops the observation when sharing stops', async () => {
@@ -980,6 +1004,18 @@ it('omits the AI driver overview while keeping the recorded-session guidance', a
     expect(screen.queryByRole('checkbox', { name: 'Enable profiling' })).not.toBeInTheDocument();
     expect(training.queryByText(overview)).not.toBeInTheDocument();
     expect(training.getByText(/Training uses the observed steps in each clip.*one full 51-step plan/)).toBeInTheDocument();
+    const method = training.getByLabelText('Recorded training method');
+    for (const value of ['qr-sac', 'iql']) {
+        fireEvent.change(method, { target: { value } });
+        expect(training.getByText('Expected return = critic estimate − calculated costs')).toBeInTheDocument();
+        expect(training.getByText(/The critics learn/)).toHaveTextContent('once across the proposed 51-step plan');
+        expect(training.getByText(/When steering reverses/)).toHaveTextContent('once by 1 + (reversals per second × 0.1 s)');
+        expect(training.getByText(/Two pedal reversals/)).toHaveTextContent('less than 500 ms apart');
+        expect(training.getByText(/Requesting reverse in second gear or higher/)).toHaveTextContent(
+            'costs 1 point per second. QR-SAC and IQL use the measured gear at the start of each recorded interval.');
+    }
+    fireEvent.change(method, { target: { value: 'direct-imitation' } });
+    expect(training.queryByText(/Expected return =/)).not.toBeInTheDocument();
 });
 
 it('shows motion inputs with axes and units, and clears them when observations are unavailable', async () => {
@@ -1130,6 +1166,7 @@ it.each([
     { gear: 1, measuredGear: 3, label: 'Forward (1)', shift: null },
     { gear: 1, measuredGear: 0, label: 'Forward (1)', shift: 'up' },
     { gear: -1, measuredGear: 0, label: 'Reverse (-1)', shift: 'down' },
+    { gear: -1, measuredGear: 3, label: 'Reverse (-1)', shift: 'down' },
 ])('shows direction $gear from measured gear $measuredGear and pulses only to change direction', async ({ gear, measuredGear, label: targetLabel, shift }) => {
     const fixture = trainingFixture(Date.now());
     const observation = { ...fixture.observation, gear: measuredGear };
@@ -1151,6 +1188,9 @@ it.each([
     const planRows = within(screen.getByRole('table', { name: 'Planned driving actions' })).getAllByRole('row').slice(1);
     expect(planRows.map((row) => within(row).getAllByRole('cell')[2].textContent))
         .toEqual(config.actions.planTimesSeconds.map(() => targetLabel));
+    const reverseCost = Number(getDefinition('Reverse request in second gear or higher').textContent);
+    if (gear === -1 && measuredGear > 1) expect(reverseCost).toBeGreaterThan(0);
+    else expect(reverseCost).toBe(0);
     expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ shiftUp: shift === 'up', shiftDown: shift === 'down' }));
     if (shift) expect(screen.getByLabelText(`Shift ${shift} output`)).toHaveTextContent('Pressed');
     // Let each 20 ms control tick settle throughout the 100 ms paddle pulse.
@@ -1214,6 +1254,8 @@ it('arms takeover on detection and gives vJoy ownership to steering, throttle or
     device.axes.axis0 = 0.75;
     await tick();
     expect(owner).toHaveTextContent('Human');
+    expect(screen.getByText('Planning while you drive')).toBeInTheDocument();
+    expect(within(screen.getByRole('table', { name: 'Planned driving actions' })).getAllByRole('rowheader')).toHaveLength(51);
     expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ steering: 0.5, throttle: 0, brake: 0 }));
 
     // The mapped button can hand back to AI from the simulator, even between reads.
@@ -1292,7 +1334,10 @@ it('arms a mapped controller detected during AI driving and releases vJoy if it 
     expect(window.virtualController!.apply).toHaveBeenLastCalledWith({ throttle: 0, brake: 0, steering: 0 });
 });
 
-it('starts human driving without AI inputs, arms a model without stealing control, and explicitly hands off', async () => {
+it.each([
+    ['Run trained model', 'Evaluation · learning off'],
+    ['Run with random exploration', 'Random exploration · learning off'],
+])('starts human driving without AI inputs and keeps planning under human control with %s', async (run, mode) => {
     const device = { id: 'wheel', name: 'Test wheel', axes: { axis0: 0.5, axis1: 0.6, axis2: 0.1 }, buttons: [] };
     window.virtualController!.readPhysicalControls = jest.fn().mockResolvedValue([device]);
     localStorage.setItem('acla.self-driving.manual-mapping.v1', JSON.stringify({
@@ -1317,10 +1362,14 @@ it('starts human driving without AI inputs, arms a model without stealing contro
     const observation = trainingFixture(Date.now()).observation;
     mockInput = { observation };
     act(() => { jest.advanceTimersByTime(250); }); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Enable profiling' }));
+    fireEvent.click(screen.getByRole('button', { name: run })); await flush();
     expect(screen.getByLabelText('Current control owner')).toHaveTextContent('Human');
     expect(screen.getByText('Human control • learning off')).toBeInTheDocument();
-    expect(screen.getByText('Evaluation · learning off')).toBeInTheDocument();
+    expect(screen.getByText(mode)).toBeInTheDocument();
+    const plan = within(screen.getByRole('table', { name: 'Planned driving actions' }));
+    expect(plan.getAllByRole('rowheader')).toHaveLength(51);
+    expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ throttle: 0.6, brake: 0.1, steering: 0 }));
     expect(screen.getByRole('button', { name: 'Return to AI' })).toBeEnabled();
     device.axes.axis1 = 0.8;
     mockInput = { error: 'Capture disconnected.' };
@@ -1329,10 +1378,17 @@ it('starts human driving without AI inputs, arms a model without stealing contro
     expect(screen.getByRole('button', { name: 'Return to AI' })).toBeDisabled();
     expect(screen.getByLabelText('Current control owner')).toHaveTextContent('Human');
     expect(screen.getByText('Human control • learning off • Capture disconnected.')).toBeInTheDocument();
+    expect(plan.getByText('Waiting for a plan from live inputs.')).toBeInTheDocument();
     expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ throttle: 0.8, brake: 0.1, steering: 0 }));
-    mockInput = { observation: { ...observation, capturedAt: Date.now(), measuredAt: Date.now() } };
-    act(() => { jest.advanceTimersByTime(20); }); await flush();
-    act(() => { jest.advanceTimersByTime(230); }); await flush();
+    const recoveredAt = Date.now() + 100;
+    mockInput = { observation: { ...observation, capturedAt: recoveredAt, measuredAt: recoveredAt } };
+    act(() => { jest.advanceTimersByTime(100); }); await flush();
+    act(() => { jest.advanceTimersByTime(150); }); await flush();
+    expect(plan.getAllByRole('rowheader')).toHaveLength(51);
+    expect(screen.getByText(/Latest model cycle/)).toHaveTextContent(`${mode.split(' · ')[0]} · Human control`);
+    expect(screen.getByRole('row', { name: 'AI control output Not run' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Current control owner')).toHaveTextContent('Human');
+    expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ throttle: 0.8, brake: 0.1, steering: 0 }));
     fireEvent.click(screen.getByRole('button', { name: 'Return to AI' })); await flush();
     expect(screen.getByLabelText('Current control owner')).toHaveTextContent('AI');
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();

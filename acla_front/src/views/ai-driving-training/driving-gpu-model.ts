@@ -7,6 +7,8 @@ import { drivingLearningShaders, drivingPlanStateTargetStride } from './driving-
 import { drivingSacShaders, sacCurrentGearLimitOffset, sacPolicySampleFloats } from './driving-sac-shaders';
 import { drivingQrSacShaders, QR_SAMPLE_FLOATS } from './driving-qr-sac-shaders';
 import { drivingIqlShaders, iqlHiddenFloats } from './driving-iql-shaders';
+import { drivingPlanCriticShaders } from './driving-plan-critic-shaders';
+import { drivingPlanOrigin, highGearReverseCost, planCostTiming } from './driving-plan-costs';
 import { drivingRecordedImitationShaders } from './driving-recorded-imitation-shaders';
 import { drivingNormalizationShaders } from './driving-normalization-shaders';
 import { drivingUpdateShaders } from './driving-update-shaders';
@@ -84,6 +86,7 @@ export class DrivingGpuModel {
     private recordedMotionWeights?: GPUBuffer;
     private recordedCalibration?: RecordedPlanCalibration;
     private recordedScales?: GPUBuffer;
+    private costTiming?: { intervals: ReturnType<typeof planCostTiming>[]; buffer: GPUBuffer };
     private recordedAdamMode?: GradientBatchMode;
     private recordedPlanTrained = false;
     private motionControlWeights?: GPUBuffer;
@@ -208,6 +211,7 @@ export class DrivingGpuModel {
         const shaders = { ...drivingGruShaders(this.config), ...drivingCameraShaders(this.config),
             ...drivingLearningShaders(this.config), ...drivingSacShaders(this.config), ...drivingUpdateShaders(this.config),
             ...drivingRecordedImitationShaders(this.config), ...drivingQrSacShaders(this.config), ...drivingIqlShaders(this.config),
+            ...drivingPlanCriticShaders(this.config),
             ...(this.cameraNormWeights ? drivingNormalizationShaders(this.config) : {}) };
         if (!this.motionControlWeights) {
             delete shaders.planForecastActions;
@@ -257,6 +261,31 @@ export class DrivingGpuModel {
             if (!values.every(Number.isFinite)) throw new Error('The training GPU produced invalid model outputs.');
             return { pass, outputs: Array.from(values.subarray(0, this.outputs)), logStds: Array.from(values.subarray(this.outputs)) };
         } catch (error) { this.release(pass); throw error; }
+    }
+
+    /** Score the actual proposed controls, including any exploration, at this observation. */
+    async planConsequence(pass: GpuPolicyPass, plan: readonly { action: DrivingAction }[], method: 'iql' | 'qr-sac'): Promise<number> {
+        this.assertReady();
+        const workspace = this.passWorkspaces.get(pass);
+        if (!workspace || pass.released) throw new Error('The GPU prediction was already released.');
+        if (plan.length !== this.config.actions.planTimesSeconds.length) throw new Error('Plan scoring requires all control steps.');
+        const weights = method === 'iql' ? this.iql?.online : this.criticWeights;
+        if (!weights || (method === 'qr-sac' && weights.size !== 8 * drivingQrCriticWeightCount(this.config)
+            && weights.size !== 8 * drivingQrPlanCriticWeightCount(this.config))) throw new Error('Missing recorded plan critics.');
+        const controls = new Float32Array(drivingPlanControlCount(this.config));
+        plan.forEach(({ action: { pedal, steering, gear } }, step) => {
+            controls.set([pedal, steering, Number(gear !== DRIVING_FORWARD_TARGET), Number(gear === DRIVING_FORWARD_TARGET)], step * 4);
+        });
+        const stateBytes = this.hidden * 4;
+        const features = this.scratch(workspace, 'planFeatures', stateBytes + controls.byteLength);
+        const means = this.scratch(workspace, 'planMeans', 2 * 4);
+        const commands = this.device.createCommandEncoder();
+        commands.copyBufferToBuffer(pass.states, pass.steps * drivingGruStateWidth * stateBytes, features, 0, stateBytes);
+        this.device.queue.writeBuffer(features, stateBytes, controls);
+        this.dispatch(commands, method === 'iql' ? 'iqlPlanScore' : 'qrPlanScore', [weights, features, means], 2);
+        const values = await this.download([means], commands);
+        if (!values.every(Number.isFinite)) throw new Error('The GPU produced an invalid plan score.');
+        return Math.min(values[0], values[1]);
     }
 
     /** Evaluate a held-out plan from its own recorded history and a fresh recurrent state. */
@@ -705,6 +734,29 @@ export class DrivingGpuModel {
         return data;
     }
 
+    private planCostInputs(pending: readonly RecordedRewardedTransition[]) {
+        if (!this.costTiming) {
+            const intervals = this.config.actions.planTimesSeconds.map((time, i, times) => planCostTiming(this.config, time, times[i - 1]));
+            this.costTiming = { intervals, buffer: this.upload(intervals.flatMap(({ elapsedMs, factor }) => [elapsedMs, factor])) };
+        }
+        const { intervals, buffer } = this.costTiming;
+        // Match CostOrigin in both actor shaders. Unmeasured steps stay zero.
+        const stride = 3 + intervals.length;
+        const data = new Float32Array(stride * pending.length);
+        pending.forEach(({ input, plan }, index) => {
+            const origin = drivingPlanOrigin(this.config, input.features);
+            const start = stride * index;
+            data.set([origin?.pedal ?? 0, origin?.steering ?? 0, plan.length], start);
+            plan.forEach(({ measuredGear }, i) => {
+                const { elapsedMs, factor } = intervals[i];
+                data[start + 3 + i] = factor * highGearReverseCost(measuredGear ?? origin?.gear, elapsedMs);
+            });
+        });
+        const origins = this.scratch(this.training, 'planCostOrigins', data.byteLength);
+        this.device.queue.writeBuffer(origins, 0, data);
+        return [origins, buffer];
+    }
+
     private iqlGradients(commands: GPUCommandEncoder, pass: GpuPolicyPass,
         { iql, pending }: Extract<GradientBatch, { mode: 'iql' }>, measured: GPUBuffer, control: GPUBuffer) {
         const { online, targets } = iql;
@@ -726,7 +778,7 @@ export class DrivingGpuModel {
         this.dispatch(commands, 'iqlDeltas', [online, hidden, errors, deltas], Math.ceil(5 * this.hidden / 64), samples);
         this.dispatch(commands, 'iqlCriticGradient', [states, measured, hidden, errors, deltas,
             this.parameter('iqlCriticGradient', online).gradient, pass.count], Math.ceil(online.size / (64 * 4)));
-        this.dispatch(commands, 'iqlActorGradient', [online, policy, deltas, control], Math.ceil(steps / 64), samples);
+        this.dispatch(commands, 'iqlActorGradient', [online, policy, deltas, control, ...this.planCostInputs(pending)], Math.ceil(steps / 64), samples);
         return { critics: online, deltas, shader: 'iqlEncoderGradient' };
     }
 
@@ -767,7 +819,7 @@ export class DrivingGpuModel {
             this.parameter('qrCriticGradient', critics).gradient, pass.count], Math.ceil(critics.size / (64 * 4 * 2 * heads)), 2 * heads);
         // Evaluate each sample's prefixes in parallel, then sum shared spread gradients in sample order.
         const spread = buffer('qrSpread', steps * DRIVING_ANALOG_AXES);
-        this.dispatch(commands, 'qrActorGradient', [critics, plans, errors, deltas, control, spread], 1, samples);
+        this.dispatch(commands, 'qrActorGradient', [critics, plans, errors, deltas, control, spread, ...this.planCostInputs(pending)], 1, samples);
         this.dispatch(commands, 'reduceSampleGradients', [spread, this.parameter('logStdGradient', this.logStds).gradient,
             pass.count], Math.ceil(this.logStds.size / (4 * 64)));
         return { critics, deltas, shader: 'qrEncoderGradient' };

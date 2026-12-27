@@ -5,6 +5,7 @@ import * as observationModule from './driving-observation';
 import { readPreparedRecordedInput, type PreparedRecordedSamples } from './driving-prepared-samples';
 import type { RecordedEpochPartition } from './driving-recorded-epochs';
 import { archiveRecordedVisionFrame } from './driving-recorded-input-archive';
+import { DRIVING_REWARD } from './driving-reward-settings';
 import { parseRecordedDrivingSession, readRecordedDrivingObservation } from './recorded-driving-session';
 import { trainingFixture } from './training-fixtures';
 
@@ -74,6 +75,37 @@ it.each(['qr-sac', 'iql'] as const)('uses only the origin observation and ends %
     expect(train()).toStrictEqual(sample);
     consecutive.delete(15);
     expect(train()).toStrictEqual(sample);
+});
+
+it.each(['qr-sac', 'iql'] as const)('keeps the starting gear for each %s actor interval separate from critic rewards', method => {
+    const { config, prepared, consecutive } = nativeCaptures();
+    const train = () => prepareRecordedTraining(prepared, config, consecutive, method)[0];
+    const before = train();
+    prepared.frames[3].observation!.gear = 4;
+    prepared.frames[7].observation!.gear = 1;
+    const after = train();
+    expect(after.plan.map(step => step.measuredGear)).toEqual([4, 1]);
+    expect(after.plan.map(step => step.action.gear)).toEqual([1, 1]);
+    expect(after.stepRewards).toEqual(before.stepRewards);
+    expect(after.reward).toEqual(before.reward);
+    prepared.frames[3].observation!.gearAvailable = false;
+    expect(train().plan[0].measuredGear).toBe(0);
+});
+
+it.each(['qr-sac', 'iql'] as const)('keeps rapid control reversals out of %s step and plan critic targets', method => {
+    const { config, prepared, consecutive } = nativeCaptures();
+    prepared.samples[0].targets.push({ step: 2, frame: 15 });
+    config.actions.planTimesSeconds.push(0.2);
+    const train = () => prepareRecordedTraining(prepared, config, consecutive, method)[0];
+    const before = train();
+    [3, 7, 11, 15].forEach((frame, i) => {
+        prepared.frames[frame].observation!.controls = { steering: i % 2 ? 1 : -1, throttle: i % 2, brake: 0 };
+    });
+    const after = train();
+    expect(after.plan).toHaveLength(3);
+    expect(after.plan).not.toEqual(before.plan);
+    expect(after.stepRewards).toEqual(before.stepRewards);
+    expect(after.reward).toEqual(before.reward);
 });
 
 it.each(['qr-sac', 'iql'] as const)('keeps the interval and plan returns aligned for %s, including intermediate telemetry', method => {
@@ -187,10 +219,25 @@ it.each(['qr-sac', 'iql'] as const)('weights the speed gap through the final %s 
     const [sample] = prepareRecordedTraining(prepared, config, consecutive, method);
     expect(sample.stepRewards).toHaveLength(HORIZON);
     sample.stepRewards.forEach((reward, step) => {
-        const speedCost = step < 30 ? 0 : 0.01 * (step - 30 + 0.5) * 0.1;
+        const speedCost = step < 30 ? 0 : DRIVING_REWARD.timingWeight * (step - 30 + 0.5) * 0.1;
         expect(reward).toBeCloseTo(progress - speedCost, 8);
     });
-    expect(sample.reward).toBeCloseTo(HORIZON * progress - 0.01 * 21 * 2.1 / 2, 8);
+    expect(sample.reward).toBeCloseTo(HORIZON * progress - DRIVING_REWARD.timingWeight * 21 * 2.1 / 2, 8);
+});
+
+it.each(['qr-sac', 'iql'] as const)('keeps on-track progress rewarding 120 km/h below target throughout a %s plan', method => {
+    const { add, prepared, config, consecutive } = fixture();
+    config.learning.discount = 1;
+    // At maximum aggression the 120 km/h straight has a 180 km/h target.
+    add('on track', index => ({
+        normalizedPosition: 0.05 + index / 1000, aggression: 100, speed: 60, localVelocity: [0, 60 / 3.6, 0],
+    }));
+    const [sample] = prepareRecordedTraining(prepared, config, consecutive, method);
+    // Each 100 ms earns 0.1 on track and 0.0125 for progress, with a 0.06 speed penalty.
+    const expected = 0.1 + 0.0125 - 0.06;
+    expect(sample.stepRewards).toHaveLength(HORIZON);
+    sample.stepRewards.forEach(reward => expect(reward).toBeCloseTo(expected, 8));
+    expect(sample.reward).toBeCloseTo(HORIZON * expected, 8);
 });
 
 it.each(['qr-sac', 'iql'] as const)('keeps all 51 %s interval targets and stops a measured prefix before held-out frames', method => {

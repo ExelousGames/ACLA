@@ -50,6 +50,7 @@ export function mockDrivingGpu() {
             forward: jest.fn(async (input: DrivingPolicyInput, recordedPlan = false) => ({ pass: { released: false } as GpuPolicyPass,
                 outputs: decode(input, recordedPlan), logStds: weights.sac.logStds.slice() })),
             predictRecorded: jest.fn(async (input: DrivingPolicyInput, recordedPlan = false) => Float32Array.from(decode(input, recordedPlan))),
+            planConsequence: jest.fn(async () => 0),
             learnTransition: jest.fn((_: GpuPolicyPass, _next: DrivingPolicyInput,
                 transition: Parameters<DrivingGpuModel['learnTransition']>[2]) => {
                 if (config.learning.actorRate || config.learning.criticRate) {

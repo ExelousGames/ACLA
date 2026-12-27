@@ -154,10 +154,11 @@ choose **Start human driving** to drive without a model, telemetry or screen cap
 Steering passes through linearly with no dead zone. Each fresh paddle pull produces
 a separate shift press with no cooldown, including rapid repeated or alternating shifts.
 
-Takeover keeps you in control of steering, both pedals and shifts until you
-explicitly return control to AI. Starting either AI mode while driving
-manually keeps you in control. Use **Return to AI** when ready. The handoff
-requires matching, valid observations.
+Takeover keeps you in control of steering, both pedals and shifts. **Run trained
+model** and **Run with random exploration** keep updating the full plan in the
+background, including when you start either mode while driving manually.
+Use **Return to AI** when ready. With valid, matching observations, AI picks up
+the step due on the current plan as soon as vJoy releases the human controls.
 Release a held steering or pedal input after returning to AI before using that axis
 to take over again. A blocked return press is consumed; release and press again when
 AI is ready. Recovery of missing observations never transfers ownership automatically.
@@ -187,9 +188,10 @@ Each handoff revokes the old lease, drops its queued commands, and releases the
 outgoing controls before writing the new driver's action. Stop revokes ownership
 immediately and queues neutral after any in-flight write, so a late acknowledgement
 cannot restart driving. The Electron/Python bridge releases controls on disconnect or failure.
-`DrivingTrainingLoop` schedules the active source. Human controls update
-between camera frames. Returning to AI starts a fresh segment and waits for
-a fresh observation before resuming AI output. Live rewards are diagnostic.
+`DrivingTrainingLoop` keeps the plan clock and frame history running across
+handoffs. Human controls update between camera frames. After vJoy acknowledges
+neutral, the loop samples the plan using the original capture time and forecast
+lead. Diagnostic rewards exclude human driving and transitions between drivers.
 
 Disconnecting any mapped device while takeover is enabled stops the session,
 even if AI currently owns the controls. A reported pause, missing capture or invalid
@@ -252,7 +254,8 @@ under **Live plan settings** applies to both **Run trained model** and
 **Run with random exploration**. For example, `4` keeps the same plan in the table
 for four seconds as the controller follows its steps, then switches to the newest completed plan.
 The first plan starts immediately. Each interval starts when the controller
-acknowledges the new plan's first command. If no replacement is ready when the
+acknowledges the new plan's first command or, during human control, when the
+new plan becomes active. A handoff keeps the same interval. If no replacement is ready when the
 interval ends, the current plan continues until one is ready. Each swap uses
 the step due at that moment. The interval can be as long as the model's plan
 (five seconds by default).
@@ -268,10 +271,11 @@ tolerance to `0.4` to restore the previous threshold. A late control tick skips
 expired steps. After the final step, the AI keeps its pedals, steering and direction
 until the next plan or input interruption.
 
-Any engaged forward gear satisfies a forward command. To select reverse, the
-controller waits for the automatic transmission to reach first or neutral, then
-uses the shift-down binding. It uses the shift-up binding to select forward from
-reverse or neutral. Fresh telemetry confirms engagement before further pulses.
+Any engaged forward gear satisfies a forward command. A reverse request can
+trigger a shift-down pulse from any forward gear or neutral. The controller
+continues downshifting while the plan requests reverse. It uses the shift-up
+binding to select forward from reverse or neutral. Each new pulse requires
+a gear reading newer than the preceding pulse.
 The controller waits before retrying missed shifts and during brief neutral readings
 from automatic forward shifts.
 Each pulse releases automatically, including between camera frames.
@@ -336,7 +340,7 @@ and choosing **Prepare samples**.
 Live driving uses the current Track Vision frame and the three immediately preceding
 frames in capture order, oldest first. AI controls stay neutral while this sequence fills.
 Recorded policy training uses the same sequence of three consecutive recorded frames and the current frame for each policy input.
-All frames use the same visual encoder. Invalid inputs, a human/AI handover, a session or
+All frames use the same visual encoder. Invalid inputs, a session or
 reference change, or backwards timestamps interrupt the sequence. Slow consecutive
 captures preserve the frame history and current plan.
 Heading, pitch and roll angles are not required for training or used as policy features.
@@ -370,8 +374,9 @@ normalized lap position stays flat or moves backward, the scored gap is at least
 the gap from standing still over the same interval. Larger speed errors still add
 cost. Forward progress is corrected for start/finish crossings.
 
-The speed term is `−timingWeight × integratedGap`. At a weight of 0.01,
-a 20 km/h gap held for 0.2 seconds costs 0.04 points. **Reward signal** shows the
+The speed term is `−timingWeight × integratedGap`. At a weight of 0.005,
+a 20 km/h gap held for 0.2 seconds costs 0.02 points. Forward progress on track
+earns 0.2 on-track points over the same interval. **Reward signal** shows the
 integrated gap in (km/h)·s and the speed penalty before the total reward cap.
 
 **Steering-change penalty** charges the preceding movement when the wheel reverses
@@ -384,9 +389,20 @@ neutral. A reversal is free unless it happens less than 500 ms after the previou
 reversal. A rapid repeat charges the preceding movement once. The cost sums its
 squared changes, each scaled by `100 ms / elapsedMs`.
 
-Both weights are 0.05. Recorded training scores measured controls.
-Live evaluation scores acknowledged commands and displays the penalties
-under **Reward signal**.
+Both movement weights are 0.05.
+
+**Reverse request penalty** costs 1 point per second while the AI requests
+reverse in second gear or higher. For example, 200 ms in third gear costs
+0.2 points. The cost stops in first, neutral or reverse, when the AI requests
+forward, or when the gear reading becomes unavailable. Live **Reward signal**
+uses acknowledged requests and measured gear changes between camera frames.
+Paddle retries do not add a separate charge.
+
+**Proposed plan score** discounts these costs across the full plan. Kestrel
+predicts direction only, so this estimate uses the starting gear throughout.
+Recorded QR-SAC and IQL training use the gear measured at the start of each
+interval to weight the actor's probability of requesting reverse. Control
+costs are deducted once from the actor objective and stay out of critic targets.
 
 The normalized-position progress reward uses the signed lap-position change, corrected
 for start/finish crossings, divided by elapsed telemetry seconds. Progress is capped
@@ -636,6 +652,18 @@ pedal, steering, speed, and car-local velocity across the forecast. Expand the a
 plan to view the exact values for each step. Short clips may only cover part of the
 forecast. Plots show gaps where recorded measurements are unavailable.
 
+Each completed evaluation, whether started automatically after training or with
+**Evaluate clips**, saves a new JSON report beside the model. For `model.json`,
+look for `model.validation-<UTC timestamp>-<unique ID>.json`. **Clip evaluation**
+shows the full path. Earlier reports stay in the folder.
+
+The report includes the model name, training step count, forecast times, summary,
+and full-plan metrics by outcome. Each entry in `plans` links to a clip in
+`clips` by `clipId` and includes the predicted steps, available measurements,
+and plan score when available. Kestrel writes one plan at a time and loads only
+the selected plan for the charts. A failed or stopped evaluation leaves the
+saved model and earlier reports intact.
+
 For evaluation plots only, Kestrel calculates recorded car-local velocity from consecutive recorded player
 positions and the car’s orientation. ACC has the required trajectory and orientation
 fields. Existing iRacing recordings and prepared samples without compatible trajectory
@@ -685,7 +713,8 @@ action. The actor and critic objectives give half the weight to the plan
 and split the other half evenly across all configured steps. Short windows
 skip unmeasured steps without increasing the weight of earlier steps.
 The actor uses squashed Gaussian pedals and steering and a categorical drive
-direction. Only the critic values and entropy guide its control updates.
+direction. Its control updates include the critic values, entropy and
+calculated control costs.
 The motion forecast still learns measured speed and car-local velocity at every
 available step. Outcome labels stay out of the model inputs. Adam uses
 `learning.actorRate` for the policy and `learning.criticRate` for the critics,
@@ -705,7 +734,8 @@ of the next measured step. The value network uses the starting observation
 and the recorded controls through the current step.
 
 The actor maximizes the lower online critic score for its own plan and each
-of its prefixes. The actor and critics give half the weight to the plan and
+of its prefixes, less the calculated control costs. The actor and critics give
+half the weight to the plan and
 divide the other half equally across the configured steps. Short clips only
 contribute measured steps, with the same weight per step. Kestrel still
 predicts all 51 steps at the default timing. The motion forecast learns speed

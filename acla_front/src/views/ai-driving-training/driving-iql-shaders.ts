@@ -1,4 +1,5 @@
 import type { DrivingModelConfig } from './driving-model-config';
+import { drivingPlanCostShader } from './driving-plan-cost-shaders';
 import { drivingPlanStepOutputCount } from './driving-plan-state';
 
 // Replay Q1/Q2/V, target Q1/Q2 and policy Q1/Q2, all at the same observation.
@@ -212,6 +213,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 @group(0) @binding(1) var<storage, read> policy: array<PolicyPlan>;
 @group(0) @binding(2) var<storage, read> deltas: array<Deltas>;
 @group(0) @binding(3) var<storage, read_write> control: array<PlanRows>;
+${drivingPlanCostShader(config, 'iql')}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     let step = id.x;
@@ -228,7 +230,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         }
     }
     let row = step * STRIDE;
-    let gear = clamp((dq.z - dq.w) * action.z * action.w / TEMP, -LIMIT, LIMIT);
+    dq -= vec4f(planCostGradient(id.y, step + 1u), 0.0, 0.0);
+    let gear = clamp((dq.z - dq.w) * action.z * action.w / TEMP
+        - reverseLogitCostGradient(id.y, step, action.z), -LIMIT, LIMIT);
     control[id.y][row] = clamp(dq.x * (1.0 - action.x * action.x), -LIMIT, LIMIT);
     control[id.y][row + 1u] = clamp(dq.y * (1.0 - action.y * action.y), -LIMIT, LIMIT);
     control[id.y][row + 2u] = gear;

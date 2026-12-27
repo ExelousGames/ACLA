@@ -81,7 +81,7 @@ function TimingDetails({ snapshot }: TimingDetailsProps) {
             <dt>History length</dt><dd>{model?.historyLength ?? 'Unavailable'}</dd>
         </dl>
         <p className="driving-note">{model
-            ? `Latest model cycle · Evaluation · AI control.
+            ? `Latest model cycle · ${model.exploring ? 'Random exploration' : 'Evaluation'} · ${model.source === 'manual' ? 'Human' : 'AI'} control.
                 Observation age ${age(now, model.capturedAt)}.${model.finishedAt === undefined ? ''
                     : ` Finished ${age(now, model.finishedAt)} ago.`}`
             : 'Waiting for a driving model cycle.'}</p>

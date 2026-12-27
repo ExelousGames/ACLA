@@ -8,6 +8,13 @@ contextBridge.exposeInMainWorld('drivingModelFiles', {
     read: (filePath) => ipcRenderer.invoke('driving-model-read', filePath),
     write: (filePath, json) => ipcRenderer.invoke('driving-model-write', filePath, json),
 });
+contextBridge.exposeInMainWorld('drivingValidationFiles', {
+    begin: (modelPath) => ipcRenderer.invoke('driving-model-validation-begin', modelPath),
+    append: (token, clipId, plan) => ipcRenderer.invoke('driving-model-validation-append', token, clipId, plan),
+    finish: (token, metadata) => ipcRenderer.invoke('driving-model-validation-finish', token, metadata),
+    abort: (token) => ipcRenderer.invoke('driving-model-validation-abort', token),
+    read: (filePath, offset, length) => ipcRenderer.invoke('driving-model-validation-read', filePath, offset, length),
+});
 contextBridge.exposeInMainWorld('preparedDrivingSamples', {
     selectWorkingFolder: (file, relativePath = file.webkitRelativePath) =>
         ipcRenderer.invoke('prepared-driving-samples-select-folder', webUtils.getPathForFile(file), relativePath),

@@ -2,6 +2,7 @@ import type { DesktopGame } from 'contexts/DesktopGameContext';
 import type { DrivingPolicyInput } from './driving-memory';
 import { DEFAULT_DRIVING_CONFIG, RECORDED_SAMPLING_CATEGORIES } from './driving-model-config';
 import type { DrivingPolicy } from './driving-policy';
+import type { DrivingPlanScore } from './driving-plan-costs';
 import type { RecordedClipLabels } from './recorded-clip-labels';
 import { recordedSamplingCategories } from './recorded-driving-balance';
 import { recordedPlayerTrajectory, type RecordedClipOutcome, type RecordedDrivingRow } from './recorded-driving-session';
@@ -25,9 +26,10 @@ export interface RecordedClipPlanStep {
 export interface RecordedClipPlan {
     issuedAtSeconds: number;
     steps: readonly RecordedClipPlanStep[];
+    score?: DrivingPlanScore;
 }
 
-interface RecordedEvaluationClip {
+export interface RecordedEvaluationClip {
     id: string;
     label?: string;
     clipLabels?: RecordedClipLabels;
@@ -35,12 +37,23 @@ interface RecordedEvaluationClip {
     title: string;
 }
 
-export interface RecordedClipForecasts extends RecordedEvaluationClip {
-    plans: readonly RecordedClipPlan[];
+export interface SavedPlanReference {
+    issuedAtSeconds: number;
+    offset: number;
+    length: number;
 }
 
-export interface RecordedClipEvaluation {
-    clips: readonly RecordedClipForecasts[];
+interface ClipIndex extends RecordedEvaluationClip {
+    plans: SavedPlanReference[];
+    fullPlanCount: number;
+}
+
+interface OutcomeTotals {
+    planCount: number;
+    fullPlanCount: number;
+    pedal: number;
+    steering: number;
+    speedKmh: number;
 }
 
 export interface RecordedClipEvaluationOrigin extends RecordedEvaluationClip {
@@ -107,41 +120,28 @@ function labelCoverage(preparedLabels: readonly (string | null)[], evaluated: Se
 }
 
 // Keep imitation error on successful examples separate from differences on failed maneuvers.
-export function recordedEvaluationSummary({ clips }: RecordedClipEvaluation, horizon: number, preparedLabels?: readonly (string | null)[]) {
-    const planCount = clips.reduce((count, clip) => count + clip.plans.length, 0);
+export function recordedEvaluationSummary({ clips, metrics }: RecordedDrivingEvaluation['result'], preparedLabels?: readonly (string | null)[]) {
+    const { planCount, byOutcome } = metrics;
     const total = `Clip evaluation complete. ${planCount.toLocaleString()} ${planCount === 1 ? 'plan' : 'plans'} across ${clips.length.toLocaleString()} ${clips.length === 1 ? 'clip' : 'clips'}.`;
     const evaluated = new Set<string>();
     const complete = new Set<string>();
-    const groups = new Set(clips.map(clip => clip.outcome));
-    const summaries = Array.from(groups, outcome => {
-        const fullPlans = clips.filter(clip => clip.outcome === outcome).flatMap(clip => {
-            const plans = clip.plans.filter(({ steps }) => steps.length === horizon && steps.every(({ recorded }) => recorded !== null));
-            for (const category of recordedSamplingCategories(clip.clipLabels, clip.label)) {
-                if (clip.plans.length) evaluated.add(category);
-                if (plans.length) complete.add(category);
-            }
-            return plans;
-        });
+    for (const clip of clips) {
+        for (const category of recordedSamplingCategories(clip.clipLabels, clip.label)) {
+            evaluated.add(category);
+            if (clip.fullPlanCount) complete.add(category);
+        }
+    }
+    const summaries = byOutcome.map(({ outcome, fullPlanCount, meanAbsoluteDifference }) => {
         const label = outcome === 'failed' ? ' Failed clips.' : outcome === 'success' ? ' Successful clips.'
-            : groups.size > 1 ? ' Unspecified clips.' : '';
+            : byOutcome.length > 1 ? ' Unspecified clips.' : '';
         const metric = outcome === 'failed' ? 'Mean absolute difference from failed driving' : 'Mean absolute error across those plans';
         let coverage = ' The held-out clips cover only part of the forecast horizon.';
-        if (fullPlans.length) {
-            let pedalError = 0;
-            let steeringError = 0;
-            let speedError = 0;
-            for (const { steps } of fullPlans) {
-                for (const { predicted, recorded } of steps) {
-                    pedalError += Math.abs(predicted.pedal - recorded!.pedal);
-                    steeringError += Math.abs(predicted.steering - recorded!.steering);
-                    speedError += Math.abs(predicted.speedKmh - recorded!.speedKmh);
-                }
-            }
-            const count = fullPlans.length * horizon;
-            coverage = ` ${fullPlans.length.toLocaleString()} ${fullPlans.length === 1 ? 'plan covers' : 'plans cover'} the full forecast horizon.`
-                + ` ${metric} is ${(100 * pedalError / count).toFixed(1)} percentage points for pedal`
-                + `, ${(100 * steeringError / count).toFixed(1)} percentage points for steering,`
-                + ` and ${(speedError / count).toFixed(1)} km/h for speed.`;
+        if (meanAbsoluteDifference) {
+            const { pedalPercentagePoints, steeringPercentagePoints, speedKmh } = meanAbsoluteDifference;
+            coverage = ` ${fullPlanCount.toLocaleString()} ${fullPlanCount === 1 ? 'plan covers' : 'plans cover'} the full forecast horizon.`
+                + ` ${metric} is ${pedalPercentagePoints.toFixed(1)} percentage points for pedal`
+                + `, ${steeringPercentagePoints.toFixed(1)} percentage points for steering,`
+                + ` and ${speedKmh.toFixed(1)} km/h for speed.`;
         }
         return label + coverage;
     });
@@ -150,21 +150,35 @@ export function recordedEvaluationSummary({ clips }: RecordedClipEvaluation, hor
 
 /** Compare deterministic forecasts with the aligned samples from the same clip. */
 export class RecordedDrivingEvaluation {
-    private readonly clips = new Map<string, RecordedEvaluationClip & { plans: RecordedClipPlan[] }>();
+    private readonly clips = new Map<string, ClipIndex>();
+    private readonly totals = new Map<RecordedClipOutcome | undefined, OutcomeTotals>();
+    private compared = 0;
 
-    constructor(private readonly policy: Pick<DrivingPolicy, 'predictRecordedPlanAsync'>) {}
+    constructor(private readonly policy: Pick<DrivingPolicy, 'predictRecordedPlanAsync' | 'recordedForecastTimes'>,
+        private readonly append: (clipId: string, plan: RecordedClipPlan) => Promise<Pick<SavedPlanReference, 'offset' | 'length'>>) {}
 
-    get result(): RecordedClipEvaluation {
-        return { clips: Array.from(this.clips.values(), clip => ({
-            ...clip,
-            plans: clip.plans.slice().sort((a, b) => a.issuedAtSeconds - b.issuedAtSeconds),
-        })) };
+    get planCount() { return this.compared; }
+
+    get result() {
+        const clips = Array.from(this.clips.values());
+        for (const clip of clips) clip.plans.sort((a, b) => a.issuedAtSeconds - b.issuedAtSeconds);
+        const byOutcome = Array.from(this.totals, ([outcome, totals]) => {
+            const { planCount, fullPlanCount, pedal, steering, speedKmh } = totals;
+            const count = fullPlanCount * this.policy.recordedForecastTimes.length;
+            return { outcome: outcome ?? 'unspecified', planCount, fullPlanCount, meanAbsoluteDifference: count ? {
+                pedalPercentagePoints: 100 * pedal / count,
+                steeringPercentagePoints: 100 * steering / count,
+                speedKmh: speedKmh / count,
+            } : null };
+        });
+        return { clips, metrics: { planCount: this.compared, clipCount: clips.length, byOutcome } };
     }
 
     async consume(input: DrivingPolicyInput, targets: readonly RecordedClipEvaluationTarget[], origin: RecordedClipEvaluationOrigin,
         active = () => true): Promise<void> {
         if (!targets.length || !active()) return;
-        const plan = await this.policy.predictRecordedPlanAsync(input);
+        let score: DrivingPlanScore | undefined;
+        const plan = await this.policy.predictRecordedPlanAsync(input, result => { score = result; });
         if (!plan.length || !active()) return;
 
         const byStep = new Map(targets.map(target => [target.step, target]));
@@ -181,9 +195,25 @@ export class RecordedDrivingEvaluation {
                 } : null,
             };
         });
-        const { id, title, label, clipLabels, outcome } = origin;
-        const clip = this.clips.get(id) ?? { id, title, label, clipLabels, outcome, plans: [] };
-        clip.plans.push({ issuedAtSeconds: origin.issuedAtSeconds, steps });
+        // Await each write so slow disks cannot build up a backlog of full forecasts.
+        const { id, title, label, clipLabels, outcome, issuedAtSeconds } = origin;
+        const { offset, length } = await this.append(id, { issuedAtSeconds, steps, score });
+        if (!active()) return;
+        const clip: ClipIndex = this.clips.get(id) ?? { id, title, label, clipLabels, outcome, plans: [], fullPlanCount: 0 };
+        clip.plans.push({ issuedAtSeconds, offset, length });
         this.clips.set(id, clip);
+        this.compared++;
+
+        const totals = this.totals.get(clip.outcome) ?? { planCount: 0, fullPlanCount: 0, pedal: 0, steering: 0, speedKmh: 0 };
+        this.totals.set(clip.outcome, totals);
+        totals.planCount++;
+        if (steps.length !== this.policy.recordedForecastTimes.length || steps.some(step => step.recorded === null)) return;
+        clip.fullPlanCount++;
+        totals.fullPlanCount++;
+        for (const { predicted, recorded } of steps) {
+            totals.pedal += Math.abs(predicted.pedal - recorded!.pedal);
+            totals.steering += Math.abs(predicted.steering - recorded!.steering);
+            totals.speedKmh += Math.abs(predicted.speedKmh - recorded!.speedKmh);
+        }
     }
 }

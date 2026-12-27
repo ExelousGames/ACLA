@@ -24,6 +24,7 @@ import { DrivingImpactMonitor } from './driving-impact-monitor';
 import { DRIVING_REWARD } from './driving-reward-settings';
 import type { AccControlPreset, ControllerAction, VirtualController } from './virtual-controller';
 import CenterlineObservation from './CenterlineObservation';
+import { DrivingPlanScorePanel, PlanScoringGuide } from './DrivingPlanScorePanel';
 import ManualDrivingControls, { ManualDrivingControlsHandle } from './ManualDrivingControls';
 import ObservationInputDelays, { type ObservationDelaySnapshot, type ObservationInputTiming } from './ObservationInputDelays';
 import RecordedFrameViewer, { RecordedDrivingFrame, RecordedFrameViewerHandle, type RecordedExtractionPosition } from './RecordedFrameViewer';
@@ -42,7 +43,8 @@ import { loadPreparedRecordedSamples, preparedRecordedLabelsMatch, readPreparedR
 import { forEachPreparedRecordedClip, MAX_EXTRACTION_WORKERS, prepareRecordedClips, inspectPreparedRecordedClips,
     type PreparedRecordedClipsSummary } from './driving-prepared-clips';
 import { replayPreparedClip } from './driving-replay-prepared-clips';
-import { RecordedDrivingEvaluation, recordedEvaluationSummary, recordedTrajectoryVelocity, type RecordedClipEvaluation } from './driving-recorded-evaluation';
+import { RecordedDrivingEvaluation, recordedEvaluationSummary, recordedTrajectoryVelocity } from './driving-recorded-evaluation';
+import { beginDrivingValidation, type SavedRecordedEvaluation } from './driving-validation-file';
 import { eligibleRecordedManeuvers, prepareRecordedTraining, RecordedPlanTraining,
     type PreparedRecordedManeuver, type RecordedTrainingMethod } from './driving-recorded-training';
 import { previousRecordedDrivingRow, readRecordedDrivingObservation,
@@ -174,7 +176,7 @@ const RECORDED_METHODS: Record<RecordedTrainingMethod, { label: string; name: st
     },
     'qr-sac': {
         label: 'QR-SAC', name: 'QR-SAC',
-        description: 'QR-SAC learns from driving rewards and penalties across the full plan. Separate pairs of critics score the whole plan and each step using the controls up to that step.',
+        description: 'QR-SAC uses separate pairs of critics to estimate driving outcomes for the full plan and each step using the controls up to that step.',
     },
     iql: {
         label: 'Combined plan and per-step IQL', name: 'IQL',
@@ -325,7 +327,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     }, [workingFolder, resetProgress]);
     const [trainingClipCount, setTrainingClipCount] = useState<number | null>(null);
     const [recordedManeuvers, setRecordedManeuvers] = useState<RecordedManeuverSummary | null>(null);
-    const [recordedEvaluation, setRecordedEvaluation] = useState<RecordedClipEvaluation | null>(null);
+    const [recordedEvaluation, setRecordedEvaluation] = useState<SavedRecordedEvaluation | null>(null);
     const clearReplaySelectionResults = useCallback(() => {
         resetProgress();
         setReplayStatus('');
@@ -1017,7 +1019,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     return;
                 }
                 setReplayStatus('Evaluating held-out clips…');
-                const result = await evaluateRecordedClips(validation.samples, active);
+                const result = await evaluateRecordedClips(validation.samples, destination, evaluate ? document.algorithm : trainingMethod, active);
                 if (result && active()) setReplayStatus(evaluate ? result : `${recordedCheckpointStatus} ${result}`);
             });
     };
@@ -1088,26 +1090,28 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         }
     };
 
-    const evaluateRecordedClips = async (samples: PreparedRecordedSamples, active: () => boolean) => {
+    const evaluateRecordedClips = async (samples: PreparedRecordedSamples, destination: string,
+        algorithm: DrivingTrainingDocument['algorithm'], active: () => boolean) => {
         const current = policy.current;
         if (!current || !samples.labels.length) throw new Error('Recorded evaluation inputs do not match this model.');
         const plans = samples.samples.filter(sample => sample.partition === 'validation');
         if (!plans.length) throw new Error(noHeldOutPlans);
 
         current.bindSegmentationLabels(samples.labels);
-        const evaluator = new RecordedDrivingEvaluation(current);
+        const report = await beginDrivingValidation(destination);
+        const evaluator = new RecordedDrivingEvaluation(current, report.append);
         const clips = new Map<string, { title: string; times: Set<number> }>();
-        let count = 0;
-        stages.update('evaluate', 'Initializing GPU for evaluation…', 1 / 2);
-        setInitializingGpu(true);
         try {
+            if (!active()) return;
+            stages.update('evaluate', 'Initializing GPU for evaluation…', 1 / 2);
+            setInitializingGpu(true);
             await current.initializeGpu();
             for (let index = 0; index < plans.length; index++) {
                 if (!active()) return;
                 // Some candidates are incompatible or repeated. Count them as reviewed, never as comparisons.
                 if (index < 8 || index % 8 === 0) {
                     const reviewed = `${index.toLocaleString()} / ${progressCount(plans.length, 'plan')} reviewed`;
-                    stages.update('evaluate', `${reviewed} · ${count.toLocaleString()} compared`, (1 + index / plans.length) / 2);
+                    stages.update('evaluate', `${reviewed} · ${evaluator.planCount.toLocaleString()} compared`, (1 + index / plans.length) / 2);
                 }
                 const plan = plans[index];
                 const frame = samples.frames[plan.input.frame];
@@ -1133,21 +1137,25 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 });
                 await evaluator.consume(input, recorded, { id, title: clip.title, label: frame.clipLabel, clipLabels: frame.clipLabels, outcome: frame.clipOutcome,
                     issuedAtSeconds: frame.videoSeconds, game }, active);
-                if (active() && ++count % 8 === 0) {
-                    setReplayStatus(`Evaluating held-out clips… ${count.toLocaleString()} plans compared`);
+                if (active() && evaluator.planCount % 8 === 0) {
+                    setReplayStatus(`Evaluating held-out clips… ${evaluator.planCount.toLocaleString()} plans compared`);
                     await new Promise<void>((resolve) => setTimeout(resolve, 0));
                 }
             }
             if (!active()) return;
             const evaluation = evaluator.result;
             if (!evaluation.clips.length) throw new Error('No aligned action plans could be compared.');
-            setRecordedEvaluation(evaluation);
-            const result = recordedEvaluationSummary(evaluation, current.recordedForecastTimes.length, samples.clipLabels);
-            const compared = evaluation.clips.reduce((total, clip) => total + clip.plans.length, 0);
-            stages.finish('evaluate', `${progressCount(compared, 'plan')} compared · ${progressCount(evaluation.clips.length, 'clip')}`);
-            return result;
+            const summary = recordedEvaluationSummary(evaluation, samples.clipLabels);
+            const savedEvaluation = await report.finish(evaluation, {
+                algorithm, modelSteps: current.steps, forecastTimes: current.recordedForecastTimes, summary,
+            });
+            if (!active()) return;
+            setRecordedEvaluation(savedEvaluation);
+            stages.finish('evaluate', `${progressCount(evaluator.planCount, 'plan')} compared · ${progressCount(evaluation.clips.length, 'clip')}`);
+            return summary;
         } finally {
             if (mounted.current) setInitializingGpu(false);
+            await report.close();
         }
     };
 
@@ -1329,7 +1337,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 <span>{state.mode === 'exploration' ? 'Random exploration · learning off'
                     : aiActive ? 'Evaluation · learning off' : 'Not started'}</span>
             </div>
-            <p>One driver owns steering, pedals and shifts at a time. Human takeover stays active until you explicitly return control to AI. Stop releases every input.</p>
+            <p>During takeover, only you control steering, pedals and shifts. The AI keeps planning in the background. Choose Return to AI to resume at the current plan step. Stop releases every input.</p>
         </section>}
         <div className="driving-grid">
             {inputSource === 'recorded' && <RecordedFrameViewer ref={recordedViewer} configuration={config}
@@ -1339,11 +1347,12 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 onReplaySelectionChange={clearReplaySelectionResults} onWorkingFolderChange={setWorkingFolder} />}
             {inputSource === 'live' && <ManualDrivingControls ref={manualControls} connected={connected} running={running} source={state.source}
                 testing={Boolean(testMode.current)} aiActive={aiActive}
-                aiReady={Boolean(observation && !mismatched)} onSourceChange={changeSource} />}
+                aiReady={Boolean(observation && !mismatched && !state.backgroundError)} onSourceChange={changeSource} />}
             <section className="driving-card driving-ai-input" aria-labelledby="driving-ai-title">
                 <div className="driving-card-title"><h2 id="driving-ai-title">{inputSource === 'recorded' ? 'Training' : 'AI driver'}</h2><span>{inputSource === 'recorded'
                     ? stages.activeTitle ?? 'Offline'
-                    : aiActive ? state.source === 'ai' ? 'Driving' : 'Human has control' : 'Not started'}</span></div>
+                    : !aiActive ? 'Not started' : state.source === 'ai' ? 'Driving'
+                    : state.plan ? 'Planning while you drive' : 'Human has control'}</span></div>
                 {inputSource === 'live' && <div className="driving-action-plan" role="region" tabIndex={0} aria-label="Scrollable action plan">
                     <table className="driving-pedals" aria-label="Planned driving actions" aria-describedby="driving-action-plan-gear">
                         <caption>Action plan · 0–{planEnd} seconds</caption>
@@ -1356,12 +1365,14 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                             <td>{action.gear === -1 ? 'Reverse (-1)' : 'Forward (1)'}</td>
                             <td>{speedKmh.toFixed(1)}</td>
                             <td>{localVelocity.map((value) => value.toFixed(2)).join(' / ')}</td>
-                        </tr>) : <tr><td colSpan={6}>Waiting for AI control and valid inputs.</td></tr>}</tbody>
+                        </tr>) : <tr><td colSpan={6}>{aiActive ? 'Waiting for a plan from live inputs.' : 'Start an AI run to see its plan.'}</td></tr>}</tbody>
                     </table>
                 </div>}
                 {inputSource === 'live' && <p id="driving-action-plan-gear" className="driving-note">
                     The plan selects reverse (-1) or forward (1). Enable automatic gears in the simulator and bind both shift buttons for direction changes.
+                    A reverse request can trigger downshifts from any forward gear.
                 </p>}
+                {inputSource === 'live' && state.planScore && <DrivingPlanScorePanel score={state.planScore} />}
                 <div className="driving-metrics"><div><strong>{modelSteps ?? 0}</strong><span>Learning steps</span></div>
                     {inputSource === 'live' && <div><strong>{state.episodeReward}</strong><span>Episode reward</span></div>}</div>
                 <button disabled={!policy.current || measuringUpdate || initializingGpu || fileBusy || replaying}
@@ -1423,6 +1434,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                             </select>
                         </label>
                         <p id="driving-method-description" className="driving-note">{method.description}</p>
+                        {usesRewards && <PlanScoringGuide steps={config.actions.planTimesSeconds.length} />}
                         <div className="driving-recorded-batch-settings">
                             {RECORDED_TRAINING_FIELDS.map((field) => <div key={field.key} className="driving-buttons driving-recorded-batch">
                                 <label>{field.label}
@@ -1544,6 +1556,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                         {requiresRecordedPlanRetraining ? 'This checkpoint uses the old recorded plan head. Select Start to train its replacement before evaluation.'
                             : policy.current ? 'Start evaluates held-out clips after training. Evaluate clips runs the comparison using the saved model.'
                                 : 'Start evaluates held-out clips after training.'}
+                        {' '}Each completed evaluation saves a new JSON report beside the model.
                     </p>
                     <RecordedTrainingProgress progress={stages.progress} />
                     {recordedManeuvers && <dl className="driving-details" aria-label="Recorded maneuvers">
@@ -1630,7 +1643,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 </div>
                 <p className="driving-note">Use timed tests in the simulator’s controls setup: switch windows during the 5-second countdown. Axes stay active for 10 seconds; shift buttons press once for 0.3 seconds, then release. Pedal tests use the full range. For iRacing steering calibration, test full left, full right, then center; use 20% left for its 90° step with a 900° range.</p>
                 {testStatus && <p role="status">{testStatus}</p>}
-                <p className="driving-note">Verify the simulator’s input meters before driving. Stop or Escape in this app cancels tests. The AI keeps following the current plan while Track Vision processes the next frame. Missing or invalid inputs return controls to neutral until inputs recover. Human driving stays available during input interruptions.</p>
+                <p className="driving-note">Verify the simulator’s input meters before driving. Stop or Escape in this app cancels tests. When driving, the AI follows the current plan while Track Vision processes the next frame. Missing or invalid inputs return AI controls to neutral until inputs recover. Human driving stays available during input interruptions.</p>
             </section>}
             <section className="driving-card driving-live-inputs" aria-label="AI observation inputs">
                 <h2>AI observation inputs</h2>
@@ -1678,6 +1691,8 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             </section>
             {inputSource === 'live' && <section className="driving-card" aria-label="Reward signal">
                 <h2>Reward signal</h2>
+                <p className="driving-note">Episode reward includes penalties for steering, pedal changes and reverse requests.
+                    These penalties stay out of the critic’s training targets.</p>
                 <dl className="driving-rewards">
                     <div><dt>Acceleration / deceleration</dt><dd>{speedComparison === null ? '—' : state.reward?.timing ?? 0}</dd>
                         <p>The penalty grows with the size of the speed gap and the time spent away from the target. Reaching the target sooner reduces the cost.</p>
@@ -1689,6 +1704,9 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     </div>
                     <div><dt>Pedal-change penalty</dt><dd>{state.reward?.pedalChange ?? 0}</dd>
                         <p>One pedal value runs from full brake through neutral to full throttle. A reversal costs reward only if it follows another reversal by less than {DRIVING_REWARD.pedalReversalWindowMs} ms. Faster movements cost more.</p>
+                    </div>
+                    <div><dt>Reverse request penalty</dt><dd>{state.reward?.highGearReverse ?? 0}</dd>
+                        <p>Costs {DRIVING_REWARD.highGearReversePerSecond} point per second while the AI requests reverse and telemetry shows second gear or higher.</p>
                     </div>
                     <div><dt>On-track reward</dt><dd>{state.reward?.onTrack ?? 0}</dd>
                         <p>Earns 1 point per second while moving forward on a confirmed track surface.</p>

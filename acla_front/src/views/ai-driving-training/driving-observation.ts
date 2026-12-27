@@ -231,7 +231,7 @@ function readPairedMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisi
 
 export interface DrivingReward {
     timing: number; progress: number; impact: number; blockedMotion: BlockedMotionPenalties; onTrack: number; offTrack: number;
-    steeringChange: number; pedalChange: number; total: number;
+    steeringChange: number; pedalChange: number; highGearReverse: number; total: number;
     offTrackDetected: boolean | null;
     impactEstimate: DrivingImpact;
     speedComparison: ReferenceSpeedTargets & { aggression: number;
@@ -275,7 +275,8 @@ function compareReferenceSpeeds(previous: DrivingObservationMetadata, current: D
 
 export function drivingReward(previous: DrivingObservationMetadata, current: DrivingObservationMetadata,
     config = DEFAULT_DRIVING_CONFIG, telemetryImpact?: DrivingImpact,
-    controlChanges: ControlChanges = NO_CONTROL_CHANGES, blockedMotion: BlockedMotionPenalties = { vertical: 0, horizontal: 0 }): DrivingReward {
+    controlChanges: ControlChanges = NO_CONTROL_CHANGES, blockedMotion: BlockedMotionPenalties = { vertical: 0, horizontal: 0 },
+    highGearReverseCost = 0): DrivingReward {
     const r = DRIVING_REWARD;
     const dt = (current.capturedAt - previous.capturedAt) / 1000;
     if (dt <= 0 || dt > config.runtime.maxTransitionSeconds || previous.session !== current.session) throw new Error('Training transition crossed a session boundary or data gap.');
@@ -312,11 +313,12 @@ export function drivingReward(previous: DrivingObservationMetadata, current: Dri
     const onTrack = current.offTrack === false && forwardProgress > 0 ? ON_TRACK_REWARD_PER_SECOND * measuredSeconds : 0;
     const steeringChange = penalty(r.steeringChangeWeight, controlChanges.steering);
     const pedalChange = penalty(r.pedalChangeWeight, controlChanges.pedal);
+    const highGearReverse = highGearReverseCost > 0 ? -highGearReverseCost : 0;
     return { timing, progress, impact, impactEstimate, blockedMotion, onTrack, offTrack,
-        steeringChange, pedalChange,
+        steeringChange, pedalChange, highGearReverse,
         offTrackDetected: current.offTrack,
         speedComparison,
         total: clamp(timing + progress + impact + blockedMotion.vertical + blockedMotion.horizontal
-            + onTrack + offTrack + steeringChange + pedalChange,
+            + onTrack + offTrack + steeringChange + pedalChange + highGearReverse,
             -r.totalLimit, r.totalLimit) };
 }

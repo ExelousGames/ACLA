@@ -13,7 +13,7 @@ import { circuitMapFixture, trainingFixture, withFixtureVision } from './trainin
 import { parseRecordedDrivingSession } from './recorded-driving-session';
 import type { RecordedDrivingFrame, RecordedExtractionPosition, RecordedFrameViewerHandle } from './RecordedFrameViewer';
 import { loadRecordedDrivingReferences } from './recorded-driving-reference';
-import { RecordedDrivingEvaluation } from './driving-recorded-evaluation';
+import { RecordedDrivingEvaluation, type RecordedClipPlan } from './driving-recorded-evaluation';
 import { recordedSamplingCategories as mockSamplingCategories } from './recorded-driving-balance';
 import { archiveRecordedVisionFrame as mockArchiveRecordedVisionFrame } from './driving-recorded-input-archive';
 import { createPreparedClipWriter as mockCreatePreparedClipWriter, forEachPreparedRecordedClip } from './driving-prepared-clips';
@@ -206,11 +206,33 @@ function mockPreparedSampleStorage() {
     };
 }
 
+function mockValidationStorage() {
+    let nextWriter = 0;
+    const plans = new Map<string, RecordedClipPlan[]>();
+    window.drivingValidationFiles = {
+        begin: jest.fn(async () => {
+            const token = `validation-${++nextWriter}`;
+            plans.set(token, []);
+            return token;
+        }),
+        append: jest.fn(async (token, _clipId, plan) => ({ offset: plans.get(token)!.push(plan) - 1, length: 1 })),
+        finish: jest.fn(async token => {
+            const path = `C:/models/test.${token}.json`;
+            plans.set(path, plans.get(token)!);
+            plans.delete(token);
+            return path;
+        }),
+        abort: jest.fn(async token => { plans.delete(token); }),
+        read: jest.fn(async (path, offset) => plans.get(path)![offset]),
+    };
+}
+
 beforeEach(() => {
     jest.useFakeTimers(); mockDrivingGpu(); mockWaitForCancel = false;
     mockDecodedReplays = 0; mockWorkerLimits = []; mockTrainingReplays = 0; mockExtract = undefined;
     mockSelectedTrainingClips = 1; mockWorkingFolder = workingFolder;
     mockPreparedSampleStorage();
+    mockValidationStorage();
     const fixture = trainingFixture(1000);
     const session = parseRecordedDrivingSession(Array.from({ length: 13 }, (_, index) => JSON.stringify({ ...fixture.live.currentTelemetry,
         Graphics_analyst_session_time: index / 10, Graphics_status: 2 })).join('\n'), 'acc');
@@ -228,6 +250,7 @@ beforeEach(() => {
 });
 afterEach(async () => { await flush(); delete window.drivingModelFiles; delete window.virtualController;
     delete window.preparedDrivingSamples;
+    delete window.drivingValidationFiles;
     localStorage.removeItem(trainingSeedKey); localStorage.removeItem(extractionWorkersKey);
     jest.restoreAllMocks(); jest.useRealTimers(); });
 
@@ -349,6 +372,7 @@ it('prepares, trains with QR-SAC and evaluates a local recording after one Start
     const trainQrSac = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedQrSacAsync');
     const predict = jest.spyOn(DrivingPolicy.prototype, 'predictRecordedPlanAsync');
     const storage = window.preparedDrivingSamples!;
+    const validation = window.drivingValidationFiles!;
     const write = jest.mocked(window.drivingModelFiles!.write);
     mockFrames = [...mockFrames, ...recordedManeuverClip('Hairpin', 4, 0.5), ...recordedManeuverClip('Warmup', 4, 0.25)];
     const view = await loadRecording();
@@ -400,6 +424,12 @@ it('prepares, trains with QR-SAC and evaluates a local recording after one Start
     const order = [trainQrSac, write, predict].map(mock => mock.mock.invocationCallOrder[0]);
     expect(order).toEqual([...order].sort((left, right) => left - right));
     expect(screen.getByRole('heading', { name: 'Clip evaluation' })).toBeInTheDocument();
+    expect(validation.begin).toHaveBeenCalledWith('C:/models/test.json');
+    expect(validation.append).toHaveBeenCalledTimes(predict.mock.calls.length);
+    expect(validation.finish).toHaveBeenCalledWith('validation-1', expect.objectContaining({
+        algorithm: 'qr-sac', modelSteps: 2, summary: expect.stringContaining('Clip evaluation complete'),
+    }));
+    expect(screen.getByRole('region', { name: 'Clip evaluation' })).toHaveTextContent('C:/models/test.validation-1.json');
     const balance = screen.getByRole('region', { name: 'Label balance' });
     expect(balance).toHaveTextContent('Warning');
     const groups = trainingLabelsTable().getAllByRole('rowgroup');
@@ -420,6 +450,10 @@ it('prepares, trains with QR-SAC and evaluates a local recording after one Start
     write.mockClear();
     predict.mockClear();
     await evaluateClips();
+    expect(validation.begin).toHaveBeenNthCalledWith(2, 'C:/models/test.json');
+    expect(validation.finish).toHaveBeenNthCalledWith(2, 'validation-2', expect.any(Object));
+    expect(validation.abort).not.toHaveBeenCalled();
+    expect(screen.getByRole('region', { name: 'Clip evaluation' })).toHaveTextContent('C:/models/test.validation-2.json');
     stages.slice(0, 3).forEach(stage => expect(stage).toHaveTextContent('Skipped'));
     expect(stages[3]).toHaveTextContent('Complete · 100%');
     expect(mockDecodedReplays).toBe(1);
@@ -757,6 +791,17 @@ it('trains measured steps at 100 ms origins and reuses them from prepared footag
         targets.forEach(({ step, action }) => expect(action.steering).toBeCloseTo((start - 200) / 10000 + step / 100));
     }
 
+    const validation = window.drivingValidationFiles!;
+    const start = screen.getByRole('combobox', { name: 'Plan start' });
+    const options = within(start).getAllByRole<HTMLOptionElement>('option');
+    expect(options.length).toBeGreaterThan(1);
+    expect(validation.read).toHaveBeenCalledTimes(1);
+    expect(validation.read).toHaveBeenCalledWith('C:/models/test.validation-1.json', 0, 1);
+    fireEvent.change(start, { target: { value: options[1].value } }); await flush();
+    expect(validation.read).toHaveBeenCalledTimes(2);
+    expect(validation.read).toHaveBeenLastCalledWith('C:/models/test.validation-1.json', 1, 1);
+    expect(screen.getByRole('img', { name: 'Pedal (%)' })).toBeInTheDocument();
+
     view.unmount(); await flush();
     await openRecordedTraining();
     trainQrSac.mockClear();
@@ -857,7 +902,24 @@ it('graphs the saved model’s full action plan against a held-out clip', async 
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
     const clip = screen.getByRole('combobox', { name: 'Clip' });
     const hairpin = within(clip).getByRole<HTMLOptionElement>('option', { name: /Hairpin/ });
-    fireEvent.change(clip, { target: { value: hairpin.value } });
+    fireEvent.change(clip, { target: { value: hairpin.value } }); await flush();
+    const validation = window.drivingValidationFiles!;
+    expect(validation.append).toHaveBeenCalledWith('validation-1', hairpin.value, expect.objectContaining({
+        steps: [
+            expect.objectContaining({ timeSeconds: 0.1 }),
+            expect.objectContaining({ timeSeconds: 0.2, predicted: expect.objectContaining({ speedKmh: 75 }),
+                recorded: expect.objectContaining({ speedKmh: 90 }) }),
+        ],
+    }));
+    expect(validation.finish).toHaveBeenCalledWith('validation-1', expect.objectContaining({
+        forecastTimes: [0.1, 0.2], modelSteps: 10,
+        metrics: expect.objectContaining({
+            planCount: predict.mock.calls.length, clipCount: 1, byOutcome: [expect.objectContaining({
+                meanAbsoluteDifference: expect.objectContaining({ speedKmh: 7.5 }),
+            })],
+        }),
+        clips: expect.arrayContaining([expect.objectContaining({ id: hairpin.value, label: 'Hairpin' })]),
+    }));
     for (const name of ['Pedal (%)', 'Steering (%)', 'Speed (km/h)']) {
         expect(screen.getByRole('img', { name })).toBeInTheDocument();
     }
@@ -913,10 +975,33 @@ it('keeps the trained checkpoint if automatic evaluation is canceled and reuses 
     expect(stages[3]).not.toHaveAttribute('aria-current');
     expect(screen.queryByText(/Clip evaluation complete/)).not.toBeInTheDocument();
     expect(screen.queryByRole('img', { name: 'Pedal (%)' })).not.toBeInTheDocument();
+    const validation = window.drivingValidationFiles!;
+    expect(validation.abort).toHaveBeenCalledWith('validation-1');
+    expect(validation.finish).not.toHaveBeenCalled();
 
     await evaluateClips();
+    expect(validation.finish).toHaveBeenCalledWith('validation-2', expect.any(Object));
     expect(mockDecodedReplays).toBe(1);
     expect(write).not.toHaveBeenCalled();
+    expect(savedJson).toBe(trained);
+});
+
+it('aborts a failed validation write and allows retry without retraining the saved checkpoint', async () => {
+    mockFrames = [...mockFrames, ...recordedManeuverClip('Hairpin', 4, 0.5), ...recordedManeuverClip('Warmup', 4, 0.25)];
+    const validation = window.drivingValidationFiles!;
+    jest.mocked(validation.append).mockRejectedValueOnce(new Error('Validation disk full'));
+    await loadRecording();
+    fireEvent.click(screen.getByRole('button', { name: 'Start' })); await finishRecordedRun();
+
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not save validation results. Validation disk full');
+    expect(screen.getByText(/Checkpoint saved.*Clip evaluation failed/)).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Clip evaluation' })).not.toBeInTheDocument();
+    expect(validation.abort).toHaveBeenCalledWith('validation-1');
+    expect(validation.finish).not.toHaveBeenCalled();
+    const trained = savedJson;
+    await evaluateClips();
+    expect(validation.finish).toHaveBeenCalledWith('validation-2', expect.any(Object));
+    expect(window.drivingModelFiles!.write).toHaveBeenCalledTimes(1);
     expect(savedJson).toBe(trained);
 });
 
@@ -1195,6 +1280,7 @@ it('trains the measured prefix from one short clip and saves a 51-step head', as
 
     expect(screen.getByText(/Recorded plan training complete.*No separate held-out samples fit/)).toBeInTheDocument();
     expect(trainingStages()[3]).toHaveTextContent(/Skipped.*No held-out plans available/);
+    expect(window.drivingValidationFiles!.begin).not.toHaveBeenCalled();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(trainQrSac.mock.calls.flatMap(([batch]) => batch.map(({ plan }) => plan.map(({ step }) => step)))).toEqual([[0, 1, 2, 3]]);
     expect(window.drivingModelFiles!.write).toHaveBeenCalledTimes(1);

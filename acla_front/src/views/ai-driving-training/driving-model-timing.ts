@@ -9,6 +9,7 @@ type DrivingModelTimingStage = typeof DRIVING_MODEL_TIMING_STAGES[number]['id'];
 export interface DrivingModelTimingSnapshot {
     capturedAt: number;
     source: ControlSource;
+    exploring: boolean;
     /** Previous consecutive frames in this cycle's input, excluding the current frame. */
     historyLength?: number;
     stages: Partial<Record<DrivingModelTimingStage, number>>;
@@ -30,7 +31,7 @@ export class DrivingModelTimer {
     private finishedAt?: number;
     private state: DrivingModelTimingSnapshot['state'] = 'processing';
 
-    constructor(private capturedAt: number, private source: ControlSource) {}
+    constructor(private capturedAt: number, private source: ControlSource, private exploring: boolean) {}
 
     start(stage: DrivingModelTimingStage) {
         if (this.finished !== undefined) return;
@@ -56,7 +57,7 @@ export class DrivingModelTimer {
 
     snapshot(): DrivingModelTimingSnapshot {
         const now = this.finished ?? performance.now();
-        return { capturedAt: this.capturedAt, source: this.source,
+        return { capturedAt: this.capturedAt, source: this.source, exploring: this.exploring,
             historyLength: this.historyLength,
             stages: { ...this.stages }, currentStage: this.stage,
             stageElapsedMs: this.stage ? now - this.stageStarted : undefined,

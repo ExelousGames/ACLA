@@ -1,5 +1,4 @@
 import { DrivingBlockedMotionMonitor } from './driving-blocked-motion';
-import { DrivingControlChanges } from './driving-control-changes';
 import type { DrivingModelConfig } from './driving-model-config';
 import { drivingReward, encodeDrivingAction } from './driving-observation';
 import type { RecordedManeuverStep, RecordedRewardedTransition } from './driving-policy';
@@ -16,11 +15,11 @@ type PreparedRewardedManeuver = PreparedDemonstration & Pick<RecordedRewardedTra
     'reward' | 'discount' | 'stepRewards' | 'stepDiscounts'>;
 export type PreparedRecordedManeuver = PreparedDemonstration | PreparedRewardedManeuver;
 
-/** Score only the consecutive transitions available to the training partition. */
+/** Critic labels contain only measured consequences. The actor pays the
+ * calculated costs of its own proposal, independently of the recorded controls. */
 function recordedRewards(frames: PreparedRecordedSamples['frames'], nextFrame: ReadonlyMap<number, number>, config: DrivingModelConfig) {
     const rewards = new Map<number, number>();
     const blocked = new DrivingBlockedMotionMonitor();
-    let changes = new DrivingControlChanges();
     let previous: number | undefined;
     nextFrame.forEach((to, from) => {
         const prior = frames[from].observation!;
@@ -28,13 +27,10 @@ function recordedRewards(frames: PreparedRecordedSamples['frames'], nextFrame: R
         if (from !== previous) {
             blocked.reset();
             blocked.observe(prior);
-            changes = new DrivingControlChanges();
         }
-        const elapsed = observation.measuredAt - prior.measuredAt;
         blocked.observe(observation);
-        const movement = changes.record(prior.controls, observation.controls, elapsed);
         const penalty = blocked.penaltyBetween(prior.measuredAt, observation.measuredAt);
-        rewards.set(to, drivingReward(prior, observation, config, undefined, movement, penalty).total);
+        rewards.set(to, drivingReward(prior, observation, config, undefined, undefined, penalty).total);
         previous = to;
     });
     return rewards;
@@ -87,7 +83,9 @@ export function prepareRecordedTraining({ frames, partitions, samples }: Prepare
             }
             if (reached !== frame) break;
             const { controls, speed, localVelocity } = frames[frame].observation!;
-            plan.push({ step, action: encodeDrivingAction(controls, direction), speedKmh: speed, localVelocity });
+            const prior = frames[current].observation!;
+            const measuredGear = prior.gearAvailable === false ? 0 : prior.gear;
+            plan.push({ step, action: encodeDrivingAction(controls, direction), speedKmh: speed, localVelocity, measuredGear });
             current = frame;
         }
         if (!plan.length) continue;

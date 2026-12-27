@@ -1,5 +1,7 @@
-import { useId, useState } from 'react';
-import type { RecordedClipEvaluation, RecordedClipPlanStep, RecordedClipPlanValue } from './driving-recorded-evaluation';
+import { useEffect, useId, useState } from 'react';
+import { DrivingPlanScorePanel } from './DrivingPlanScorePanel';
+import type { RecordedClipPlan, RecordedClipPlanStep, RecordedClipPlanValue } from './driving-recorded-evaluation';
+import type { SavedPlanReference, SavedRecordedEvaluation } from './driving-validation-file';
 import './RecordedClipEvaluationPanel.css';
 
 type Metric = {
@@ -214,7 +216,7 @@ function VelocityTrajectory({ steps }: { steps: readonly RecordedClipPlanStep[] 
 }
 
 function ActionPlanValues({ steps }: { steps: readonly RecordedClipPlanStep[] }) {
-    return <details className="recorded-clip-evaluation-values">
+    return <details className="recorded-clip-evaluation-values" hidden={!steps.length}>
         <summary>Action plan values</summary>
         <div className="recorded-clip-evaluation-table" role="region" tabIndex={0} aria-label="Scrollable action plan values">
             <table aria-label="Forecast and recorded values by step">
@@ -247,12 +249,31 @@ function ActionPlanValues({ steps }: { steps: readonly RecordedClipPlanStep[] })
     </details>;
 }
 
-export default function RecordedClipEvaluationPanel({ evaluation }: { evaluation?: RecordedClipEvaluation | null }) {
+function useSavedPlan(evaluation: SavedRecordedEvaluation, reference?: SavedPlanReference) {
+    const [loaded, setLoaded] = useState<{ reference: SavedPlanReference; plan?: RecordedClipPlan; error?: string }>();
+    useEffect(() => {
+        setLoaded(undefined);
+        if (!reference) return;
+        let active = true;
+        evaluation.readPlan(reference).then(plan => {
+            if (active) setLoaded({ reference, plan });
+        }, reason => {
+            const detail = reason instanceof Error ? ` ${reason.message}` : '';
+            if (active) setLoaded({ reference, error: `Could not read this plan from the validation file.${detail}` });
+        });
+        return () => { active = false; };
+    }, [evaluation, reference]);
+    return loaded?.reference === reference ? loaded : undefined;
+}
+
+export default function RecordedClipEvaluationPanel({ evaluation }: { evaluation: SavedRecordedEvaluation }) {
     const titleId = useId();
     const [selection, setSelection] = useState<{ clipId: string; issuedAtSeconds?: number }>();
-    const clips = evaluation?.clips ?? [];
+    const { clips, filePath } = evaluation;
     const clip = clips.find(({ id }) => id === selection?.clipId) ?? clips.find(({ plans }) => plans.length) ?? clips[0];
-    const plan = clip?.plans.find(({ issuedAtSeconds }) => issuedAtSeconds === selection?.issuedAtSeconds) ?? clip?.plans[0];
+    const reference = clip?.plans.find(({ issuedAtSeconds }) => issuedAtSeconds === selection?.issuedAtSeconds) ?? clip?.plans[0];
+    const loaded = useSavedPlan(evaluation, reference);
+    const plan = loaded?.plan;
     const steps = plan?.steps ?? [];
     const horizon = Math.max(...steps.map(({ timeSeconds }) => timeSeconds), 0) || 1;
     const referenceSteps = steps.filter(({ recorded }) => recorded !== null).length;
@@ -260,6 +281,7 @@ export default function RecordedClipEvaluationPanel({ evaluation }: { evaluation
 
     return <section className="driving-card recorded-clip-evaluation" aria-labelledby={titleId}>
         <h2 id={titleId}>Clip evaluation</h2>
+        <p className="driving-model-path"><strong>Validation file</strong><br />{filePath}</p>
         {clip && <div className="recorded-clip-evaluation-filters">
             <label>
                 Clip
@@ -267,9 +289,9 @@ export default function RecordedClipEvaluationPanel({ evaluation }: { evaluation
                     {clips.map(({ id, title }) => <option key={id} value={id}>{title}</option>)}
                 </select>
             </label>
-            {plan && <label>
+            {reference && <label>
                 Plan start
-                <select value={plan.issuedAtSeconds}
+                <select value={reference.issuedAtSeconds}
                     onChange={event => setSelection({ clipId: clip.id, issuedAtSeconds: Number(event.currentTarget.value) })}>
                     {clip.plans.map(({ issuedAtSeconds }) => <option key={issuedAtSeconds} value={issuedAtSeconds}>
                         {formatNumber(issuedAtSeconds)} s
@@ -277,7 +299,13 @@ export default function RecordedClipEvaluationPanel({ evaluation }: { evaluation
                 </select>
             </label>}
         </div>}
-        {steps.length ? <>
+        {loaded?.error && <p role="alert" className="driving-error">{loaded.error}</p>}
+        {reference && !loaded && <p className="recorded-clip-evaluation-context" role="status">Loading plan…</p>}
+        {(!reference || (plan && !steps.length)) && <p className="recorded-clip-evaluation-context">
+            {clip ? 'This clip has no evaluable forecasts.' : 'No clip forecasts are available.'}
+        </p>}
+        {steps.length > 0 && <>
+            {plan?.score && <DrivingPlanScorePanel score={plan.score} />}
             <p className="recorded-clip-evaluation-context">
                 {steps.length.toLocaleString()} forecast steps · {referenceSteps.toLocaleString()} with recorded controls and speed · {trajectorySteps.toLocaleString()} with trajectory velocity
             </p>
@@ -290,9 +318,8 @@ export default function RecordedClipEvaluationPanel({ evaluation }: { evaluation
             </div>
             <p className="recorded-clip-evaluation-context">Negative pedal values mean braking. Negative steering values mean left steering.</p>
             <VelocityTrajectory steps={steps} />
-            <ActionPlanValues steps={steps} />
-        </> : <p className="recorded-clip-evaluation-context">
-            {clip ? 'This clip has no evaluable forecasts.' : 'No clip forecasts are available.'}
-        </p>}
+        </>}
+        {/* Keep the disclosure open across reads while dropping the previous plan's rows. */}
+        {reference && <ActionPlanValues steps={steps} />}
     </section>;
 }

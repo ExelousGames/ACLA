@@ -3,6 +3,7 @@ import { DrivingGpuModel } from './driving-gpu-model';
 import { mockDrivingGpu } from './driving-gpu-test-model';
 import { DrivingMemory } from './driving-memory';
 import { DrivingDynamicsModel } from './driving-mpc';
+import { drivingPlanCosts, drivingPlanOrigin } from './driving-plan-costs';
 import { circuitMapFixture, trainingFixture } from './training-fixtures';
 import { cloneConfig, DRIVING_GEAR_COUNT, DRIVING_FORWARD_TARGET, DRIVING_MIN_GEAR, drivingGearIndex } from './driving-model-config';
 import { readDrivingObservation } from './driving-observation';
@@ -256,6 +257,56 @@ it('switches between recorded methods on commit and preserves quantile critics t
     expect(updated.model.sac.criticWeights).not.toEqual(qr.model.sac.criticWeights);
     expect(readTrainingDocument(updated)).toEqual(updated);
     resumed.dispose();
+});
+
+it('uses live gear availability for the reverse cost without changing the requested direction', async () => {
+    const { policy, input } = setup();
+    await policy.initializeGpu();
+    for (const currentGear of [undefined, 1, 2]) {
+        const decision = await policy.decideAsync(input, false, { max: -1 }, { currentGear });
+        expect(decision.plan.every(({ action }) => action.gear === -1)).toBe(true);
+        if (currentGear === 2) expect(decision.planScore?.costs.highGearReverse).toBeGreaterThan(0);
+        else expect(decision.planScore?.costs.highGearReverse).toBe(0);
+        policy.releaseDecision(decision);
+    }
+    policy.dispose();
+});
+
+it.each(['qr-sac', 'iql'] as const)('scores the same complete %s proposal live and on held-out clips', async method => {
+    const { policy, input } = setup();
+    const config = policy.configuration;
+    const stride = drivingPlanStepOutputCount(config);
+    const initial = policy.checkpoint();
+    // No steering change until the penultimate command, then a final reversal.
+    initial.model.outputWeights[49 * stride + 1][config.network.hiddenUnits] = Math.atanh(0.9);
+    initial.model.outputWeights[50 * stride + 1][config.network.hiddenUnits] = Math.atanh(-0.9);
+    initial.model.outputWeights[50 * stride + 2][config.network.hiddenUnits] = 2;
+    const trained = DrivingPolicy.restore(initial);
+    await trained.initializeGpu();
+    const sample = rewardedSample(recordedSample(trained, input));
+    if (method === 'qr-sac') await trained.trainRecordedQrSacAsync([sample], () => true);
+    else await trained.trainRecordedIqlAsync([sample], () => true);
+    const gpu: DrivingGpuModel = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
+    jest.mocked(gpu.planConsequence).mockResolvedValue(2);
+    const decision = await trained.decideAsync(input, false);
+    expect(gpu.planConsequence).toHaveBeenCalledWith(decision.gpu, decision.plan, method);
+    const costs = drivingPlanCosts(decision.plan, config, drivingPlanOrigin(config, input.features));
+    expect(costs.steeringChange).toBeGreaterThan(0);
+    expect(costs.highGearReverse).toBeGreaterThan(0);
+    expect(decision.planScore).toEqual({ learned: 2, costs, expectedReturn: 2 - costs.total });
+    expect(decision.value).toBe(2 - costs.total);
+    trained.releaseDecision(decision);
+    const onScore = jest.fn();
+    const heldOut = await trained.predictRecordedPlanAsync(input, onScore);
+    expect(heldOut).toHaveLength(51);
+    expect(heldOut[0].timeSeconds).toBe(0.1);
+    expect(onScore).toHaveBeenCalledWith(decision.planScore);
+    expect(gpu.release).toHaveBeenCalledTimes(2);
+    jest.mocked(gpu.planConsequence).mockRejectedValueOnce(new Error('Scoring failed'));
+    await expect(trained.predictRecordedPlanAsync(input, onScore)).rejects.toThrow('Scoring failed');
+    expect(gpu.release).toHaveBeenCalledTimes(3);
+    expect(onScore).toHaveBeenCalledTimes(1);
+    trained.dispose();
 });
 
 it('explores a recorded QR-SAC plan without changing its motion forecasts, weights or subsequent fixed driving', async () => {

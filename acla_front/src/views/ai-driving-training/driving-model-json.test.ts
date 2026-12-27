@@ -701,9 +701,9 @@ it('uses the app speed weight even when a checkpoint specified a different weigh
     const { observation: before } = trainingFixture();
     const after = { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.255, speed: 106, controls: NEUTRAL };
     const reward = drivingReward(before, after, saved);
-    expect(DRIVING_REWARD.timingWeight).toBe(0.01);
+    expect(DRIVING_REWARD.timingWeight).toBe(0.005);
     expect(reward.speedComparison!.speedGapTime).toBeGreaterThan(0);
-    expect(reward.timing).toBeCloseTo(-0.01 * reward.speedComparison!.speedGapTime, 8);
+    expect(reward.timing).toBeCloseTo(-DRIVING_REWARD.timingWeight * reward.speedComparison!.speedGapTime, 8);
 });
 
 it('accepts delayed pairs with legacy age settings', () => {

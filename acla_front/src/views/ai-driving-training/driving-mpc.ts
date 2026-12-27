@@ -2,6 +2,7 @@ import type { DrivingPolicyInput } from './driving-memory';
 import { DRIVING_MAX_GEAR, drivingFeatureEncoding, drivingFeatureSizes, drivingObservationInputs, isDrivingGear, isDrivingTargetGear, MAX_DRIVING_PLAN_STEPS,
     type DrivingModelConfig } from './driving-model-config';
 import type { DrivingAction } from './driving-observation';
+import { drivingPlanCosts, drivingPlanOrigin, planCostTiming } from './driving-plan-costs';
 import { DRIVING_REWARD } from './driving-reward-settings';
 import type { PlannedAction } from './driving-policy';
 
@@ -354,8 +355,8 @@ export class DrivingDynamicsModel {
         };
     }
 
-    private previewAction(actions: readonly DrivingAction[], knot: number, nextWeight: number): DrivingAction {
-        const action = actions[knot], next = actions[knot + 1];
+    private previewAction(actions: readonly TimedDrivingAction[], knot: number, nextWeight: number): DrivingAction {
+        const action = actions[knot].action, next = actions[knot + 1]?.action;
         if (!nextWeight || !next) return action;
         return { pedal: action.pedal + (next.pedal - action.pedal) * nextWeight,
             steering: action.steering + (next.steering - action.steering) * nextWeight, gear: action.gear };
@@ -370,8 +371,8 @@ export class DrivingDynamicsModel {
         return AXES.every((axis, index) => action[axis] >= this.state.minControl[index] && action[axis] <= this.state.maxControl[index]);
     }
 
-    private scoreWindow(initial: DrivingDynamicsObservation, intervals: readonly PreviewInterval[], actions: readonly DrivingAction[],
-        nominal: readonly DrivingAction[], throttleLimited: boolean, reference?: readonly number[]) {
+    private scoreWindow(initial: DrivingDynamicsObservation, intervals: readonly PreviewInterval[], actions: readonly TimedDrivingAction[],
+        nominal: readonly TimedDrivingAction[], throttleLimited: boolean, reference?: readonly number[]) {
         let motion = initial.motion, value = 0;
         const rewardRates: number[] = [];
         for (let i = 0; i < intervals.length; i++) {
@@ -392,13 +393,13 @@ export class DrivingDynamicsModel {
         return { value, rewardRates };
     }
 
-    private previewWindow(nominal: readonly DrivingAction[], durations: readonly number[], index: number,
+    private previewWindow(nominal: readonly TimedDrivingAction[], durations: readonly number[], index: number,
         firstKnot: number, interpolate: boolean): PreviewInterval[] {
         const intervals: PreviewInterval[] = [];
         const { discount, discountIntervalSeconds } = this.config.learning;
-        const gear = nominal[index].gear;
+        const gear = nominal[index].action.gear;
         let elapsed = 0;
-        for (let knot = firstKnot; knot < nominal.length && (interpolate || nominal[knot].gear === gear); knot++) {
+        for (let knot = firstKnot; knot < nominal.length && (interpolate || nominal[knot].action.gear === gear); knot++) {
             // Scored training rolls the changed ramp through the final hold.
             // Evaluation applies only the first command before planning again.
             const duration = interpolate ? durations[knot] : Math.min(durations[knot], DRIVING_MPC_HORIZON_SECONDS - elapsed);
@@ -417,8 +418,8 @@ export class DrivingDynamicsModel {
         return intervals;
     }
 
-    private advanceSpan(state: DrivingDynamicsObservation, actions: readonly DrivingAction[], knot: number,
-        duration: number, interpolate: boolean, throttleReference?: readonly DrivingAction[]) {
+    private advanceSpan(state: DrivingDynamicsObservation, actions: readonly TimedDrivingAction[], knot: number,
+        duration: number, interpolate: boolean, throttleReference?: readonly TimedDrivingAction[]) {
         let { motion } = state;
         for (let offset = 0; offset < duration - 1e-9;) {
             const seconds = Math.min(duration - offset, DRIVING_MPC_STEP_SECONDS);
@@ -464,28 +465,37 @@ export class DrivingDynamicsModel {
         const { currentGear, interpolate = false, throttleLimited = false } = limits;
         const initial = this.encode(input, currentGear);
         if (!initial) return;
+        const origin = drivingPlanOrigin(this.config, input.features, currentGear);
         const durations = actorPlan.map(({ timeSeconds }, index) => actorPlan[index + 1]
             ? actorPlan[index + 1].timeSeconds - timeSeconds
             : DRIVING_MPC_STEP_SECONDS);
-        const nominal = actorPlan.map(({ action }) => action);
-        const throttleReference = throttleLimited ? nominal : undefined;
+        const throttleReference = throttleLimited ? actorPlan : undefined;
         const minimumGain = Math.max(MIN_IMPROVEMENT, 0.15 * Math.sqrt(this.state.rewardErrorSquared));
-        const refined = nominal.slice();
+        const refined = actorPlan.map(({ timeSeconds, action }) => ({ timeSeconds, action }));
         let previewDirection = initial.gear === undefined ? undefined : Math.sign(initial.gear);
         let motion = initial.motion;
         let previousStart = motion;
-        for (let index = 0; index < nominal.length; index++) {
-            const preferred = nominal[index];
+        for (let index = 0; index < actorPlan.length; index++) {
+            const preferred = actorPlan[index].action;
             let action = preferred;
-            const includesPrevious = interpolate && nominal[index - 1]?.gear === preferred.gear;
+            const includesPrevious = interpolate && actorPlan[index - 1]?.action.gear === preferred.gear;
             if (preferred.gear !== previewDirection) {
                 // Preserve the planned controls at direction changes. The
                 // measured gearbox state then evolves through the learned forecast.
                 previewDirection = preferred.gear;
             } else if (this.inControlBounds(preferred)) {
-                const intervals = this.previewWindow(nominal, durations, index, includesPrevious ? index - 1 : index, interpolate);
+                const first = includesPrevious ? index - 1 : index;
+                const intervals = this.previewWindow(actorPlan, durations, index, first, interpolate);
                 const state = { motion: includesPrevious ? previousStart : motion, context: initial.context };
-                const reference = this.scoreWindow(state, intervals, refined, nominal, throttleLimited);
+                // Discount the local forecast to the same origin as the complete plan.
+                // A changed knot can trigger reversals beyond the learned preview.
+                const { factor } = planCostTiming(this.config, actorPlan[first].timeSeconds);
+                const score = (rates?: readonly number[]) => {
+                    const { value, rewardRates } = this.scoreWindow(state, intervals, refined, actorPlan, throttleLimited, rates);
+                    return { rewardRates, value: value === -Infinity ? value
+                        : factor * value - drivingPlanCosts(refined, this.config, origin).total };
+                };
+                const reference = score();
                 yield;
                 let bestValue = reference.value;
                 for (let axisIndex = 0; axisIndex < AXES.length; axisIndex++) {
@@ -498,18 +508,18 @@ export class DrivingDynamicsModel {
                         const control = clamp(preferred[axis] + direction * CONTROL_OFFSET, min, max);
                         if (control === preferred[axis]) continue;
                         const candidate = { ...previous, [axis]: control };
-                        refined[index] = candidate;
-                        const score = this.scoreWindow(state, intervals, refined, nominal, throttleLimited, reference.rewardRates);
-                        if (score.value > bestValue) {
+                        refined[index].action = candidate;
+                        const { value } = score(reference.rewardRates);
+                        if (value > bestValue) {
                             action = candidate;
-                            bestValue = score.value;
+                            bestValue = value;
                         }
                         yield;
                     }
                 }
-                if (bestValue - reference.value <= minimumGain) action = preferred;
+                if (bestValue - reference.value <= factor * minimumGain) action = preferred;
             }
-            refined[index] = action;
+            refined[index].action = action;
             // Recalculate only the affected preceding span, then advance the
             // accepted prefix using the current ramp.
             if (includesPrevious && action !== preferred) {
@@ -517,13 +527,14 @@ export class DrivingDynamicsModel {
                     index - 1, durations[index - 1], interpolate, throttleReference);
             }
             previousStart = motion;
-            if (index + 1 < nominal.length) {
+            if (index + 1 < actorPlan.length) {
                 motion = this.advanceSpan({ motion, context: initial.context }, refined, index, durations[index], interpolate,
                     throttleReference);
             }
             yield;
         }
-        return refined.some((action, index) => action !== nominal[index]) ? refined : undefined;
+        return refined.some(({ action }, index) => action !== actorPlan[index].action)
+            ? refined.map(({ action }) => action) : undefined;
     }
 }
 
