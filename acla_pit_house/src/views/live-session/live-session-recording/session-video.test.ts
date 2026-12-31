@@ -56,13 +56,13 @@ function capture(onError = jest.fn()) {
     return recordSessionVideo(stream, 'telemetry.jsonl', onError);
 }
 
-function publishTelemetry(sequence: number, capturedAtUs = FIRST_FRAME_US, packedId?: number) {
+function publishTelemetry(sequence: number, capturedAtUs = FIRST_FRAME_US, packedId?: number, game: 'ac' | 'acc' = 'acc') {
     const sample = {
         Graphics_status: 2, Physics_speed_kmh: sequence,
         ...(packedId === undefined ? {} : { Physics_packed_id: packedId }),
     };
     const update = {
-        type: 'frame' as const, game: 'acc' as const, sample, sequence, capturedAtUs,
+        type: 'frame' as const, game, sample, sequence, capturedAtUs,
         committedSequence: 0, committedCount: 0,
     };
     liveTelemetryStore.publishFrame(update);
@@ -264,6 +264,31 @@ it.each([
         expectedSequence === 1 ? preceding : following);
 });
 
+it.each([
+    { game: 'ac', displaySurface: 'window', frameRate: 30, first: 0 },
+    { game: 'ac', displaySurface: 'monitor', frameRate: 30, first: 2 },
+    { game: 'ac', displaySurface: 'window', frameRate: 60, first: 2 },
+    { game: 'acc', displaySurface: 'window', frameRate: 30, first: 2 },
+] as const)('matches $game $displaySurface at $frameRate fps to visible telemetry without shifting MP4 time', async ({
+    game, displaySurface, frameRate, first,
+}) => {
+    jest.spyOn(mockTrack, 'getSettings').mockImplementation(() => ({ displaySurface, frameRate }));
+    const pending = capture();
+    await sourceReady.promise;
+    const readings = [-90_000, -40_000, 0, 50_000].map((offset, i) =>
+        publishTelemetry(i + 1, FIRST_FRAME_US + offset, i + 1, game));
+    const last = frame(FIRST_FRAME_US + 50_000);
+    const closed = deferred();
+    (last.close as jest.Mock).mockImplementation(closed.resolve);
+    sourceController.enqueue(frame(FIRST_FRAME_US));
+    sourceController.enqueue(last);
+    await closed.promise;
+    await pending.stop();
+    expect((window.sessionVideo!.recordFrame as jest.Mock).mock.calls).toEqual([
+        ['video.mp4', 0, readings[first]], ['video.mp4', 0.05, readings[first + 1]],
+    ]);
+});
+
 it('consumes each telemetry sample at most once', async () => {
     const pending = capture();
     await sourceReady.promise;
@@ -280,23 +305,23 @@ it('consumes each telemetry sample at most once', async () => {
     expect(window.sessionVideo!.recordFrame).toHaveBeenNthCalledWith(2, 'video.mp4', expect.any(Number), following);
 });
 
-it('keeps the first timestamp of an ACC physics packet until the stream resets', async () => {
+it.each(['ac', 'acc'] as const)('keeps the first timestamp of a %s physics packet until the stream resets', async (game) => {
     const paired = deferred();
     const recordFrame = window.sessionVideo!.recordFrame as jest.Mock;
     recordFrame.mockImplementationOnce(async () => { paired.resolve(); });
     const pending = capture();
     await sourceReady.promise;
-    publishTelemetry(1, FIRST_FRAME_US - 3_000, 7);
+    publishTelemetry(1, FIRST_FRAME_US - 3_000, 7, game);
     sourceController.enqueue(frame(FIRST_FRAME_US));
-    publishTelemetry(2, FIRST_FRAME_US, 7);
+    publishTelemetry(2, FIRST_FRAME_US, 7, game);
     await new Promise<void>(resolve => setTimeout(resolve, 0));
     expect(mockAdd).not.toHaveBeenCalled();
 
-    const following = publishTelemetry(3, FIRST_FRAME_US + 1_000, 8);
+    const following = publishTelemetry(3, FIRST_FRAME_US + 1_000, 8, game);
     await paired.promise;
     liveTelemetryStore.beginStream();
     const resumedTimestamp = FIRST_FRAME_US + 30_000;
-    const resumed = publishTelemetry(1, resumedTimestamp, 8);
+    const resumed = publishTelemetry(1, resumedTimestamp, 8, game);
     sourceController.enqueue(frame(resumedTimestamp));
     sourceController.close();
     await new Promise<void>(resolve => setTimeout(resolve, 0));

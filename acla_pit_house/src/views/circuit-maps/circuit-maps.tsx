@@ -194,18 +194,19 @@ const CircuitMaps = () => {
         setSelectedSegmentId(null);
     }, [stopDragging]);
 
-    const isAcc = game === 'acc';
+    const supportsLiveCapture = game === 'acc' || game === 'ac';
     const isIRacing = game === 'iracing';
     const canImportIRacing = Boolean(window.electronAPI?.importLocalIRacingTelemetry);
-    const isAccLive = isAcc && telemetryGame === game && telemetryStatus === ACC_STATUS.ACC_LIVE;
+    const isLive = supportsLiveCapture && telemetryGame === game && telemetryStatus === ACC_STATUS.ACC_LIVE;
     const sampleCount = countCircuitMapSamples(samplesByMode);
     const visibleModes = VIEW_CAPTURE_MODES[mapView];
     const visibleSampleCount = visibleModes.reduce((total, { value }) => total + getSamplesForMode(samplesByMode, value).length, 0);
     const currentTrackKey = (telemetryGame === game ? getCircuitMapTrackKey(currentTelemetry) : null)
         || (liveSession?.sessionGame === game ? getCircuitMapTrackKey(liveSession.staticData) : null);
+    const trackMismatch = sourceTrackKey && currentTrackKey && sourceTrackKey !== currentTrackKey;
     const liveCapture = useMemo(() => (
-        isAccLive ? extractCircuitMapCaptureSample(currentTelemetry) : null
-    ), [currentTelemetry, isAccLive]);
+        isLive && !trackMismatch ? extractCircuitMapCaptureSample(currentTelemetry) : null
+    ), [currentTelemetry, isLive, trackMismatch]);
 
     const loadMapList = useCallback(async (nextGame: CircuitMapGame = game) => {
         const requestId = ++listLoadRequestRef.current;
@@ -276,20 +277,15 @@ const CircuitMaps = () => {
         clearRangeSelection();
         setSelectedPoint(null);
         setIsCapturing(false);
+        lastCaptureSignatureRef.current = '';
         void loadMapList(game);
     }, [cancelImport, clearRangeSelection, game, loadMapList, resetViewport]);
 
     useEffect(() => {
-        if (!isAcc || selectedMapId || circuitName) {
-            return;
-        }
-
-        const name = getCircuitMapName(currentTrackKey, game);
-        if (name) {
-            setCircuitName(name);
-            setSourceTrackKey(currentTrackKey);
-        }
-    }, [circuitName, currentTrackKey, game, isAcc, selectedMapId]);
+        if (!supportsLiveCapture || selectedMapId || sourceTrackKey || !currentTrackKey) return;
+        setCircuitName((previous) => previous || getCircuitMapName(currentTrackKey, game));
+        setSourceTrackKey(currentTrackKey);
+    }, [currentTrackKey, game, selectedMapId, sourceTrackKey, supportsLiveCapture]);
 
     useEffect(() => {
         const wrapper = canvasWrapRef.current;
@@ -312,14 +308,16 @@ const CircuitMaps = () => {
         return liveTelemetryStore.subscribeEvents((event) => {
             if (event.type === 'session-reset') {
                 lastCaptureSignatureRef.current = '';
+                setIsCapturing(false);
                 return;
             }
             if (
                 event.type !== 'frame'
                 || !isCapturing
-                || !isAcc
+                || !supportsLiveCapture
                 || event.update.game !== game
                 || event.telemetryStatus !== ACC_STATUS.ACC_LIVE
+                || (sourceTrackKey && event.sample.Static_track && event.sample.Static_track !== sourceTrackKey)
             ) return;
 
             const liveCapture = extractCircuitMapCaptureSample(event.sample);
@@ -330,7 +328,7 @@ const CircuitMaps = () => {
             lastCaptureSignatureRef.current = signature;
             setSamplesByMode((previous) => upsertCaptureModeSample(previous, captureMode, liveCapture));
         }, { replayLatest: true });
-    }, [captureMode, game, isAcc, isCapturing]);
+    }, [captureMode, game, isCapturing, sourceTrackKey, supportsLiveCapture]);
 
     const loadMap = useCallback(async (mapId: string) => {
         cancelImport();
@@ -341,6 +339,7 @@ const CircuitMaps = () => {
         resetViewport();
         setError(null);
         setIsCapturing(false);
+        lastCaptureSignatureRef.current = '';
         setSelectedPoint(null);
 
         try {
@@ -364,20 +363,21 @@ const CircuitMaps = () => {
         mapLoadRequestRef.current += 1;
         setIsMapLoading(false);
         setIsCapturing(false);
+        lastCaptureSignatureRef.current = '';
         setSelectedMapId(null);
         resetViewport();
         setSamplesByMode(cloneSamplesByMode(EMPTY_SAMPLES));
         setCenterlineSegments([]);
         clearRangeSelection();
         setSelectedPoint(null);
-        if (isAcc) {
+        if (supportsLiveCapture) {
             setCircuitName(getCircuitMapName(currentTrackKey, game));
             setSourceTrackKey(currentTrackKey);
         } else {
             setCircuitName('');
             setSourceTrackKey(null);
         }
-    }, [cancelImport, clearRangeSelection, currentTrackKey, game, isAcc, resetViewport]);
+    }, [cancelImport, clearRangeSelection, currentTrackKey, game, resetViewport, supportsLiveCapture]);
 
     const importIRacingFile = async () => {
         if (importRef.current || !isIRacing || isMapLoading || isSaving || isDeleting) return;
@@ -561,7 +561,7 @@ const CircuitMaps = () => {
     }, [selectedPoint]);
 
     const getCanvasProjection = useCallback(() => {
-        // Stored ACC coordinates use X/Y for the track plane and Z for altitude.
+        // Stored AC and ACC coordinates use X/Y for the track plane and Z for altitude.
         const verticalAxis = isIRacing ? 'z' : 'y';
         const points: Vec3[] = [];
         visibleModes.forEach(({ value }) => {
@@ -947,7 +947,7 @@ const CircuitMaps = () => {
             Pause Capture
         </Button>
     ) : (
-        <Button color="green" disabled={!isAccLive || !liveCapture} onClick={() => setIsCapturing(true)}>
+        <Button color="green" disabled={!liveCapture} onClick={() => setIsCapturing(true)}>
             <PlayIcon />
             Start Capture
         </Button>
@@ -1006,7 +1006,7 @@ const CircuitMaps = () => {
                                 onClick={() => void loadMap(map.id)}
                             >
                                 <span className="circuit-maps__map-name">{map.circuit_name}</span>
-                                <Badge color={map.game === 'acc' ? 'green' : 'gray'}>{map.game.toUpperCase()}</Badge>
+                                <Badge color={map.game === 'iracing' ? 'gray' : 'green'}>{map.game.toUpperCase()}</Badge>
                             </button>
                         ))}
                     </div>
@@ -1029,10 +1029,10 @@ const CircuitMaps = () => {
                             : 'Left boundary, right boundary, and pit lane.'}
                     </Text>
 
-                    {isAcc ? (
+                    {supportsLiveCapture ? (
                         <Flex align="center" gap="2" wrap="wrap">
                             {captureButton}
-                            <Badge color={isAccLive ? 'green' : 'gray'}>{isAccLive ? 'ACC Live' : 'ACC Offline'}</Badge>
+                            <Badge color={isLive ? 'green' : 'gray'}>{game.toUpperCase()} {isLive ? 'Live' : 'Offline'}</Badge>
                         </Flex>
                     ) : (
                         <Flex direction="column" gap="2">
@@ -1085,15 +1085,16 @@ const CircuitMaps = () => {
                     </div>
 
                     <div className="circuit-maps__controls">
-                        {isAcc ? (
-                            <div className={`circuit-maps__status${isCapturing ? ' circuit-maps__status--capture' : isAccLive ? ' circuit-maps__status--live' : ''}`}>
+                        {supportsLiveCapture ? (
+                            <div className={`circuit-maps__status${isCapturing ? ' circuit-maps__status--capture' : isLive ? ' circuit-maps__status--live' : ''}`}>
                                 <span className="circuit-maps__status-dot" />
                                 <Text size="1">
                                     {isCapturing
                                         ? `Capturing ${formatModeLabel(captureMode)}`
-                                        : !isAccLive
+                                        : !isLive
                                             ? 'Waiting for telemetry'
-                                            : liveCapture ? 'Live telemetry' : 'Waiting for coordinates and normalized position'}
+                                            : trackMismatch ? 'Select the matching layout or choose New Map'
+                                                : liveCapture ? 'Live telemetry' : 'Waiting for coordinates and normalized position'}
                                 </Text>
                             </div>
                         ) : null}

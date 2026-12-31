@@ -27,7 +27,7 @@ function mockBinaryStorage() {
     return batches;
 }
 
-it('restores scored observations across storage batches with the original reference identities and speed profiles', async () => {
+it('restores scored observations across storage batches with the original reference identities and recorded speeds', async () => {
     const folder = 'C:/recordings';
     const { lap } = brakingReferenceFixture();
     const config = cloneConfig();
@@ -65,6 +65,7 @@ it('restores scored observations across storage batches with the original refere
     const before = loaded.frames[15].observation!;
     const after = loaded.frames[16].observation!;
     expect(before.reference).toBe(after.reference);
+    expect(before.referenceSpeed).toBe(observation.referenceSpeed);
     expect(after.reference).not.toBe(loaded.frames[17].observation!.reference);
     expect(isConsecutiveRecordedObservation(before, after, config)).toBe(true);
     expect(drivingReward(before, after, config)).toEqual(drivingReward(frames[15].observation!, frames[16].observation!, config));

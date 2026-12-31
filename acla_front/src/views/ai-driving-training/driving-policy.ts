@@ -405,9 +405,11 @@ export class DrivingPolicy {
                     decision.mpcPlan = true;
                 }
             }
+            // Only legacy training consumes a scored decision. Both live modes use the plan directly.
+            if (explore !== true) return decision;
             const learned = this.algorithm === 'iql' || this.algorithm === 'qr-sac'
                 ? await gpu.planConsequence(pass, decision.plan, this.algorithm) : undefined;
-            // An explicitly unavailable live reading overrides any encoded gear feature.
+            // An explicitly unavailable reading overrides any encoded gear feature.
             const measuredGear = 'currentGear' in limits ? limits.currentGear ?? 0 : undefined;
             decision.planScore = drivingPlanScore(decision.plan, this.configuration,
                 drivingPlanOrigin(this.configuration, input.features, measuredGear), learned);

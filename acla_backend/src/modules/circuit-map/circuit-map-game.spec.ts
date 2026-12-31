@@ -6,7 +6,7 @@ import { CircuitMapSchema } from 'src/schemas/circuit-map.schema';
 
 describe('Circuit map games', () => {
     const id = '507f1f77bcf86cd799439011';
-    const games = ['acc', 'iracing'] as const;
+    const games = ['acc', 'ac', 'iracing'] as const;
     const payload = {
         game: 'acc' as const,
         circuit_name: 'Test Circuit',
@@ -52,7 +52,7 @@ describe('Circuit map games', () => {
         expect(document.game).toBe(game);
     });
 
-    it.each(['other', 'ac', 'custom-simulator'])('rejects unsupported game %s in the persisted schema', (game) => {
+    it.each(['other', 'AC', 'custom-simulator'])('rejects unsupported game %s in the persisted schema', (game) => {
         const document = new MapModel({ ...payload, game });
         expect(document.validateSync()?.errors.game).toBeDefined();
     });
@@ -77,7 +77,7 @@ describe('Circuit map games', () => {
         expect(storage.findByIdAndUpdate.mock.calls[0][1]).not.toHaveProperty('game');
     });
 
-    it.each(['other', 'ac', 'custom-simulator', null, '', '   ', 42, false, [], { $ne: null }])('rejects invalid game metadata and filters %p before accessing storage', async (game) => {
+    it.each(['other', 'AC', 'custom-simulator', null, '', '   ', 42, false, [], { $ne: null }])('rejects invalid game metadata and filters %p before accessing storage', async (game) => {
         const storage = { create: jest.fn(), findByIdAndUpdate: jest.fn(), find: jest.fn() };
         const service = new CircuitMapService(storage as any);
         const data = { ...payload, game: game as any };

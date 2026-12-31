@@ -35,11 +35,13 @@ interface CircuitMapsContextType {
 
 const DEFAULT_SUMMARIES: CircuitMapSummaryState = {
     acc: [],
+    ac: [],
     iracing: []
 };
 
 const DEFAULT_LOADING: CircuitMapLoadingState = {
     acc: false,
+    ac: false,
     iracing: false
 };
 
@@ -199,6 +201,7 @@ const CircuitMapsProvider = ({ children }: { children: ReactNode }) => {
         clearCircuitMapCache(id);
         setMapSummaries((previous) => ({
             acc: previous.acc.filter((map) => map.id !== id),
+            ac: previous.ac.filter((map) => map.id !== id),
             iracing: previous.iracing.filter((map) => map.id !== id)
         }));
     }, [clearCircuitMapCache]);

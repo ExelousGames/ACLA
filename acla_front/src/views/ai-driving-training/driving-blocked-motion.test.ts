@@ -1,4 +1,4 @@
-import { DrivingBlockedMotionMonitor } from './driving-blocked-motion';
+import { DrivingBlockedMotionMonitor, DrivingForwardBlockMonitor } from './driving-blocked-motion';
 import type { DrivingTelemetrySample } from './driving-observation';
 import { trainingFixture } from './training-fixtures';
 
@@ -16,6 +16,7 @@ interface MotionOptions {
 
 function setup(game = 'acc') {
     const monitor = new DrivingBlockedMotionMonitor();
+    const recovery = new DrivingForwardBlockMonitor();
     const { observation } = trainingFixture();
     const axes = (lateral: number, longitudinal: number, up: number): [number, number, number] =>
         game === 'iracing' ? [lateral, up, longitudinal] : [lateral, longitudinal, up];
@@ -26,55 +27,56 @@ function setup(game = 'acc') {
             speed, localVelocity: axes(lateral, forward, up), gForce: axes(0, longitudinalForce, 0),
             yawRate, gear, gearAvailable, controls: { throttle, brake, steering } };
         monitor.observe(telemetry);
+        recovery.observe(telemetry);
     };
-    return { monitor, sample };
+    return { monitor, recovery, sample };
 }
 
 it('signals reverse exploration from a stop in the last 500 ms while below 5 km/h', () => {
-    const { monitor, sample } = setup();
+    const { recovery, sample } = setup();
     for (let at = 0; at <= 600; at += 100) sample(at, 4.9 / 3.6, 0.8);
-    expect(monitor.isForwardBlocked(600)).toBe(false);
+    expect(recovery.isForwardBlocked(600)).toBe(false);
 
     sample(700, 0, 0.8);
-    expect(monitor.isForwardBlocked(700)).toBe(true);
+    expect(recovery.isForwardBlocked(700)).toBe(true);
     for (let at = 800; at <= 1200; at += 100) sample(at, 4.9 / 3.6, 0.8);
-    expect(monitor.isForwardBlocked(1200)).toBe(true);
-    expect(monitor.isForwardBlocked(1201)).toBe(false);
+    expect(recovery.isForwardBlocked(1200)).toBe(true);
+    expect(recovery.isForwardBlocked(1201)).toBe(false);
 });
 
 it.each([
     { speed: 0.049, blocked: true },
     { speed: 0.05, blocked: false },
 ])('treats $speed km/h as blocked=$blocked with throttle', ({ speed, blocked }) => {
-    const { monitor, sample } = setup();
+    const { monitor, recovery, sample } = setup();
     sample(0, speed / 3.6, 0.8, 0, { speed });
     sample(100, speed / 3.6, 0.8, 0, { speed });
-    expect(monitor.isForwardBlocked(100)).toBe(blocked);
+    expect(recovery.isForwardBlocked(100)).toBe(blocked);
     expect(monitor.penaltyBetween(0, 100).vertical < 0).toBe(blocked);
 });
 
 it('requires fresh telemetry and starts a new stop history after a telemetry gap', () => {
-    const { monitor, sample } = setup();
+    const { recovery, sample } = setup();
     sample(0, 0, 0.8);
-    expect(monitor.isForwardBlocked(250)).toBe(true);
-    expect(monitor.isForwardBlocked(251)).toBe(false);
+    expect(recovery.isForwardBlocked(250)).toBe(true);
+    expect(recovery.isForwardBlocked(251)).toBe(false);
 
     sample(251, 1, 0.8);
-    expect(monitor.isForwardBlocked(251)).toBe(false);
+    expect(recovery.isForwardBlocked(251)).toBe(false);
     sample(300, 0, 0.8);
-    expect(monitor.isForwardBlocked(300)).toBe(true);
+    expect(recovery.isForwardBlocked(300)).toBe(true);
 });
 
 it.each([
     { cause: 'reaching 5 km/h', speed: 5, throttle: 0.8 },
     { cause: 'dropping to 5% throttle', speed: 4, throttle: 0.05 },
 ])('clears the reverse exploration stop history after $cause', ({ speed, throttle }) => {
-    const { monitor, sample } = setup();
+    const { recovery, sample } = setup();
     sample(0, 0, 0.8);
     sample(100, speed / 3.6, throttle);
-    expect(monitor.isForwardBlocked(100)).toBe(false);
+    expect(recovery.isForwardBlocked(100)).toBe(false);
     sample(200, 1, 0.8);
-    expect(monitor.isForwardBlocked(200)).toBe(false);
+    expect(recovery.isForwardBlocked(200)).toBe(false);
 });
 
 it.each([
@@ -84,17 +86,17 @@ it.each([
     { cause: 'braking', options: { brake: 0.5 } },
     { cause: 'steady forward motion', options: { speed: 35 } },
 ])('does not signal blocked forward motion with $cause', ({ options }) => {
-    const { monitor, sample } = setup();
+    const { recovery, sample } = setup();
     for (let at = 0; at <= 700; at += 100) sample(at, 0, 0.8, 0, options);
-    expect(monitor.isForwardBlocked(700)).toBe(false);
+    expect(recovery.isForwardBlocked(700)).toBe(false);
 });
 
 it('signals blocked forward motion with rising speed and longitudinal G-force after a stop', () => {
-    const { monitor, sample } = setup();
+    const { recovery, sample } = setup();
     sample(0, 0, 0.8);
     sample(100, 0.1, 0.8, 0, { longitudinalForce: -0.4 });
     sample(200, 0.3, 0.8, 0, { longitudinalForce: -0.4 });
-    expect(monitor.isForwardBlocked(200)).toBe(true);
+    expect(recovery.isForwardBlocked(200)).toBe(true);
 });
 
 describe.each(['acc', 'iracing'])('%s blocked motion', (game) => {

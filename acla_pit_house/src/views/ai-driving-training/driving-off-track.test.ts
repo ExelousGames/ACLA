@@ -117,7 +117,7 @@ it.each([0.1, 0.2, 0.5, 1])('charges 5 reward per second at %s-second telemetry 
         const reward = drivingReward(before, { ...before, capturedAt: 2000, measuredAt: 1000 + seconds * 1000 });
         expect(reward.offTrack).toBeCloseTo(-5 * seconds);
         expect(reward.onTrack).toBe(0);
-        expect(reward.total).toBeCloseTo(Math.max(-10, reward.timing + reward.progress + reward.impact + reward.offTrack));
+        expect(reward.total).toBeCloseTo(Math.max(-10, reward.progress + reward.impact + reward.offTrack));
         sum += reward.offTrack;
     }
     expect(sum).toBeCloseTo(-5);
@@ -125,7 +125,6 @@ it.each([0.1, 0.2, 0.5, 1])('charges 5 reward per second at %s-second telemetry 
 
 it.each([0.1, 0.2, 0.5, 1])('earns 1 on-track reward per second at %s-second telemetry intervals', (seconds) => {
     const { observation } = trainingFixture();
-    // Hold the target on a constant-speed section to isolate the on-track reward.
     let before = { ...observation, offTrack: false, normalizedPosition: 0.4, speed: 80 };
     let sum = 0;
     for (let i = 0; i < Math.round(1 / seconds); i++) {
@@ -134,7 +133,7 @@ it.each([0.1, 0.2, 0.5, 1])('earns 1 on-track reward per second at %s-second tel
         const reward = drivingReward(before, after);
         expect(reward.onTrack).toBeCloseTo(seconds);
         expect(reward.offTrack).toBe(0);
-        expect(reward.total).toBeCloseTo(reward.timing + reward.progress + reward.impact + reward.onTrack);
+        expect(reward.total).toBeCloseTo(reward.progress + reward.impact + reward.onTrack);
         sum += reward.onTrack;
         before = after;
     }
@@ -177,11 +176,11 @@ it('stops charging on re-entry or unavailable detection', () => {
 it('caps the combined penalty at −10 while preserving each cost when blocked off track', () => {
     const { observation } = trainingFixture();
     const before = { ...observation, offTrack: true, speed: 0, localVelocity: [0, 0, 0] as [number, number, number] };
-    const after = { ...before, capturedAt: 2500, measuredAt: 2500 };
+    const after = { ...before, capturedAt: 2500, measuredAt: 2500, controls: { throttle: 1, brake: 0, steering: -1 } };
     const blockedMotion = { vertical: -2.55, horizontal: 0 };
     const reward = drivingReward(before, after, undefined, undefined, undefined, blockedMotion);
     expect(reward.offTrack).toBeCloseTo(-7.5);
-    expect(reward.timing).toBeCloseTo(-0.75);
+    expect(reward.steeringPedal).toBeCloseTo(-0.75);
     expect(reward.progress).toBeCloseTo(-0.375);
     expect(reward.blockedMotion).toEqual(blockedMotion);
     expect(reward.total).toBe(-10);

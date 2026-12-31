@@ -8,7 +8,7 @@ import { DrivingReference, inspectDrivingReference, normalizedAggression, Refere
 import { isDrivingVisionFrame, sameDrivingVisionLabels, type DrivingVisionFrame } from './driving-vision-frame';
 import { detectDrivingImpact, DrivingImpact, ImpactSample, IMPACT_PENALTY_WEIGHT } from './driving-impact';
 import type { CircuitMapDto } from 'views/circuit-maps/circuit-map-types';
-import { detectDrivingOffTrack, OFF_TRACK_PENALTY_PER_SECOND, ON_TRACK_REWARD_PER_SECOND } from './driving-off-track';
+import { OFF_TRACK_PENALTY_PER_SECOND, ON_TRACK_REWARD_PER_SECOND } from './driving-off-track';
 import { drivingCenterlineInput } from './driving-centerline';
 import type { ControllerAction } from './virtual-controller';
 import type { BlockedMotionPenalties } from './driving-blocked-motion';
@@ -225,7 +225,7 @@ function readPairedMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisi
         localVelocity: velocity as [number, number, number], yawRate: yawRate!,
         gForce: gForce as [number, number, number],
         reference, aggression, speedTargets,
-        offTrack: detectDrivingOffTrack(game, sample, circuitMap),
+        offTrack: null,
     } };
 }
 

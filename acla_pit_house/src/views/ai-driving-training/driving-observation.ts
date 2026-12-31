@@ -1,10 +1,10 @@
 import { ACC_STATUS } from 'data/live-analysis/live-map-data';
 import type { LiveTelemetrySnapshot } from 'views/live-session/live-telemetry-store';
 import { DEFAULT_DRIVING_CONFIG, drivingFeatureEncoding, drivingFeatureSizes } from './driving-model-config';
-import { DRIVING_REWARD } from './driving-reward-settings';
+import { DRIVING_REWARD, steeringPedalRate } from './driving-reward-settings';
 import type { TopLapReferenceEntry } from 'services/topLapReferenceService';
 import { selectLiveMapReference } from 'views/live-session/live-map-reference';
-import { DrivingReference, inspectDrivingReference, normalizedAggression, ReferenceSpeedTargets, referenceSpeedTargets } from './driving-reference';
+import { DrivingReference, inspectDrivingReference, normalizedAggression, referenceSpeedAt } from './driving-reference';
 import { isDrivingVisionFrame, sameDrivingVisionLabels, type DrivingVisionFrame } from './driving-vision-frame';
 import { detectDrivingImpact, DrivingImpact, ImpactSample, IMPACT_PENALTY_WEIGHT } from './driving-impact';
 import type { CircuitMapDto } from 'views/circuit-maps/circuit-map-types';
@@ -60,8 +60,9 @@ export interface DrivingObservation {
     rpm: number;
     controls: ControllerAction;
     reference: DrivingReference;
+    /** Driving caution, stored as the percentage of the full steering and pedal penalty. */
     aggression: number;
-    speedTargets: ReferenceSpeedTargets | null;
+    referenceSpeed: number | null;
     offTrack: boolean | null;
 }
 export type DrivingTelemetrySample = Pick<DrivingObservation, 'measuredAt' | 'session' | 'context' | 'normalizedPosition'
@@ -189,12 +190,10 @@ function readPairedMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisi
     const prepared = inspectDrivingReference(referenceLap, circuitMap);
     if (!prepared.reference) return { error: prepared.error };
     const reference = prepared.reference;
-    if (!finite(aggression) || aggression < 0 || aggression > 100) return { error: 'Driving aggression must be between 0 and 100.' };
-    const speedTargets = position === null ? null : referenceSpeedTargets(reference, position, aggression);
+    if (!finite(aggression) || aggression < 0 || aggression > 100) return { error: 'Driving caution must be between 0 and 100.' };
+    const referenceSpeed = position === null ? null : referenceSpeedAt(reference, position);
     // A cyclic encoding keeps the lap boundary continuous. A zero pair means progress is unavailable.
     const lapAngle = position === null ? null : (position % 1) * 2 * Math.PI;
-    // Reserve headroom for aggression to raise the target by up to 50%.
-    const encodeReferenceSpeed = (value: number | undefined) => finite(value) ? clamp(value / o.speedScale, 0, 1.5) : 0;
     const action = { throttle: controls[0]!, brake: controls[1]!, steering: controls[2]! };
     const sizes = drivingFeatureSizes(config);
     const centerline = position === null || !o.features.includes('centerline') ? null
@@ -209,8 +208,7 @@ function readPairedMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisi
         vision: [],
         centerline: centerline ?? new Array<number>(sizes.centerline).fill(0),
         aggression: [normalizedAggression(aggression)],
-        referenceSpeed: [encodeReferenceSpeed(speedTargets?.reference)],
-        targetSpeed: [encodeReferenceSpeed(speedTargets?.target)],
+        referenceSpeed: [referenceSpeed === null ? 0 : clamp(referenceSpeed / o.speedScale, 0, 1)],
     };
     return { observation: {
         capturedAt: frame.capturedAt,
@@ -224,23 +222,18 @@ function readPairedMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisi
         speed: speed!, gear: gear - 1, gearAvailable: gearAvailable(sample.Physics_gear), rpm, controls: action,
         localVelocity: velocity as [number, number, number], yawRate: yawRate!,
         gForce: gForce as [number, number, number],
-        reference, aggression, speedTargets,
+        reference, aggression, referenceSpeed,
         offTrack: detectDrivingOffTrack(game, sample, circuitMap),
     } };
 }
 
 export interface DrivingReward {
-    timing: number; progress: number; impact: number; blockedMotion: BlockedMotionPenalties; onTrack: number; offTrack: number;
-    steeringChange: number; pedalChange: number; highGearReverse: number; total: number;
+    progress: number; impact: number; blockedMotion: BlockedMotionPenalties; onTrack: number; offTrack: number;
+    steeringPedal: number; steeringChange: number; pedalChange: number; highGearReverse: number; total: number;
+    /** Recorded critics learn only measured outcomes, before the actor pays its own control costs. */
+    outcome: number;
     offTrackDetected: boolean | null;
     impactEstimate: DrivingImpact;
-    speedComparison: ReferenceSpeedTargets & { aggression: number;
-        /** Signed speed in km/h, with reverse motion scored as negative. */
-        measured: number;
-        /** Integrated speed gap used for scoring, in (km/h)·s. */
-        speedGapTime: number;
-        /** Change in signed speed over this transition, in m/s². */
-        measuredAcceleration: number; referenceAcceleration: number; targetAcceleration: number } | null;
 }
 
 export function longitudinalVelocity({ context, localVelocity }: DrivingObservationMetadata): number {
@@ -252,27 +245,6 @@ function signedSpeed(observation: DrivingObservationMetadata): number {
     return speed > 0 && (gear < 0 || longitudinalVelocity(observation) < 0) ? -speed : speed;
 }
 
-function compareReferenceSpeeds(previous: DrivingObservationMetadata, current: DrivingObservationMetadata,
-    positionChange: number, measuredSeconds: number): DrivingReward['speedComparison'] {
-    if (previous.normalizedPosition === null || current.normalizedPosition === null) return null;
-    // Keep both ends of the speed profile on the settings that produced the action.
-    const start = referenceSpeedTargets(previous.reference, previous.normalizedPosition, previous.aggression);
-    const speeds = referenceSpeedTargets(previous.reference, current.normalizedPosition, previous.aggression);
-    const previousSpeed = signedSpeed(previous), currentSpeed = signedSpeed(current);
-    const startError = previousSpeed - start.target, endError = currentSpeed - speeds.target;
-    const startGap = Math.abs(startError), endGap = Math.abs(endError);
-    // Integrate the linearly interpolated error, splitting it at any target crossing.
-    const averageGap = startError * endError < 0
-        ? (startGap ** 2 + endGap ** 2) / (2 * (startGap + endGap)) : (startGap + endGap) / 2;
-    const minimumGap = positionChange > 0 ? 0 : (start.target + speeds.target) / 2;
-    const accelerationScale = 3.6 * measuredSeconds;
-    return { ...speeds, measured: currentSpeed, aggression: previous.aggression,
-        speedGapTime: Math.max(averageGap, minimumGap) * measuredSeconds,
-        measuredAcceleration: (currentSpeed - previousSpeed) / accelerationScale,
-        referenceAcceleration: (speeds.reference - start.reference) / accelerationScale,
-        targetAcceleration: (speeds.target - start.target) / accelerationScale };
-}
-
 export function drivingReward(previous: DrivingObservationMetadata, current: DrivingObservationMetadata,
     config = DEFAULT_DRIVING_CONFIG, telemetryImpact?: DrivingImpact,
     controlChanges: ControlChanges = NO_CONTROL_CHANGES, blockedMotion: BlockedMotionPenalties = { vertical: 0, horizontal: 0 },
@@ -281,7 +253,7 @@ export function drivingReward(previous: DrivingObservationMetadata, current: Dri
     const dt = (current.capturedAt - previous.capturedAt) / 1000;
     if (dt <= 0 || dt > config.runtime.maxTransitionSeconds || previous.session !== current.session) throw new Error('Training transition crossed a session boundary or data gap.');
     const measuredSeconds = (current.measuredAt - previous.measuredAt) / 1000;
-    if (!Number.isFinite(measuredSeconds) || measuredSeconds <= 0) throw new Error('Speed timing requires fresh, increasing telemetry timestamps.');
+    if (!Number.isFinite(measuredSeconds) || measuredSeconds <= 0) throw new Error('Scoring requires fresh, increasing telemetry timestamps.');
     let positionChange = current.normalizedPosition === null || previous.normalizedPosition === null
         ? 0 : current.normalizedPosition - previous.normalizedPosition;
     if (positionChange < -0.5) positionChange += 1;
@@ -301,8 +273,6 @@ export function drivingReward(previous: DrivingObservationMetadata, current: Dri
     const progress = current.speed < 1 ? stationaryPenalty
         : currentSpeed < 0 ? Math.min(distanceReward, stationaryPenalty) : distanceReward;
     const penalty = (weight: number, amount: number) => weight > 0 && amount > 0 ? -weight * amount : 0;
-    const speedComparison = compareReferenceSpeeds(previous, current, positionChange, measuredSeconds);
-    const timing = penalty(r.timingWeight, speedComparison?.speedGapTime ?? 0);
     const impactSample = (observation: DrivingObservationMetadata): ImpactSample => ({ measuredAt: observation.measuredAt,
         velocity: [observation.localVelocity[0], longitudinalVelocity(observation)],
         steering: observation.controls.steering, brake: observation.controls.brake });
@@ -311,14 +281,16 @@ export function drivingReward(previous: DrivingObservationMetadata, current: Dri
     const offTrack = current.offTrack === true ? -OFF_TRACK_PENALTY_PER_SECOND * measuredSeconds : 0;
     // Reward confirmed on-track driving without paying the policy to park or reverse.
     const onTrack = current.offTrack === false && forwardProgress > 0 ? ON_TRACK_REWARD_PER_SECOND * measuredSeconds : 0;
+    const outcome = progress + impact + blockedMotion.vertical + blockedMotion.horizontal + onTrack + offTrack;
+    const { steering, brake, throttle } = current.controls;
+    const steeringPedal = penalty(steeringPedalRate(previous.aggression), Math.abs(steering) * Math.max(brake, throttle) * measuredSeconds);
     const steeringChange = penalty(r.steeringChangeWeight, controlChanges.steering);
     const pedalChange = penalty(r.pedalChangeWeight, controlChanges.pedal);
     const highGearReverse = highGearReverseCost > 0 ? -highGearReverseCost : 0;
-    return { timing, progress, impact, impactEstimate, blockedMotion, onTrack, offTrack,
-        steeringChange, pedalChange, highGearReverse,
+    return { progress, impact, impactEstimate, blockedMotion, onTrack, offTrack,
+        steeringPedal, steeringChange, pedalChange, highGearReverse,
         offTrackDetected: current.offTrack,
-        speedComparison,
-        total: clamp(timing + progress + impact + blockedMotion.vertical + blockedMotion.horizontal
-            + onTrack + offTrack + steeringChange + pedalChange + highGearReverse,
+        outcome: clamp(outcome, -r.totalLimit, r.totalLimit),
+        total: clamp(outcome + steeringPedal + steeringChange + pedalChange + highGearReverse,
             -r.totalLimit, r.totalLimit) };
 }

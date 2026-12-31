@@ -160,11 +160,7 @@ export default function LiveAnalysisSessionRecording({ recorderHostId }: LiveAna
                 ? await ctx.startRecordingSession(sessionGame, stopVideo)
                 : await ctx.startRecordingSession(sessionGame);
             if (!result.ok) {
-                if (result.error.type === 'unsupported-recording-game') {
-                    setRecordingUnavailable('Live recording for this simulator is coming soon.');
-                } else {
-                    setRecordingUnavailable(result.error.message);
-                }
+                setRecordingUnavailable(result.error.message);
             } else {
                 ctx.setRecordingMetadata(metadata);
             }

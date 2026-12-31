@@ -112,8 +112,8 @@ it('uses each capture’s lap progress to encode its own centerline window', () 
     expect(input.features.slice(offset, offset + 300)).toEqual(expectedBefore);
     expect(input.features.slice(drivingPolicyInputs(config) + offset, drivingPolicyInputs(config) + offset + 300)).toEqual(expectedAfter);
     expect(drivingFeatureSizes(config).centerline).toBe(300);
-    expect(drivingObservationInputs(config)).toBe(366);
-    expect(drivingPolicyInputs(config)).toBe(624);
+    expect(drivingObservationInputs(config)).toBe(365);
+    expect(drivingPolicyInputs(config)).toBe(623);
 });
 
 it('uses the same centerline window at different recorded speeds', () => {

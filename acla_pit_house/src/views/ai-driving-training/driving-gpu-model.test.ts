@@ -429,8 +429,9 @@ it('splits IQL projections at the GPU binding limit while keeping one optimizer 
     expect(groups('sacTargetUpdate')).toEqual([1]);
 });
 
-it.each(['qr-sac', 'iql'] as const)('packs discounted reverse costs from each measured gear for the %s actor', async method => {
+it.each(['qr-sac', 'iql'] as const)('packs the current overlap rate and discounted reverse costs for the %s actor', async method => {
     const { model, input, device, config, compute } = await setup({ features: ['vision', 'gear', 'centerline'] });
+    config.aggression = 75;
     config.recordedGpuBatchSize = 2;
     const times = config.actions.planTimesSeconds;
     const sample = (gears: (number | undefined)[]) => {
@@ -458,8 +459,8 @@ it.each(['qr-sac', 'iql'] as const)('packs discounted reverse costs from each me
     const { discount, discountIntervalSeconds } = config.learning;
     const cost = (time: number) => 0.1 * discount ** (time / discountIntervalSeconds);
     expect(device.queue.writeBuffer).toHaveBeenCalledWith(origins, 0, new Float32Array([
-        0, 0, short.plan.length, cost(0), 0, 0, 0, cost(times[4]), ...Array(times.length - short.plan.length).fill(0),
-        0, 0, full.plan.length, ...Array(times.length - 1).fill(0), cost(times[times.length - 1]),
+        0, 0, short.plan.length, 0.75, cost(0), 0, 0, 0, cost(times[4]), ...Array(times.length - short.plan.length).fill(0),
+        0, 0, full.plan.length, 0.75, ...Array(times.length - 1).fill(0), cost(times[times.length - 1]),
     ]));
 });
 
@@ -504,7 +505,7 @@ it('uses recorded returns and a single actor plan for IQL without drawing random
     const actor = bindings('iqlActorGradient');
     expect(actor.slice(0, 4)).toEqual([online, policy, bindings('iqlDeltas')[3], bindings('recordedPlanHiddenGradient')[2]]);
     const origins = device.queue.writeBuffer.mock.calls.find(([buffer]) => buffer === actor[4])[2];
-    expect([origins[2], origins[3 + plan.length + 2]]).toEqual([2, plan.length]);
+    expect([origins[2], origins[4 + plan.length + 2]]).toEqual([2, plan.length]);
     const timing = device.queue.writeBuffer.mock.calls.find(([buffer]) => buffer === actor[5])[2];
     expect(Array.from(timing.slice(0, 2))).toEqual([100, 1]);
     expect(timing[2 * plan.length - 1]).toBeCloseTo(config.learning.discount ** (5 / config.learning.discountIntervalSeconds));

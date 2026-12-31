@@ -1,4 +1,10 @@
-export type CircuitMapGame = 'acc' | 'iracing';
+export const CIRCUIT_MAP_GAMES = [
+    { value: 'acc', label: 'ACC' },
+    { value: 'ac', label: 'Assetto Corsa' },
+    { value: 'iracing', label: 'iRacing' }
+] as const;
+
+export type CircuitMapGame = (typeof CIRCUIT_MAP_GAMES)[number]['value'];
 
 export type CircuitMapCaptureMode = 'left_boundary' | 'middle_line' | 'right_boundary' | 'pit_lane';
 
@@ -6,11 +12,6 @@ export type FutureCircuitMapCaptureMode =
     | 'racing_line'
     | 'sector_marker'
     | 'start_finish';
-
-export const CIRCUIT_MAP_GAMES: { value: CircuitMapGame; label: string }[] = [
-    { value: 'acc', label: 'ACC' },
-    { value: 'iracing', label: 'iRacing' }
-];
 
 export const CIRCUIT_MAP_CAPTURE_MODES: { value: CircuitMapCaptureMode; label: string }[] = [
     { value: 'left_boundary', label: 'Left Boundary' },

@@ -1,7 +1,7 @@
 'use strict';
 
 const path = require('path');
-const { isRegularFile } = require('../acc/acc-reader-config');
+const { isRegularFile } = require('../python-reader-config');
 const { recordingStartFailure } = require('../../recording-protocol');
 
 function getReaderLaunchConfig({ app, readerEntryPath, env = process.env, platform = process.platform, resourcesPath = process.resourcesPath } = {}) {

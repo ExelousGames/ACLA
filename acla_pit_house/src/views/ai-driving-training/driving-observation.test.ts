@@ -1,15 +1,12 @@
 import { drivingControllerAction, drivingReward, encodeDrivingAction, NEUTRAL, readDrivingObservation } from './driving-observation';
 import { DrivingControlChanges } from './driving-control-changes';
-import { circuitMapFixture, brakingFixtureSpeed, brakingReferenceFixture, trainingFixture } from './training-fixtures';
-import { referenceSpeedTargets } from './driving-reference';
+import { circuitMapFixture, trainingFixture } from './training-fixtures';
 import { getLiveMapReferenceLine } from 'views/live-session/live-map-reference';
 import { DrivingMemory } from './driving-memory';
 import { cloneConfig, drivingFeatureSizes } from './driving-model-config';
 import { IMPACT_PENALTY_WEIGHT } from './driving-impact';
-import { DRIVING_REWARD } from './driving-reward-settings';
 import { drivingVisionInputs } from './driving-vision-frame';
 
-const { timingWeight } = DRIVING_REWARD;
 const { AccAdapter } = require('../../../electron/recording/readers/acc/acc-adapter');
 
 it('keeps the model gear target and physical shift buttons on their respective sides of the controller boundary', () => {
@@ -48,7 +45,6 @@ it.each(['missing', 'distant', 'invalid', 'mismatched'])(
         expect(reward).toEqual(drivingReward(before, expected));
         expect(reward).not.toHaveProperty('line');
         expect(reward).not.toHaveProperty('approach');
-        expect(reward.timing).toBeCloseTo(-timingWeight * 1.48, 6);
     });
 
 describe('steering-change reward', () => {
@@ -57,7 +53,7 @@ describe('steering-change reward', () => {
         const before = { ...observation, controls: { ...NEUTRAL, steering } };
         const reward = drivingReward(before, { ...before, capturedAt: 1200, measuredAt: 1200 });
         expect(reward.steeringChange).toBe(0);
-        expect(reward.total).toBeCloseTo(reward.timing + reward.progress + reward.impact + reward.onTrack + reward.offTrack);
+        expect(reward.total).toBeCloseTo(reward.steeringPedal + reward.progress + reward.impact + reward.onTrack + reward.offTrack);
     });
 
     it.each([[-0.4, 0.4], [0.4, -0.4], [0, 0.8]])('allows an initial steering movement from %s to %s', (from, to) => {
@@ -66,7 +62,7 @@ describe('steering-change reward', () => {
         const after = { ...before, capturedAt: 1200, measuredAt: 1200, controls: { ...NEUTRAL, steering: to } };
         const reward = drivingReward(before, after);
         expect(reward.steeringChange).toBe(0);
-        expect(reward.total).toBeCloseTo(reward.timing + reward.progress + reward.impact + reward.onTrack + reward.offTrack);
+        expect(reward.total).toBeCloseTo(reward.steeringPedal + reward.progress + reward.impact + reward.onTrack + reward.offTrack);
     });
 
     it('charges intermediate steering reversals even when telemetry endpoints match', () => {
@@ -150,7 +146,7 @@ describe('impact reward', () => {
                 const reward = drivingReward(before, after);
                 expect(reward.impactEstimate.detected).toBe(true);
                 expect(reward.impact).toBeLessThan(0);
-                expect(reward.total).toBeCloseTo(reward.timing + reward.progress + reward.impact);
+                expect(reward.total).toBeCloseTo(reward.steeringPedal + reward.progress + reward.impact);
                 expect(drivingReward(after, { ...after, capturedAt: 1200, measuredAt: 1200 }).impact).toBe(0);
             }
         }
@@ -166,7 +162,7 @@ describe('impact reward', () => {
         expect(reward.impactEstimate.detected).toBe(true);
         expect(reward.impact).toBeLessThan(-0.25);
         expect(reward.impact).toBeGreaterThan(-1);
-        expect(reward.total).toBeCloseTo(reward.timing + reward.progress + reward.impact);
+        expect(reward.total).toBeCloseTo(reward.steeringPedal + reward.progress + reward.impact);
         expect(drivingReward(before, { ...after, controls: { ...after.controls, brake: 0.5 } }).impact).toBe(0);
         expect(drivingReward(after, { ...after, capturedAt: 1700, measuredAt: 1700 }).impact).toBe(0);
     });
@@ -182,7 +178,7 @@ describe('impact reward', () => {
         expect(small.impact).toBeLessThan(-0.3);
         expect(larger.impact).toBeLessThan(-1.5);
         expect(larger.impact).toBeLessThan(small.impact);
-        expect(small.total).toBeCloseTo(small.timing + small.progress + small.impact);
+        expect(small.total).toBeCloseTo(small.progress + small.impact);
         expect(drivingReward(after, { ...after, capturedAt: 1200, measuredAt: 1200 }).impact).toBe(0);
     });
 
@@ -195,7 +191,7 @@ describe('impact reward', () => {
         const reward = drivingReward(before, after);
         expect(reward.impactEstimate).toMatchObject({ available: true, detected: true, confidence: 1, severity: 1 });
         expect(reward.impact).toBe(-IMPACT_PENALTY_WEIGHT);
-        expect(reward.total).toBeCloseTo(reward.timing + reward.progress + reward.impact);
+        expect(reward.total).toBeCloseTo(reward.steeringPedal + reward.progress + reward.impact);
         const bump = { ...after, localVelocity: (game === 'iracing' ? [0, 20, 30] : [0, 30, 20]) as [number, number, number] };
         expect(drivingReward(before, bump).impact).toBe(0);
         // The same collision with different image timing has the same impact estimate.
@@ -224,7 +220,7 @@ describe('impact reward', () => {
 
 it('uses telemetry and the encoded segmentation and depth from the capture time', () => {
     const { live, vision, referenceLap, observation } = trainingFixture();
-    expect(observation.features).toHaveLength(366);
+    expect(observation.features).toHaveLength(365);
     expect(observation).toMatchObject({ gear: 3, rpm: 6000 });
     expect(observation.features.slice(57, 59)).toEqual([3 / 8, 6000 / 20000]);
     expect(observation.vision).toBe(vision.vision);
@@ -477,27 +473,27 @@ it.each([['acc', undefined], ['acc', NaN], ['acc', 0.8], ['iracing', undefined],
         live.game = vision.telemetry!.game = referenceLap.game = game;
         const map = circuitMapFixture(referenceLap);
         const config = cloneConfig();
-        const lapFeatures = ['position', 'referenceSpeed', 'targetSpeed', 'centerline'];
+        const lapFeatures = ['position', 'referenceSpeed', 'centerline'];
         config.observation.features = [...lapFeatures, ...config.observation.features.filter((name) => !lapFeatures.includes(name))];
         const width = drivingFeatureSizes(config).centerline;
         const before = readDrivingObservation(live, vision, referenceLap, 50, 1000, config, map).observation!;
         live.currentTelemetry.Graphics_normalized_car_position = position;
         const read = readDrivingObservation(live, vision, referenceLap, 50, 1000, config, map);
         const after = read.observation!;
-        expect(after.features.slice(width + 4)).toEqual(before.features.slice(width + 4));
+        expect(after.features.slice(width + 3)).toEqual(before.features.slice(width + 3));
         expect(after.normalizedPosition).toBe(position === 0.8 ? position : null);
         expect(read.telemetry?.normalizedPosition).toBe(after.normalizedPosition);
         expect(after.centerlineAvailable).toBe(after.normalizedPosition !== null);
         if (after.normalizedPosition === null) {
-            expect(after.features.slice(0, width + 4)).toEqual(new Array(width + 4).fill(0));
-            expect(after.speedTargets).toBeNull();
+            expect(after.features.slice(0, width + 3)).toEqual(new Array(width + 3).fill(0));
+            expect(after.referenceSpeed).toBeNull();
             const reward = drivingReward(before, { ...after, capturedAt: 1200, measuredAt: 1200 });
-            expect(reward).toMatchObject({ timing: 0, progress: 0, speedComparison: null });
+            expect(reward).toMatchObject({ steeringPedal: 0, progress: 0 });
             expect(Number.isFinite(reward.total)).toBe(true);
         } else {
             expect(after.features[0]).toBeCloseTo(Math.sin(1.6 * Math.PI));
             expect(after.features[1]).toBeCloseTo(Math.cos(1.6 * Math.PI));
-            expect(after.features.slice(4, width + 4)).not.toEqual(before.features.slice(4, width + 4));
+            expect(after.features.slice(3, width + 3)).not.toEqual(before.features.slice(3, width + 3));
         }
     });
 
@@ -605,7 +601,7 @@ describe('normalized position progress reward', () => {
         const after = { ...before, capturedAt: 1200, measuredAt: 1200, speed };
         const reward = drivingReward(before, after);
         expect(reward.progress).toBeCloseTo(-0.05);
-        expect(reward.total).toBe(reward.progress + reward.timing);
+        expect(reward.total).toBe(reward.progress);
         expect(drivingReward(before, { ...after, capturedAt: 1400 }).progress).toBe(reward.progress);
         expect(drivingReward(before, { ...after, capturedAt: 1400, measuredAt: 1400 }).progress)
             .toBeCloseTo(reward.progress * 2);
@@ -626,7 +622,7 @@ describe('normalized position progress reward', () => {
         const after = { ...before, capturedAt: 1200, measuredAt: 1200, speed };
         const reward = drivingReward(before, after);
         expect(reward.progress).toBe(0);
-        expect(reward.total).toBe(reward.timing);
+        expect(reward.total).toBe(0);
         expect(drivingReward(before, { ...after, normalizedPosition: 0.252 }).progress).toBeCloseTo(0.025);
         expect(drivingReward(before, { ...after, normalizedPosition: 0.248 }).progress).toBeCloseTo(-0.025);
     });
@@ -641,7 +637,7 @@ describe('normalized position progress reward', () => {
         const before = trainingFixture().observation;
         const reward = drivingReward(before, { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.248, gear });
         expect(reward.progress).toBeLessThan(0);
-        expect(reward.total).toBe(reward.progress + reward.timing);
+        expect(reward.total).toBe(reward.progress);
         expect(drivingReward(before, { ...before, capturedAt: 1200, measuredAt: 1200,
             normalizedPosition: 0.248, gear, speed: 0 }).progress).toBeCloseTo(-0.05);
     });
@@ -657,7 +653,7 @@ it('does not reduce reward for repeated yaw-rate reversals', () => {
         const steady = drivingReward({ ...frames[i - 1], yawRate: 0.3 }, { ...frames[i], yawRate: 0.3 });
         expect(reward).toEqual(steady);
         expect(reward).not.toHaveProperty('instability');
-        expect(reward.total).toBeCloseTo(reward.timing + reward.progress + reward.onTrack);
+        expect(reward.total).toBeCloseTo(reward.progress + reward.onTrack);
     }
 });
 
@@ -686,181 +682,53 @@ it('uses the brake as the signed pedal value during overlapping inputs', () => {
     expect(movement.record(releasingBrake, holdingBrake, 100).pedal).toBeCloseTo(0.25 ** 2);
 });
 
-it.each([
-    ['coasting', NEUTRAL, NEUTRAL],
-    ['holding throttle', { ...NEUTRAL, throttle: 0.7 }, { ...NEUTRAL, throttle: 0.7 }],
-    ['holding brake', { ...NEUTRAL, brake: 0.4 }, { ...NEUTRAL, brake: 0.4 }],
-    ['steering only', { ...NEUTRAL, throttle: 0.7 }, { ...NEUTRAL, throttle: 0.7, steering: 0.5 }],
-    ['shifting only', { ...NEUTRAL, throttle: 0.7 }, { ...NEUTRAL, throttle: 0.7, shiftUp: true }],
-] as const)('scores measured speed and speed changes while %s', (_label, previousControls, controls) => {
-    const { observation } = trainingFixture();
-    const before = { ...observation, speed: 100, controls: previousControls };
-    for (const speed of [99.2, 200]) {
-        const after = { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.252, speed, controls };
-        const reward = drivingReward(before, after);
-        if (speed === 99.2) expect(reward.timing).toBeCloseTo(0);
-        else expect(reward.timing).toBeLessThan(0);
-        expect(reward.steeringChange).toBe(0);
-        expect(reward.pedalChange).toBe(0);
-    }
-});
-
-it.each([
-    ['pressing throttle', NEUTRAL, { ...NEUTRAL, throttle: 0.7 }],
-    ['releasing throttle', { ...NEUTRAL, throttle: 0.7 }, NEUTRAL],
-    ['pressing brake', NEUTRAL, { ...NEUTRAL, brake: 0.4 }],
-    ['releasing brake', { ...NEUTRAL, brake: 0.4 }, NEUTRAL],
-    ['changing both pedals', { ...NEUTRAL, throttle: 0.7 }, { ...NEUTRAL, brake: 0.4 }],
-] as const)('scores timing when %s', (_label, previousControls, controls) => {
-    const { observation } = trainingFixture();
-    const before = { ...observation, speed: 100, controls: previousControls };
-    const after = { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.252, speed: 99.2, controls };
-    expect(drivingReward(before, after).timing).toBeCloseTo(0);
-    expect(drivingReward(before, { ...after, speed: 200 }).timing).toBeLessThan(0);
-});
-
-it('rewards the reference speed profile instead of simply driving faster', () => {
-    const { observation } = trainingFixture();
-    const before = { ...observation, speed: 100 };
-    const after = { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.252, controls: NEUTRAL };
-    const matched = drivingReward(before, { ...after, speed: 99.2 });
-    const fast = drivingReward(before, { ...after, speed: 200 });
-    expect(matched.timing).toBeCloseTo(0);
-    expect(fast.timing).toBeLessThan(0);
-    expect(fast.total).toBeLessThan(matched.total);
-    expect(fast).not.toHaveProperty('speed');
-    expect(fast).not.toHaveProperty('referencePedal');
-});
-
-describe('speed gap over time', () => {
-    const { observation } = trainingFixture();
-    const frame = (speed: number, at = 1000, position = 0.4 + (at - 1000) / 100000) => ({
-        ...observation, speed, normalizedPosition: position, capturedAt: at, measuredAt: at,
-    });
-
-    it.each([0.398, 0.4])('keeps at least the standstill speed cost without forward progress to %s', (position) => {
-        const stopped = drivingReward(frame(0), frame(0, 1200, position));
-        expect(stopped.timing).toBeCloseTo(-timingWeight * 16, 6);
-        expect(stopped.total).toBeCloseTo(stopped.timing - 0.05, 6);
-        for (const speed of [60, 100]) {
-            const approaching = drivingReward(frame(speed), frame(80, 1200, position));
-            expect(approaching.speedComparison!.measured).toBe(80);
-            expect(approaching.speedComparison!.speedGapTime).toBeCloseTo(16);
-            expect(approaching.timing).toBeCloseTo(stopped.timing);
-            expect(drivingReward(frame(speed), frame(80, 1200)).timing).toBeCloseTo(-timingWeight * 2, 6);
-        }
-        expect(drivingReward(frame(200), frame(200, 1200, position)).timing).toBeCloseTo(-timingWeight * 24, 6);
-    });
-
-    it('allows speed-matching credit across start/finish in the forward direction', () => {
-        const forward = drivingReward(frame(120, 1000, 0.999), frame(120, 1200, 0.001));
-        const backward = drivingReward(frame(120, 1000, 0.001), frame(120, 1200, 0.999));
-        expect(forward.timing).toBeCloseTo(0);
-        expect(backward.timing).toBeCloseTo(-timingWeight * 24, 6);
-    });
-
-    it.each(['acc', 'iracing'])('scores backward motion below standing still in %s', (game) => {
-        const stopped = { ...frame(0), context: { ...observation.context, game }, offTrack: false,
-            localVelocity: [0, 0, 0] as [number, number, number] };
-        const next = { capturedAt: 1200, measuredAt: 1200 };
-        const idle = drivingReward(stopped, { ...stopped, ...next });
-        for (const speed of [2, 80]) {
-            const localVelocity: [number, number, number] = game === 'iracing' ? [0, 0, -speed / 3.6] : [0, -speed / 3.6, 0];
-            const backward = { ...stopped, speed, localVelocity, gear: 0 };
-            const reverse = drivingReward(backward, { ...backward, ...next, normalizedPosition: 0.401 });
-            expect(reverse.speedComparison!.measured).toBe(-speed);
-            expect(reverse.speedComparison!.speedGapTime).toBeCloseTo((80 + speed) * 0.2);
-            expect(reverse.timing).toBeLessThan(idle.timing);
-            expect(reverse.progress).toBeCloseTo(idle.progress);
-            expect(reverse.onTrack).toBe(0);
-            expect(reverse.total).toBeLessThan(idle.total);
+describe('steering and pedal overlap', () => {
+    it.each([[0, 0], [25, 0.02], [50, 0.04], [75, 0.06], [100, 0.08]])('scores either pedal and steering direction at %s%% caution', (caution, cost) => {
+        const { observation: before } = trainingFixture(1000, caution);
+        for (const steering of [-0.5, 0.5]) {
+            for (const pedal of ['throttle', 'brake']) {
+                const controls = { ...NEUTRAL, steering, [pedal]: 0.8 };
+                const after = { ...before, capturedAt: 1400, measuredAt: 1200, normalizedPosition: 0.252, controls };
+                const reward = drivingReward(before, after);
+                expect(reward.steeringPedal).toBeCloseTo(-cost, 10);
+                expect(reward.total).toBeCloseTo(reward.progress - cost, 10);
+                expect(reward.outcome).toBe(reward.progress);
+                expect(drivingReward(before, { ...after, speed: 200 })).toEqual(reward);
+            }
         }
     });
 
-    it('uses the direction of each speed measurement across a gear change', () => {
-        const before = { ...frame(10), gear: -1, localVelocity: [0, 0, 0] as [number, number, number] };
-        const reward = drivingReward(before, frame(10, 1200));
-        expect(reward.speedComparison!.measured).toBe(10);
-        expect(reward.speedComparison!.speedGapTime).toBeCloseTo(16);
-        expect(reward.speedComparison!.measuredAcceleration).toBeCloseTo(20 / (3.6 * 0.2));
-    });
+    it.each([{ ...NEUTRAL, steering: -1 }, { ...NEUTRAL, throttle: 1 }, { ...NEUTRAL, brake: 1 }])(
+        'leaves isolated controls free at maximum caution %j', controls => {
+            const { observation } = trainingFixture(1000, 100);
+            const reward = drivingReward(observation, { ...observation, capturedAt: 1200, measuredAt: 1200, controls });
+            expect(reward.steeringPedal).toBe(0);
+            expect(reward.total).toBe(0);
+        });
 
-    it.each([-1, 1])('scales linearly with time and gap on side %s of the target', (side) => {
-        const before = frame(80 + side * 20);
-        const after = frame(before.speed, 1200);
-        const later = frame(before.speed, 1400);
-        const cost = drivingReward(before, after);
-        expect(cost.speedComparison!.speedGapTime).toBeCloseTo(4);
-        expect(cost.timing).toBeCloseTo(-timingWeight * 4, 6);
-        expect(drivingReward(after, later).timing).toBeCloseTo(cost.timing);
-        expect(drivingReward(before, later).timing).toBeCloseTo(cost.timing * 2);
-        expect(drivingReward(before, { ...after, measuredAt: 1400 }).timing).toBeCloseTo(cost.timing * 2);
-        expect(drivingReward(before, { ...after, capturedAt: 1400 }).timing).toBe(cost.timing);
-        expect(drivingReward(frame(80 + side * 10), frame(80 + side * 10, 1200)).timing).toBeCloseTo(cost.timing / 2);
-        expect(drivingReward(frame(80), frame(80, 1200)).timing).toBe(0);
-        expect(drivingReward(before, { ...after, normalizedPosition: 0.41 }).timing).toBe(cost.timing);
-    });
-
-    it.each([-1, 1])('scores reaching the target early higher and leaving early lower on side %s', (side) => {
-        const goal = 80, away = goal + side * 20;
-        const accumulated = (first: number, middle: number, last: number) => {
-            const start = frame(first), half = frame(middle, 1200), end = frame(last, 1400);
-            return drivingReward(start, half).timing + drivingReward(half, end).timing;
-        };
-        expect(accumulated(away, goal, goal)).toBeGreaterThan(accumulated(away, away, goal));
-        expect(accumulated(goal, away, away)).toBeLessThan(accumulated(goal, goal, away));
-        expect(accumulated(goal, goal + side * 5, away)).toBeLessThan(accumulated(goal, goal + side, away));
-        expect(accumulated(away, away, away)).toBeLessThan(accumulated(away, goal, goal));
-    });
-
-    it('accounts for both sides of a target crossing and preserves the cost when subdivided', () => {
-        const before = frame(70), middle = frame(80, 1100), after = frame(100, 1300);
-        const whole = drivingReward(before, after);
-        expect(whole.speedComparison!.speedGapTime).toBeCloseTo(2.5);
-        expect(whole.timing).toBeCloseTo(-timingWeight * 2.5, 6);
-        expect(drivingReward(before, middle).timing + drivingReward(middle, after).timing).toBeCloseTo(whole.timing, 6);
-        expect(whole.timing).toBeLessThan(drivingReward(before, frame(80, 1300)).timing);
-    });
-
-    it.each([60, 100])('scores staying on track at %s km/h higher than leaving the track at the 80 km/h target', (speed) => {
-        const onTrack = drivingReward(frame(speed), { ...frame(speed, 1100), offTrack: false });
-        const offTrack = drivingReward(frame(80), { ...frame(80, 1100), offTrack: true });
-        expect(onTrack.timing).toBeCloseTo(-timingWeight * 2, 6);
-        expect(onTrack.onTrack).toBeCloseTo(0.1);
-        expect(offTrack.timing).toBe(0);
-        expect(offTrack.offTrack).toBeCloseTo(-0.5);
-        expect(onTrack.progress).toBe(offTrack.progress);
-        expect(onTrack.total).toBeGreaterThan(offTrack.total);
+    it('uses the stronger pedal without cancelling or double charging simultaneous inputs', () => {
+        const { observation } = trainingFixture(1000, 100);
+        const controls = { steering: 0.5, throttle: 0.75, brake: 0.25 };
+        const after = { ...observation, capturedAt: 1200, measuredAt: 1200, controls };
+        expect(drivingReward(observation, after).steeringPedal).toBeCloseTo(-0.075);
     });
 });
 
-it('measures acceleration over the telemetry interval even when camera timing differs', () => {
-    const { observation } = trainingFixture();
-    const before = { ...observation, speed: 100, measuredAt: 900 };
-    const after = { ...before, capturedAt: 1200, measuredAt: 1100, normalizedPosition: 0.252, speed: 99.2, controls: NEUTRAL };
-    const reward = drivingReward(before, after);
-    expect(reward.speedComparison!.measuredAcceleration).toBeCloseTo(-0.8 / (3.6 * 0.2));
-    expect(reward.speedComparison!.targetAcceleration).toBeCloseTo(reward.speedComparison!.measuredAcceleration);
-    const delayedCapture = drivingReward(before, { ...after, capturedAt: 1400 });
-    expect(delayedCapture.speedComparison).toEqual(reward.speedComparison);
-    expect(delayedCapture.timing).toBe(reward.timing);
-});
-
-it.each([900, 1000, NaN])('rejects repeated, reversed or invalid speed timestamps: %s', (measuredAt) => {
+it.each([900, 1000, NaN])('rejects repeated, reversed or invalid telemetry timestamps: %s', (measuredAt) => {
     const { observation } = trainingFixture();
     expect(() => drivingReward(observation, { ...observation, capturedAt: 1200, measuredAt })).toThrow(/telemetry timestamps/);
 });
 
-it('preserves the speed gap cost and progress when the same trajectory is sampled twice as often', () => {
+it('preserves the overlap cost and progress when the same trajectory is sampled twice as often', () => {
     const { observation } = trainingFixture();
-    const before = { ...observation, normalizedPosition: 0.05, speed: 80 };
-    const middle = { ...before, capturedAt: 1100, measuredAt: 1100, normalizedPosition: 0.051, speed: 80.5, controls: { ...before.controls, throttle: 0.4 } };
-    const after = { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.052, speed: 81, controls: { ...before.controls, throttle: 0.5 } };
+    const before = { ...observation, normalizedPosition: 0.05, controls: { ...NEUTRAL, throttle: 0.5, steering: -0.4 } };
+    const middle = { ...before, capturedAt: 1100, measuredAt: 1100, normalizedPosition: 0.051 };
+    const after = { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.052 };
     const whole = drivingReward(before, after);
     const first = drivingReward(before, middle);
     const second = drivingReward(middle, after);
-    expect(whole.timing).toBeCloseTo(-timingWeight * 7.9, 6);
-    expect(first.timing + second.timing).toBeCloseTo(whole.timing, 6);
+    expect(whole.steeringPedal).toBeCloseTo(-0.02, 6);
+    expect(first.steeringPedal + second.steeringPedal).toBeCloseTo(whole.steeringPedal, 6);
     expect(first.progress + second.progress).toBeCloseTo(whole.progress);
 });
 
@@ -870,32 +738,29 @@ it('does not reward parking or reverse progress and handles the lap boundary', (
     expect(drivingReward(before, { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.249 }).total).toBeLessThan(0);
     const wrapped = drivingReward({ ...before, normalizedPosition: 0.999 },
         { ...before, normalizedPosition: 0.001, capturedAt: 1200, measuredAt: 1200, controls: NEUTRAL });
-    expect(wrapped.timing).toBeLessThan(0); // Forward crossing still scores the outstanding speed gap.
     const reverseWrapped = drivingReward({ ...before, normalizedPosition: 0.001 },
         { ...before, normalizedPosition: 0.999, capturedAt: 1200, measuredAt: 1200, controls: NEUTRAL });
-    expect(reverseWrapped.timing).toBeLessThan(0);
     expect(wrapped.progress).toBeGreaterThan(0);
     expect(reverseWrapped.progress).toBeCloseTo(-wrapped.progress);
-    expect(reverseWrapped.total).toBeCloseTo(reverseWrapped.progress + reverseWrapped.timing + reverseWrapped.pedalChange);
+    expect(reverseWrapped.total).toBeCloseTo(reverseWrapped.progress);
     expect(() => drivingReward(before, { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.7 })).toThrow(/jumped/);
 });
 
-it.each([0, 50, 100])('encodes aggression and both speed targets at aggression %s', (aggression) => {
+it.each([0, 50, 100])('changes only the aggression input and leaves the recorded speed unchanged at %s', (aggression) => {
     const { live, vision, referenceLap } = trainingFixture();
     const config = cloneConfig();
     config.observation.speedScale = 125;
     const map = circuitMapFixture(referenceLap);
     const baseline = readDrivingObservation(live, vision, referenceLap, 50, 1000, config, map).observation!;
     const next = readDrivingObservation(live, vision, referenceLap, aggression, 1000, config, map).observation!;
-    const target = aggression === 100 ? 150 : 100;
-    expect(next.features.slice(0, -3)).toEqual(baseline.features.slice(0, -3));
-    expect(next.features.slice(-3)[0]).toBe((aggression - 50) / 50);
-    expect(next.features.slice(-2)).toEqual([100 / 125, target / 125]);
-    expect(next.speedTargets).toEqual({ reference: 100, target });
+    expect(config.observation.features).not.toContain('targetSpeed');
+    expect(next.features.slice(0, -2)).toEqual(baseline.features.slice(0, -2));
+    expect(next.features.slice(-2)).toEqual([(aggression - 50) / 50, 100 / 125]);
+    expect(next.referenceSpeed).toBe(100);
     expect(next).not.toHaveProperty('pedals');
 });
 
-it('requires a usable selected reference for speed targets without a paired position estimate', () => {
+it('requires a usable selected speed reference without a paired position estimate', () => {
     const { live, vision, referenceLap } = trainingFixture();
     expect(readDrivingObservation(live, vision, null, 50, 1000).error).toMatch(/reference lap/);
     expect(readDrivingObservation(live, vision, { ...referenceLap, target_features: [] }, 50, 1000, undefined, circuitMapFixture({ ...referenceLap, target_features: [] })).error).toMatch(/missing raw X coordinates, raw Y coordinates, raw Z coordinates, speed/);
@@ -921,118 +786,4 @@ it('allows a drawable reference lap with different recorded start and finish coo
     vision.position!.referenceLap = lap;
     expect(getLiveMapReferenceLine(lap)).toHaveLength(lap.x.length);
     expect(readDrivingObservation(live, vision, lap, 50, 1000, undefined, circuitMapFixture(lap)).observation).toBeDefined();
-});
-
-it('scores measured speed and acceleration independently of capped progress and pedals', () => {
-    const { observation } = trainingFixture();
-    const before = { ...observation, speed: 100 };
-    const position = 0.28;
-    const target = referenceSpeedTargets(before.reference, position, before.aggression).target;
-    const after = { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: position, speed: target, controls: NEUTRAL };
-    const matched = drivingReward(before, after);
-    const mismatched = drivingReward(before, { ...after, speed: before.speed });
-    expect(matched.timing).toBeCloseTo(0);
-    expect(matched.timing).toBeGreaterThan(mismatched.timing);
-    expect(matched.speedComparison!.target).toEqual(target);
-    expect(matched.speedComparison!.measured).toEqual(target);
-    expect(matched.speedComparison!.measuredAcceleration).toBeCloseTo(-12 / (3.6 * 0.2));
-    expect(matched.speedComparison!.targetAcceleration).toBeCloseTo(matched.speedComparison!.measuredAcceleration);
-    const differentPedals = drivingReward(before, { ...after, controls: { ...NEUTRAL, throttle: 1, brake: 1 } });
-    expect(differentPedals.timing).toBe(matched.timing);
-    expect(differentPedals.speedComparison).toEqual(matched.speedComparison);
-});
-
-it.each([
-    [0, 0.26, 0.27, 96, 92], [100, 0.26, 0.27, 144, 138],
-    [0, 0.56, 0.57, 104, 108], [100, 0.56, 0.57, 156, 162],
-])('rewards the requested acceleration/deceleration timing at aggression %s', (aggression, start, end, speed, nextSpeed) => {
-    const { observation } = trainingFixture();
-    const before = { ...observation, aggression, normalizedPosition: start, speed };
-    const after = { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: end, speed: nextSpeed, controls: NEUTRAL };
-    const matched = drivingReward(before, after);
-    expect(matched.timing).toBeCloseTo(0);
-    expect(matched.speedComparison!.speedGapTime).toBeCloseTo(0);
-    // Matching only the end speed still leaves a gap at the start.
-    expect(drivingReward({ ...before, speed: nextSpeed }, after).timing).toBeLessThan(0);
-    expect(drivingReward({ ...before, speed: 2 * nextSpeed - speed }, after).timing).toBeLessThan(0);
-    // Following the correct rate with a sustained gap still incurs a cost.
-    const offset = nextSpeed < speed ? 40 : -40;
-    expect(drivingReward({ ...before, speed: speed + offset }, { ...after, speed: nextSpeed + offset }).timing).toBeCloseTo(-timingWeight * 8, 6);
-});
-
-it.each([
-    [0.19, 0.21, 120, 116, 116, 108, 120, 120],
-    [0.49, 0.51, 80, 84, 84, 92, 80, 80],
-])('distinguishes moving away, approaching and holding speed across reference speed change %s',
-    (start, end, speed, nextSpeed, earlySpeed, earlyNext, lateSpeed, lateNext) => {
-        const { observation } = trainingFixture();
-        const before = { ...observation, normalizedPosition: start, speed };
-        const after = { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: end, speed: nextSpeed };
-        const matched = drivingReward(before, after);
-        expect(matched.timing).toBeCloseTo(0);
-        expect(drivingReward({ ...before, speed: earlySpeed }, { ...after, speed: earlyNext }).timing).toBeLessThan(0);
-        expect(drivingReward({ ...before, speed: lateSpeed }, { ...after, speed: lateNext }).timing).toBeLessThan(0);
-    });
-
-it('charges a smaller cost when approaching the higher aggressive target', () => {
-    const { observation } = trainingFixture();
-    const before = { ...observation, aggression: 100, normalizedPosition: 0.46, speed: 116.5 };
-    const after = { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.47, speed: 120 };
-    const reward = drivingReward(before, after);
-    expect(reward.speedComparison).toMatchObject({ reference: 80, target: 120, referenceAcceleration: 0, targetAcceleration: 0, measured: 120 });
-    expect(reward.speedComparison!.measuredAcceleration).toBeGreaterThan(0);
-    expect(reward.timing).toBeCloseTo(-timingWeight * 0.35, 6);
-    expect(drivingReward(before, { ...after, speed: before.speed }).timing).toBeLessThan(reward.timing);
-    expect(drivingReward({ ...before, aggression: 50 }, after).timing).toBeLessThan(reward.timing);
-});
-
-it.each([
-    { speed: 0, normalizedPosition: 0.252 }, { speed: 100, normalizedPosition: 0.25 },
-    { speed: 100, normalizedPosition: 0.249 }, { speed: 100, normalizedPosition: 0.252, gear: -1 },
-])('charges a speed gap while stationary or reversing: %j', (fields) => {
-    const { observation: before } = trainingFixture();
-    expect(drivingReward(before, { ...before, capturedAt: 1200, measuredAt: 1200, controls: NEUTRAL, ...fields }).timing).toBeLessThan(0);
-});
-
-
-it.each([0, 50, 75, 100])('penalizes holding a speed above or below the aggression %s target', (aggression) => {
-    const { observation } = trainingFixture();
-    const position = 0.402;
-    const target = referenceSpeedTargets(observation.reference, position, aggression).target;
-    const score = (error: number) => {
-        const before = { ...observation, aggression, normalizedPosition: 0.4, speed: target + error };
-        return drivingReward(before, { ...before, normalizedPosition: position, capturedAt: 1200, measuredAt: 1200 });
-    };
-    expect(score(0).timing).toBe(0);
-    expect(score(10).timing).toBeLessThan(0);
-    expect(score(-10).timing).toBe(score(10).timing);
-    expect(score(20).timing).toBeLessThan(score(10).timing);
-    expect(score(10).total).toBeLessThan(score(0).total);
-});
-
-
-it.each([0, 25, 50])('uses Live Phrases targets for model inputs and reward at aggression %s', (aggression) => {
-    const { lap, map } = brakingReferenceFixture();
-    const config = cloneConfig();
-    const speedIndex = lap.target_features.indexOf('expert_optimal_speed');
-    const i = 20;
-    const observe = (index: number, now: number) => {
-        const { live, vision } = trainingFixture(now, aggression, lap);
-        live.currentTelemetry.Graphics_normalized_car_position = lap.x[index];
-        live.currentTelemetry.Physics_speed_kmh = brakingFixtureSpeed(lap.x[index], aggression);
-        return readDrivingObservation(live, vision, lap, aggression, now, config, map).observation!;
-    };
-    const before = observe(i - 1, 1000), after = observe(i, 1200);
-    expect(after.features.at(-2)).toBeCloseTo(lap.y[i][speedIndex] / config.observation.speedScale);
-    expect(after.features.at(-1)).toBeCloseTo(brakingFixtureSpeed(lap.x[i], aggression) / config.observation.speedScale);
-    expect(after.speedTargets?.reference).toBeCloseTo(lap.y[i][speedIndex]);
-    expect(after.speedTargets?.target).toBeCloseTo(brakingFixtureSpeed(lap.x[i], aggression));
-    expect(after.reference).toBe(before.reference);
-    const reward = drivingReward(before, after);
-    expect(reward.speedComparison!.target).toBeCloseTo(brakingFixtureSpeed(lap.x[i], aggression));
-    expect(reward.speedComparison!.targetAcceleration).toBeCloseTo((brakingFixtureSpeed(lap.x[i], aggression) - brakingFixtureSpeed(lap.x[i - 1], aggression)) / 0.72);
-    const held = { ...before, speed: after.speed };
-    expect(reward.timing).toBeCloseTo(0);
-    expect(drivingReward(held, after).timing).toBeCloseTo(-timingWeight * Math.abs(after.speed - before.speed) * 0.2 / 2, 6);
-    expect(drivingReward({ ...held, speed: after.speed + 10 }, { ...after, speed: after.speed + 10 }).timing).toBeLessThan(0);
 });

@@ -104,6 +104,7 @@ describe('recorded map coordinate planes', () => {
     });
 
     it.each([
+        ['ac', false, 'y', 'z'],
         ['acc', false, 'y', 'z'],
         ['iracing', false, 'z', 'y'],
         ['iracing_live', false, 'z', 'y'],
@@ -134,7 +135,7 @@ describe('recorded map coordinate planes', () => {
             .mockResolvedValueOnce({ data: telemetry });
         render(<Harness local={local} game={game} telemetry={telemetry} />);
         await screen.findByText('1 samples');
-        if (verticalAxis === 'z') expect(mockGetCircuitMap).not.toHaveBeenCalled();
+        if (verticalAxis === 'z' || game === 'ac') expect(mockGetCircuitMap).not.toHaveBeenCalled();
         else expect(mockGetCircuitMap).toHaveBeenCalledWith('acc', 'spa');
 
         const markerPositions = () => context.translate.mock.calls.slice(-2);

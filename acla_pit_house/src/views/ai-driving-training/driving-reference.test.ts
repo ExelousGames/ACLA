@@ -1,5 +1,5 @@
-import { inspectDrivingReference, prepareDrivingReference, referenceSpeedTargets } from './driving-reference';
-import { brakingFixtureSpeed, brakingReferenceFixture, referenceLapFixture } from './training-fixtures';
+import { inspectDrivingReference, prepareDrivingReference, referenceSpeedAt } from './driving-reference';
+import { brakingReferenceFixture, referenceLapFixture } from './training-fixtures';
 
 function speedLap(x: number[], y: number[][]) {
     return { ...referenceLapFixture(), x, y: y.map((row) => row.length === 4 ? [...row, 1, 0] : row),
@@ -12,7 +12,7 @@ it('uses raw XYZ travel distance, interpolates speed, and caches immutable speed
     const reference = prepareDrivingReference(lap)!;
     expect(reference.points.map((point) => point.distance)).toEqual([0, 13, 26]);
     expect(reference.length).toBe(52);
-    expect(referenceSpeedTargets(reference, 0.2, 50).reference).toBeCloseTo(100);
+    expect(referenceSpeedAt(reference, 0.2)).toBeCloseTo(100);
     expect(prepareDrivingReference(lap)).toBe(reference);
     expect(Object.isFrozen(reference.points[0])).toBe(true);
     lap.y[0][3] = 999;
@@ -20,33 +20,22 @@ it('uses raw XYZ travel distance, interpolates speed, and caches immutable speed
     expect(reference.points[0]).toMatchObject({ speed: 120, throttle: 1, brake: 0 });
 });
 
-it.each([0, 12.5, 25, 49, 50])('matches Live Phrases braking adjustment at training aggression %s', (aggression) => {
+it('preserves recorded speeds through tagged corners and interpolates between samples', () => {
     const { lap, map } = brakingReferenceFixture();
     const original = JSON.stringify(lap);
     const reference = prepareDrivingReference(lap, map)!;
     const speed = lap.target_features.indexOf('expert_optimal_speed');
-    if (aggression < 50) expect(referenceSpeedTargets(reference, 0.2, aggression).target).toBeLessThan(lap.y[20][speed]);
     lap.x.forEach((position, i) => {
-        expect(referenceSpeedTargets(reference, position, aggression).reference).toBe(lap.y[i][speed]);
-        expect(referenceSpeedTargets(reference, position, aggression).target).toBeCloseTo(brakingFixtureSpeed(position, aggression), 8);
+        expect(referenceSpeedAt(reference, position)).toBe(lap.y[i][speed]);
         if (i + 1 < lap.x.length) {
             const midpoint = (position + lap.x[i + 1]) / 2;
-            expect(referenceSpeedTargets(reference, midpoint, aggression).target)
-                .toBeCloseTo((brakingFixtureSpeed(position, aggression) + brakingFixtureSpeed(lap.x[i + 1], aggression)) / 2);
+            expect(referenceSpeedAt(reference, midpoint)).toBeCloseTo((lap.y[i][speed] + lap.y[i + 1][speed]) / 2);
         }
     });
     expect(JSON.stringify(lap)).toBe(original);
 });
 
-it.each([[50, 1], [51, 1.01], [75, 1.25], [100, 1.5]])('increases every reference speed by the direct multiplier at aggression %s', (aggression, multiplier) => {
-    const reference = prepareDrivingReference(referenceLapFixture())!;
-    for (let i = 0; i <= 200; i++) {
-        const result = referenceSpeedTargets(reference, i / 200, aggression);
-        expect(result.target).toBeCloseTo(result.reference * multiplier);
-    }
-});
-
-it('preserves pending target snapshots and rebuilds targets when the circuit map changes', () => {
+it('keeps separate reference snapshots when the circuit map changes', () => {
     const { lap, map } = brakingReferenceFixture();
     const reference = prepareDrivingReference(lap, map)!;
     expect(prepareDrivingReference(lap, map)).toBe(reference);
@@ -55,33 +44,23 @@ it('preserves pending target snapshots and rebuilds targets when the circuit map
     expect(prepareDrivingReference(lap, map)).toBe(reference);
     const speed = lap.target_features.indexOf('expert_optimal_speed');
     const i = 20;
-    expect(referenceSpeedTargets(withoutCorners, lap.x[i], 0).target).toBe(lap.y[i][speed]);
-    // Change the source before the old reference lazily prepares its first cautious profile.
+    const recorded = lap.y[i][speed];
     lap.y.forEach((row) => { row[speed] = 999; });
     map.centerline_tags = [];
-    expect(referenceSpeedTargets(reference, lap.x[i], 0).target).toBeCloseTo(brakingFixtureSpeed(lap.x[i], 0));
-});
-
-it('uses the same unadjusted fallback as Live Phrases without tagged corners', () => {
-    const { lap } = brakingReferenceFixture();
-    const reference = prepareDrivingReference(lap)!;
-    const speed = lap.target_features.indexOf('expert_optimal_speed');
-    lap.x.forEach((position, i) => expect(referenceSpeedTargets(reference, position, 0).target).toBe(lap.y[i][speed]));
+    expect(referenceSpeedAt(withoutCorners, lap.x[i])).toBe(recorded);
+    expect(referenceSpeedAt(reference, lap.x[i])).toBe(recorded);
 });
 
 it('interpolates speed across start/finish even with unchanged pedals', () => {
     const reference = prepareDrivingReference(speedLap([0.1, 0.5, 0.9],
         [[0, 0, 0, 120], [100, 0, 0, 100], [100, 100, 0, 80]]))!;
-    for (const aggression of [0, 50, 100]) {
-        const multiplier = 1 + Math.max(0, aggression - 50) / 100;
-        expect(referenceSpeedTargets(reference, 0, aggression).target).toBeCloseTo(100 * multiplier);
-        expect(referenceSpeedTargets(reference, 1, aggression).target).toBeCloseTo(100 * multiplier);
-        expect(referenceSpeedTargets(reference, 0.95, aggression).target).toBeCloseTo(90 * multiplier);
-    }
+    expect(referenceSpeedAt(reference, 0)).toBeCloseTo(100);
+    expect(referenceSpeedAt(reference, 1)).toBeCloseTo(100);
+    expect(referenceSpeedAt(reference, 0.95)).toBeCloseTo(90);
 });
 
-it.each([-1, 101, NaN, Infinity])('rejects invalid aggression %s', (aggression) => {
-    expect(() => referenceSpeedTargets(prepareDrivingReference(referenceLapFixture())!, 0.25, aggression)).toThrow(/aggression/);
+it.each([-1, 1.01, NaN, Infinity])('rejects invalid position %s', (position) => {
+    expect(() => referenceSpeedAt(prepareDrivingReference(referenceLapFixture())!, position)).toThrow(/position/);
 });
 
 it('preserves different recorded start/finish speeds and includes their closing segment', () => {
@@ -91,8 +70,8 @@ it('preserves different recorded start/finish speeds and includes their closing 
     const reference = prepareDrivingReference(lap)!;
     expect(reference.points.map((point) => point.distance)).toEqual([0, 100, 200, 300, 395]);
     expect(reference.length).toBe(400);
-    expect(referenceSpeedTargets(reference, 0, 50).target).toBe(120);
-    expect(referenceSpeedTargets(reference, 1, 50).target).toBe(80);
+    expect(referenceSpeedAt(reference, 0)).toBe(120);
+    expect(referenceSpeedAt(reference, 1)).toBe(80);
     expect(JSON.stringify(lap)).toBe(original);
 });
 

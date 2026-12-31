@@ -105,6 +105,7 @@ describe('circuit map utilities', () => {
         expect(getCircuitMapTrackKey({})).toBeNull();
         expect(getCircuitMapTrackKey({ Static_track: ' ' })).toBeNull();
         expect(getCircuitMapName('monza', 'acc')).toBe('Autodromo Nazionale Monza');
+        expect(getCircuitMapName('monza', 'ac')).toBe('monza');
         expect(getCircuitMapName('monza', 'iracing')).toBe('monza');
     });
 

@@ -33,24 +33,27 @@ const MAX_PAIR_SKEW_US = 50_000;
 const TELEMETRY_HISTORY_US = 500_000;
 const CAPTURE_START_TOLERANCE_US = 1_000_000;
 const CLOCK_PRECISION_US = 2_000;
+// AC's visible lap clock trailed shared memory by a median 90 ms in 30 fps
+// Electron window captures. Compensate when selecting a sample, keeping MP4 time intact.
+const AC_WINDOW_DELAY_US = 90_000;
 
 function subscribeCaptureTelemetry(signal: AbortSignal) {
     const candidates: Array<{ capturedAtUs: number; sample: StandardTelemetrySample }> = [];
     let latestUs = -1;
-    let lastAccPhysicsId: number | undefined;
+    let lastPhysicsId: number | undefined;
     let notifyPending: (() => void) | undefined;
     const unsubscribe = liveTelemetryStore.subscribeEvents(event => {
         if (event.type !== 'frame') {
             candidates.length = 0;
-            lastAccPhysicsId = undefined;
+            lastPhysicsId = undefined;
             return;
         }
         const { capturedAtUs } = event.update;
         if (capturedAtUs === undefined || !Number.isSafeInteger(capturedAtUs) || capturedAtUs <= latestUs) return;
-        if (event.update.game === 'acc') {
+        if (event.update.game === 'ac' || event.update.game === 'acc') {
             const packetId = event.sample.Physics_packed_id;
-            if (typeof packetId === 'number' && packetId === lastAccPhysicsId) return;
-            lastAccPhysicsId = typeof packetId === 'number' ? packetId : undefined;
+            if (typeof packetId === 'number' && packetId === lastPhysicsId) return;
+            lastPhysicsId = typeof packetId === 'number' ? packetId : undefined;
         }
         latestUs = capturedAtUs;
         candidates.push({ capturedAtUs, sample: event.sample });
@@ -169,7 +172,9 @@ export function recordSessionVideo(stream: MediaStream, telemetryPath: string, o
             let previousTicks: number | undefined;
             let previousStep = 0;
             let nextKeyFrameTicks = 0;
-            const fallbackDuration = 1 / (track.getSettings().frameRate || 30);
+            const settings = track.getSettings();
+            const fallbackDuration = 1 / (settings.frameRate || 30);
+            const windowAt30Fps = settings.frameRate === 30 && 'displaySurface' in settings && settings.displaySurface === 'window';
             while (!signal.aborted) {
                 const next = await reader.read();
                 if (next.done) break;
@@ -192,7 +197,8 @@ export function recordSessionVideo(stream: MediaStream, telemetryPath: string, o
                     const ticks = Math.round(elapsed * MP4_VIDEO_TIMESCALE / 1e6);
                     if (previousTicks !== undefined && ticks <= previousTicks) continue;
                     const presentationTime = Math.floor(ticks * 1e6 / MP4_VIDEO_TIMESCALE) / 1e6;
-                    const reading = await telemetry.takeNearest(timestamp);
+                    const delayUs = windowAt30Fps && liveTelemetryStore.getSnapshot().game === 'ac' ? AC_WINDOW_DELAY_US : 0;
+                    const reading = await telemetry.takeNearest(timestamp - delayUs);
                     if (!reading || signal.aborted) continue;
                     if (firstTimestamp === undefined) {
                         firstTimestamp = timestamp;

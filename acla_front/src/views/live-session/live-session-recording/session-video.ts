@@ -37,20 +37,20 @@ const CLOCK_PRECISION_US = 2_000;
 function subscribeCaptureTelemetry(signal: AbortSignal) {
     const candidates: Array<{ capturedAtUs: number; sample: StandardTelemetrySample }> = [];
     let latestUs = -1;
-    let lastAccPhysicsId: number | undefined;
+    let lastPhysicsId: number | undefined;
     let notifyPending: (() => void) | undefined;
     const unsubscribe = liveTelemetryStore.subscribeEvents(event => {
         if (event.type !== 'frame') {
             candidates.length = 0;
-            lastAccPhysicsId = undefined;
+            lastPhysicsId = undefined;
             return;
         }
         const { capturedAtUs } = event.update;
         if (capturedAtUs === undefined || !Number.isSafeInteger(capturedAtUs) || capturedAtUs <= latestUs) return;
-        if (event.update.game === 'acc') {
+        if (event.update.game === 'ac' || event.update.game === 'acc') {
             const packetId = event.sample.Physics_packed_id;
-            if (typeof packetId === 'number' && packetId === lastAccPhysicsId) return;
-            lastAccPhysicsId = typeof packetId === 'number' ? packetId : undefined;
+            if (typeof packetId === 'number' && packetId === lastPhysicsId) return;
+            lastPhysicsId = typeof packetId === 'number' ? packetId : undefined;
         }
         latestUs = capturedAtUs;
         candidates.push({ capturedAtUs, sample: event.sample });

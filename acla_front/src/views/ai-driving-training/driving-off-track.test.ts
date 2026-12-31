@@ -1,7 +1,9 @@
 import type { CircuitMapBinSample, CircuitMapDto } from 'views/circuit-maps/circuit-map-types';
 import type { StandardTelemetrySample } from 'views/live-session/live-session-types';
 import { detectDrivingOffTrack } from './driving-off-track';
+import { DEFAULT_DRIVING_CONFIG } from './driving-model-config';
 import { drivingReward, readDrivingObservation } from './driving-observation';
+import { readRecordedDrivingObservation } from './recorded-driving-session';
 import { circuitMapFixture, trainingFixture } from './training-fixtures';
 
 const wheels = ['front_left', 'front_right', 'rear_left', 'rear_right'] as const;
@@ -96,17 +98,23 @@ it('accepts the ACC track display name when matching a map', () => {
     expect(detectDrivingOffTrack('acc', tyreSample(), map)).toBe(false);
 });
 
-it.each(['acc', 'iracing'] as const)('reads %s off-track data from the image-paired telemetry, not a newer live sample', (game) => {
+it.each(['acc', 'iracing'] as const)('checks %s track boundaries only for recorded observations', (game) => {
     const fixture = trainingFixture();
     fixture.live.game = fixture.vision.telemetry!.game = game;
     fixture.referenceLap.game = game;
     fixture.vision.telemetry!.currentTelemetry = { ...fixture.live.currentTelemetry,
         ...tyreSample(wheels.map((_, i) => [7, i < 2 ? 2 : -2])), Graphics_player_track_surface: 0 };
     fixture.live.currentTelemetry = { ...fixture.live.currentTelemetry, ...tyreSample(), Graphics_player_track_surface: 3 };
-    const result = readDrivingObservation(fixture.live, fixture.vision, fixture.referenceLap, 50, 1000, undefined, { ...mapFixture(), game });
-    expect(result.error).toBeUndefined();
-    expect(result.observation?.offTrack).toBe(true);
-    expect(result.observation?.features).toHaveLength(fixture.observation.features.length);
+    const map = { ...mapFixture(), game };
+    const live = readDrivingObservation(fixture.live, fixture.vision, fixture.referenceLap, 50, 1000, undefined, map);
+    expect(live.observation?.offTrack).toBeNull();
+    const row = { sample: fixture.vision.telemetry!.currentTelemetry, index: 0, timeSeconds: 1, segment: 0 };
+    const session = { game, id: 'test', rows: [row], durationSeconds: 1 };
+    const recorded = readRecordedDrivingObservation(session, row, fixture.vision.vision, fixture.referenceLap, 50, undefined, map);
+    expect(recorded.observation?.offTrack).toBe(true);
+    expect(recorded.observation?.features).toEqual(live.observation?.features);
+    const metadata = readRecordedDrivingObservation(session, row, undefined, fixture.referenceLap, 50, DEFAULT_DRIVING_CONFIG, map, { requireVision: false });
+    expect(metadata.observation?.offTrack).toBe(true);
 });
 
 it.each([0.1, 0.2, 0.5, 1])('charges 5 reward per second at %s-second telemetry intervals, including stationary driving', (seconds) => {

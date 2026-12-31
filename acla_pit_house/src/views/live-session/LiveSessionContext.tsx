@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DesktopGame } from 'contexts/DesktopGameContext';
+import { ACC_STATUS } from 'data/live-analysis/live-map-data';
 import {
     OPERATION_COMPONENT_NAMES,
     useOptionalOperationComponentRefDirectory,
@@ -232,7 +233,12 @@ export const LiveSessionProvider = ({
             version: PERSISTED_LIVE_SESSION_DRAFT_VERSION,
             ownerEmail: currentOwnerEmail,
             sessionGame: currentGame,
-            recordingMetadata: currentMetadata,
+            // The upload dialog may never have opened before the app closes.
+            recordingMetadata: {
+                ...currentMetadata,
+                mapName: currentMetadata.mapName || staticDataRef.current.Static_track || '',
+                carName: currentMetadata.carName || staticDataRef.current.Static_car_model || '',
+            },
             telemetryFilePath: currentFilePath,
             recordedSampleCount: liveTelemetryStore.getSnapshot().committedSampleCount,
             lastRuntimeState: currentState,
@@ -438,6 +444,12 @@ export const LiveSessionProvider = ({
             if (nextStaticData !== staticDataRef.current) {
                 staticDataRef.current = nextStaticData;
                 setStaticDataState(nextStaticData);
+                persistDraftRef.current();
+            }
+            if (recordingGameRef.current === 'ac' && update.sample.Graphics_status === ACC_STATUS.ACC_OFF
+                && !recordingStopPromiseRef.current) {
+                // AC tears down its shared memory when the driving session ends.
+                void stopRecordingSession('complete').catch((error) => console.error('Failed to finish Assetto Corsa recording', error));
             }
         });
         const removeEnded = window.electronAPI?.onRecordingSessionEnded?.((result: RecordingStopResult) => {
@@ -447,7 +459,7 @@ export const LiveSessionProvider = ({
             removeView?.();
             removeEnded?.();
         };
-    }, [applyRecordingTerminal]);
+    }, [applyRecordingTerminal, stopRecordingSession]);
 
     const runRecordedFileRead = useCallback(async (
         filePath: string,

@@ -8,6 +8,7 @@ import type { StandardTelemetrySample } from 'views/live-session/live-session-ty
 import type { DrivingHistoryCapture } from './driving-memory';
 import { DEFAULT_DRIVING_CONFIG, DRIVING_HISTORY_FRAMES, type DrivingModelConfig } from './driving-model-config';
 import { readDrivingObservation, readDrivingObservationMetadata, type ObservationMetadataResult, type ObservationResult } from './driving-observation';
+import { detectDrivingOffTrack } from './driving-off-track';
 import type { DrivingVisionFrame } from './driving-vision-frame';
 
 /** A human judgment about the clip, kept separate from the model's observations. */
@@ -310,5 +311,6 @@ export function readRecordedDrivingObservation(session: RecordedDrivingSession, 
     const readObservation = requireVision ? readDrivingObservation : readDrivingObservationMetadata;
     const result = readObservation(snapshot, frame, referenceLap, aggression, capturedAt, config, circuitMap);
     if (!result.observation) return { error: recordedError(result.error) };
-    return { ...result, observation: { ...result.observation, session: recordedSessionKey(session, row) } };
+    return { ...result, observation: { ...result.observation, session: recordedSessionKey(session, row),
+        offTrack: detectDrivingOffTrack(session.game, sample, circuitMap) } };
 }

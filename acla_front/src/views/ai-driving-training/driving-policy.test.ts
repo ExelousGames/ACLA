@@ -257,20 +257,19 @@ it('switches between recorded methods on commit and preserves quantile critics t
     resumed.dispose();
 });
 
-it('uses live gear availability for the reverse cost without changing the requested direction', async () => {
+it('keeps the requested live direction across gear readings without scoring reverse requests', async () => {
     const { policy, input } = setup();
     await policy.initializeGpu();
     for (const currentGear of [undefined, 1, 2]) {
         const decision = await policy.decideAsync(input, false, { max: -1 }, { currentGear });
         expect(decision.plan.every(({ action }) => action.gear === -1)).toBe(true);
-        if (currentGear === 2) expect(decision.planScore?.costs.highGearReverse).toBeGreaterThan(0);
-        else expect(decision.planScore?.costs.highGearReverse).toBe(0);
+        expect(decision.planScore).toBeUndefined();
         policy.releaseDecision(decision);
     }
     policy.dispose();
 });
 
-it.each(['qr-sac', 'iql'] as const)('scores the same complete %s proposal live and on held-out clips', async method => {
+it.each(['qr-sac', 'iql'] as const)('scores the complete %s proposal only on held-out clips during evaluation', async method => {
     const { policy, input } = setup();
     const config = policy.configuration;
     const stride = drivingPlanStepOutputCount(config);
@@ -287,22 +286,26 @@ it.each(['qr-sac', 'iql'] as const)('scores the same complete %s proposal live a
     const gpu: DrivingGpuModel = await jest.mocked(DrivingGpuModel.create).mock.results[0].value;
     jest.mocked(gpu.planConsequence).mockResolvedValue(2);
     const decision = await trained.decideAsync(input, false);
-    expect(gpu.planConsequence).toHaveBeenCalledWith(decision.gpu, decision.plan, method);
+    expect(decision.planScore).toBeUndefined();
+    const exploration = await trained.decideAsync(input, 'random');
+    expect(exploration.planScore).toBeUndefined();
+    expect(gpu.planConsequence).not.toHaveBeenCalled();
+    trained.releaseDecision(exploration);
     const costs = drivingPlanCosts(decision.plan, config, drivingPlanOrigin(config, input.features));
     expect(costs.steeringChange).toBeGreaterThan(0);
     expect(costs.highGearReverse).toBeGreaterThan(0);
-    expect(decision.planScore).toEqual({ learned: 2, costs, expectedReturn: 2 - costs.total });
-    expect(decision.value).toBe(2 - costs.total);
     trained.releaseDecision(decision);
     const onScore = jest.fn();
     const heldOut = await trained.predictRecordedPlanAsync(input, onScore);
     expect(heldOut).toHaveLength(51);
     expect(heldOut[0].timeSeconds).toBe(0.1);
-    expect(onScore).toHaveBeenCalledWith(decision.planScore);
-    expect(gpu.release).toHaveBeenCalledTimes(2);
+    expect(heldOut.map(step => step.action)).toEqual(decision.plan.map(step => step.action));
+    expect(gpu.planConsequence).toHaveBeenCalledTimes(1);
+    expect(onScore).toHaveBeenCalledWith({ learned: 2, costs, expectedReturn: 2 - costs.total });
+    expect(gpu.release).toHaveBeenCalledTimes(3);
     jest.mocked(gpu.planConsequence).mockRejectedValueOnce(new Error('Scoring failed'));
     await expect(trained.predictRecordedPlanAsync(input, onScore)).rejects.toThrow('Scoring failed');
-    expect(gpu.release).toHaveBeenCalledTimes(3);
+    expect(gpu.release).toHaveBeenCalledTimes(4);
     expect(onScore).toHaveBeenCalledTimes(1);
     trained.dispose();
 });

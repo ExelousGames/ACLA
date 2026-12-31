@@ -29,6 +29,23 @@ accounts and backend. Each keeps its own sign-in, local drafts and model cache.
 - Python 3.10 or 3.11 (system interpreter used to create virtual environments;
   the pinned desktop NumPy packages require Python below 3.12)
 
+## Assetto Corsa live recording
+
+On Windows, enter a driving session in the original **Assetto Corsa**. In the
+desktop app, open **Live Session**, choose **Start New Session**, then **Start
+Recording**. Share the game screen before recording if you want a paired video.
+Choose **Stop Recording** before leaving the track to review or upload the session.
+
+The reader opens AC's shared memory read-only using the existing desktop Python
+runtime. No game plugin or UDP configuration is needed. It waits up to five
+seconds for live telemetry. Pause and replay suspend driver samples. Leaving the
+session or switching cars or layouts ends the recording.
+
+Recordings include the player's controls, motion, wheel data, lap times, track
+layout and car model. AC supplies only the player's position and no elapsed
+session clock. The recorder uses its own elapsed time for playback. Live circuit
+maps and opponent timing are unavailable for AC.
+
 ## ACC per-car track positions
 
 ACC recording supplements shared memory with the local UDP Broadcasting API.
@@ -211,7 +228,9 @@ cannot restart driving. The Electron/Python bridge releases controls on disconne
 `DrivingTrainingLoop` keeps the plan clock and frame history running across
 handoffs. Human controls update between camera frames. After vJoy acknowledges
 neutral, the loop samples the plan using the original capture time and forecast
-lead. Diagnostic rewards exclude human driving and transitions between drivers.
+lead. In Analyst, live driving runs the full plan without scoring telemetry or
+calculating a proposed plan score. Reverse exploration still checks for a
+blocked car so it can back up.
 
 Disconnecting any mapped device while takeover is enabled stops the session,
 even if AI currently owns the controls. A reported pause, missing capture or invalid
@@ -392,7 +411,11 @@ between the original samples, including across start/finish. Lap and corner snap
 are retained for pending actions; changing the selected lap or map requires a fresh episode.
 The selected lap must contain raw XYZ coordinates, `expert_optimal_speed` (km/h),
 `expert_optimal_throttle` and `expert_optimal_brake` (both between 0 and 1).
-Aggression is a policy input. Reference and target speeds are used for reward scoring.
+Aggression is a policy input.
+
+#### Recorded-session rewards and control costs
+
+QR-SAC and IQL use reference and target speeds to score recorded driving.
 The acceleration/deceleration term charges for the size of the speed gap and how long
 it lasts. At each end of a transition it compares signed speed with the target at
 that lap position, using the aggression that produced the action. Reverse gear or
@@ -407,8 +430,7 @@ cost. Forward progress is corrected for start/finish crossings.
 
 The speed term is `−timingWeight × integratedGap`. At a weight of 0.005,
 a 20 km/h gap held for 0.2 seconds costs 0.02 points. Forward progress on track
-earns 0.2 on-track points over the same interval. **Reward signal** shows the
-integrated gap in (km/h)·s and the speed penalty before the total reward cap.
+earns 0.2 on-track points over the same interval.
 
 **Steering-change penalty** charges the preceding movement when the wheel reverses
 direction or starts moving after a pause. Steering through center in the same
@@ -425,11 +447,9 @@ Both movement weights are 0.05.
 **Reverse request penalty** costs 1 point per second while the AI requests
 reverse in second gear or higher. For example, 200 ms in third gear costs
 0.2 points. The cost stops in first, neutral or reverse, when the AI requests
-forward, or when the gear reading becomes unavailable. Live **Reward signal**
-uses acknowledged requests and measured gear changes between camera frames.
-Paddle retries do not add a separate charge.
+forward, or when the gear reading becomes unavailable.
 
-**Proposed plan score** discounts these costs across the full plan. Kestrel
+In recorded evaluation, **Proposed plan score** discounts these costs across the full plan. Kestrel
 predicts direction only, so this estimate uses the starting gear throughout.
 Recorded QR-SAC and IQL training use the gear measured at the start of each
 interval to weight the actor's probability of requesting reverse. Control
@@ -453,8 +473,7 @@ the rate factor is one half; it approaches 1 as the rate increases, keeping the
 bonus below `0.25 × progressWeight × cappedForwardProgress`.
 Distance weighting keeps accumulated reward independent of sampling frequency
 at a constant rate below the existing progress cap. Camera processing delays do
-not affect the measured rate. The reward appears separately under **Reward signal**
-and contributes to the total used for learning.
+not affect the measured rate.
 
 **Forward/backward blocking penalty** can start after a speed that rounds to 0.0 km/h
 in the last 500 ms while measured speed stays below 5 km/h and throttle stays above 5%.
@@ -465,12 +484,8 @@ Releasing the throttle ends the penalty. Scoring pauses if gear telemetry is una
 A measured shift between forward and reverse gives the car 500 ms of grace before the
 penalty can start again.
 
-**Impact penalty** monitors live horizontal local velocity independently of camera
-and GPU processing. A bounded history checks telemetry intervals 20–500 ms apart
-inside each live interval, so a brief bounce can be detected even when AI
-images are more than 500 ms apart or the car is already sliding by the next image.
-Only telemetry up to the image's paired timestamp is used. The strongest detected
-impact in the interval contributes one penalty; later intervals do not reuse it.
+**Impact penalty** compares horizontal local velocity between consecutive
+recorded samples 20–500 ms apart.
 A shared elliptical allowance combines ordinary
 acceleration/braking up to 2.5 g with steering-related sideslip. The full horizontal
 velocity change is scored against that allowance, with velocity noise removed once,
@@ -480,8 +495,8 @@ Smaller excess impulses now reach the
 At every speed, speed loss with the brake below 5% uses a 3 m/s² coasting allowance
 and a more sensitive impulse score. With steering also below 5%, this score combines
 speed loss and sideways deflection to detect glancing impacts. Acceleration adds no
-extra evidence to that score. Brake and steering inputs anywhere inside an interval
-are retained, so a pedal press or steering correction between images is respected.
+extra evidence to that score. The calculation uses brake and steering inputs
+from both ends of the interval.
 Missing telemetry, session changes and pauses do not create synthetic impacts.
 Detected impacts subtract `5 × confidence × severity`, with severity reaching 1 at
 10 m/s of excess velocity change. Vertical bumps and car damage telemetry are excluded;
@@ -489,21 +504,20 @@ spins and extreme braking can still resemble impacts.
 **Off-track penalty** subtracts `5 × telemetrySeconds` when the current image's paired
 telemetry is off track. iRacing uses `Graphics_player_track_surface === 0` (`irsdk_OffTrack`);
 pit states are not off track, and missing/invalid or not-in-world values are unavailable.
-ACC checks all four tyre contact points against the matching Live Map's left and right
+ACC checks all four tyre contact points against the matching circuit map's left and right
 boundaries in adapter X/Y coordinates. The penalty applies only when all four tyres
 are outside; touching a boundary counts as on track. Missing tyre coordinates, missing
 or mismatched maps, and unusable boundary sections leave this penalty unavailable.
 Boundary interpolation handles start/finish wrapping but does not bridge gaps larger
-than 2% of a lap. Detection and its penalty appear separately under **Reward signal**.
+than 2% of a lap.
 The penalty scales with elapsed telemetry time, including while stationary, and does
 not add policy inputs or change the saved model format.
 **On-track reward** adds `1 × telemetrySeconds` when the same detection confirms the
 car is on track, moving forward in a non-reverse gear, and making forward lap-position
-progress. It appears separately under **Reward signal** and
-scales with telemetry time so additional samples do not earn extra credit.
+progress. It scales with telemetry time so additional samples do not earn extra credit.
 
-The total reward combines acceleration/deceleration timing, normalized-position progress,
-on-track reward, and the off-track, impact, blocking, steering and pedal penalties.
+The recorded reward combines acceleration/deceleration timing, normalized-position
+progress, on-track reward, and the off-track, impact and blocking penalties.
 Kestrel caps each interval's total at ±10. Yaw rate remains a policy input and
 incurs no instability penalty. New policies start untrained.
 

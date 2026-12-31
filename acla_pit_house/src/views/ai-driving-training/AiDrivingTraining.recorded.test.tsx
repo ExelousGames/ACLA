@@ -469,7 +469,7 @@ it('prepares, trains with QR-SAC and evaluates a local recording after one Start
     fireEvent.click(screen.getByRole('button', { name: 'Load test recording' }));
     expect(screen.queryByRole('region', { name: 'Label balance' })).not.toBeInTheDocument();
     stages.forEach(stage => expect(stage).toHaveTextContent('Waiting'));
-    fireEvent.change(screen.getByLabelText('Driving aggression'), { target: { value: '73' } }); await flush();
+    fireEvent.change(screen.getByLabelText('Driving caution'), { target: { value: '73' } }); await flush();
     expect(JSON.parse(savedJson).configuration.aggression).toBe(73);
     fireEvent.keyDown(window, { key: 'Escape' }); await flush();
     expect(window.virtualController!.connect).not.toHaveBeenCalled();
@@ -739,8 +739,9 @@ it('requires prepared clips in the selected folder and reuses them after changin
     mockWorkingFolder = workingFolder;
     fireEvent.click(screen.getByRole('button', { name: 'Pick test working folder' }));
     await flush();
-    const aggression = screen.getByRole<HTMLInputElement>('slider', { name: 'Driving aggression' });
+    const aggression = screen.getByRole<HTMLInputElement>('slider', { name: 'Driving caution' });
     fireEvent.change(aggression, { target: { value: '73' } }); await flush();
+    expect(aggression).toHaveAccessibleDescription(/Braking or applying throttle while steering incurs 73% of the maximum penalty/);
     expect(JSON.parse(savedJson).configuration.aggression).toBe(73);
     fireEvent.click(screen.getByRole('button', { name: 'Start' })); await finishRecordedRun();
     expect(window.preparedDrivingSamples!.open).toHaveBeenCalledWith(workingFolder, 'dataset');

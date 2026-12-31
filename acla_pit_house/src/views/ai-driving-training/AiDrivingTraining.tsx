@@ -461,6 +461,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     }, [recordedSession, inputSource, referenceAttempt]);
     const changeAggression = (value: number) => {
         configuration.current.aggression = value;
+        if (temporaryDriver.current) temporaryDriver.current.configuration.aggression = value;
         aggressionRef.current = value;
         setAggression(value);
         refreshInputs();
@@ -1259,8 +1260,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         : `${liveHistoryLength} of ${DRIVING_HISTORY_FRAMES} consecutive previous frames`;
     const centerlineSamples = config.observation.centerlineStepsPerSide;
     const lapPosition = observation?.normalizedPosition;
-    const speedTargets = observation?.speedTargets;
-    const speedComparison = state.reward?.speedComparison;
+    const referenceSpeed = observation?.referenceSpeed;
     const inputMismatches = observation ? policy.current?.inputMismatches(observation) ?? [] : [];
     const mismatched = inputMismatches.length > 0;
     const liveStartBlocker = fileBusy ? 'Wait for the model file to finish loading.'
@@ -1653,15 +1653,15 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     onClick={() => setReferenceAttempt((attempt) => attempt + 1)}>Reload recorded references</button>}
                 <div className="driving-input-status" data-ready={Boolean(observation)}>{observation ? 'Current frame ready' : inputs.error}</div>
                 <div className="driving-aggression">
-                    <div><label htmlFor="driving-aggression">Driving aggression</label><output htmlFor="driving-aggression">{aggression}</output></div>
+                    <div><label htmlFor="driving-aggression">Driving caution</label><output htmlFor="driving-aggression">{aggression}%</output></div>
                     <input id="driving-aggression" type="range" min="0" max="100" step="1" value={aggression} disabled={fileBusy || initializingGpu || replaying || viewerBusy}
                         aria-describedby="driving-aggression-meaning" onChange={(event) => changeAggression(Number(event.target.value))} />
-                    <div className="driving-aggression-scale"><span>0 · Cautious</span><span>50 · Reference</span><span>100 · Aggressive</span></div>
-                    <p id="driving-aggression-meaning">{aggression < 50
-                        ? `Uses the same speed targets as Live Phrases at ${100 - 2 * aggression}% braking adjustment. 0 matches Live Phrases 100%; 50 follows the recorded reference.`
-                        : aggression > 50 ? `Raises reference speed by ${aggression - 50}%. 50 follows the recorded reference; 100 targets 50% higher speed.`
-                            : 'Reference uses the recorded speed targets (Live Phrases 0% braking adjustment).'}</p>
-                    <button disabled={fileBusy || initializingGpu || replaying || viewerBusy} onClick={() => changeAggression(50)}>Reset to reference</button>
+                    <div className="driving-aggression-scale"><span>0% · Aggressive</span><span>50% · Balanced</span><span>100% · Cautious</span></div>
+                    <p id="driving-aggression-meaning">{aggression === 0
+                        ? 'No penalty for braking or applying throttle while steering.'
+                        : `Braking or applying throttle while steering incurs ${aggression}% of the maximum penalty.`}
+                        {inputSource === 'recorded' && !usesRewards && ' Imitation learning copies recorded controls without this penalty.'}</p>
+                    <button disabled={fileBusy || initializingGpu || replaying || viewerBusy} onClick={() => changeAggression(50)}>Reset to 50%</button>
                 </div>
                 <dl className="driving-details">
                     <dt>Game / car</dt><dd>{observation ? `${observation.context.game} / ${observation.context.car}` : 'Waiting'}</dd>
@@ -1670,8 +1670,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                         ? <>{centerlineSamples} samples behind · {centerlineSamples} samples ahead</>
                         : 'Unavailable'}</dd>
                     <dt>Speed</dt><dd>{observation ? `${observation.speed.toFixed(1)} km/h` : '—'}</dd>
-                    <dt>Reference speed</dt><dd>{speedTargets ? `${speedTargets.reference.toFixed(1)} km/h` : '—'}</dd>
-                    <dt>Aggression target speed</dt><dd>{speedTargets ? `${speedTargets.target.toFixed(1)} km/h` : '—'}</dd>
+                    <dt>Reference speed</dt><dd>{referenceSpeed == null ? '—' : `${referenceSpeed.toFixed(1)} km/h`}</dd>
                     <dt>Local velocity</dt><dd>{observation ? `${observation.localVelocity.map((value, axis) => `${['X', 'Y', 'Z'][axis]} ${value.toFixed(2)}`).join(' · ')} m/s` : '—'}</dd>
                     <dt>G-force</dt><dd>{observation ? `${observation.gForce.map((value, axis) => `${['X', 'Y', 'Z'][axis]} ${value.toFixed(2)}`).join(' · ')} g` : '—'}</dd>
                     <dt>Yaw rate</dt><dd>{observation ? `${observation.yawRate.toFixed(3)} rad/s` : '—'}</dd>
@@ -1691,16 +1690,15 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             </section>
             {inputSource === 'live' && <section className="driving-card" aria-label="Reward signal">
                 <h2>Reward signal</h2>
-                <p className="driving-note">Episode reward includes penalties for steering, pedal changes and reverse requests.
+                <p className="driving-note">Episode reward includes penalties for steering and pedal overlap, control changes and reverse requests.
                     These penalties stay out of the critic’s training targets.</p>
                 <dl className="driving-rewards">
-                    <div><dt>Acceleration / deceleration</dt><dd>{speedComparison === null ? '—' : state.reward?.timing ?? 0}</dd>
-                        <p>The penalty grows with the size of the speed gap and the time spent away from the target. Reaching the target sooner reduces the cost.</p>
-                        {speedComparison && <p>Last scored at aggression {speedComparison.aggression}. Signed speed {speedComparison.measured.toFixed(1)} km/h, reference {speedComparison.reference.toFixed(1)} km/h, target {speedComparison.target.toFixed(1)} km/h. Scored speed gap {speedComparison.speedGapTime.toFixed(2)} (km/h)·s. Measured acceleration {speedComparison.measuredAcceleration.toFixed(2)} m/s².</p>}
+                    <div><dt>Steering and pedal overlap penalty</dt><dd>{state.reward?.steeringPedal ?? 0}</dd>
+                        <p>The penalty increases with steering angle, brake or throttle input, and the time they overlap.</p>
                     </div>
-                    <div><dt>Normalized position progress</dt><dd>{speedComparison === null ? '—' : state.reward?.progress ?? 0}</dd></div>
+                    <div><dt>Normalized position progress</dt><dd>{lapPosition == null ? '—' : state.reward?.progress ?? 0}</dd></div>
                     <div><dt>Steering-change penalty</dt><dd>{state.reward?.steeringChange ?? 0}</dd>
-                        <p>Turning the wheel in one direction costs zero, even through center. A penalty applies when you reverse direction or resume turning after a pause.</p>
+                        <p>This penalty applies only when you reverse steering direction or resume turning after a pause.</p>
                     </div>
                     <div><dt>Pedal-change penalty</dt><dd>{state.reward?.pedalChange ?? 0}</dd>
                         <p>One pedal value runs from full brake through neutral to full throttle. A reversal costs reward only if it follows another reversal by less than {DRIVING_REWARD.pedalReversalWindowMs} ms. Faster movements cost more.</p>

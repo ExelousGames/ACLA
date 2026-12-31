@@ -21,8 +21,8 @@ const finite = (value: unknown): value is number => typeof value === 'number' &&
 /** Only motion fields are read. Simulator XYZ positions and lap progress are never used. */
 export function readVisionMotion(sample: StandardTelemetrySample, receivedAt: number, generation: number, game: DesktopGame): VisionMotion | undefined {
     if (sample.Graphics_status !== 2 || !finite(sample.Physics_heading)) return undefined;
-    // ACC's adapter normalizes forward to Y; iRacing's adapter still supplies forward on Z.
-    const localForward = game === 'acc' ? sample.Physics_local_velocity_y : sample.Physics_local_velocity_z;
+    // AC and ACC normalize forward to Y. iRacing supplies forward on Z.
+    const localForward = game === 'iracing' ? sample.Physics_local_velocity_z : sample.Physics_local_velocity_y;
     const localRight = sample.Physics_local_velocity_x;
     const speed = sample.Physics_speed_kmh, gear = sample.Physics_gear;
     const local = finite(localForward) && finite(localRight);

@@ -1,7 +1,7 @@
 import { CONTROL_CHANGE_REFERENCE_MS, DrivingControlChanges, signedPedalValue } from './driving-control-changes';
 import { DRIVING_MIN_GEAR, drivingFeatureSizes, isDrivingGear, recordedReplayIntervalMs, type DrivingModelConfig } from './driving-model-config';
 import type { DrivingAction } from './driving-observation';
-import { DRIVING_REWARD as r } from './driving-reward-settings';
+import { DRIVING_REWARD as r, steeringPedalRate } from './driving-reward-settings';
 
 type PlanOrigin = Partial<DrivingAction>;
 type ControlStep = { timeSeconds: number; action: DrivingAction; measuredGear?: number };
@@ -47,16 +47,18 @@ export function steeringFrequencyMultiplier(reversalHz: number): number {
     return 1 + reversalHz * CONTROL_CHANGE_REFERENCE_MS / 1000;
 }
 
-/** Positive discounted deductions. A single uninterrupted steering movement is free.
+/** Positive discounted deductions. Overlap applies even when both controls are held steady.
  * Keep this calculation aligned with the actor derivatives in driving-plan-cost-shaders. */
 export function drivingPlanCosts(plan: readonly ControlStep[], config: DrivingModelConfig, origin?: PlanOrigin) {
     const movement = new DrivingControlChanges();
-    let steeringChange = 0, pedalChange = 0, highGearReverse = 0;
+    const overlapRate = steeringPedalRate(config.aggression);
+    let steeringChange = 0, pedalChange = 0, highGearReverse = 0, steeringPedal = 0;
     let lastTurn = 0, reversals = 0, duration = 0;
     let previous = origin;
     for (let i = 0; i < plan.length; i++) {
         const { action, timeSeconds, measuredGear } = plan[i];
         const { elapsedMs, factor } = planCostTiming(config, timeSeconds, plan[i - 1]?.timeSeconds);
+        steeringPedal += factor * overlapRate * Math.abs(action.steering * action.pedal) * elapsedMs / 1000;
         // Live plans predict direction only. Hold the starting gear unless replay supplies an interval reading.
         if (action.gear === DRIVING_MIN_GEAR) {
             highGearReverse += factor * highGearReverseCost(measuredGear ?? origin?.gear, elapsedMs);
@@ -75,7 +77,8 @@ export function drivingPlanCosts(plan: readonly ControlStep[], config: DrivingMo
     }
     const reversalHz = duration ? reversals * 1000 / duration : 0;
     steeringChange *= steeringFrequencyMultiplier(reversalHz);
-    return { steeringChange, pedalChange, highGearReverse, total: steeringChange + pedalChange + highGearReverse, reversals, reversalHz };
+    return { steeringChange, pedalChange, highGearReverse, steeringPedal,
+        total: steeringChange + pedalChange + highGearReverse + steeringPedal, reversals, reversalHz };
 }
 
 export function drivingPlanScore(plan: readonly ControlStep[], config: DrivingModelConfig, origin?: PlanOrigin,

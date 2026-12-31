@@ -403,10 +403,14 @@ describe('CircuitMaps', () => {
         expect(screen.getByLabelText('Circuit name')).toHaveValue('Canonical Circuit');
     });
 
-    it('does not label or capture an ACC map using iRacing live telemetry', async () => {
-        renderCircuitMaps({ sessionGame: 'iracing', staticData: { Static_track: imported.track } });
+    it.each([
+        { selected: 'acc', live: 'ac' },
+        { selected: 'ac', live: 'acc' },
+    ] as const)('ignores $live telemetry when $selected is selected', async ({ selected, live }) => {
+        renderCircuitMaps({ sessionGame: live, staticData: { Static_track: imported.track } });
+        await userEvent.selectOptions(screen.getAllByRole('combobox')[0], selected);
         act(() => liveTelemetryStore.publishFrame({
-            type: 'frame', game: 'iracing', sequence: 1, committedSequence: 1, committedCount: 1,
+            type: 'frame', game: live, sequence: 1, committedSequence: 1, committedCount: 1,
             sample: {
                 ...importedRow,
                 Graphics_car_id: Array.from({ length: 60 }, (_, slot) => slot === 0 ? 63 : -1),
@@ -591,11 +595,12 @@ describe('CircuitMaps', () => {
     it.each([
         { game: 'acc', startY: 42, endY: 578, altitude: 0 },
         { game: 'acc', startY: 42, endY: 578, altitude: 10000 },
+        { game: 'ac', startY: 42, endY: 578, altitude: 10000 },
         { game: 'iracing', startY: 578, endY: 42, altitude: 10000 },
     ])('renders $game track axes with altitude variation $altitude and keeps stored points fixed in each map tab', async ({ game, startY, endY, altitude }) => {
         const sample = { bin: 0, normalized_position: 0, x: 0, y: 0, z: 0, sample_count: 1 };
         const position = (x: number, vertical: number, height: number) => (
-            game === 'acc' ? { x, y: vertical, z: height } : { x, y: height, z: vertical }
+            game === 'iracing' ? { x, y: height, z: vertical } : { x, y: vertical, z: height }
         );
         const savedMap = {
             id: 'two-maps', game, circuit_name: 'Two Maps', resolution: 1000,
@@ -651,7 +656,7 @@ describe('CircuitMaps', () => {
         await userEvent.click(screen.getByRole('tab', { name: 'Bounded Map' }));
         expect(screen.getByText('3 samples')).toBeInTheDocument();
         await userEvent.click(screen.getByRole('button', { name: /save/i }));
-        await waitFor(() => expect(mockedApi.put).toHaveBeenCalledWith('/circuit-map/two-maps', expect.objectContaining({ samples: storedSamples })));
+        await waitFor(() => expect(mockedApi.put).toHaveBeenCalledWith('/circuit-map/two-maps', expect.objectContaining({ game, samples: storedSamples })));
         await waitFor(() => expect(screen.getByRole('button', { name: /save/i })).toBeEnabled());
 
         const canvas = screen.getByLabelText('Bounded map');
@@ -755,46 +760,87 @@ describe('CircuitMaps', () => {
         await waitFor(() => expect(screen.getByRole('button', { name: /save/i })).toBeEnabled());
     });
 
-    it('pauses live capture on a tab change and can capture the same position into the centerline', async () => {
+    it.each([
+        { game: 'acc', player: 42, track: 'Live Circuit' },
+        { game: 'ac', player: 0, track: 'ks_nurburgring - layout_gp' },
+    ] as const)('pauses $game capture on a tab change and saves the same position into the centerline', async ({ game, player, track }) => {
         renderCircuitMaps();
+        await userEvent.selectOptions(screen.getAllByRole('combobox')[0], game);
         await screen.findByText('No global maps found.');
+        expect(mockedApi.get).toHaveBeenCalledWith('/circuit-map/list', { game });
+        expect(screen.getByText(`${game.toUpperCase()} Offline`)).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: /open .ibt file/i })).not.toBeInTheDocument();
         act(() => liveTelemetryStore.publishFrame({
-            type: 'frame', game: 'acc', sequence: 1, committedSequence: 1, committedCount: 1,
+            type: 'frame', game, sequence: 1, committedSequence: 1, committedCount: 1,
             sample: {
                 Graphics_status: ACC_STATUS.ACC_LIVE,
                 Graphics_normalized_car_position: 0.25,
-                Graphics_player_car_id: 42,
-                Graphics_car_id: Array.from({ length: 60 }, (_, slot) => slot === 0 ? 42 : -1),
+                Graphics_player_car_id: player,
+                Graphics_car_id: Array.from({ length: 60 }, (_, slot) => slot === 0 ? player : -1),
                 Graphics_car_coordinates: Array.from({ length: 60 }, (_, slot) => slot === 0
                     ? { x: 10, y: 2, z: 30 } : { x: 0, y: 0, z: 0 }),
-                Static_track: 'Live Circuit',
+                Static_track: track,
             },
         }));
+        expect(screen.getByText(`${game.toUpperCase()} Live`)).toBeInTheDocument();
+        expect(screen.getByLabelText('Circuit name')).toHaveValue(track);
         await userEvent.click(screen.getByRole('button', { name: /start capture/i }));
-        expect(screen.getByText('1 samples / Live Circuit')).toBeInTheDocument();
+        expect(screen.getByText(`1 samples / ${track}`)).toBeInTheDocument();
         await userEvent.click(screen.getByRole('tab', { name: 'Centerline Map' }));
         expect(screen.queryByRole('button', { name: /pause capture/i })).not.toBeInTheDocument();
-        expect(screen.getByText('0 samples / Live Circuit')).toBeInTheDocument();
+        expect(screen.getByText(`0 samples / ${track}`)).toBeInTheDocument();
         await userEvent.click(screen.getByRole('button', { name: /start capture/i }));
-        expect(screen.getByText('1 samples / Live Circuit')).toBeInTheDocument();
+        expect(screen.getByText(`1 samples / ${track}`)).toBeInTheDocument();
         await userEvent.click(screen.getByRole('button', { name: /pause capture/i }));
         await userEvent.click(screen.getByRole('button', { name: /save/i }));
         await waitFor(() => expect(mockedApi.post).toHaveBeenCalledWith('/circuit-map', expect.objectContaining({
+            game, circuit_name: track, source_track_key: track,
             samples: {
-                left_boundary: [expect.objectContaining({ normalized_position: 0.25 })],
-                middle_line: [expect.objectContaining({ normalized_position: 0.25 })],
+                left_boundary: [expect.objectContaining({ normalized_position: 0.25, x: 10, y: 2, z: 30 })],
+                middle_line: [expect.objectContaining({ normalized_position: 0.25, x: 10, y: 2, z: 30 })],
                 right_boundary: [], pit_lane: [],
             },
         })));
         await waitFor(() => expect(screen.getByRole('button', { name: /save/i })).toBeEnabled());
+        expect(mockRefreshCircuitMaps).toHaveBeenCalledWith(game);
+        expect(mockUpsertCachedCircuitMap).toHaveBeenCalledWith(expect.objectContaining({ game, source_track_key: track }));
     });
 
-    it('offers only ACC and iRacing games', async () => {
+    it('keeps a named AC draft tied to its layout when a new session starts', async () => {
+        const publish = (track: string, position: number) => liveTelemetryStore.publishFrame({
+            type: 'frame', game: 'ac', sequence: 1, committedSequence: 1, committedCount: 1,
+            sample: {
+                Static_track: track, Graphics_status: ACC_STATUS.ACC_LIVE,
+                Graphics_normalized_car_position: position, Graphics_player_car_id: 0,
+                Graphics_car_id: [0, ...Array(59).fill(-1)],
+                Graphics_car_coordinates: [{ x: 150, y: -75, z: 12 }, ...Array(59).fill({ x: 0, y: 0, z: 0 })],
+            },
+        });
+        renderCircuitMaps();
+        await userEvent.selectOptions(screen.getAllByRole('combobox')[0], 'ac');
+        await screen.findByText('No global maps found.');
+        fireEvent.change(screen.getByLabelText('Circuit name'), { target: { value: 'My GP map' } });
+        act(() => { publish('ks_nurburgring - layout_gp', 0.25); });
+        await userEvent.click(screen.getByRole('button', { name: /start capture/i }));
+        act(() => {
+            liveTelemetryStore.resetSession();
+            publish('ks_nurburgring - layout_sprint', 0.5);
+        });
+        expect(screen.getByLabelText('Circuit name')).toHaveValue('My GP map');
+        expect(screen.getByText('1 samples / ks_nurburgring - layout_gp')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /start capture/i })).toBeDisabled();
+        await userEvent.click(screen.getByRole('button', { name: /new map/i }));
+        expect(screen.getByLabelText('Circuit name')).toHaveValue('ks_nurburgring - layout_sprint');
+        await userEvent.click(screen.getByRole('button', { name: /start capture/i }));
+        expect(screen.getByText('1 samples / ks_nurburgring - layout_sprint')).toBeInTheDocument();
+    });
+
+    it('offers Assetto Corsa separately from ACC and iRacing', async () => {
         renderCircuitMaps();
         await screen.findByText('No global maps found.');
 
         expect(within(screen.getAllByRole('combobox')[0]).getAllByRole('option').map((option) => option.textContent))
-            .toEqual(['ACC', 'iRacing']);
+            .toEqual(['ACC', 'Assetto Corsa', 'iRacing']);
     });
 
     describe('map navigation', () => {

@@ -86,7 +86,6 @@ export async function readPreparedRecordedInput(frames: readonly PreparedRecorde
 }
 
 export interface PreparedRecordedSamplesSummary { sampleCount: number; labels: string[] }
-type SavedReference = Omit<DrivingReference, 'targetSpeeds'> & { speedProfiles: [number, readonly number[]][] };
 type SavedManifest = PreparedRecordedSamplesSummary & {
     version: typeof VERSION;
     key: string;
@@ -132,7 +131,7 @@ function bridge() {
 }
 
 function archiveReferences() {
-    const references: SavedReference[] = [];
+    const references: DrivingReference[] = [];
     const indices = new Map<DrivingReference, number>();
     const archive = <T extends HistoryMetadata>(observation: T): SavedObservation<T> => {
         const { reference, ...metadata } = observation;
@@ -140,12 +139,7 @@ function archiveReferences() {
         if (index === undefined) {
             index = references.length;
             indices.set(reference, index);
-            references.push({ points: reference.points, length: reference.length, speedProfiles: [] });
-        }
-        const { speedProfiles } = references[index];
-        if ('aggression' in metadata && typeof metadata.aggression === 'number') {
-            const { aggression } = metadata;
-            if (!speedProfiles.some(([value]) => value === aggression)) speedProfiles.push([aggression, reference.targetSpeeds(aggression)]);
+            references.push(reference);
         }
         return { ...metadata, reference: index };
     };
@@ -312,24 +306,12 @@ export async function readPreparedRecordedSamplesSummary(folder: string, key: st
 function restoreReferences(stored: unknown[]): DrivingReference[] {
     return stored.map((entry) => {
         const saved = object(entry);
-        if (!saved || !finite(saved.length) || saved.length <= 0 || !Array.isArray(saved.points) || saved.points.length < 2
-            || !Array.isArray(saved.speedProfiles)) throw invalidSamples();
-        const { points, length, speedProfiles } = saved as SavedReference;
+        if (!saved || !finite(saved.length) || saved.length <= 0 || !Array.isArray(saved.points) || saved.points.length < 2) throw invalidSamples();
+        const { points, length } = saved;
         if (points.some((point, index) => !point || !finite(point.position) || !finite(point.speed)
             || point.position < 0 || point.position > 1 || point.speed < 0
             || (index > 0 && point.position <= points[index - 1].position))) throw invalidSamples();
-        for (const profile of speedProfiles) {
-            if (!Array.isArray(profile) || profile.length !== 2 || !finite(profile[0]) || profile[0] < 0 || profile[0] > 100
-                || !finiteArray(profile[1]) || profile[1].length !== points.length) {
-                throw invalidSamples();
-            }
-        }
-        const profiles = new Map(speedProfiles);
-        return { points, length, targetSpeeds: (aggression) => {
-            const speeds = profiles.get(aggression);
-            if (!speeds) throw invalidSamples();
-            return speeds;
-        } };
+        return { points, length };
     });
 }
 
@@ -352,6 +334,7 @@ function restoreObservation(value: unknown, references: DrivingReference[], hist
         || !finiteArray(saved.localVelocity) || saved.localVelocity.length !== 3 || !finiteArray(saved.gForce) || saved.gForce.length !== 3
         || ![saved.speed, saved.yawRate, saved.gear, saved.rpm, saved.aggression].every(finite)
         || (saved.normalizedPosition !== null && !finite(saved.normalizedPosition))
+        || (saved.referenceSpeed !== null && !finite(saved.referenceSpeed))
         || !controls || ![controls.throttle, controls.brake, controls.steering].every(finite)) throw invalidSamples();
     return { ...saved as SavedObservation<DrivingObservationMetadata>, reference };
 }

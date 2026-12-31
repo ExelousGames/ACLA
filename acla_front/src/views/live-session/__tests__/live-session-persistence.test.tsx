@@ -1,5 +1,6 @@
 import React, { useContext } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import type { DesktopGame } from 'contexts/DesktopGameContext';
 import { RecordingState } from 'views/live-session/recording-state';
 import {
     getPersistedLiveSessionDraft,
@@ -46,6 +47,8 @@ const RuntimeProbe = () => {
             <output data-testid="game">{runtime.sessionGame || 'none'}</output>
             <output data-testid="state">{runtime.recordingState}</output>
             <output data-testid="name">{runtime.recordingMetadata?.sessionName || 'none'}</output>
+            <output data-testid="track">{runtime.staticData.Static_track}</output>
+            <output data-testid="car">{runtime.staticData.Static_car_model}</output>
             <output data-testid="samples">{recordedSampleCount}</output>
             <output data-testid="file">{runtime.recordingFileKey || 'none'}</output>
             <output data-testid="restoration">{runtime.restorationStatus}</output>
@@ -54,7 +57,7 @@ const RuntimeProbe = () => {
     );
 };
 
-const RecordingHarness = () => {
+const RecordingHarness = ({ game = 'acc', stopVideo }: { game?: DesktopGame; stopVideo?: () => Promise<void> }) => {
     const runtime = useContext(LiveSessionContext);
     const sampleIndex = useTelemetrySampleIndex();
     return (
@@ -62,15 +65,16 @@ const RecordingHarness = () => {
             <output data-testid="harness-game">{runtime.sessionGame || 'none'}</output>
             <output data-testid="harness-active">{String(runtime.recordingActive)}</output>
             <output data-testid="harness-sample-index">{sampleIndex}</output>
-            <button type="button" onClick={() => runtime.startLiveSession('acc')}>Start</button>
+            <button type="button" onClick={() => runtime.startLiveSession(game)}>Start</button>
             <button type="button" onClick={runtime.endLiveSession}>End</button>
             <button type="button" onClick={() => runtime.setRecordingMetadata({
                 sessionName: 'New Run',
-                mapName: 'Spa',
-                carName: 'GT3',
-                gameRecordedFrom: 'acc',
+                mapName: '',
+                carName: '',
+                gameRecordedFrom: game,
             })}>Metadata</button>
-            <button type="button" onClick={() => { void runtime.startRecordingSession('acc'); }}>Record</button>
+            <button type="button" onClick={() => { void runtime.startRecordingSession(game, stopVideo); }}>Record</button>
+            <button type="button" onClick={() => { void runtime.stopRecordingSession(); }}>Stop</button>
         </>
     );
 };
@@ -228,31 +232,86 @@ describe('live session draft persistence', () => {
         expect(getPersistedLiveSessionAnalysis('driver@example.com').pages).toHaveLength(1);
     });
 
-    it('creates a new recording at the absolute persistent Electron path and saves it for the account', async () => {
-        render(
+    it.each(['ac', 'acc'] as const)('restores %s track and car after recording stops without opening the upload dialog', async (game) => {
+        (window.electronAPI.startRecordingSession as jest.Mock).mockResolvedValue({
+            ok: true, game, filePath: telemetryPath, startedAt: 1,
+        });
+        (window.electronAPI.stopRecordingSession as jest.Mock).mockResolvedValue({
+            game, filePath: telemetryPath, writtenSamples: 1,
+        });
+        const view = render(
             <LiveSessionProvider ownerEmail="Driver@Example.com">
-                <RecordingHarness />
+                <RecordingHarness game={game} />
             </LiveSessionProvider>,
         );
         await waitFor(() => expect(screen.getByRole('button', { name: 'Start' })).toBeEnabled());
         fireEvent.click(screen.getByRole('button', { name: 'Start' }));
-        await waitFor(() => expect(screen.getByTestId('harness-game')).toHaveTextContent('acc'));
-        fireEvent.click(screen.getByRole('button', { name: 'Metadata' }));
+        await waitFor(() => expect(screen.getByTestId('harness-game').textContent).toBe(game));
         fireEvent.click(screen.getByRole('button', { name: 'Record' }));
-        await waitFor(() => expect(window.electronAPI.startRecordingSession).toHaveBeenCalledWith({ game: 'acc' }));
+        await waitFor(() => expect(window.electronAPI.startRecordingSession).toHaveBeenCalledWith({ game }));
+        fireEvent.click(screen.getByRole('button', { name: 'Metadata' }));
         act(() => {
             recordingViewHandler?.({
                 type: 'frame',
-                game: 'acc',
-                sample: { Physics_speed_kmh: 120 },
+                game,
+                sample: { Graphics_status: 2, Physics_speed_kmh: 120, Static_track: 'spa', Static_car_model: 'ferrari' },
                 sequence: 1,
                 committedSequence: 1,
                 committedCount: 1,
             });
         });
 
-        await waitFor(() => expect(getPersistedLiveSessionDraft('driver@example.com')?.recordedSampleCount).toBe(1));
-        expect(getPersistedLiveSessionDraft('driver@example.com')?.telemetryFilePath).toBe(telemetryPath);
+        expect(getPersistedLiveSessionDraft('driver@example.com')).toMatchObject({
+            recordedSampleCount: 1,
+            recordingMetadata: { mapName: 'spa', carName: 'ferrari' },
+        });
+        expect(liveTelemetryStore.getSnapshot().currentTelemetry).toMatchObject({ Physics_speed_kmh: 120, Static_track: 'spa' });
+        fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+        await waitFor(() => expect(screen.getByTestId('harness-active')).toHaveTextContent('false'));
+        expect(getPersistedLiveSessionDraft('driver@example.com')).toMatchObject({
+            sessionGame: game,
+            recordingMetadata: { gameRecordedFrom: game },
+            telemetryFilePath: telemetryPath,
+            lastRuntimeState: RecordingState.UPLOAD_READY,
+        });
+        view.unmount();
+        render(<LiveSessionProvider ownerEmail="driver@example.com"><RuntimeProbe /></LiveSessionProvider>);
+        expect(screen.getByTestId('track')).toHaveTextContent('spa');
+        expect(screen.getByTestId('car')).toHaveTextContent('ferrari');
+    });
+
+    it('keeps AC recording through pause and replay, then finalizes video once before stopping on OFF', async () => {
+        let finishVideo!: () => void;
+        const stopVideo = jest.fn(() => new Promise<void>((resolve) => { finishVideo = resolve; }));
+        (window.electronAPI.startRecordingSession as jest.Mock).mockResolvedValue({
+            ok: true, game: 'ac', filePath: telemetryPath, startedAt: 1,
+        });
+        (window.electronAPI.stopRecordingSession as jest.Mock).mockResolvedValue({
+            game: 'ac', filePath: telemetryPath, writtenSamples: 2,
+        });
+        render(<LiveSessionProvider ownerEmail="driver@example.com">
+            <RecordingHarness game="ac" stopVideo={stopVideo} />
+            <RuntimeProbe />
+        </LiveSessionProvider>);
+        fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Record' }));
+        await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('RECORDING'));
+        expect(window.electronAPI.startRecordingSession).toHaveBeenCalledWith({ game: 'ac', video: true });
+        let sequence = 0;
+        const emit = (status: number) => recordingViewHandler?.({
+            type: 'frame', game: 'ac', sample: { Graphics_status: status },
+            sequence: ++sequence, committedSequence: 0, committedCount: 0,
+        });
+        await act(async () => { [2, 3, 1, 2].forEach(emit); });
+        expect(stopVideo).not.toHaveBeenCalled();
+        expect(window.electronAPI.stopRecordingSession).not.toHaveBeenCalled();
+        await act(async () => { emit(0); emit(0); });
+        expect(stopVideo).toHaveBeenCalledTimes(1);
+        expect(window.electronAPI.stopRecordingSession).not.toHaveBeenCalled();
+        await act(async () => { finishVideo(); });
+        expect(window.electronAPI.stopRecordingSession).toHaveBeenCalledTimes(1);
+        expect(screen.getByTestId('state')).toHaveTextContent('UPLOAD_READY');
+        expect(screen.getByTestId('samples')).toHaveTextContent('2');
     });
 
     it('aligns recording view updates to writer row indexes', async () => {

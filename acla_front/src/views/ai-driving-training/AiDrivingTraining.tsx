@@ -20,11 +20,9 @@ import { discardBrowserModels, drivingModelFiles, loadDrivingModel, saveDrivingM
 import { DrivingTrainingLoop, initialTrainingState } from './driving-training-loop';
 import { DrivingControlOutput } from './driving-control-output';
 import type { ControlSource } from './driving-control';
-import { DrivingImpactMonitor } from './driving-impact-monitor';
-import { DRIVING_REWARD } from './driving-reward-settings';
 import type { AccControlPreset, ControllerAction, VirtualController } from './virtual-controller';
 import CenterlineObservation from './CenterlineObservation';
-import { DrivingPlanScorePanel, PlanScoringGuide } from './DrivingPlanScorePanel';
+import { PlanScoringGuide } from './DrivingPlanScorePanel';
 import ManualDrivingControls, { ManualDrivingControlsHandle } from './ManualDrivingControls';
 import ObservationInputDelays, { type ObservationDelaySnapshot, type ObservationInputTiming } from './ObservationInputDelays';
 import RecordedFrameViewer, { RecordedDrivingFrame, RecordedFrameViewerHandle, type RecordedExtractionPosition } from './RecordedFrameViewer';
@@ -239,7 +237,6 @@ export default function AiDrivingTraining({ liveOnly, onOpenLiveSession }: { liv
     const [exploration, setExploration] = useState(() => explorationSettings(configuration.current.learning));
     const documentReady = useRef(false);
     const loop = useRef<DrivingTrainingLoop | null>(null);
-    const impactMonitor = useRef(new DrivingImpactMonitor());
     const controller = useRef<VirtualController | null>(null);
     const controlOutput = useRef<DrivingControlOutput | null>(null);
     const manualControls = useRef<ManualDrivingControlsHandle>(null);
@@ -562,19 +559,16 @@ export default function AiDrivingTraining({ liveOnly, onOpenLiveSession }: { liv
     };
 
     useEffect(() => {
+        if (inputSource !== 'live' || state.mode !== 'exploration' || state.source !== 'ai' || !exploration.reverseExplorationEnabled) return;
+        return liveTelemetryStore.subscribeSnapshot(() => {
+            const sample = readDrivingTelemetry(liveTelemetryStore.getSnapshot());
+            if (sample) loop.current?.recordTelemetry(sample);
+        });
+    }, [inputSource, state.mode, state.source, exploration.reverseExplorationEnabled]);
+
+    useEffect(() => {
         mounted.current = true;
         let cancelled = false;
-        const monitor = impactMonitor.current;
-        const observeImpact = () => {
-            const snapshot = liveTelemetryStore.getSnapshot();
-            monitor.observe(snapshot);
-            if (inputSourceRef.current === 'live') {
-                const sample = readDrivingTelemetry(snapshot);
-                if (sample) loop.current?.recordTelemetry(sample);
-            }
-        };
-        const unsubscribeImpact = liveTelemetryStore.subscribeSnapshot(observeImpact);
-        observeImpact();
         discardBrowserModels();
         void (async () => {
             try {
@@ -606,8 +600,7 @@ export default function AiDrivingTraining({ liveOnly, onOpenLiveSession }: { liv
                 if (!mounted.current) return;
                 setState(next);
                 setModelSteps(policy.current?.steps ?? null);
-            }, Date.now, (owner) => manualControls.current?.read(owner) ?? Promise.resolve(null),
-            (previous, current) => monitor.between(previous, current));
+            }, Date.now, (owner) => manualControls.current?.read(owner) ?? Promise.resolve(null));
             loop.current.setProfilingEnabled(profilingEnabledRef.current);
         }
         const timer = setInterval(refreshInputs, 250);
@@ -636,7 +629,6 @@ export default function AiDrivingTraining({ liveOnly, onOpenLiveSession }: { liv
         return () => {
             cancelled = true;
             replayAbort.current?.abort();
-            unsubscribeImpact();
             liveVision.reset();
             mounted.current = false;
             // This ref is a cancellation counter, not a DOM node.
@@ -1262,7 +1254,6 @@ export default function AiDrivingTraining({ liveOnly, onOpenLiveSession }: { liv
     const centerlineSamples = config.observation.centerlineStepsPerSide;
     const lapPosition = observation?.normalizedPosition;
     const speedTargets = observation?.speedTargets;
-    const speedComparison = state.reward?.speedComparison;
     const inputMismatches = observation ? policy.current?.inputMismatches(observation) ?? [] : [];
     const mismatched = inputMismatches.length > 0;
     const liveStartBlocker = fileBusy ? 'Wait for the model file to finish loading.'
@@ -1372,9 +1363,7 @@ export default function AiDrivingTraining({ liveOnly, onOpenLiveSession }: { liv
                     The plan selects reverse (-1) or forward (1). Enable automatic gears in the simulator and bind both shift buttons for direction changes.
                     A reverse request can trigger downshifts from any forward gear.
                 </p>}
-                {inputSource === 'live' && state.planScore && <DrivingPlanScorePanel score={state.planScore} />}
-                <div className="driving-metrics"><div><strong>{modelSteps ?? 0}</strong><span>Learning steps</span></div>
-                    {inputSource === 'live' && <div><strong>{state.episodeReward}</strong><span>Episode reward</span></div>}</div>
+                <div className="driving-metrics"><strong>{modelSteps ?? 0}</strong><span>Learning steps</span></div>
                 {!liveOnly && <button disabled={!policy.current || measuringUpdate || initializingGpu || fileBusy || replaying}
                     onClick={() => { void measureUpdate(); }}>{measuringUpdate ? 'Measuring update…' : 'Measure last update'}</button>}
                 {updateDiagnostics && <div aria-label="Last training update">
@@ -1696,49 +1685,6 @@ export default function AiDrivingTraining({ liveOnly, onOpenLiveSession }: { liv
                 <CenterlineObservation observation={observation} config={config} />
                 <p className="driving-note">Each frame pairs layered segmentation and relative depth with the telemetry captured at the same time.</p>
             </section>
-            {inputSource === 'live' && <section className="driving-card" aria-label="Reward signal">
-                <h2>Reward signal</h2>
-                <p className="driving-note">Episode reward includes penalties for steering, pedal changes and reverse requests.
-                    These penalties stay out of the critic’s training targets.</p>
-                <dl className="driving-rewards">
-                    <div><dt>Acceleration / deceleration</dt><dd>{speedComparison === null ? '—' : state.reward?.timing ?? 0}</dd>
-                        <p>The penalty grows with the size of the speed gap and the time spent away from the target. Reaching the target sooner reduces the cost.</p>
-                        {speedComparison && <p>Last scored at aggression {speedComparison.aggression}. Signed speed {speedComparison.measured.toFixed(1)} km/h, reference {speedComparison.reference.toFixed(1)} km/h, target {speedComparison.target.toFixed(1)} km/h. Scored speed gap {speedComparison.speedGapTime.toFixed(2)} (km/h)·s. Measured acceleration {speedComparison.measuredAcceleration.toFixed(2)} m/s².</p>}
-                    </div>
-                    <div><dt>Normalized position progress</dt><dd>{speedComparison === null ? '—' : state.reward?.progress ?? 0}</dd></div>
-                    <div><dt>Steering-change penalty</dt><dd>{state.reward?.steeringChange ?? 0}</dd>
-                        <p>Turning the wheel in one direction costs zero, even through center. A penalty applies when you reverse direction or resume turning after a pause.</p>
-                    </div>
-                    <div><dt>Pedal-change penalty</dt><dd>{state.reward?.pedalChange ?? 0}</dd>
-                        <p>One pedal value runs from full brake through neutral to full throttle. A reversal costs reward only if it follows another reversal by less than {DRIVING_REWARD.pedalReversalWindowMs} ms. Faster movements cost more.</p>
-                    </div>
-                    <div><dt>Reverse request penalty</dt><dd>{state.reward?.highGearReverse ?? 0}</dd>
-                        <p>Costs {DRIVING_REWARD.highGearReversePerSecond} point per second while the AI requests reverse and telemetry shows second gear or higher.</p>
-                    </div>
-                    <div><dt>On-track reward</dt><dd>{state.reward?.onTrack ?? 0}</dd>
-                        <p>Earns 1 point per second while moving forward on a confirmed track surface.</p>
-                    </div>
-                    <div><dt>Off-track penalty</dt><dd>{state.reward?.offTrack ?? 0}</dd>
-                        <p aria-label="Off-track detection">{!state.reward ? 'Waiting for a scored transition.'
-                            : state.reward.offTrackDetected === null ? 'Off-track detection unavailable: missing telemetry or matching track boundaries.'
-                            : state.reward.offTrackDetected ? 'Off track' : 'On track'}</p>
-                    </div>
-                    <div><dt>Impact penalty</dt><dd>{state.reward?.impact ?? 0}</dd>
-                        <p aria-label="Impact estimate">{!state.reward ? 'Waiting for two fresh motion samples.'
-                            : !state.reward.impactEstimate.available ? 'Impact estimate unavailable: no reliable 20–500 ms telemetry interval.'
-                            : `${state.reward.impactEstimate.detected ? 'Possible impact' : 'No impact detected'} · Confidence ${(state.reward.impactEstimate.confidence * 100).toFixed(0)}% · Estimated severity ${(state.reward.impactEstimate.severity * 100).toFixed(0)}/100 · Excess Δv ${state.reward.impactEstimate.deltaV.toFixed(2)} m/s`}</p>
-                    </div>
-                    <div><dt>Forward/backward blocking penalty</dt>
-                        <dd aria-label={state.reward ? undefined : 'Waiting for a scored transition'}>{state.reward?.blockedMotion.vertical ?? '—'}</dd>
-                        <p>Blocking can start while speed stays below 5 km/h and throttle stays above 5% if a speed reading in the last
-                            500 ms rounds to 0.0 km/h. The penalty clears after 500 ms of continuous movement in the measured gear’s
-                            direction. Shifting between forward and reverse gives the car 500 ms of grace.</p>
-                    </div>
-                    <div><dt>Horizontal blocking penalty</dt><dd>{state.reward?.blockedMotion.horizontal ?? 0}</dd>
-                        <p>Penalizes repeated rebounds in averaged velocity along the car’s side-to-side axis.</p>
-                    </div>
-                </dl>
-            </section>}
             {inputSource === 'live' && <ObservationInputDelays enabled={profilingEnabled} onEnabledChange={changeProfiling}
                 snapshot={inputDelays} />}
         </div>

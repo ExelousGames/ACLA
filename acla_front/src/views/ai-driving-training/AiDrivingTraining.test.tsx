@@ -3,12 +3,12 @@ import React from 'react';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import AiDrivingTraining from './AiDrivingTraining';
 import { DrivingPlanScorePanel } from './DrivingPlanScorePanel';
-import { readDrivingTelemetry, type ObservationResult } from './driving-observation';
+import type { ObservationResult } from './driving-observation';
+import * as offTrack from './driving-off-track';
 import { circuitMapFixture, referenceLapFixture, trainingFixture, withFixtureVision } from './training-fixtures';
 import { DrivingPolicy, emptyTrainingDocument, type PolicyCheckpoint } from './driving-policy';
 import { DrivingTrainingLoop } from './driving-training-loop';
 import { cloneConfig, DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, drivingGearIndex } from './driving-model-config';
-import { DRIVING_REWARD } from './driving-reward-settings';
 import { saveDrivingModel } from './driving-model-storage';
 import { drivingPlanStepOutputCount, encodeDrivingPlanState } from './driving-plan-state';
 import { liveTelemetryStore } from 'views/live-session/live-telemetry-store';
@@ -110,11 +110,22 @@ beforeEach(() => {
 });
 afterEach(async () => { await flush(); delete window.virtualController; delete window.drivingModelFiles; jest.restoreAllMocks(); jest.useRealTimers(); });
 
-it('forwards every fresh telemetry event between controller ticks without a camera', async () => {
+it.each([
+    { run: 'Run trained model', reverse: true, forwards: false },
+    { run: 'Run with random exploration', reverse: false, forwards: false },
+    { run: 'Run with random exploration', reverse: true, forwards: true },
+])('forwards telemetry between controller ticks only for reverse exploration ($run, reverse=$reverse)', async ({ run, reverse, forwards }) => {
     const collect = jest.spyOn(DrivingTrainingLoop.prototype, 'recordTelemetry');
-    const { live } = trainingFixture(Date.now());
-    await renderTraining();
+    const { live, observation } = trainingFixture(Date.now());
+    const checkpoint = JSON.parse(files.get(MODEL_PATH)!);
+    checkpoint.configuration.learning.reverseExplorationEnabled = reverse;
+    files.set(MODEL_PATH, JSON.stringify(checkpoint));
+    mockInput = { observation };
     act(() => { liveTelemetryStore.resetSession(); });
+    await renderTraining();
+    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: run })); await flush();
+    expect(screen.getByLabelText('Current control owner')).toHaveTextContent('AI');
     collect.mockClear();
     act(() => {
         liveTelemetryStore.publishFrame({ type: 'frame', game: 'acc', sequence: 1, committedSequence: 1, committedCount: 1,
@@ -122,10 +133,9 @@ it('forwards every fresh telemetry event between controller ticks without a came
         liveTelemetryStore.publishFrame({ type: 'frame', game: 'acc', sequence: 2, committedSequence: 2, committedCount: 2,
             sample: { ...live.currentTelemetry, Physics_gas: 0.8 } });
     });
-    expect(collect.mock.calls.map(([sample]) => sample.controls.throttle)).toEqual([0.2, 0.8]);
-    expect(collect.mock.calls.map(([sample]) => sample.sampleIndex)).toEqual([0, 1]);
-    expect(collect.mock.calls[1][0].measuredAt).toBe(collect.mock.calls[0][0].measuredAt);
-    expect(mockInput.observation).toBeUndefined();
+    expect(collect.mock.calls.map(([sample]) => sample.controls.throttle)).toEqual(forwards ? [0.2, 0.8] : []);
+    expect(collect.mock.calls.map(([sample]) => sample.sampleIndex)).toEqual(forwards ? [0, 1] : []);
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
 });
 
 it('shows measured controls and paired history for a current frame without lap position', async () => {
@@ -148,13 +158,14 @@ it('shows measured controls and paired history for a current frame without lap p
     expect(getDefinition('Speed')).toHaveTextContent('108.0 km/h');
 });
 
-it('passes the Live Map and boundaries to observations and displays centerline and track rewards', async () => {
+it('uses the Live Map centerline without checking track penalties for current or historical frames', async () => {
     const circuitMap: CircuitMapDto = { id: 'monza', game: 'acc', source_track_key: 'monza', circuit_name: 'Monza', resolution: 1000,
         samples: { ...circuitMapFixture().samples, ...Object.fromEntries(([['left_boundary', -5], ['right_boundary', 5]] as const).map(([side, x]) => [side,
             [-10, 0, 10].map((y, i) => ({ x, y, z: 0, normalized_position: 0.24 + i * 0.01, bin: 240 + i * 10,
                 sample_count: 1, updated_at: '' }))])) } };
     const referenceLap = referenceLapFixture();
-    let fixture = trainingFixture(Date.now(), 50, referenceLap);
+    const fixture = trainingFixture(Date.now(), 50, referenceLap);
+    const detectOffTrack = jest.spyOn(offTrack, 'detectDrivingOffTrack');
     const map = { getReferenceLap: () => referenceLap, getCircuitMap: () => circuitMap };
     jest.spyOn(LiveDrivingVisionReader.prototype, 'read').mockImplementation(() => screenFrame(fixture));
     mockFindComponentRef.mockImplementation((name) => name === 'visualization:live-trajectory-map' ? { current: map } : null);
@@ -169,37 +180,10 @@ it('passes the Live Map and boundaries to observations and displays centerline a
     lines.forEach((line) => expect(line.getAttribute('points')?.split(' ')).toHaveLength(50));
     expect(lines[0].getAttribute('points')).not.toBe(lines[1].getAttribute('points'));
     expect(screen.queryByRole('slider', { name: 'Inspect centerline sample' })).not.toBeInTheDocument();
-    expect(screen.getByLabelText('Off-track detection')).toHaveTextContent('Waiting for a scored transition.');
-    expect(getDefinition('On-track reward').textContent).toBe('0');
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
-    act(() => { jest.advanceTimersByTime(200); }); await flush();
-    fixture = trainingFixture(Date.now(), 50, referenceLap);
-    ['front_left', 'front_right', 'rear_left', 'rear_right'].forEach((wheel, i) => {
-        Object.assign(fixture.live.currentTelemetry, { [`Physics_tyre_contact_point_${wheel}_x`]: 7 + i % 2,
-            [`Physics_tyre_contact_point_${wheel}_y`]: i < 2 ? 2 : -2 });
-    });
-    act(() => { jest.advanceTimersByTime(100); }); await flush();
-    expect(getDefinition('Off-track penalty').textContent).toBe('-1');
-    expect(getDefinition('On-track reward').textContent).toBe('0');
-    expect(screen.getByLabelText('Off-track detection')).toHaveTextContent('Off track');
-    act(() => { jest.advanceTimersByTime(200); }); await flush();
-    fixture = trainingFixture(Date.now(), 50, referenceLap);
-    Object.assign(fixture.live.currentTelemetry, { Graphics_normalized_car_position: 0.252 });
-    ['front_left', 'front_right', 'rear_left', 'rear_right'].forEach((wheel, i) => {
-        Object.assign(fixture.live.currentTelemetry, { [`Physics_tyre_contact_point_${wheel}_x`]: i % 2 ? 1 : -1,
-            [`Physics_tyre_contact_point_${wheel}_y`]: i < 2 ? 4 : 0 });
-    });
-    act(() => { jest.advanceTimersByTime(100); }); await flush();
-    expect(getDefinition('On-track reward').textContent).toBe('0.3');
-    expect(getDefinition('Off-track penalty').textContent).toBe('0');
-    expect(screen.getByLabelText('Off-track detection')).toHaveTextContent('On track');
-    act(() => { jest.advanceTimersByTime(200); }); await flush();
-    fixture = trainingFixture(Date.now(), 50, referenceLap);
-    act(() => { jest.advanceTimersByTime(100); }); await flush();
-    expect(getDefinition('Off-track penalty').textContent).toBe('0');
-    expect(screen.getByLabelText('Off-track detection')).toHaveTextContent('Off-track detection unavailable');
-    expect(getDefinition('On-track reward').textContent).toBe('0');
+    expect(screen.getByLabelText('Current control owner')).toHaveTextContent('AI');
+    expect(detectOffTrack).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
 });
 
@@ -224,342 +208,6 @@ it.each([false, true])('writes model files without legacy scoring settings (trai
     expect(saved.configuration).not.toHaveProperty('reward');
     expect(saved.configuration.learning).not.toHaveProperty('cqlAlpha');
     expect(saved).toEqual(original);
-});
-
-it('uses app scoring for speed and controls even when the checkpoint contains old penalties', async () => {
-    const { observation } = trainingFixture(Date.now()), config = cloneConfig();
-    config.network.hiddenUnits = 2;
-    config.network.cameraProjectionUnits = 2;
-
-    const checkpoint = new DrivingPolicy(observation.context, observation.features.length, () => 0.5, withFixtureVision(config)).checkpoint();
-    const reward = { timingWeight: 1, totalLimit: 0.1, pedalReversalWindowMs: 1, steeringChangeWeight: 0 };
-    files.set(MODEL_PATH, JSON.stringify({ ...checkpoint, configuration: { ...checkpoint.configuration, reward } }));
-    mockInput = { observation };
-    const infer = DrivingPolicy.prototype.decideAsync;
-    const pedalValues = [0.8, -0.6, 0.4];
-    jest.spyOn(DrivingPolicy.prototype, 'decideAsync').mockImplementation(async function (this: DrivingPolicy, ...args) {
-        const decision = await infer.apply(this, args);
-        decision.explorationGearAt = undefined;
-        decision.plan.forEach((point, step) => {
-            // Request reverse for the last 200 ms of the observation while third gear stays engaged.
-            point.action.gear = step < 2 ? 1 : -1;
-            point.action.steering = step === 1 ? -0.4 : 0.4;
-            point.action.pedal = pedalValues[step] ?? -0.2;
-            point.latent[0] = Math.atanh(point.action.pedal);
-            point.latent[1] = Math.atanh(point.action.steering);
-        });
-        return decision;
-    });
-    const learn = jest.spyOn(DrivingPolicy.prototype, 'learnAsync');
-    await renderTraining();
-    expect(getDefinition('Steering-change penalty').textContent).toBe('0');
-    expect(getDefinition('Pedal-change penalty').textContent).toBe('0');
-    expect(getDefinition('Reverse request penalty').textContent).toBe('0');
-    expect(screen.queryByText('Direction mismatch penalty')).not.toBeInTheDocument();
-    expect(screen.queryByText('Throttle-change penalty')).not.toBeInTheDocument();
-    expect(screen.queryByText('Brake-change penalty')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
-    for (let i = 0; i < 4; i++) {
-        act(() => { jest.advanceTimersByTime(100); }); await flush();
-    }
-    mockInput = { observation: { ...observation, capturedAt: Date.now(), measuredAt: Date.now() } };
-    act(() => { jest.advanceTimersByTime(20); }); await flush();
-    expect(getDefinition('Normalized position progress').textContent).toBe('0');
-    expect(Number(getDefinition('Acceleration / deceleration').textContent)).toBeCloseTo(-0.2);
-    expect(screen.getByText(/Scored speed gap 40\.00/)).toBeInTheDocument();
-    expect(Number(getDefinition('Steering-change penalty').textContent)).toBeCloseTo(-0.032);
-    expect(Number(getDefinition('Pedal-change penalty').textContent)).toBeCloseTo(-0.05);
-    expect(Number(getDefinition('Reverse request penalty').textContent)).toBeCloseTo(-0.2);
-    expect(learn).not.toHaveBeenCalled();
-    const driver = within(screen.getByRole('region', { name: 'AI driver' }));
-    expect(Number(driver.getByText(/^-/, { selector: 'strong' }).textContent)).toBeCloseTo(-0.482, 6);
-    expect(screen.getByText(/Turning the wheel in one direction costs zero/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
-});
-
-it.each([[30, 0, 0, 0], [30, 23, 0, 0], [10 / 3.6, 0, 0, 0], [30, 24, -6, 0.4], [30, 36, 6, 0.4]])(
-    'shows impact confidence, severity, penalty and unavailable timing after a jolt (from=%s, forward=%s, right=%s, steering=%s)', async (initial, forward, right, steering) => {
-    const observation = { ...trainingFixture(Date.now()).observation, speed: initial * 3.6,
-        localVelocity: [0, initial, 0] as [number, number, number] };
-    observation.controls = { ...observation.controls, steering };
-    mockInput = { observation };
-    await renderTraining();
-    expect(screen.getByLabelText('Impact estimate')).toHaveTextContent('Waiting for two fresh motion samples.');
-    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
-    act(() => { jest.advanceTimersByTime(200); }); await flush();
-    mockInput = { observation: { ...observation, capturedAt: Date.now(), measuredAt: Date.now(),
-        localVelocity: [right, forward, 0], speed: Math.hypot(right, forward) * 3.6 } };
-    act(() => { jest.advanceTimersByTime(100); }); await flush();
-    if (initial === 30 && forward === 0) {
-        expect(getDefinition('Impact penalty').textContent).toBe('-5');
-        expect(screen.getByLabelText('Impact estimate')).toHaveTextContent('Possible impact · Confidence 100% · Estimated severity 100/100');
-    } else {
-        expect(Number(getDefinition('Impact penalty').textContent)).toBeLessThan(-0.4);
-        expect(screen.getByLabelText('Impact estimate')).toHaveTextContent('Possible impact');
-    }
-    expect(screen.getByLabelText('Impact estimate')).toHaveTextContent(/Excess Δv .* m\/s/);
-    act(() => { jest.setSystemTime(Date.now() + 500); });
-    mockInput = { observation: { ...observation, capturedAt: Date.now(), measuredAt: Date.now() } };
-    act(() => { jest.advanceTimersByTime(100); }); await flush();
-    expect(getDefinition('Impact penalty').textContent).toBe('0');
-    expect(screen.getByLabelText('Impact estimate')).toHaveTextContent('Impact estimate unavailable');
-    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
-});
-
-it.each([20, 80])('shows a brief %s km/h impact from live telemetry between slow AI frames', async (kph) => {
-    const fixture = trainingFixture(Date.now());
-    act(() => liveTelemetryStore.resetSession());
-    let sequence = 0;
-    const speed = kph / 3.6;
-    const publish = (forward = speed, right = 0) => {
-        sequence++;
-        liveTelemetryStore.publishFrame({ type: 'frame', game: 'acc', sequence,
-            committedSequence: sequence, committedCount: sequence, sample: { ...fixture.live.currentTelemetry,
-                Physics_local_velocity_x: right, Physics_local_velocity_y: forward, Physics_speed_kmh: Math.hypot(right, forward) * 3.6 } });
-    };
-    act(() => publish());
-    const live = liveTelemetryStore.getSnapshot();
-    const initial = { ...fixture.observation, speed: kph, localVelocity: [0, speed, 0] as [number, number, number],
-        session: JSON.stringify([live.sessionGeneration, live.streamGeneration, 'acc', 'GT3', 'monza']) };
-    mockInput = { observation: initial };
-    await renderTraining();
-    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
-    act(() => { jest.advanceTimersByTime(100); publish(speed * 0.6, speed * 0.3); }); await flush();
-    for (let i = 0; i < 7; i++) {
-        act(() => { jest.advanceTimersByTime(100); publish(); }); await flush();
-    }
-    mockInput = { observation: { ...initial, capturedAt: Date.now(), measuredAt: Date.now() } };
-    act(() => { jest.advanceTimersByTime(100); publish(); }); await flush();
-    expect(Number(getDefinition('Impact penalty').textContent)).toBeLessThan(0);
-    expect(screen.getByLabelText('Impact estimate')).toHaveTextContent('Possible impact');
-    // The next image must follow the acknowledgement of the newly applied action.
-    act(() => { jest.advanceTimersByTime(100); publish(); }); await flush();
-    mockInput = { observation: { ...initial, capturedAt: Date.now(), measuredAt: Date.now() } };
-    act(() => { jest.advanceTimersByTime(100); publish(); }); await flush();
-    expect(Number(getDefinition('Impact penalty').textContent)).toBe(0);
-    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
-});
-
-it.each([
-    { motion: 'wrong G-force while gaining forward speed below the blocking threshold', blocking: null,
-        forward: 0.1, longitudinalGForce: 0.8, longitudinalAcceleration: 0.3, gear: 3, pedal: 0.8 },
-    { motion: 'wrong G-force while slowing in reverse below the blocking threshold', blocking: null,
-        forward: -1.1, longitudinalGForce: -0.8, longitudinalAcceleration: 0.4, gear: -1, pedal: 0.8 },
-    { motion: 'motion against the selected gear above the blocking threshold', blocking: null,
-        forward: 12, gear: -1, pedal: 0.8 },
-    { motion: 'repeated wall bumps at 90% throttle', blocking: 'Forward/backward',
-        forward: 0, longitudinalVelocityCycle: [0, 0.1, 0.4, 0.8, 1.1, 0.65, 0.3, 0.05],
-        longitudinalForceCycle: [-1.15, -0.45, 0.3, 0.32, 0.34, 0.36, 0.34, 0.3],
-        sampleIntervalMs: 30, sampleCount: 36, gear: 1, pedal: 0.9 },
-    { motion: 'weak repeated wall bumps while crawling at high throttle', blocking: 'Forward/backward',
-        forward: 0.1, longitudinalVelocityCycle: [0.1, 0.16, 0.12, 0, -0.04, 0, 0.06, 0.1],
-        longitudinalForceCycle: [-0.07, -0.052, 0.018, 0.028, 0.031, 0.025, 0.02],
-        sampleIntervalMs: 30, sampleCount: 36, gear: 1, pedal: 0.95 },
-    { motion: 'weak repeated wall bumps that display zero speed', blocking: 'Forward/backward',
-        forward: 0.1, longitudinalVelocityCycle: [0.1, 0.16, 0.12, 0.001, -0.04, 0.001, 0.06, 0.1],
-        longitudinalForceCycle: [-0.07, -0.052, 0.018, 0.028, 0.031, 0.025, 0.02],
-        sampleIntervalMs: 30, sampleCount: 36, gear: 1, pedal: 0.95 },
-    { motion: 'weak repeated wall bumps while displayed speed stays above zero', blocking: null,
-        forward: 0.1, longitudinalVelocityCycle: [0.1, 0.16, 0.12, 0.02, -0.04, 0.02, 0.06, 0.1],
-        longitudinalForceCycle: [-0.07, -0.052, 0.018, 0.028, 0.031, 0.025, 0.02],
-        sampleIntervalMs: 30, sampleCount: 36, gear: 1, pedal: 0.95 },
-    { motion: 'steady forward crawl without longitudinal G-force', blocking: null,
-        forward: 0.02, gear: 1, pedal: 0.4 },
-    { motion: 'sustained throttle at a standstill without longitudinal G-force', blocking: 'Forward/backward',
-        forward: 0, gear: 1, pedal: 0.4 },
-    { motion: 'wrong G-force at a standstill in forward gear', blocking: 'Forward/backward',
-        forward: 0, longitudinalGForce: 0.8, gear: 3, pedal: 0.8 },
-    { motion: 'held throttle at a standstill in neutral', blocking: 'Forward/backward',
-        forward: 0, gear: 0, pedal: 0.95 },
-    { motion: 'neutral without throttle', blocking: null,
-        forward: 0, gear: 0, pedal: 0 },
-    { motion: 'sideways rebounds', blocking: 'Horizontal',
-        forward: 20, lateralRebound: 1.2, steering: 0.3, gear: 3, pedal: 0 },
-    { motion: 'correct G-force for less than 500 ms at a standstill', blocking: 'Forward/backward',
-        forward: 0, longitudinalGForce: -0.8, gear: 3, pedal: 0.8, sampleCount: 6 },
-    { motion: 'sustained correct G-force at a standstill in forward gear', blocking: 'Forward/backward',
-        forward: 0, longitudinalGForce: -0.8, gear: 3, pedal: 0.8 },
-    { motion: 'sustained correct G-force at a standstill in reverse gear', blocking: 'Forward/backward',
-        forward: 0, longitudinalGForce: 0.8, gear: -1, pedal: 0.8 },
-    { motion: 'sustained force under brake only', blocking: null,
-        forward: 0, longitudinalGForce: -0.8, gear: 3, pedal: -0.8 },
-])('scores the expected blocking penalties for $motion', async ({
-    blocking, forward, longitudinalGForce = 0, longitudinalAcceleration = 0, lateralRebound = 0, steering = 0, gear, pedal,
-    longitudinalForceCycle, longitudinalVelocityCycle, sampleIntervalMs = 50, sampleCount = 28,
-}) => {
-    const startedAt = Date.now();
-    const fixture = trainingFixture(startedAt);
-    act(() => liveTelemetryStore.resetSession());
-    const throttle = Math.max(0, pedal);
-    const brake = Math.max(0, -pedal);
-    let longitudinal = forward;
-    let force = longitudinalGForce;
-    let sequence = 0;
-    const publish = (lateral = 0) => {
-        sequence++;
-        liveTelemetryStore.publishFrame({ type: 'frame', game: 'acc', sequence,
-            committedSequence: sequence, committedCount: sequence, sample: { ...fixture.live.currentTelemetry,
-                Physics_local_velocity_x: lateral, Physics_local_velocity_y: longitudinal, Physics_g_force_y: force,
-                Physics_speed_kmh: Math.hypot(lateral, longitudinal) * 3.6,
-                Physics_local_angular_vel_z: 0, Physics_steer_angle: steering, Physics_gas: throttle, Physics_brake: brake,
-                Physics_gear: gear + 1 } });
-    };
-    act(() => publish());
-    const live = liveTelemetryStore.getSnapshot();
-    const initial = { ...fixture.observation, speed: Math.abs(forward) * 3.6, localVelocity: [0, forward, 0] as [number, number, number],
-        gForce: [0, longitudinalGForce, 1] as [number, number, number],
-        yawRate: 0, gear, controls: { throttle, brake, steering },
-        session: JSON.stringify([live.sessionGeneration, live.streamGeneration, 'acc', 'GT3', 'monza']) };
-    mockInput = { observation: initial };
-    await renderTraining();
-    expect(getDefinition('Forward/backward blocking penalty')).toHaveTextContent('—');
-    expect(getDefinition('Horizontal blocking penalty')).toHaveTextContent('0');
-    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
-    const sampleMotion = (index: number) => {
-        jest.advanceTimersByTime(sampleIntervalMs);
-        if (longitudinalForceCycle) force = longitudinalForceCycle[index % longitudinalForceCycle.length];
-        if (longitudinalVelocityCycle) longitudinal = longitudinalVelocityCycle[index % longitudinalVelocityCycle.length];
-        else longitudinal += longitudinalAcceleration * sampleIntervalMs / 1000;
-        publish(index % 8 >= 4 ? lateralRebound : 0);
-    };
-    const scoreObservation = async () => {
-        mockInput = { observation: { ...initial, capturedAt: Date.now(), measuredAt: Date.now(),
-            localVelocity: [0, longitudinal, 0], speed: Math.abs(longitudinal) * 3.6, gForce: [0, force, 1] } };
-        act(() => { jest.advanceTimersByTime(20); }); await flush();
-    };
-    for (let i = 0; i < sampleCount; i++) {
-        act(() => sampleMotion(i));
-        await flush();
-    }
-    await scoreObservation();
-    const episodeReward = () => Number(screen.getByText('Episode reward').previousElementSibling?.textContent);
-    const previousTotal = episodeReward();
-    act(() => sampleMotion(sampleCount));
-    await flush();
-    await scoreObservation();
-    for (const direction of ['Forward/backward', 'Horizontal']) {
-        const penalty = Number(getDefinition(`${direction} blocking penalty`).textContent);
-        if (direction === blocking) expect(penalty).toBeLessThan(0);
-        else expect(penalty).toBe(0);
-    }
-    const rewardBreakdown = within(screen.getByRole('region', { name: 'Reward signal' })).getAllByRole('definition')
-        .reduce((total, entry) => total + Number(entry.textContent), 0);
-    const { totalLimit } = DRIVING_REWARD;
-    const total = Math.max(-totalLimit, Math.min(totalLimit, rewardBreakdown));
-    expect(episodeReward() - previousTotal).toBeCloseTo(total, 9);
-    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
-});
-
-it('keeps the longitudinal blocking penalty through live and scored rebound motion', async () => {
-    const fixture = trainingFixture(Date.now());
-    act(() => liveTelemetryStore.resetSession());
-    let sequence = 0;
-    const publishMotion = (forward: number, freshCamera = true) => {
-        sequence++;
-        liveTelemetryStore.publishFrame({ type: 'frame', game: 'acc', sequence,
-            committedSequence: sequence, committedCount: sequence, sample: { ...fixture.live.currentTelemetry,
-                Physics_local_velocity_x: 0, Physics_local_velocity_y: forward, Physics_g_force_y: 0,
-                Physics_speed_kmh: forward * 3.6 } });
-        const telemetry = readDrivingTelemetry(liveTelemetryStore.getSnapshot())!;
-        const observation = freshCamera
-            ? { ...fixture.observation, ...telemetry, capturedAt: Date.now() }
-            : mockInput.observation!;
-        mockInput = { observation, telemetry };
-    };
-    const advance = async (ms: number) => {
-        act(() => { jest.advanceTimersByTime(ms); }); await flush();
-    };
-    const episodeReward = () => Number(screen.getByText('Episode reward').previousElementSibling?.textContent);
-    const blockingPenalty = () => Number(getDefinition('Forward/backward blocking penalty').textContent);
-
-    act(() => publishMotion(0));
-    await renderTraining();
-    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
-    for (let i = 0; i < 4; i++) {
-        await advance(100);
-        act(() => publishMotion(0));
-    }
-    await advance(50);
-    const stationaryPenalty = blockingPenalty();
-    expect(stationaryPenalty).toBeLessThan(0);
-    const stationaryReward = episodeReward();
-
-    // The live feed reports movement before a new camera frame can be scored.
-    act(() => publishMotion(1.5, false));
-    await advance(150);
-    expect(getDefinition('Speed')).toHaveTextContent('0.0 km/h');
-    expect(blockingPenalty()).toBe(stationaryPenalty);
-    expect(episodeReward()).toBe(stationaryReward);
-
-    act(() => publishMotion(2));
-    await advance(50);
-    expect(blockingPenalty()).toBeLessThan(0);
-    const rewardBreakdown = within(screen.getByRole('region', { name: 'Reward signal' })).getAllByRole('definition')
-        .reduce((total, entry) => total + Number(entry.textContent), 0);
-    const { totalLimit } = DRIVING_REWARD;
-    const total = Math.max(-totalLimit, Math.min(totalLimit, rewardBreakdown));
-    expect(episodeReward()).not.toBe(stationaryReward);
-    expect(episodeReward() - stationaryReward).toBeCloseTo(total, 9);
-    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
-});
-
-it.each([
-    { maneuver: 'forward to reverse through neutral', direction: 1, throughNeutral: true },
-    { maneuver: 'reverse to forward', direction: -1, throughNeutral: false },
-])('scores longitudinal blocking after the fixed grace period when changing from $maneuver', async ({ direction, throughNeutral }) => {
-    const fixture = trainingFixture(Date.now());
-    act(() => liveTelemetryStore.resetSession());
-    let sequence = 0;
-    const publishMotion = (velocity: number, gear: number, throttle: number) => {
-        sequence++;
-        liveTelemetryStore.publishFrame({ type: 'frame', game: 'acc', sequence, committedSequence: sequence, committedCount: 1,
-            sample: { ...fixture.live.currentTelemetry, Physics_gas: throttle, Physics_gear: gear + 1,
-                Physics_local_velocity_x: 0, Physics_local_velocity_y: velocity, Physics_g_force_y: -0.35 * gear,
-                Physics_speed_kmh: Math.abs(velocity) * 3.6 } });
-        const telemetry = readDrivingTelemetry(liveTelemetryStore.getSnapshot())!;
-        mockInput = { observation: { ...fixture.observation, ...telemetry, capturedAt: Date.now() }, telemetry };
-    };
-    const advance = async () => {
-        act(() => { jest.advanceTimersByTime(80); });
-        await flush();
-    };
-    const episodeReward = () => Number(screen.getByText('Episode reward').previousElementSibling?.textContent);
-    const scoreMotion = async (velocity: number, gear: number, throttle: number) => {
-        const previousTotal = episodeReward();
-        act(() => publishMotion(velocity, gear, throttle));
-        await advance();
-        expect(episodeReward()).not.toBe(previousTotal);
-    };
-
-    act(() => publishMotion(3 * direction, direction, 0.3));
-    await renderTraining();
-    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
-    await advance();
-    await scoreMotion(2 * direction, direction, 0.3);
-    if (throughNeutral) await scoreMotion(1.6 * direction, 0, 0);
-    for (const velocity of [0.85, 0.75, 0.65, 0.55, 0.45, 0, 0.25]) {
-        await scoreMotion(velocity * direction, -direction, 0.7);
-        expect(getDefinition('Forward/backward blocking penalty')).toHaveTextContent(/^0$/);
-    }
-    await scoreMotion(0.15 * direction, -direction, 0.7);
-    await scoreMotion(0.05 * direction, -direction, 0.7);
-    const blockingPenalty = () => Number(getDefinition('Forward/backward blocking penalty').textContent);
-    expect(blockingPenalty()).toBeLessThan(0);
-
-    for (let sample = 0; sample < 7; sample++) {
-        await scoreMotion(-0.3 * direction, -direction, 0.7);
-        expect(blockingPenalty()).toBeLessThan(0);
-    }
-    await scoreMotion(-0.3 * direction, -direction, 0.7);
-    await scoreMotion(-0.3 * direction, -direction, 0.7);
-    expect(blockingPenalty()).toBe(0);
-    fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
 });
 
 it('honors Stop while preparing the GPU', async () => {
@@ -723,8 +371,7 @@ it('displays the complete action plan in a focusable scroll region and clears it
     act(() => { jest.advanceTimersByTime(250); });
     fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(within(table).getAllByRole('row')).toHaveLength(52);
-    const score = screen.getByRole('region', { name: 'Proposed plan score' });
-    expect(score).toHaveTextContent('Calculated costs');
+    expect(screen.queryByRole('region', { name: 'Proposed plan score' })).not.toBeInTheDocument();
     expect(within(table).getByRole('columnheader', { name: 'Drive direction' })).toBeInTheDocument();
     expect(within(table).getByRole('columnheader', { name: 'Speed (km/h)' })).toBeInTheDocument();
     expect(within(table).getByRole('columnheader', { name: 'Local velocity XYZ (m/s)' })).toBeInTheDocument();
@@ -737,7 +384,6 @@ it('displays the complete action plan in a focusable scroll region and clears it
         .toEqual(Array.from({ length: 51 }, (_, step) => `${(step / 10).toFixed(1)} s`));
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
     expect(within(table).getByText('Start an AI run to see its plan.')).toBeInTheDocument();
-    expect(score).not.toBeInTheDocument();
 });
 
 it('waits for same-frame live segmentation and depth and drops the observation when sharing stops', async () => {
@@ -1189,9 +835,6 @@ it.each([
     const planRows = within(screen.getByRole('table', { name: 'Planned driving actions' })).getAllByRole('row').slice(1);
     expect(planRows.map((row) => within(row).getAllByRole('cell')[2].textContent))
         .toEqual(config.actions.planTimesSeconds.map(() => targetLabel));
-    const reverseCost = Number(getDefinition('Reverse request in second gear or higher').textContent);
-    if (gear === -1 && measuredGear > 1) expect(reverseCost).toBeGreaterThan(0);
-    else expect(reverseCost).toBe(0);
     expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({ shiftUp: shift === 'up', shiftDown: shift === 'down' }));
     if (shift) expect(screen.getByLabelText(`Shift ${shift} output`)).toHaveTextContent('Pressed');
     // Let each 20 ms control tick settle throughout the 100 ms paddle pulse.
@@ -1758,7 +1401,7 @@ it.each(['null', '"100"', '-1', '101', 'invalid'])('uses reference aggression wh
 
 it('uses Live Map’s speed targets and applies slider changes during evaluation', async () => {
     const referenceLap = referenceLapFixture();
-    let fixture = trainingFixture(Date.now(), 50, referenceLap);
+    const fixture = trainingFixture(Date.now(), 50, referenceLap);
     const map = { getReferenceLap: () => referenceLap };
     jest.spyOn(LiveDrivingVisionReader.prototype, 'read').mockImplementation(() => screenFrame(fixture));
     mockFindComponentRef.mockImplementation((name) => name === 'visualization:live-trajectory-map' ? { current: map } : null);
@@ -1792,24 +1435,8 @@ it('uses Live Map’s speed targets and applies slider changes during evaluation
     expect(screen.queryByText('Reference pedal reward')).not.toBeInTheDocument();
     expect(screen.queryByText('Drive fast')).not.toBeInTheDocument();
     expect(screen.queryByText('Penalize instability')).not.toBeInTheDocument();
-    expect(screen.getByText('Acceleration / deceleration')).toBeInTheDocument();
-    expect(getDefinition('Normalized position progress').textContent).toBe('0');
-    expect(screen.queryByText('Drive toward the reference line')).not.toBeInTheDocument();
-    fixture = trainingFixture(Date.now(), 50, referenceLap);
-    fixture.live.currentTelemetry.Graphics_normalized_car_position = 0.252;
-    act(() => { jest.advanceTimersByTime(100); }); await flush();
-    expect(screen.getByText(/Last scored at aggression 0/)).toBeInTheDocument();
-    expect(Number(getDefinition('Acceleration / deceleration').textContent)).toBeLessThan(0);
-    const progress = Number(getDefinition('Normalized position progress').textContent);
-    expect(progress).toBeGreaterThan(0);
     expect(screen.queryByText('Follow the reference line')).not.toBeInTheDocument();
     expect(screen.queryByText('Drive toward the reference line')).not.toBeInTheDocument();
-    act(() => { jest.advanceTimersByTime(100); }); await flush();
-    fixture = trainingFixture(Date.now(), 50, referenceLap);
-    fixture.live.currentTelemetry.Graphics_normalized_car_position = 0.252;
-    fixture.live.currentTelemetry.Physics_speed_kmh = 0.5;
-    act(() => { jest.advanceTimersByTime(100); }); await flush();
-    expect(Number(getDefinition('Normalized position progress').textContent)).toBeLessThan(0);
     fireEvent.click(screen.getByRole('button', { name: 'Reset to reference' }));
     expect(slider).toHaveValue('50');
     expect(screen.getByText(/Reference uses the recorded speed targets/)).toBeInTheDocument();
@@ -2111,7 +1738,10 @@ it.each([
         mockInput = { observation: { ...observation, capturedAt: Date.now(), measuredAt: Date.now() } };
         act(() => { jest.advanceTimersByTime(20); }); await flush();
     }
-    expect(screen.getByText('Episode reward').previousElementSibling?.textContent).not.toBe('0');
+    expect(screen.queryByText('Episode reward')).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Reward signal' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Proposed plan score' })).not.toBeInTheDocument();
+    expect(screen.queryByText(/penalty/i)).not.toBeInTheDocument();
     if (end === 'stop') {
         fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
     }

@@ -10,6 +10,7 @@ import { drivingQrSacShaders, QR_SAMPLE_FLOATS } from './driving-qr-sac-shaders'
 import { drivingIqlShaders, iqlHiddenFloats } from './driving-iql-shaders';
 import { drivingPlanCriticShaders } from './driving-plan-critic-shaders';
 import { drivingPlanOrigin, highGearReverseCost, planCostTiming } from './driving-plan-costs';
+import { steeringPedalRate } from './driving-reward-settings';
 import { drivingRecordedImitationShaders } from './driving-recorded-imitation-shaders';
 import { drivingNormalizationShaders } from './driving-normalization-shaders';
 import { drivingUpdateShaders } from './driving-update-shaders';
@@ -757,15 +758,16 @@ export class DrivingGpuModel {
         }
         const { intervals, buffer } = this.costTiming;
         // Match CostOrigin in both actor shaders. Unmeasured steps stay zero.
-        const stride = 3 + intervals.length;
+        const stride = 4 + intervals.length;
+        const overlapRate = steeringPedalRate(this.config.aggression);
         const data = new Float32Array(stride * pending.length);
         pending.forEach(({ input, plan }, index) => {
             const origin = drivingPlanOrigin(this.config, input.features);
             const start = stride * index;
-            data.set([origin?.pedal ?? 0, origin?.steering ?? 0, plan.length], start);
+            data.set([origin?.pedal ?? 0, origin?.steering ?? 0, plan.length, overlapRate], start);
             plan.forEach(({ measuredGear }, i) => {
                 const { elapsedMs, factor } = intervals[i];
-                data[start + 3 + i] = factor * highGearReverseCost(measuredGear ?? origin?.gear, elapsedMs);
+                data[start + 4 + i] = factor * highGearReverseCost(measuredGear ?? origin?.gear, elapsedMs);
             });
         });
         const origins = this.scratch(this.training, 'planCostOrigins', data.byteLength);

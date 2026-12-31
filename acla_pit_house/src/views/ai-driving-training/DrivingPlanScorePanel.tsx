@@ -6,11 +6,12 @@ import { DRIVING_REWARD as weights } from './driving-reward-settings';
 export function PlanScoringGuide({ steps }: { steps: number }) {
     return <div className="driving-plan-score">
         <strong>Expected return = critic estimate − calculated costs</strong>
-        <p className="driving-note">The critics learn from track progress, speed, impacts, blocked motion and time on or off track.
+        <p className="driving-note">The critics learn from track progress, impacts, blocked motion and time on or off track.
             Their training targets exclude control costs. Kestrel subtracts discounted control costs once across the proposed {steps}-step plan.</p>
         <details>
             <summary>How Kestrel calculates control costs</summary>
             <ul>
+                <li>Steering while braking or applying throttle costs {weights.steeringPedalPerSecond} × |steering| × |pedal| × (caution / 100) points per second.</li>
                 <li>When steering reverses or resumes after a pause, the previous movement costs {weights.steeringChangeWeight} × squared steering travel.
                     Kestrel multiplies the plan’s total steering cost once by 1 + (reversals per second × {CONTROL_CHANGE_REFERENCE_MS / 1000} s).</li>
                 <li>Two pedal reversals less than {weights.pedalReversalWindowMs} ms apart trigger a cost for the movement between them.
@@ -32,6 +33,7 @@ export function DrivingPlanScorePanel({ score: { costs, learned, expectedReturn 
         </dl>
         {learned === undefined && <p className="driving-note">No critic estimate is available for this plan.</p>}
         <dl className="driving-details" aria-label="Discounted control costs">
+            {costs.steeringPedal !== undefined && <><dt>Steering and pedal overlap</dt><dd>{costs.steeringPedal.toFixed(4)}</dd></>}
             <dt>Steering movement</dt><dd>{costs.steeringChange.toFixed(4)}</dd>
             <dt>Pedal reversals</dt><dd>{costs.pedalChange.toFixed(4)}</dd>
             <dt>Reverse request in second gear or higher</dt><dd>{costs.highGearReverse?.toFixed(4) ?? '—'}</dd>

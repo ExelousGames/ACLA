@@ -28,21 +28,56 @@ function measuredDirection(gear: number, available?: boolean): number {
     return available === false ? 0 : drivingTargetGear(gear) ?? 0;
 }
 
-interface MotionSample {
+interface StopSample {
     at: number;
     sampleIndex?: number;
+    lastStopAt?: number;
+    gearDirection: number;
+}
+
+interface MotionSample extends StopSample {
     lateralVelocity: number;
     yawRate: number;
     steeringDirection: number;
     steeringSince: number;
-    gearDirection: number;
     lastEngagedDirection: number;
     directionChangeUntil?: number;
-    lastStopAt?: number;
-    forwardWithLowBrake: boolean;
     movingInGearSince?: number;
     longitudinalBlockedSince?: number;
     lateralBlockedSince?: number;
+}
+
+function readStop({ measuredAt: at, sampleIndex, controls, speed, gear, gearAvailable }: DrivingTelemetrySample,
+    last?: StopSample): StopSample | undefined {
+    // Queued live frames can share a receipt time. Keep distinct frames in source order.
+    if (last && (at < last.at || (at === last.at
+        && (sampleIndex === undefined || last.sampleIndex === undefined || sampleIndex <= last.sampleIndex)))) return;
+    const previous = last && at - last.at <= MAX_SAMPLE_GAP_MS ? last : undefined;
+    const lowSpeedWithThrottle = controls.throttle > MIN_THROTTLE && gearAvailable !== false && speed < LONGITUDINAL_BLOCKED_SPEED_KMH;
+    const lastStopAt = lowSpeedWithThrottle ? (speed < STOPPED_SPEED_KMH ? at : previous?.lastStopAt) : undefined;
+    return { at, sampleIndex, lastStopAt, gearDirection: measuredDirection(gear, gearAvailable) };
+}
+
+/** Reverse exploration only needs the latest stop, direction and brake reading. */
+export class DrivingForwardBlockMonitor {
+    private last?: StopSample;
+    private braking = false;
+
+    reset() { this.last = undefined; }
+
+    observe(sample: DrivingTelemetrySample) {
+        const next = readStop(sample, this.last);
+        if (!next) return;
+        this.last = next;
+        this.braking = sample.controls.brake > MAX_FORWARD_BLOCKED_BRAKE;
+    }
+
+    isForwardBlocked(now: number): boolean {
+        const last = this.last;
+        return last?.lastStopAt !== undefined && last.gearDirection > 0 && !this.braking
+            && now - last.lastStopAt <= LONGITUDINAL_STOP_WINDOW_MS
+            && now >= last.at && now - last.at <= MAX_SAMPLE_GAP_MS;
+    }
 }
 
 function hasRepeatedLateralBumps(samples: MotionSample[]) {
@@ -109,20 +144,18 @@ export class DrivingBlockedMotionMonitor {
 
     reset() { this.samples = []; }
 
-    observe({ measuredAt: at, sampleIndex, context, controls, localVelocity, speed, gear, gearAvailable, yawRate }: DrivingTelemetrySample) {
+    observe(sample: DrivingTelemetrySample) {
         const last = this.samples[this.samples.length - 1];
-        // Queued live frames can share a receipt time. Keep distinct frames in source order.
-        if (last && (at < last.at || (at === last.at
-            && (sampleIndex === undefined || last.sampleIndex === undefined || sampleIndex <= last.sampleIndex)))) return;
+        const stop = readStop(sample, last);
+        if (!stop) return;
+        const { at, gearDirection, lastStopAt } = stop;
+        const { context, controls, localVelocity, speed, gearAvailable, yawRate } = sample;
         const previous = last && at - last.at <= MAX_SAMPLE_GAP_MS ? last : undefined;
         const longitudinalAxis = context.game === 'iracing' ? 2 : 1;
         const longitudinalVelocity = localVelocity[longitudinalAxis];
-        const gearDirection = measuredDirection(gear, gearAvailable);
         const lastEngagedDirection = gearDirection || previous?.lastEngagedDirection || 0;
         const scoreLongitudinal = controls.throttle > MIN_THROTTLE && gearAvailable !== false;
-        const lowSpeedWithThrottle = scoreLongitudinal && speed < LONGITUDINAL_BLOCKED_SPEED_KMH;
         const stopped = speed < STOPPED_SPEED_KMH;
-        const lastStopAt = lowSpeedWithThrottle ? (stopped ? at : previous?.lastStopAt) : undefined;
         const stoppedRecently = lastStopAt !== undefined && at - lastStopAt <= LONGITUDINAL_STOP_WINDOW_MS;
         let movingInGearSince: number | undefined;
         if (scoreLongitudinal && !stopped && gearDirection * longitudinalVelocity > 0) {
@@ -146,9 +179,8 @@ export class DrivingBlockedMotionMonitor {
             steeringSince = previous.steeringSince;
         }
         const current: MotionSample = {
-            at, sampleIndex, lateralVelocity, yawRate, steeringDirection, steeringSince, gearDirection,
-            lastEngagedDirection, directionChangeUntil, lastStopAt, movingInGearSince,
-            forwardWithLowBrake: gearDirection > 0 && controls.brake <= MAX_FORWARD_BLOCKED_BRAKE,
+            ...stop, lateralVelocity, yawRate, steeringDirection, steeringSince,
+            lastEngagedDirection, directionChangeUntil, movingInGearSince,
             longitudinalBlockedSince: longitudinalBlocked ? previous?.longitudinalBlockedSince ?? at : undefined,
         };
         this.samples.push(current);
@@ -156,13 +188,6 @@ export class DrivingBlockedMotionMonitor {
         if (steeringDirection && hasRepeatedLateralBumps(this.samples)) {
             current.lateralBlockedSince = previous?.lateralBlockedSince ?? at;
         }
-    }
-
-    isForwardBlocked(now: number): boolean {
-        const last = this.samples[this.samples.length - 1];
-        return last?.lastStopAt !== undefined && last.forwardWithLowBrake
-            && now - last.lastStopAt <= LONGITUDINAL_STOP_WINDOW_MS
-            && now >= last.at && now - last.at <= MAX_SAMPLE_GAP_MS;
     }
 
     penaltyBetween(start: number, end: number): BlockedMotionPenalties {

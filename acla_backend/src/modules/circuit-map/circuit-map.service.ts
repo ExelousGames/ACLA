@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import {
+    CIRCUIT_MAP_GAMES,
     CircuitMap,
     CircuitMapBinSample,
     CircuitMapCenterlineTag,
@@ -35,8 +36,8 @@ export class CircuitMapService {
     }
 
     async list(game?: CircuitMapGame) {
-        if (game !== undefined && game !== 'acc' && game !== 'iracing') {
-            throw new BadRequestException('game must be acc or iracing');
+        if (game !== undefined && !CIRCUIT_MAP_GAMES.includes(game)) {
+            throw new BadRequestException('game must be acc, ac or iracing');
         }
         const query = game !== undefined ? { game } : {};
         const maps = await this.circuitMapModel
@@ -97,8 +98,8 @@ export class CircuitMapService {
         }
 
         const game = payload.game;
-        if ((isCreate || game !== undefined) && game !== 'acc' && game !== 'iracing') {
-            throw new BadRequestException('game must be acc or iracing');
+        if (game === undefined ? isCreate : !CIRCUIT_MAP_GAMES.includes(game)) {
+            throw new BadRequestException('game must be acc, ac or iracing');
         }
         const samples = this.normalizeSamples(payload.samples);
         const sampleCount = this.countSamples(samples);

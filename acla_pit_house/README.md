@@ -41,7 +41,32 @@ npm run setup:vision-models
 For full development setup, `npm run setup:all` also installs vJoy on Windows
 and may request administrator access. The packaged installer includes vJoy.
 
-## Record and train
+## Record Assetto Corsa
+
+On Windows, enter a driving session in the original **Assetto Corsa**. Open
+**Live Session** in Pit House and choose **Start New Session**. For a paired
+MP4, share the game screen before selecting **Start Recording**. You can also
+record telemetry alone. Select **Stop Recording** to finish.
+
+Pit House reads AC's shared memory without a plugin or UDP setup. It waits up
+to five seconds for live telemetry. Pause and replay suspend driver samples.
+Leaving the session or changing cars or track layouts ends the recording.
+
+Recordings include controls, motion, wheel data, lap times, track layout and
+car model. AC reports only the player's position. The Live Session map viewer,
+opponent timing and self-driving training are unavailable for AC.
+
+## Build an Assetto Corsa circuit map
+
+1. Start recording in **Live Session**, then open **Circuit Maps** and select
+   **Assetto Corsa**. Check that the track and layout match your session.
+2. Choose **Bounded Map** for the left boundary, right boundary or pit lane,
+   or **Centerline Map** for the middle line. Select **Start Capture** and
+   drive the chosen line.
+3. Select **Pause Capture** before changing lines. Select **Save** to store
+   the map. AC maps are separate from ACC maps, even on the same track.
+
+## Record and train with ACC or iRacing
 
 1. In **Live Session**, share the game screen and start recording. When you
    stop, use **Show local video** and copy the MP4 and matching JSONL to a

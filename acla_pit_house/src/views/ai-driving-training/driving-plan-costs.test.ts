@@ -61,9 +61,30 @@ it('charges only a repeated pedal reversal strictly within the 500 ms window', (
 });
 
 it('does not penalize fast steering or pedal travel on its own', () => {
-    expect(drivingPlanCosts([step(0, 1, -1)], config, origin).total).toBe(0);
-    const plan = config.actions.planTimesSeconds.map((time, i) => step(time, i === 50 ? 1 : -1, i === 50 ? -1 : 1));
+    expect(drivingPlanCosts([step(0, 1)], config, origin).total).toBe(0);
+    const plan = config.actions.planTimesSeconds.map((time, i) => step(time, i === 50 ? 1 : 0, i === 50 ? 0 : 1));
     expect(drivingPlanScore(plan, config, undefined, 3).expectedReturn).toBe(3);
+});
+
+it.each([0, 25, 50, 75, 100])('scales steering with either pedal across all 51 steps at %s%% caution', caution => {
+    const settings = { ...DEFAULT_DRIVING_CONFIG, aggression: caution };
+    const { discount, discountIntervalSeconds } = settings.learning;
+    const times = settings.actions.planTimesSeconds;
+    const weight = times.reduce((sum, t) => sum + discount ** (t / discountIntervalSeconds), 0);
+    for (const pedal of [-0.8, 0.8]) {
+        const plan = times.map(time => step(time, -0.25, pedal));
+        const { costs, expectedReturn } = drivingPlanScore(plan, settings, undefined, 3);
+        const overlap = caution / 100 * 0.25 * 0.8 * 0.1 * weight;
+        expect(costs.steeringPedal).toBeCloseTo(overlap, 10);
+        expect(costs.total).toBeCloseTo(overlap, 10);
+        expect(expectedReturn).toBeCloseTo(3 - overlap, 10);
+    }
+});
+
+it('charges overlap on the final step even without observed controls', () => {
+    const plan = config.actions.planTimesSeconds.map((time, i) => step(time, 1, i === 50 ? -1 : 0));
+    expect(drivingPlanCosts(plan.slice(0, -1), config).total).toBe(0);
+    expect(drivingPlanCosts(plan, config).total).toBeCloseTo(0.05, 10);
 });
 
 it('leaves direction switches in first gear free even under throttle', () => {
@@ -96,8 +117,10 @@ it('applies the full-plan frequency multiplier once to steering and leaves pedal
     const { costs, expectedReturn } = drivingPlanScore(plan, config, origin, 1);
     const steering = DRIVING_REWARD.steeringChangeWeight * (0.2 ** 2 + 0.3 ** 2) * (1 + 2 / 3);
     const pedal = DRIVING_REWARD.pedalChangeWeight * 0.3 ** 2;
+    const overlap = 0.5 * 0.1 * (0.2 * 0.3 + 0.4 * 0.5);
     expect(costs.steeringChange).toBeCloseTo(steering, 10);
     expect(costs.pedalChange).toBeCloseTo(pedal, 10);
-    expect(costs.total).toBeCloseTo(steering + pedal, 10);
-    expect(expectedReturn).toBeCloseTo(1 - steering - pedal, 10);
+    expect(costs.steeringPedal).toBeCloseTo(overlap, 10);
+    expect(costs.total).toBeCloseTo(steering + pedal + overlap, 10);
+    expect(expectedReturn).toBeCloseTo(1 - steering - pedal - overlap, 10);
 });

@@ -56,13 +56,13 @@ function capture(onError = jest.fn()) {
     return recordSessionVideo(stream, 'telemetry.jsonl', onError);
 }
 
-function publishTelemetry(sequence: number, capturedAtUs = FIRST_FRAME_US, packedId?: number) {
+function publishTelemetry(sequence: number, capturedAtUs = FIRST_FRAME_US, packedId?: number, game: 'ac' | 'acc' = 'acc') {
     const sample = {
         Graphics_status: 2, Physics_speed_kmh: sequence,
         ...(packedId === undefined ? {} : { Physics_packed_id: packedId }),
     };
     const update = {
-        type: 'frame' as const, game: 'acc' as const, sample, sequence, capturedAtUs,
+        type: 'frame' as const, game, sample, sequence, capturedAtUs,
         committedSequence: 0, committedCount: 0,
     };
     liveTelemetryStore.publishFrame(update);
@@ -280,23 +280,23 @@ it('consumes each telemetry sample at most once', async () => {
     expect(window.sessionVideo!.recordFrame).toHaveBeenNthCalledWith(2, 'video.mp4', expect.any(Number), following);
 });
 
-it('keeps the first timestamp of an ACC physics packet until the stream resets', async () => {
+it.each(['ac', 'acc'] as const)('keeps the first timestamp of a %s physics packet until the stream resets', async (game) => {
     const paired = deferred();
     const recordFrame = window.sessionVideo!.recordFrame as jest.Mock;
     recordFrame.mockImplementationOnce(async () => { paired.resolve(); });
     const pending = capture();
     await sourceReady.promise;
-    publishTelemetry(1, FIRST_FRAME_US - 3_000, 7);
+    publishTelemetry(1, FIRST_FRAME_US - 3_000, 7, game);
     sourceController.enqueue(frame(FIRST_FRAME_US));
-    publishTelemetry(2, FIRST_FRAME_US, 7);
+    publishTelemetry(2, FIRST_FRAME_US, 7, game);
     await new Promise<void>(resolve => setTimeout(resolve, 0));
     expect(mockAdd).not.toHaveBeenCalled();
 
-    const following = publishTelemetry(3, FIRST_FRAME_US + 1_000, 8);
+    const following = publishTelemetry(3, FIRST_FRAME_US + 1_000, 8, game);
     await paired.promise;
     liveTelemetryStore.beginStream();
     const resumedTimestamp = FIRST_FRAME_US + 30_000;
-    const resumed = publishTelemetry(1, resumedTimestamp, 8);
+    const resumed = publishTelemetry(1, resumedTimestamp, 8, game);
     sourceController.enqueue(frame(resumedTimestamp));
     sourceController.close();
     await new Promise<void>(resolve => setTimeout(resolve, 0));

@@ -104,6 +104,16 @@ describe('reference lap overlay', () => {
         window.ResizeObserver = originalObserver;
     });
 
+    it('explains the AC map limitation without requesting a different simulator’s data', () => {
+        telemetry.game = 'ac';
+        const lookup = jest.fn();
+        (useCircuitMaps as jest.Mock).mockReturnValue({ getCircuitMapByTrack: lookup });
+        render(<LiveTrajectoryMap name="live-map" />);
+        expect(screen.getByRole('status')).toHaveTextContent('Live maps are unavailable for Assetto Corsa');
+        expect(lookup).not.toHaveBeenCalled();
+        expect(loadTopLapReferenceModel).not.toHaveBeenCalled();
+    });
+
     it('toggles pedal strength on the reference line and keeps both inputs visible through camera changes', async () => {
         const reference = { ...fixtures.expected, x: [0, 0.3, 0.7, 1],
             target_features: ['expert_optimal_throttle', 'expert_optimal_player_pos_z', 'expert_optimal_brake',

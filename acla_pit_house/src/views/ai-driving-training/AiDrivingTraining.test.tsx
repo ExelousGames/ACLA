@@ -130,7 +130,7 @@ it('forwards every fresh telemetry event between controller ticks without a came
 
 it('shows measured controls and paired history for a current frame without lap position', async () => {
     const { observation } = trainingFixture(Date.now());
-    mockInput = { observation: { ...observation, normalizedPosition: null, speedTargets: null, centerlineAvailable: false,
+    mockInput = { observation: { ...observation, normalizedPosition: null, referenceSpeed: null, centerlineAvailable: false,
         controls: { throttle: 0.3, brake: 0.125, steering: -0.4 } } };
     await renderTraining();
     expect(screen.getByText('Current frame ready')).toBeInTheDocument();
@@ -142,7 +142,7 @@ it('shows measured controls and paired history for a current frame without lap p
     expect(getDefinition('Centerline')).toHaveTextContent('Unavailable');
     expect(screen.getByText('The model receives zero centerline offsets while the map centerline is unavailable.')).toBeInTheDocument();
     expect(screen.queryByRole('img', { name: 'Centerline input map (X/Y)' })).not.toBeInTheDocument();
-    for (const label of ['Reference speed', 'Aggression target speed', 'Lap position']) {
+    for (const label of ['Reference speed', 'Normalized position progress', 'Lap position']) {
         expect(getDefinition(label)).toHaveTextContent('—');
     }
     expect(getDefinition('Speed')).toHaveTextContent('108.0 km/h');
@@ -226,8 +226,9 @@ it.each([false, true])('writes model files without legacy scoring settings (trai
     expect(saved).toEqual(original);
 });
 
-it('uses app scoring for speed and controls even when the checkpoint contains old penalties', async () => {
+it('scores steering and pedal overlap even when the checkpoint contains old penalties', async () => {
     const { observation } = trainingFixture(Date.now()), config = cloneConfig();
+    observation.controls = { throttle: 0.3, brake: 0, steering: -0.4 };
     config.network.hiddenUnits = 2;
     config.network.cameraProjectionUnits = 2;
 
@@ -252,6 +253,7 @@ it('uses app scoring for speed and controls even when the checkpoint contains ol
     });
     const learn = jest.spyOn(DrivingPolicy.prototype, 'learnAsync');
     await renderTraining();
+    expect(getDefinition('Steering and pedal overlap penalty').textContent).toBe('0');
     expect(getDefinition('Steering-change penalty').textContent).toBe('0');
     expect(getDefinition('Pedal-change penalty').textContent).toBe('0');
     expect(getDefinition('Reverse request penalty').textContent).toBe('0');
@@ -266,15 +268,15 @@ it('uses app scoring for speed and controls even when the checkpoint contains ol
     mockInput = { observation: { ...observation, capturedAt: Date.now(), measuredAt: Date.now() } };
     act(() => { jest.advanceTimersByTime(20); }); await flush();
     expect(getDefinition('Normalized position progress').textContent).toBe('0');
-    expect(Number(getDefinition('Acceleration / deceleration').textContent)).toBeCloseTo(-0.2);
-    expect(screen.getByText(/Scored speed gap 40\.00/)).toBeInTheDocument();
+    expect(Number(getDefinition('Steering and pedal overlap penalty').textContent)).toBeCloseTo(-0.024, 6);
+    expect(screen.queryByText(/Scored speed gap/)).not.toBeInTheDocument();
     expect(Number(getDefinition('Steering-change penalty').textContent)).toBeCloseTo(-0.032);
     expect(Number(getDefinition('Pedal-change penalty').textContent)).toBeCloseTo(-0.05);
     expect(Number(getDefinition('Reverse request penalty').textContent)).toBeCloseTo(-0.2);
     expect(learn).not.toHaveBeenCalled();
     const driver = within(screen.getByRole('region', { name: 'AI driver' }));
-    expect(Number(driver.getByText(/^-/, { selector: 'strong' }).textContent)).toBeCloseTo(-0.482, 6);
-    expect(screen.getByText(/Turning the wheel in one direction costs zero/)).toBeInTheDocument();
+    expect(Number(driver.getByText(/^-/, { selector: 'strong' }).textContent)).toBeCloseTo(-0.306, 6);
+    expect(screen.getByText(/reverse steering direction or resume turning after a pause/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
 });
 
@@ -515,14 +517,17 @@ it.each([
     const fixture = trainingFixture(Date.now());
     act(() => liveTelemetryStore.resetSession());
     let sequence = 0;
+    let normalizedPosition = fixture.observation.normalizedPosition!;
     const publishMotion = (velocity: number, gear: number, throttle: number) => {
         sequence++;
+        normalizedPosition += velocity * 0.08 / 400;
         liveTelemetryStore.publishFrame({ type: 'frame', game: 'acc', sequence, committedSequence: sequence, committedCount: 1,
             sample: { ...fixture.live.currentTelemetry, Physics_gas: throttle, Physics_gear: gear + 1,
+                Graphics_normalized_car_position: normalizedPosition,
                 Physics_local_velocity_x: 0, Physics_local_velocity_y: velocity, Physics_g_force_y: -0.35 * gear,
                 Physics_speed_kmh: Math.abs(velocity) * 3.6 } });
         const telemetry = readDrivingTelemetry(liveTelemetryStore.getSnapshot())!;
-        mockInput = { observation: { ...fixture.observation, ...telemetry, capturedAt: Date.now() }, telemetry };
+        mockInput = { observation: { ...fixture.observation, ...telemetry, normalizedPosition, capturedAt: Date.now() }, telemetry };
     };
     const advance = async () => {
         act(() => { jest.advanceTimersByTime(80); });
@@ -680,13 +685,14 @@ it('shows input layout mismatches and recovers on another combination without re
     expect(JSON.parse(files.get(MODEL_PATH)!)).toEqual(checkpoint);
 });
 
-it('shows the reverse request cost separately and includes reversal frequency in the steering cost', () => {
-    const costs = { steeringChange: 0.0106, pedalChange: 0.02, highGearReverse: 0.2, total: 0.2306, reversals: 3, reversalHz: 0.6 };
-    const view = render(<DrivingPlanScorePanel score={{ costs, learned: 0.02, expectedReturn: -0.2106 }} />);
+it('shows overlap and reverse costs separately and includes reversal frequency in the steering cost', () => {
+    const costs = { steeringPedal: 0.04, steeringChange: 0.0106, pedalChange: 0.02, highGearReverse: 0.2, total: 0.2706, reversals: 3, reversalHz: 0.6 };
+    const view = render(<DrivingPlanScorePanel score={{ costs, learned: 0.02, expectedReturn: -0.2506 }} />);
     expect(getDefinition('Critic estimate')).toHaveTextContent('0.0200');
-    expect(getDefinition('Calculated costs')).toHaveTextContent('0.2306');
-    expect(getDefinition('Expected return')).toHaveTextContent('-0.2106');
-    expect(within(screen.getByLabelText('Discounted control costs')).getAllByRole('term')).toHaveLength(3);
+    expect(getDefinition('Calculated costs')).toHaveTextContent('0.2706');
+    expect(getDefinition('Expected return')).toHaveTextContent('-0.2506');
+    expect(within(screen.getByLabelText('Discounted control costs')).getAllByRole('term')).toHaveLength(4);
+    expect(getDefinition('Steering and pedal overlap')).toHaveTextContent('0.0400');
     expect(getDefinition('Steering movement')).toHaveTextContent('0.0106');
     expect(getDefinition('Pedal reversals')).toHaveTextContent('0.0200');
     expect(getDefinition('Reverse request in second gear or higher')).toHaveTextContent('0.2000');
@@ -694,7 +700,7 @@ it('shows the reverse request cost separately and includes reversal frequency in
     expect(screen.getByText(/Steering reversals · 3/)).toHaveTextContent('(0.60/s) · Steering cost includes a 1.06× multiplier.');
     view.rerender(<DrivingPlanScorePanel score={{ costs }} />);
     expect(getDefinition('Critic estimate')).toHaveTextContent('—');
-    expect(getDefinition('Calculated costs')).toHaveTextContent('0.2306');
+    expect(getDefinition('Calculated costs')).toHaveTextContent('0.2706');
     expect(getDefinition('Expected return')).toHaveTextContent('—');
 });
 
@@ -880,7 +886,7 @@ it('displays the live consumer sample without independently polling while contro
     expect(mockRead).not.toHaveBeenCalled();
 
     // Configuration changes also wait for the consumer's next sample.
-    fireEvent.change(screen.getByLabelText('Driving aggression'), { target: { value: '60' } }); await flush();
+    fireEvent.change(screen.getByLabelText('Driving caution'), { target: { value: '60' } }); await flush();
     expect(mockRead).not.toHaveBeenCalled();
     expect(getDefinition('Speed')).toHaveTextContent('128.0 km/h');
     release(); await flush();
@@ -1009,6 +1015,7 @@ it('omits the AI driver overview while keeping the recorded-session guidance', a
         fireEvent.change(method, { target: { value } });
         expect(training.getByText('Expected return = critic estimate − calculated costs')).toBeInTheDocument();
         expect(training.getByText(/The critics learn/)).toHaveTextContent('once across the proposed 51-step plan');
+        expect(training.getByText(/Steering while braking/)).toHaveTextContent('|steering| × |pedal| × (caution / 100)');
         expect(training.getByText(/When steering reverses/)).toHaveTextContent('once by 1 + (reversals per second × 0.1 s)');
         expect(training.getByText(/Two pedal reversals/)).toHaveTextContent('less than 500 ms apart');
         expect(training.getByText(/Requesting reverse in second gear or higher/)).toHaveTextContent(
@@ -1016,6 +1023,7 @@ it('omits the AI driver overview while keeping the recorded-session guidance', a
     }
     fireEvent.change(method, { target: { value: 'direct-imitation' } });
     expect(training.queryByText(/Expected return =/)).not.toBeInTheDocument();
+    expect(screen.getByText(/Imitation learning copies recorded controls without this penalty/)).toBeInTheDocument();
 });
 
 it('shows motion inputs with axes and units, and clears them when observations are unavailable', async () => {
@@ -1643,6 +1651,9 @@ it('saves exploration settings with an empty model and discards temporary weight
     const [temporary, mode] = start.mock.calls[0];
     expect(mode).toBe('random');
     expect(temporary.configuration.learning.steeringExplorationSigma).toBe(0.35);
+    fireEvent.change(screen.getByLabelText('Driving caution'), { target: { value: '100' } }); await flush();
+    expect(temporary.configuration.aggression).toBe(100);
+    fireEvent.click(screen.getByRole('button', { name: 'Reset to 50%' })); await flush();
     const dispose = jest.spyOn(temporary, 'dispose');
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
     expect(dispose).toHaveBeenCalledTimes(1);
@@ -1733,39 +1744,42 @@ it('saves the trained model’s swap interval and restores its tolerance when ti
     expect(tolerance()).toHaveValue(0.25);
 });
 
-it('persists the aggression setting, restores it on remount and resets to reference', async () => {
+it('persists driving caution and resets to half the maximum overlap penalty', async () => {
     const view = await renderTraining();
-    const slider = screen.getByRole('slider', { name: 'Driving aggression' });
+    const slider = screen.getByRole('slider', { name: 'Driving caution' });
     expect(slider).toHaveValue('50');
     expect(slider).toHaveAttribute('min', '0');
     expect(slider).toHaveAttribute('max', '100');
     fireEvent.change(slider, { target: { value: '0' } }); await flush();
-    expect(screen.getByText(/Uses the same speed targets as Live Phrases/)).toHaveTextContent('100% braking adjustment');
+    expect(slider).toHaveAccessibleDescription('No penalty for braking or applying throttle while steering.');
+    expect(screen.getByText('0% · Aggressive')).toBeInTheDocument();
+    expect(screen.getByText('100% · Cautious')).toBeInTheDocument();
     expect(JSON.parse(files.get(MODEL_PATH)!).configuration.aggression).toBe(0);
     view.unmount();
     await renderTraining();
-    expect(screen.getByRole('slider', { name: 'Driving aggression' })).toHaveValue('0');
-    fireEvent.click(screen.getByRole('button', { name: 'Reset to reference' })); await flush();
-    expect(screen.getByRole('slider', { name: 'Driving aggression' })).toHaveValue('50');
+    expect(screen.getByRole('slider', { name: 'Driving caution' })).toHaveValue('0');
+    fireEvent.click(screen.getByRole('button', { name: 'Reset to 50%' })); await flush();
+    expect(screen.getByRole('slider', { name: 'Driving caution' })).toHaveValue('50');
     expect(JSON.parse(files.get(MODEL_PATH)!).configuration.aggression).toBe(50);
 });
 
-it.each(['null', '"100"', '-1', '101', 'invalid'])('uses reference aggression when the saved setting is invalid: %s', async (value) => {
+it.each(['null', '"100"', '-1', '101', 'invalid'])('uses default caution when the saved setting is invalid: %s', async (value) => {
     localStorage.setItem('acla.self-driving.aggression', value);
     await renderTraining();
-    expect(screen.getByRole('slider', { name: 'Driving aggression' })).toHaveValue('50');
+    expect(screen.getByRole('slider', { name: 'Driving caution' })).toHaveValue('50');
 });
 
-it('uses Live Map’s speed targets and applies slider changes during evaluation', async () => {
+it('applies caution to overlap during evaluation and keeps the recorded reference speed', async () => {
     const referenceLap = referenceLapFixture();
     let fixture = trainingFixture(Date.now(), 50, referenceLap);
+    fixture.live.currentTelemetry.Physics_steer_angle = -0.4;
     const map = { getReferenceLap: () => referenceLap };
     jest.spyOn(LiveDrivingVisionReader.prototype, 'read').mockImplementation(() => screenFrame(fixture));
     mockFindComponentRef.mockImplementation((name) => name === 'visualization:live-trajectory-map' ? { current: map } : null);
     mockRead.mockImplementation((_live, detected, lap, aggression) =>
         jest.requireActual('./driving-observation').readDrivingObservation(fixture.live, detected, lap, aggression, Date.now(), undefined, fixture.circuitMap));
     const config = cloneConfig();
-
+    config.network.hiddenUnits = 3;
     config.network.cameraProjectionUnits = 8;
     const checkpoint = new DrivingPolicy(fixture.observation.context, fixture.observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     checkpoint.model.steps = 10;
@@ -1773,33 +1787,34 @@ it('uses Live Map’s speed targets and applies slider changes during evaluation
     await renderTraining();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     act(() => { jest.advanceTimersByTime(250); });
-    const slider = screen.getByRole('slider', { name: 'Driving aggression' });
-    fireEvent.change(slider, { target: { value: '0' } });
+    const slider = screen.getByRole('slider', { name: 'Driving caution' });
+    fireEvent.change(slider, { target: { value: '100' } });
+    expect(slider).toHaveAccessibleDescription('Braking or applying throttle while steering incurs 100% of the maximum penalty.');
     fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     expect(slider).toBeEnabled();
     const sampledAtStart = mockRead.mock.calls.length;
-    fireEvent.change(slider, { target: { value: '100' } });
+    fireEvent.change(slider, { target: { value: '0' } });
     expect(mockRead).toHaveBeenCalledTimes(sampledAtStart);
     // The loop samples the changed setting; the panel then displays that sample.
     act(() => { jest.advanceTimersByTime(20); }); await flush();
     act(() => { jest.advanceTimersByTime(230); }); await flush();
-    expect(mockRead).toHaveBeenLastCalledWith(expect.anything(), screenFrame(fixture), referenceLap, 100, expect.any(Number), expect.objectContaining({ aggression: 100 }), null);
+    expect(mockRead).toHaveBeenLastCalledWith(expect.anything(), screenFrame(fixture), referenceLap, 0, expect.any(Number), expect.objectContaining({ aggression: 0 }), null);
     expect(screen.queryByRole('table', { name: 'Live pedals · current aggression' })).not.toBeInTheDocument();
     expect(getDefinition('Reference speed')).toHaveTextContent('100.0 km/h');
-    expect(getDefinition('Aggression target speed')).toHaveTextContent('150.0 km/h');
-    expect(screen.getByText(/Raises reference speed by 50%/)).toBeInTheDocument();
+    expect(screen.queryByText('Aggression target speed')).not.toBeInTheDocument();
+    expect(slider).toHaveAccessibleDescription('No penalty for braking or applying throttle while steering.');
     expect(screen.queryByText('Reference error')).not.toBeInTheDocument();
     expect(screen.queryByText('Reference pedal reward')).not.toBeInTheDocument();
     expect(screen.queryByText('Drive fast')).not.toBeInTheDocument();
     expect(screen.queryByText('Penalize instability')).not.toBeInTheDocument();
-    expect(screen.getByText('Acceleration / deceleration')).toBeInTheDocument();
+    expect(screen.queryByText('Acceleration / deceleration')).not.toBeInTheDocument();
     expect(getDefinition('Normalized position progress').textContent).toBe('0');
     expect(screen.queryByText('Drive toward the reference line')).not.toBeInTheDocument();
     fixture = trainingFixture(Date.now(), 50, referenceLap);
     fixture.live.currentTelemetry.Graphics_normalized_car_position = 0.252;
+    fixture.live.currentTelemetry.Physics_steer_angle = -0.4;
     act(() => { jest.advanceTimersByTime(100); }); await flush();
-    expect(screen.getByText(/Last scored at aggression 0/)).toBeInTheDocument();
-    expect(Number(getDefinition('Acceleration / deceleration').textContent)).toBeLessThan(0);
+    expect(Number(getDefinition('Steering and pedal overlap penalty').textContent)).toBeLessThan(0);
     const progress = Number(getDefinition('Normalized position progress').textContent);
     expect(progress).toBeGreaterThan(0);
     expect(screen.queryByText('Follow the reference line')).not.toBeInTheDocument();
@@ -1807,12 +1822,14 @@ it('uses Live Map’s speed targets and applies slider changes during evaluation
     act(() => { jest.advanceTimersByTime(100); }); await flush();
     fixture = trainingFixture(Date.now(), 50, referenceLap);
     fixture.live.currentTelemetry.Graphics_normalized_car_position = 0.252;
+    fixture.live.currentTelemetry.Physics_steer_angle = -0.4;
     fixture.live.currentTelemetry.Physics_speed_kmh = 0.5;
     act(() => { jest.advanceTimersByTime(100); }); await flush();
+    expect(getDefinition('Steering and pedal overlap penalty').textContent).toBe('0');
     expect(Number(getDefinition('Normalized position progress').textContent)).toBeLessThan(0);
-    fireEvent.click(screen.getByRole('button', { name: 'Reset to reference' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Reset to 50%' }));
     expect(slider).toHaveValue('50');
-    expect(screen.getByText(/Reference uses the recorded speed targets/)).toBeInTheDocument();
+    expect(slider).toHaveAccessibleDescription('Braking or applying throttle while steering incurs 50% of the maximum penalty.');
     expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled();
     fireEvent.click(screen.getByRole('button', { name: 'Stop' })); await flush();
     const saved = JSON.parse(files.get(MODEL_PATH)!);
@@ -1851,7 +1868,7 @@ it('opens a full model file and saves subsequent changes back to that file', asy
     expect(screen.getByText(otherPath)).toBeInTheDocument();
     expect(screen.getByText('44')).toBeInTheDocument();
     expect(selectedFile).toBe(otherPath);
-    fireEvent.change(screen.getByRole('slider', { name: 'Driving aggression' }), { target: { value: '80' } }); await flush();
+    fireEvent.change(screen.getByRole('slider', { name: 'Driving caution' }), { target: { value: '80' } }); await flush();
     expect(JSON.parse(files.get(otherPath)!).configuration.aggression).toBe(80);
     expect(JSON.parse(files.get(otherPath)!).model).toEqual(checkpoint.model);
     expect(JSON.parse(files.get(MODEL_PATH)!).model).toBeNull();
@@ -1889,7 +1906,7 @@ it('removes the saved model on New model and stays empty after remount', async (
     expect(JSON.parse(files.get(MODEL_PATH)!).model).toBeNull();
 });
 
-it('reloads JSON weights, aggression and plan timing every time evaluation starts', async () => {
+it('reloads JSON weights, caution and plan timing every time evaluation starts', async () => {
     const { observation } = trainingFixture(Date.now());
     const checkpoint = new DrivingPolicy(observation.context, observation.features.length, Math.random, withFixtureVision()).checkpoint();
     checkpoint.model.steps = 10;
@@ -1911,7 +1928,7 @@ it('reloads JSON weights, aggression and plan timing every time evaluation start
         expect(window.virtualController!.apply).toHaveBeenLastCalledWith(expect.objectContaining({
             throttle: Math.max(0, Math.tanh(pedalBias)), brake: Math.max(0, -Math.tanh(pedalBias)),
         }));
-        expect(screen.getByRole('slider', { name: 'Driving aggression' })).toHaveValue(String(50 + pedalBias * 30));
+        expect(screen.getByRole('slider', { name: 'Driving caution' })).toHaveValue(String(50 + pedalBias * 30));
         const plan = within(screen.getByRole('table', { name: 'Planned driving actions' }));
         expect(plan.getAllByRole('row')).toHaveLength(3);
         expect(plan.getByRole('columnheader', { name: 'Throttle/brake' })).toBeVisible();
@@ -1930,7 +1947,7 @@ it('opens configuration before training and saves the same complete JSON', async
     files.set(MODEL_PATH, JSON.stringify(document));
     await renderTraining();
     fireEvent.click(screen.getByRole('button', { name: 'Open model' })); await flush();
-    expect(screen.getByRole('slider', { name: 'Driving aggression' })).toHaveValue('80');
+    expect(screen.getByRole('slider', { name: 'Driving caution' })).toHaveValue('80');
     fireEvent.click(screen.getByRole('button', { name: 'Save model' })); await flush();
     expect(JSON.parse(files.get(MODEL_PATH)!)).toEqual(document);
     expect(window.drivingModelFiles!.write).toHaveBeenCalledWith(MODEL_PATH, JSON.stringify(document));
@@ -2030,7 +2047,7 @@ it('reports a failed save, blocks stale reloads and permits retrying the in-memo
     await renderTraining();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     (window.drivingModelFiles!.write as jest.Mock).mockRejectedValueOnce(new Error('Disk full'));
-    fireEvent.change(screen.getByRole('slider', { name: 'Driving aggression' }), { target: { value: '80' } }); await flush();
+    fireEvent.change(screen.getByRole('slider', { name: 'Driving caution' }), { target: { value: '80' } }); await flush();
     expect(screen.getByRole('alert')).toHaveTextContent(`Could not save model to ${MODEL_PATH}. Disk full`);
     expect(screen.getByText(/Model not saved/)).toBeInTheDocument();
     expect(JSON.parse(files.get(MODEL_PATH)!).configuration.aggression).toBe(50);
@@ -2078,6 +2095,7 @@ it.each([
     ['Run with random exploration', 'unmount'],
 ])('keeps the loaded model unchanged during %s and on %s', async (run, end) => {
     const { observation } = trainingFixture(Date.now());
+    observation.controls = { throttle: 0.3, brake: 0, steering: 0.2 };
     mockInput = { observation };
     const before = files.get(MODEL_PATH);
     const train = jest.spyOn(DrivingPolicy.prototype, 'trainBatchAsync');

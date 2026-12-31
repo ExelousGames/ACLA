@@ -30,7 +30,7 @@ function recordedRewards(frames: PreparedRecordedSamples['frames'], nextFrame: R
         }
         blocked.observe(observation);
         const penalty = blocked.penaltyBetween(prior.measuredAt, observation.measuredAt);
-        rewards.set(to, drivingReward(prior, observation, config, undefined, undefined, penalty).total);
+        rewards.set(to, drivingReward(prior, observation, config, undefined, undefined, penalty).outcome);
         previous = to;
     });
     return rewards;

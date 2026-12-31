@@ -109,7 +109,7 @@ export function interpolateRecordedTrainingTargets(from: TrainingTarget, to: Tra
         }
         targets.push({ sampleSeconds, observation: {
             session: a.session, context: a.context, reference: a.reference, aggression: a.aggression,
-            featureEncoding: a.featureEncoding, features: [], speedTargets: null,
+            featureEncoding: a.featureEncoding, features: [], referenceSpeed: null,
             capturedAt: at, measuredAt: at, normalizedPosition,
             // Keep the last measured gear until an actual change is observed.
             gear: a.gear, gearAvailable: a.gearAvailable,

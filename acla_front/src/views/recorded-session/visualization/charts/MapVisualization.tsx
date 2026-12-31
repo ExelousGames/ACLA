@@ -215,8 +215,8 @@ const MapVisualization = forwardRef<MapVisualizationHandle, VisualizationProps>(
     const selectedSessionId = analysisContext.sessionSelected?.SessionId || '';
     const isLocalSession = analysisContext.sessionSelected?.storage === 'local';
     const sessionGame = analysisContext.sessionSelected?.game_recorded_from ?? (isLocalSession ? 'iracing_recorded' : 'acc');
-    // ACC's adapter stores the track plane in X/Y and altitude in Z.
-    const verticalAxis = sessionGame === 'acc' ? 'y' : 'z';
+    // Both Assetto Corsa adapters store the track plane in X/Y and altitude in Z.
+    const verticalAxis = sessionGame === 'ac' || sessionGame === 'acc' ? 'y' : 'z';
     const depthAxis = verticalAxis === 'y' ? 'z' : 'y';
     const circuitSourceTrackKey = useMemo(() => getAccTelemetryTrackKey(
         analysisContext.sessionSelected?.map,

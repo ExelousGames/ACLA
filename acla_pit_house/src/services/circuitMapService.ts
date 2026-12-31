@@ -1,5 +1,6 @@
 import apiService from 'services/api.service';
 import {
+    CIRCUIT_MAP_GAMES,
     CircuitMapDto,
     CircuitMapGame,
     CircuitMapSamplesByMode,
@@ -13,7 +14,7 @@ const countSamples = (samplesByMode: CircuitMapSamplesByMode): number => (
 );
 
 const normalizeGame = (game: unknown, fallback: CircuitMapGame = 'acc'): CircuitMapGame => (
-    game === 'acc' || game === 'iracing' ? game : fallback
+    CIRCUIT_MAP_GAMES.find(({ value }) => value === game)?.value ?? fallback
 );
 
 export const normalizeCircuitMapList = (data: any): CircuitMapSummaryDto[] => {

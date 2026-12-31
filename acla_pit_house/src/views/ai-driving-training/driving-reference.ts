@@ -1,22 +1,17 @@
 import type { CircuitMapDto } from 'views/circuit-maps/circuit-map-types';
-import { createDrivingSpeedProfile, type DrivingSpeedPoint } from './driving-speed-profile';
 import type { TopLapReferenceEntry } from 'services/topLapReferenceService';
 
-interface ReferencePoint extends DrivingSpeedPoint {
+interface ReferencePoint {
+    readonly position: number;
+    readonly distance: number;
+    readonly speed: number;
     readonly throttle: number;
     readonly brake: number;
 }
 export interface DrivingReference {
     readonly points: readonly ReferencePoint[];
-    /** Cached target samples from an owned lap and corner snapshot. */
-    readonly targetSpeeds: (aggression: number) => readonly number[];
     /** Distance along the closed reference polyline, in unchanged coordinate units. */
     readonly length: number;
-}
-export interface ReferenceSpeedTargets {
-    /** Reference and aggression-adjusted speeds in km/h. */
-    reference: number;
-    target: number;
 }
 
 type ReferenceResult = { reference: DrivingReference; error?: never } | { reference: null; error: string };
@@ -59,16 +54,14 @@ export function inspectDrivingReference(lap: TopLapReferenceEntry | null, map: C
         let cumulative = 0;
         const points = rows.map((row, i) => {
             if (i) cumulative += distance(rows[i - 1], row);
-            return Object.freeze({ position: lap.x[i], distance: cumulative, x: row[0], ground: row[lap.game === 'acc' ? 1 : 2],
-                speed: row[3], throttle: row[4], brake: row[5] });
+            return Object.freeze({ position: lap.x[i], distance: cumulative, speed: row[3], throttle: row[4], brake: row[5] });
         });
         const closing = distance(rows[rows.length - 1], rows[0]);
         // Recorded start/finish samples can differ even at explicit 0/1 positions.
-        // Keep their raw coordinates and include the closing segment in travel distance.
+        // Include the closing segment in travel distance.
         const length = cumulative + closing;
         if (!finite(length) || length <= 0) return invalid('has no usable travel distance in its raw XYZ coordinates.');
-        const targetSpeeds = createDrivingSpeedProfile(points, length, map);
-        return { reference: Object.freeze({ points: Object.freeze(points), targetSpeeds, length }) };
+        return { reference: Object.freeze({ points: Object.freeze(points), length }) };
     };
     const result = build();
     references.set(map ?? noMap, result);
@@ -86,10 +79,8 @@ function upperBound(points: readonly ReferencePoint[], value: number): number {
     return low;
 }
 
-export function referenceSpeedTargets(reference: DrivingReference, position: number, aggression: number): ReferenceSpeedTargets {
-    if (!finite(position) || position < 0 || position > 1 || !finite(aggression) || aggression < 0 || aggression > 100) {
-        throw new Error('Invalid reference position or driving aggression.');
-    }
+export function referenceSpeedAt(reference: DrivingReference, position: number): number {
+    if (!finite(position) || position < 0 || position > 1) throw new Error('Invalid reference position.');
     const { points } = reference;
     const index = upperBound(points, position);
     const previousIndex = (index + points.length - 1) % points.length, nextIndex = index % points.length;
@@ -97,9 +88,5 @@ export function referenceSpeedTargets(reference: DrivingReference, position: num
     const start = previous.position - (index === 0 ? 1 : 0);
     const end = next.position + (index === points.length ? 1 : 0);
     const fraction = end > start ? (position - start) / (end - start) : 0;
-    const speeds = reference.targetSpeeds(aggression);
-    return {
-        reference: previous.speed + (next.speed - previous.speed) * fraction,
-        target: speeds[previousIndex] + (speeds[nextIndex] - speeds[previousIndex]) * fraction,
-    };
+    return previous.speed + (next.speed - previous.speed) * fraction;
 }

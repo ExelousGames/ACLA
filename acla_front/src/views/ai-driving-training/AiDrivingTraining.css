@@ -210,7 +210,7 @@
 .driving-training button.driving-primary { background: #00e676; color: #082416; border-color: #00e676; font-weight: 600; }
 .driving-training button.driving-stop { color: #ffb3b3; border-color: #733c46; background: #52273240; }
 .driving-model-path { overflow-wrap: anywhere; }
-.driving-metrics { display: flex; gap: 50px; margin: 24px 0; }
+.driving-metrics { margin: 24px 0; }
 .driving-metrics strong { display: block; font-size: 30px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .driving-metrics span { display: block; font-size: 12px; color: #a3adb7; margin-top: 6px; }
 .driving-training .driving-note { font-size: 12px; margin-bottom: 0; }
@@ -233,11 +233,6 @@
 .driving-device-list label { display: grid; grid-template-columns: 65px minmax(0, 1fr) 40px; align-items: center; gap: 8px; margin-top: 6px; }
 .driving-device-list meter { width: 100%; }
 .driving-device-list output { text-align: right; }
-.driving-rewards { margin-bottom: 0; }
-.driving-rewards > div { display: grid; grid-template-columns: 1fr auto; border-bottom: 1px solid #ffffff0d; padding: 15px 0; gap: 8px; }
-.driving-rewards dt { font-size: 13px; color: #dbebe2; }
-.driving-rewards dd { margin: 0; font-size: 14px; font-variant-numeric: tabular-nums; }
-.driving-rewards p { grid-column: 1 / -1; font-size: 12px; margin: 0; }
 @media (max-width: 1050px) { .driving-grid { grid-template-columns: 1fr; } }
 @media (max-width: 600px) {
     .driving-training { padding: 16px; }

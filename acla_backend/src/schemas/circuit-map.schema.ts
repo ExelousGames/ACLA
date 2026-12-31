@@ -1,6 +1,7 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 
-export type CircuitMapGame = 'acc' | 'iracing';
+export const CIRCUIT_MAP_GAMES = ['acc', 'ac', 'iracing'] as const;
+export type CircuitMapGame = (typeof CIRCUIT_MAP_GAMES)[number];
 export type CircuitMapCaptureMode = 'left_boundary' | 'middle_line' | 'right_boundary' | 'pit_lane';
 
 export type CircuitMapCenterlineSegment = {
@@ -56,7 +57,7 @@ export class CircuitMapSamplesByMode {
 
 @Schema()
 export class CircuitMap {
-    @Prop({ type: String, required: true, enum: ['acc', 'iracing'] })
+    @Prop({ type: String, required: true, enum: CIRCUIT_MAP_GAMES })
     game: CircuitMapGame;
 
     @Prop({ required: true })

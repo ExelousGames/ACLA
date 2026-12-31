@@ -329,6 +329,19 @@ const LiveTrajectoryMap = forwardRef<LiveTrajectoryMapHandle, LiveTrajectoryMapP
         });
     }, [canvasSize, cars, middleLine, project, referenceLine, referenceBrake, referenceThrottle, showReferenceBrake, showReferenceThrottle]);
 
+    if (game === 'ac') {
+        return (
+            <Card className="map-visualization-card live-trajectory-map" style={{ width, height }} data-testid="live-trajectory-map">
+                <Box ref={wrapperRef} className="map-visualization">
+                    <div className="map-visualization__state" role="status">
+                        <Text size="2" weight="bold">Live maps are unavailable for Assetto Corsa</Text>
+                        <Text size="1">You can still record your session and view it in Live Telemetry Overview.</Text>
+                    </div>
+                </Box>
+            </Card>
+        );
+    }
+
     const stateMessage = !trackKey || !game
         ? ['Waiting for circuit', 'Start live telemetry to load the circuit map.']
         : mapStatus === 'loading'

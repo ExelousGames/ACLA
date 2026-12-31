@@ -73,8 +73,9 @@ const MapList = () => {
                         </div>
                         <h3 className="MapListEmptyState__title">Record your first session</h3>
                         <p className="MapListEmptyState__sub">
-                            Launch Assetto Corsa Competizione and hit <strong>Start Recording</strong> below.
-                            Maps appear here once telemetry is captured.
+                            Launch Assetto Corsa, Assetto Corsa Competizione or iRacing.
+                            Open Live Session and select <strong>Start New Session</strong>, then <strong>Start Recording</strong>.
+                            Maps appear here after you upload a session.
                         </p>
                     </div>
                 ) : (

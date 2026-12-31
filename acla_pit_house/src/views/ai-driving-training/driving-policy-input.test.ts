@@ -47,9 +47,9 @@ it('assembles three earlier captures and the current observation into four chron
     expect(input.visionFrames.map(({ offset }) => offset)).toEqual([65, width + 65, 2 * width + 65, 3 * width + 65]);
 });
 
-it('passes each capture’s lap progress, speed targets, and centerline through custom feature layouts', () => {
+it('passes each capture’s lap progress, aggression, reference speed and centerline through custom feature layouts', () => {
     const config = withFixtureVision(), { observation } = trainingFixture();
-    config.observation.features = ['position', 'speed', 'vision', 'centerline', 'targetSpeed', 'gear', 'referenceSpeed'];
+    config.observation.features = ['position', 'speed', 'vision', 'centerline', 'aggression', 'gear', 'referenceSpeed'];
     const memory = new DrivingMemory(config);
     const cameraInputs = drivingCameraInputs(config), centerlineWidth = drivingFeatureSizes(config).centerline;
     const makeFrame = (capturedAt: number, speed: number, route: number) => ({

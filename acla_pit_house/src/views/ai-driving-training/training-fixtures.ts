@@ -96,15 +96,3 @@ export function brakingReferenceFixture() {
     };
     return { lap, map };
 }
-
-/** Analytic speed from the unchanged 30 m/s minimum and the two braking rates above. */
-export function brakingFixtureSpeed(position: number, aggression: number): number {
-    const caution = Math.max(0, 1 - aggression / 50);
-    const start = 200 - 25 * caution / 3, transition = 250 - 10 * caution;
-    const distance = position * 1000;
-    const work = 6 * Math.max(0, transition - Math.max(start, distance))
-        + Math.max(0, 300 - Math.max(transition, distance));
-    const speed = position <= 0.6 ? Math.sqrt(900 + 2 * work) * 3.6
-        : position < 0.7 ? 108 + (position - 0.6) * 360 : 144;
-    return speed * (1 + Math.max(0, aggression - 50) / 100);
-}

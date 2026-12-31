@@ -176,7 +176,7 @@ describe('recording session controls', () => {
             expect(bar.getByRole('button', { name: 'Share game screen' })).toBeDisabled();
             expect(bar.getByRole('button', { name: 'Start Recording' })).toBeDisabled();
             expect(bar.getByRole('combobox')).toBeDisabled();
-            await act(async () => completeStart({ ok: false, error: { type: 'unsupported-recording-game' } }));
+            await act(async () => completeStart({ ok: false, error: { type: 'unsupported-recording-game', message: 'Reader missing.' } }));
             expect(bar.getByRole('button', { name: 'Share game screen' })).toBeEnabled();
             expect(bar.getByRole('button', { name: 'Start Recording' })).toBeEnabled();
         } finally { view.unmount(); view.host.remove(); }
@@ -462,9 +462,9 @@ describe('recording session controls', () => {
         view.unmount(); view.host.remove();
     });
 
-    it('drives coming-soon behavior from the discriminated unsupported result', async () => {
+    it.each(['ac', 'acc', 'iracing'])('shows the %s recorder failure and allows retry', async (game) => {
         const runtime = createRuntime({
-            sessionGame: 'iracing',
+            sessionGame: game,
             startRecordingSession: jest.fn().mockResolvedValue({
                 ok: false,
                 error: { type: 'unsupported-recording-game', message: 'Reader missing.' },
@@ -474,8 +474,9 @@ describe('recording session controls', () => {
 
         fireEvent.click(await screen.findByRole('button', { name: 'Start Recording' }));
 
-        expect(await screen.findByText('Live recording for this simulator is coming soon.')).toBeInTheDocument();
-        expect(runtime.startRecordingSession).toHaveBeenCalledWith('iracing');
+        expect(await screen.findByText('Reader missing.')).toBeInTheDocument();
+        expect(runtime.startRecordingSession).toHaveBeenCalledWith(game);
+        expect(screen.getByRole('button', { name: 'Start Recording' })).toBeEnabled();
         view.unmount();
         view.host.remove();
     });

@@ -148,7 +148,6 @@ export function recordedForecastTimes({ runtime, actions }: DrivingModelConfig):
 export const drivingExplorationSigmas = (config: DrivingModelConfig): [number, number] =>
     [config.learning.pedalExplorationSigma, config.learning.steeringExplorationSigma];
 
-const REFERENCE_TIMING = 'live-phrase-speed-profile';
 const compatibleLearningKeys = ['throttleExplorationSpeedLimitKmh', 'explorationMode', 'randomExplorationEnabled',
     'reverseExplorationEnabled', 'reverseExplorationDurationSeconds', 'reverseSteeringExploration'] as const;
 const retiredLearningKeys = ['cqlAlpha', 'explorationPlanIntervalSeconds', 'pedalExplorationUpdateHz', 'steeringExplorationUpdateHz',
@@ -248,7 +247,7 @@ export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } =
     if (value && typeof value === 'object' && 'reward' in value) {
         // Legacy files bundled the target-speed input encoding with their scoring settings.
         const { reward, ...configuration } = value as { reward?: { referenceTiming?: unknown } };
-        if (reward?.referenceTiming !== undefined && reward.referenceTiming !== REFERENCE_TIMING) {
+        if (reward?.referenceTiming !== undefined && reward.referenceTiming !== 'live-phrase-speed-profile') {
             throw new Error('Unsupported target speed encoding in self-driving model configuration.');
         }
         value = configuration;
@@ -259,8 +258,8 @@ export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } =
 
 export function drivingFeatureEncoding(config = DEFAULT_DRIVING_CONFIG): string {
     const observation = config.observation;
-    return JSON.stringify([Object.keys(observation).sort().map((key) =>
-        [key, observation[key as keyof typeof observation]]), REFERENCE_TIMING]);
+    return JSON.stringify(Object.keys(observation).sort().map((key) =>
+        [key, observation[key as keyof typeof observation]]));
 }
 
 /** Scalar feature sizes. Segmentation and depth travel separately until projection.
@@ -269,7 +268,7 @@ export function drivingFeatureSizes(config = DEFAULT_DRIVING_CONFIG): Record<str
     const o = config.observation;
     return { localVelocity: 3, speed: 1, game: o.categoryBits, car: o.categoryBits, map: o.categoryBits,
         position: 2, controls: 3, gear: 1, rpm: 1, yawRate: 1, gForce: 3,
-        vision: 0, centerline: o.centerlineStepsPerSide * 2 * 3, aggression: 1, referenceSpeed: 1, targetSpeed: 1 };
+        vision: 0, centerline: o.centerlineStepsPerSide * 2 * 3, aggression: 1, referenceSpeed: 1 };
 }
 
 export function drivingCameraInputs(config = DEFAULT_DRIVING_CONFIG): number {

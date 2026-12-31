@@ -9,7 +9,6 @@ import { DrivingGpuModel } from './driving-gpu-model';
 import { DRIVING_CAMERA_CONV_OUTPUTS, drivingCameraConvInputs, DRIVING_CAMERA_FILTERS, DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH } from './driving-vision-frame';
 import { DrivingPolicy, emptyTrainingDocument, readTrainingDocument, RECORDED_PLAN_RETRAINING_REQUIRED, type PolicyCheckpoint } from './driving-policy';
 import { drivingReward, readDrivingObservation, NEUTRAL } from './driving-observation';
-import { DRIVING_REWARD } from './driving-reward-settings';
 import { RecordedPlanAlignment } from './driving-plan-training';
 import { DrivingTrainingLoop } from './driving-training-loop';
 import { DrivingControlOutput } from './driving-control-output';
@@ -714,16 +713,16 @@ it('uses saved plan spacing and the fixed 100 ms late tolerance for future targe
     ]);
 });
 
-it('uses the app speed weight even when a checkpoint specified a different weight', () => {
+it('ignores a legacy checkpoint’s speed penalty and applies the steering and pedal penalty', () => {
     const document = emptyTrainingDocument();
     const configuration = { ...document.configuration, reward: { timingWeight: 3, speedTolerance: 20 } };
     const saved = readTrainingDocument({ ...document, configuration }).configuration;
     const { observation: before } = trainingFixture();
-    const after = { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.255, speed: 106, controls: NEUTRAL };
+    const after = { ...before, capturedAt: 1200, measuredAt: 1200, normalizedPosition: 0.255, speed: 106,
+        controls: { ...NEUTRAL, steering: 0.5, brake: 0.8 } };
     const reward = drivingReward(before, after, saved);
-    expect(DRIVING_REWARD.timingWeight).toBe(0.005);
-    expect(reward.speedComparison!.speedGapTime).toBeGreaterThan(0);
-    expect(reward.timing).toBeCloseTo(-DRIVING_REWARD.timingWeight * reward.speedComparison!.speedGapTime, 8);
+    expect(reward.steeringPedal).toBeCloseTo(-0.04);
+    expect(reward.total).toBe(drivingReward(before, { ...after, speed: 200 }, saved).total);
 });
 
 it('accepts delayed pairs with legacy age settings', () => {

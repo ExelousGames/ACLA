@@ -9,7 +9,7 @@ export function drivingPlanCostShader(config: DrivingModelConfig, method: 'qr-sa
     const qr = method === 'qr-sac';
     const binding = qr ? 6 : 4;
     return `
-struct CostOrigin { pedal: f32, steering: f32, count: f32, reverseCosts: array<f32, STEPS> }
+struct CostOrigin { pedal: f32, steering: f32, count: f32, overlapRate: f32, reverseCosts: array<f32, STEPS> }
 @group(0) @binding(${binding}) var<storage, read> origins: array<CostOrigin>;
 // Per-interval duration in milliseconds and discount from the plan origin.
 @group(0) @binding(${binding + 1}) var<storage, read> timing: array<vec2f>;
@@ -77,6 +77,10 @@ fn planCostGradient(b: u32, k: u32) -> vec2f {
     // The reversal count is constant within each pattern of steering directions.
     // Apply the plan's frequency multiplier once to the steering derivative.
     if (durationMs > 0.0) { g.y *= 1.0 + reversals * REFERENCE_MS / durationMs; }
-    return g;
+    // Differentiate |pedal| * |steering| once per step, independent of movement and reversals.
+    let action = command(b, k);
+    let interval = timing[k - 1u];
+    let overlap = origins[b].overlapRate * interval.x * interval.y / 1000.0;
+    return g + overlap * sign(action) * abs(action.yx);
 }`;
 }

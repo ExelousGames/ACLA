@@ -1,8 +1,6 @@
-import { drivingControllerAction, DrivingObservation, DrivingReward, DrivingTelemetrySample, drivingReward,
+import { drivingControllerAction, DrivingObservation, DrivingTelemetrySample,
     NEUTRAL, ObservationResult } from './driving-observation';
-import { ControlChanges, DrivingControlChanges, NO_CONTROL_CHANGES } from './driving-control-changes';
 import { DrivingPolicy, PlannedAction, PolicyDecision } from './driving-policy';
-import { drivingPlanOrigin, drivingPlanScore, type DrivingPlanScore } from './driving-plan-costs';
 import { ControlSource, DrivingControlSelector, ManualControls } from './driving-control';
 import { ControlLease, DrivingControlOutput } from './driving-control-output';
 import { DrivingMemory, DrivingPolicyInput } from './driving-memory';
@@ -10,9 +8,7 @@ import { DrivingModelTimer } from './driving-model-timing';
 import { DRIVING_PLAN_REFRESH_SECONDS, drivingPlanControlsDiffer } from './driving-plan-agreement';
 import { DRIVING_MPC_STEP_SECONDS } from './driving-mpc';
 import type { ControllerAction } from './virtual-controller';
-import type { DrivingImpact } from './driving-impact';
-import { DrivingBlockedMotionMonitor } from './driving-blocked-motion';
-import { DrivingReverseRequests } from './driving-reverse-requests';
+import { DrivingForwardBlockMonitor } from './driving-blocked-motion';
 
 import { DEFAULT_DRIVING_CONFIG, DRIVING_HISTORY_FRAMES, DRIVING_MIN_GEAR, drivingTargetGear, isDrivingGear } from './driving-model-config';
 
@@ -24,16 +20,13 @@ export interface TrainingState {
     status: string;
     action: ControllerAction;
     plan: PlannedAction[] | null;
-    planScore?: DrivingPlanScore;
     backgroundError?: string;
     source: ControlSource | null;
     steps: number;
-    episodeReward: number;
-    reward: DrivingReward | null;
 }
 export const initialTrainingState: TrainingState = {
     mode: 'idle', status: 'Connect vJoy, then choose human driving or prepare the AI inputs.', action: NEUTRAL,
-    source: null, steps: 0, episodeReward: 0, reward: null, plan: null,
+    source: null, steps: 0, plan: null,
 };
 
 interface LiveSample {
@@ -43,7 +36,6 @@ interface LiveSample {
 
 interface ExecutedPlan {
     steps: PolicyDecision['plan'];
-    score?: DrivingPlanScore;
     mpcPlan?: boolean;
     explorationGearAt?: PolicyDecision['explorationGearAt'];
     reverseIntervalSeconds?: number;
@@ -88,17 +80,13 @@ export class DrivingTrainingLoop {
     private uncommandedNeutralAt?: number;
     private lastShift?: { gear: number; appliedAt: number };
     private gearShiftReadyAt = 0;
-    private blockedMotion = new DrivingBlockedMotionMonitor();
-    private reverseRequests = new DrivingReverseRequests();
+    private forwardBlock = new DrivingForwardBlockMonitor();
     private forwardBlockHandled = false;
-    private controlChanges = new DrivingControlChanges();
-    private lastCommand?: { at: number; controls: ControllerAction };
-    private pendingChanges: (ControlChanges & { at: number })[] = [];
+    private commandApplied = false;
 
     constructor(private output: DrivingControlOutput, private read: () => ObservationResult,
         private publish: (state: TrainingState) => void, private now = Date.now,
-        private readManual?: (owner: ControlSource) => Promise<ManualControls | null>,
-        private readImpact?: (previous: DrivingObservation, current: DrivingObservation) => DrivingImpact | undefined) {}
+        private readManual?: (owner: ControlSource) => Promise<ManualControls | null>) {}
 
     setProfilingEnabled(enabled: boolean) {
         this.profilingEnabled = enabled;
@@ -127,11 +115,11 @@ export class DrivingTrainingLoop {
 
     /** The telemetry subscription runs independently of controller and GPU work. */
     recordTelemetry(sample: DrivingTelemetrySample) {
-        if (this.state.source !== 'ai' || sample.session !== this.boundary?.session
+        if (this.state.mode !== 'exploration' || !this.config.learning.reverseExplorationEnabled
+            || this.state.source !== 'ai' || sample.session !== this.boundary?.session
             || sample.measuredAt <= this.controlChangedAt) return;
-        this.blockedMotion.observe(sample);
-        this.reverseRequests.observe(sample);
-        if (this.forwardBlockHandled && !this.blockedMotion.isForwardBlocked(this.now())) this.forwardBlockHandled = false;
+        this.forwardBlock.observe(sample);
+        if (this.forwardBlockHandled && !this.forwardBlock.isForwardBlocked(this.now())) this.forwardBlockHandled = false;
     }
 
     setControlSource(source: ControlSource) {
@@ -238,20 +226,17 @@ export class DrivingTrainingLoop {
         this.resetControlTracking();
         this.activePlan = undefined;
         this.pendingPlan = undefined;
-        this.state = { ...this.state, plan: null, planScore: undefined, backgroundError: undefined };
+        this.state = { ...this.state, plan: null, backgroundError: undefined };
     }
 
     private resetControlTracking() {
         if (this.activePlan) this.activePlan.holdUntil = undefined;
-        this.blockedMotion.reset();
-        this.reverseRequests = new DrivingReverseRequests();
+        this.forwardBlock.reset();
         this.forwardBlockHandled = false;
         this.uncommandedNeutralAt = undefined;
         this.lastShift = undefined;
         this.gearShiftReadyAt = 0;
-        this.controlChanges = new DrivingControlChanges();
-        this.pendingChanges = [];
-        this.lastCommand = undefined;
+        this.commandApplied = false;
     }
 
     private get aiOutputEnabled() {
@@ -284,7 +269,7 @@ export class DrivingTrainingLoop {
                 if (lease === this.lease) return this.stop(error instanceof Error ? error.message : 'Controller failed.');
             });
         }
-        this.state = { ...this.state, source, action: NEUTRAL, reward: null };
+        this.state = { ...this.state, source, action: NEUTRAL };
         this.state.status = this.driverStatus();
         this.publish(this.state);
         return firstWrite;
@@ -401,7 +386,7 @@ export class DrivingTrainingLoop {
                 this.controlChangedAt = this.now();
                 this.inputsValidAfter = this.controlChangedAt;
                 this.shiftReleaseAt = 0;
-                this.state = { ...this.state, action: NEUTRAL, reward: null,
+                this.state = { ...this.state, action: NEUTRAL,
                     status: `AI control • waiting for valid inputs; retrying: ${inputError ?? input.error}` };
                 this.publish(this.state);
                 return;
@@ -409,10 +394,6 @@ export class DrivingTrainingLoop {
             const observation = { ...input.observation };
             const telemetry = input.telemetry;
             const gearReading = telemetry && telemetry.measuredAt >= observation.measuredAt ? telemetry : observation;
-            if (this.aiOutputEnabled) {
-                this.reverseRequests.observe(observation);
-                if (gearReading !== observation) this.reverseRequests.observe(gearReading);
-            }
             if (gearReading.measuredAt > this.inputsValidAfter && (!this.measuredGear || gearReading.measuredAt >= this.measuredGear.measuredAt)) {
                 this.measuredSpeedKmh = gearReading.speed;
                 if (gearReading.gear !== 0 || gearReading.gearAvailable === false) {
@@ -431,7 +412,7 @@ export class DrivingTrainingLoop {
                 && observation.measuredAt > this.inputsValidAfter
                 && (!previous || (observation.capturedAt > previous.observation.measuredAt
                     && observation.measuredAt > previous.observation.measuredAt));
-            // Score fresh observations and keep history current during pending inference.
+            // Keep history current during pending inference.
             if (fresh) this.collectObservation(policy, observation, input.historicalObservations);
             if (this.previous && this.previous.input.history.length < DRIVING_HISTORY_FRAMES) {
                 if (!this.aiOutputEnabled) {
@@ -496,7 +477,7 @@ export class DrivingTrainingLoop {
 
     private shouldExploreReverse(now: number) {
         if (this.state.mode !== 'exploration' || !this.config.learning.reverseExplorationEnabled
-            || this.forwardBlockHandled || !this.blockedMotion.isForwardBlocked(now)) return false;
+            || this.forwardBlockHandled || !this.forwardBlock.isForwardBlocked(now)) return false;
         const reading = this.availableGear();
         return reading !== undefined && reading.gear > 0 && now - reading.measuredAt <= this.config.runtime.telemetryMaxAgeMs;
     }
@@ -528,7 +509,7 @@ export class DrivingTrainingLoop {
     private advancePlan(plan: ExecutedPlan, step: number, at: number) {
         if (plan.lastStep === undefined) {
             plan.startedAt = at;
-            this.state = { ...this.state, planScore: plan.score,
+            this.state = { ...this.state,
                 plan: plan.steps.map(({ timeSeconds, action, speedKmh, localVelocity }) => ({
                     timeSeconds, action: { ...action }, speedKmh, localVelocity: [...localVelocity],
                 })) };
@@ -552,7 +533,7 @@ export class DrivingTrainingLoop {
         const receding = this.state.mode === 'evaluation' && plan.mpcPlan;
         // Untimed MPC holds a command only while AI continuously owns the output.
         const holdingSample = plan.holdUntil !== undefined && now < plan.holdUntil;
-        const heldStep = holdingSample || (receding && !this.timedSwaps && this.lastCommand) ? plan.lastStep : undefined;
+        const heldStep = holdingSample || (receding && !this.timedSwaps && this.commandApplied) ? plan.lastStep : undefined;
         let step = heldStep ?? 0;
         if (heldStep === undefined) {
             while (step + 1 < plan.steps.length && plan.steps[step + 1].timeSeconds <= elapsed) step++;
@@ -582,12 +563,7 @@ export class DrivingTrainingLoop {
             shiftDown: Boolean(this.state.action.shiftDown || (fromGear !== undefined && gear < fromGear)) };
         if (!await lease.apply(controls) || lease !== this.lease || plan !== this.activePlan) return false;
         const appliedAt = this.now();
-        this.reverseRequests.acknowledge(appliedAt, gear);
-        if (this.lastCommand) {
-            const changes = this.controlChanges.record(this.lastCommand.controls, controls, appliedAt - this.lastCommand.at);
-            if (changes.steering || changes.pedal) this.pendingChanges.push({ at: appliedAt, ...changes });
-        }
-        this.lastCommand = { at: appliedAt, controls };
+        this.commandApplied = true;
         this.advancePlan(plan, step, appliedAt);
         if (fromGear !== undefined) {
             this.lastShift = { gear: fromGear, appliedAt };
@@ -619,15 +595,12 @@ export class DrivingTrainingLoop {
             // The capture clock includes Track Vision and policy latency. applyPlan
             // selects the due controls, holding the final step beyond the horizon.
             const forecastAt = sample.observation.capturedAt + (decision.forecastLeadMs ?? 0);
-            const plan: ExecutedPlan = { steps: decision.plan, score: decision.planScore, mpcPlan: decision.mpcPlan, forecastAt, startedAt: now };
+            const plan: ExecutedPlan = { steps: decision.plan, mpcPlan: decision.mpcPlan, forecastAt, startedAt: now };
             const outgoing = this.activePlan;
             if (outgoing?.reverseIntervalSeconds === undefined && this.shouldExploreReverse(now)) {
                 const { reverseExplorationDurationSeconds, reverseSteeringExploration } = this.config.learning;
                 const steering = (2 * Math.random() - 1) * reverseSteeringExploration;
                 plan.steps = decision.plan.map((step) => ({ ...step, action: { pedal: 0.35, steering, gear: DRIVING_MIN_GEAR } }));
-                // The recovery override no longer matches the proposal the critic saw.
-                plan.score = drivingPlanScore(plan.steps, this.config,
-                    drivingPlanOrigin(this.config, sample.input.features, this.availableGear()?.gear));
                 plan.reverseIntervalSeconds = reverseExplorationDurationSeconds;
                 this.forwardBlockHandled = true;
             } else if (exploring) {
@@ -695,41 +668,11 @@ export class DrivingTrainingLoop {
         const input = this.memory.encode(observation, preceding, { historyByFrame: true });
         this.previous = { observation, input };
         this.lastFrame = observation.capturedAt;
-        if (!previous) return;
-        const elapsed = observation.measuredAt - previous.observation.measuredAt;
-        if (previous.input.history.length === DRIVING_HISTORY_FRAMES && input.history.length < DRIVING_HISTORY_FRAMES) {
+        if (previous?.input.history.length === DRIVING_HISTORY_FRAMES && input.history.length < DRIVING_HISTORY_FRAMES) {
             this.modelRevision++;
             this.modelTiming?.finish(false);
             this.discardPlans();
             policy.resetExploration();
-            this.state = { ...this.state, reward: null };
-            return;
         }
-        if (previous.input.history.length < DRIVING_HISTORY_FRAMES || !this.aiOutputEnabled
-            || previous.observation.capturedAt <= this.controlChangedAt || previous.observation.measuredAt <= this.controlChangedAt) return;
-        // A long unobserved interval cannot supply a reliable reward.
-        const maxTransitionMs = this.config.runtime.maxTransitionSeconds * 1000;
-        if (elapsed > maxTransitionMs || observation.capturedAt - previous.observation.capturedAt > maxTransitionMs) {
-            this.controlChanges = new DrivingControlChanges();
-            this.pendingChanges = this.pendingChanges.filter(({ at }) => at >= observation.measuredAt);
-            this.state = { ...this.state, reward: null };
-            return;
-        }
-        // An acknowledged change belongs to the first telemetry interval that spans it.
-        const controlChanges = { ...NO_CONTROL_CHANGES };
-        this.pendingChanges = this.pendingChanges.filter(({ at, steering, pedal }) => {
-            if (at >= observation.measuredAt) return true;
-            if (at >= previous.observation.measuredAt) {
-                controlChanges.steering += steering;
-                controlChanges.pedal += pedal;
-            }
-            return false;
-        });
-        const reward = drivingReward(previous.observation, observation, this.config,
-            this.readImpact?.(previous.observation, observation), controlChanges,
-            this.blockedMotion.penaltyBetween(previous.observation.measuredAt, observation.measuredAt),
-            this.reverseRequests.consumeCost(previous.observation.measuredAt, observation.measuredAt));
-        this.state = { ...this.state, reward, episodeReward: this.state.episodeReward + reward.total };
-        this.publish(this.state);
     }
 }
