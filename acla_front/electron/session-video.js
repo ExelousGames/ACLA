@@ -63,12 +63,12 @@ function trainingSelection(document) {
   if ((version !== 1 && version !== 2)
     || (version === 2 && (!fileName(videoFileName) || !videoType(videoFileName)
       || !fileName(telemetryFileName) || extension(telemetryFileName) !== 'jsonl'))
-    || (ranges !== null && (!Array.isArray(ranges) || ranges.length > MAX_TRAINING_RANGES))) {
+    || !Array.isArray(ranges) || ranges.length > MAX_TRAINING_RANGES) {
     throw new Error('Invalid training range file.');
   }
   if (game !== undefined && !DESKTOP_GAME_SET.has(game)) throw new Error('Choose a recognized simulator for the training annotation.');
   let previousStart = -Infinity;
-  const validated = ranges?.map((range) => {
+  const validated = ranges.map((range) => {
     const { start, end } = range ?? {};
     if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) {
       throw new Error('Training ranges need a nonnegative start and an end after the start.');
@@ -78,13 +78,10 @@ function trainingSelection(document) {
     const labels = trainingClipLabels(range.labels, range.label);
     const outcome = trainingOutcome(range.outcome);
     return { start, end, ...(labels && { labels }), ...(outcome && { outcome }) };
-  }) ?? null;
-  const fullRecordingLabels = ranges === null ? trainingClipLabels(document.fullRecordingLabels, document.fullRecordingLabel) : undefined;
-  const fullRecordingOutcome = ranges === null ? trainingOutcome(document.fullRecordingOutcome) : undefined;
-  const fullRecording = { ...(fullRecordingLabels && { fullRecordingLabels }), ...(fullRecordingOutcome && { fullRecordingOutcome }) };
+  });
   const metadata = game === undefined ? {} : { game };
-  return version === 1 ? { version, ...metadata, ranges: validated, ...fullRecording }
-    : { version, videoFileName, telemetryFileName, ...metadata, ranges: validated, ...fullRecording };
+  return version === 1 ? { version, ...metadata, ranges: validated }
+    : { version, videoFileName, telemetryFileName, ...metadata, ranges: validated };
 }
 
 async function readTrainingSelection(filePath, discoverRenamed = false) {
@@ -106,6 +103,8 @@ async function readTrainingSelection(filePath, discoverRenamed = false) {
       throw error;
     }
     if (discoverRenamed && !(document?.version === 2 && (document.videoFileName || document.telemetryFileName))) return null;
+    // Keep older annotations editable without selecting any footage implicitly.
+    if (document?.ranges === null) document.ranges = [];
     return trainingSelection(document);
   } finally { await file.close(); }
 }
@@ -292,9 +291,8 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     const source = annotations.get(id);
     if (source?.sender !== event.sender) throw new Error('Open the training annotation before editing it.');
     const { selection, video, telemetry } = await readAnnotation(source.filePath);
-    const { ranges, fullRecordingLabels, fullRecordingLabel, fullRecordingOutcome, game = selection.game } = draft ?? {};
-    const updated = trainingSelection({ ...selection, ranges, fullRecordingLabels, fullRecordingLabel, fullRecordingOutcome,
-      game: game ?? undefined });
+    const { ranges, game = selection.game } = draft ?? {};
+    const updated = trainingSelection({ ...selection, ranges, game: game ?? undefined });
     await writeTrainingSelection(source.filePath, updated);
     return describeAnnotation(event, source.filePath, updated, video, telemetry);
   });
@@ -314,9 +312,8 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     const sameVideo = previous?.version === 1 || previous?.videoFileName === videoFileName;
     const samePair = sameVideo && (previous.version === 1 ? inferredTelemetry(videoFileName) === telemetryFileName
       : previous.telemetryFileName === telemetryFileName);
-    const { ranges, fullRecordingLabels, fullRecordingLabel, fullRecordingOutcome, game = samePair ? previous.game : undefined } = draft ?? {};
-    const selection = trainingSelection({ version: 2, videoFileName, telemetryFileName, ranges,
-      fullRecordingLabels, fullRecordingLabel, fullRecordingOutcome, game: game ?? undefined });
+    const { ranges, game = samePair ? previous.game : undefined } = draft ?? {};
+    const selection = trainingSelection({ version: 2, videoFileName, telemetryFileName, ranges, game: game ?? undefined });
     await writeTrainingSelection(sidecar, selection);
     return describeAnnotation(event, sidecar, selection, video, telemetry);
   });

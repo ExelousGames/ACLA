@@ -52,6 +52,8 @@ interface ExecutedPlan {
     /** First controller acknowledgement, or activation time while a human drives. */
     startedAt: number;
     lastStep?: number;
+    /** Avoid replacing a sampled command early, even with a newer forecast. */
+    holdUntil?: number;
 }
 
 export class DrivingTrainingLoop {
@@ -240,6 +242,7 @@ export class DrivingTrainingLoop {
     }
 
     private resetControlTracking() {
+        if (this.activePlan) this.activePlan.holdUntil = undefined;
         this.blockedMotion.reset();
         this.reverseRequests = new DrivingReverseRequests();
         this.forwardBlockHandled = false;
@@ -470,6 +473,7 @@ export class DrivingTrainingLoop {
     }
 
     private swapDue(plan: ExecutedPlan, now: number) {
+        if (!this.timedSwaps) return plan.holdUntil === undefined || now >= plan.holdUntil;
         return now - plan.startedAt >= this.config.runtime.inferencePlanSwapIntervalSeconds * 1000;
     }
 
@@ -529,6 +533,16 @@ export class DrivingTrainingLoop {
                     timeSeconds, action: { ...action }, speedKmh, localVelocity: [...localVelocity],
                 })) };
         }
+        if (this.state.mode === 'exploration' && this.aiOutputEnabled && plan.reverseIntervalSeconds === undefined
+            && (plan.lastStep !== step || plan.holdUntil === undefined)) {
+            // Hold each independent sample for a full interval from acknowledgement.
+            // A late prediction still starts at the step due on the capture clock.
+            const next = plan.steps[step + 1];
+            const seconds = next ? next.timeSeconds - plan.steps[step].timeSeconds
+                : plan.steps[1]?.timeSeconds ?? this.config.runtime.controlIntervalMs / 1000;
+            // Round to the controller clock so e.g. 4.2 - 4.1 never costs an extra tick.
+            plan.holdUntil = at + Math.round(seconds * 1000);
+        }
         plan.lastStep = step;
     }
 
@@ -537,7 +551,8 @@ export class DrivingTrainingLoop {
         const elapsed = Math.max(0, (now - plan.forecastAt) / 1000);
         const receding = this.state.mode === 'evaluation' && plan.mpcPlan;
         // Untimed MPC holds a command only while AI continuously owns the output.
-        const heldStep = receding && !this.timedSwaps && this.lastCommand ? plan.lastStep : undefined;
+        const holdingSample = plan.holdUntil !== undefined && now < plan.holdUntil;
+        const heldStep = holdingSample || (receding && !this.timedSwaps && this.lastCommand) ? plan.lastStep : undefined;
         let step = heldStep ?? 0;
         if (heldStep === undefined) {
             while (step + 1 < plan.steps.length && plan.steps[step + 1].timeSeconds <= elapsed) step++;
@@ -547,7 +562,7 @@ export class DrivingTrainingLoop {
             return true;
         }
         const selected = plan.steps[step];
-        const next = receding ? undefined : plan.steps[step + 1];
+        const next = receding || this.state.mode === 'exploration' ? undefined : plan.steps[step + 1];
         const nextWeight = next ? (elapsed - selected.timeSeconds) / (next.timeSeconds - selected.timeSeconds) : 0;
         const gear = plan.explorationGearAt?.(elapsed) ?? selected.action.gear;
         const action = {
@@ -621,7 +636,8 @@ export class DrivingTrainingLoop {
 
             // Blocked-car recovery starts immediately and ends on its own reverse timer.
             const tolerance = this.config.runtime.inferencePlanTolerance;
-            if (this.timedSwaps && outgoing && outgoing.reverseIntervalSeconds === undefined && plan.reverseIntervalSeconds === undefined) {
+            if ((this.timedSwaps || exploring) && outgoing && outgoing.reverseIntervalSeconds === undefined
+                && plan.reverseIntervalSeconds === undefined) {
                 // Only the newest completed forecast matters. A late result can take over immediately.
                 if (!this.swapDue(outgoing, now)) {
                     this.pendingPlan = plan;

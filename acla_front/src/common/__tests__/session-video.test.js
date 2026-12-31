@@ -236,7 +236,8 @@ it('saves and reloads independent annotations with both filenames', async () => 
         ranges: [{ start: 1, end: 3, labels: { cornerType: 'Configured corner' } }, { start: 1, end: 3 },
             { start: 2, end: 3.5, labels: { action: 'Switch lane left' } }, { start: 3.5, end: 5, labels: { action: 'Switch lane right' } },
             { start: 5, end: 6 }] };
-    const other = { ...selected, videoFileName: 'second.mp4', game: 'iracing', ranges: null, fullRecordingLabels: { action: 'Warmup' } };
+    const other = { ...selected, videoFileName: 'second.mp4', game: 'iracing',
+        ranges: [{ start: 0, end: 1, labels: { action: 'Warmup' } }] };
     await expect(call('training-read', first)).resolves.toBeNull();
     const draft = { ...selected,
         ranges: [{ start: 1, end: 3, label: '  configured corner ' },
@@ -281,7 +282,7 @@ it('keeps session keys across restarts and source edits while renewing media acc
     const video = path.join(directory, 'camera.webm');
     const annotation = video + '.training-ranges.json';
     await fs.writeFile(video, 'video');
-    const first = await call('training-write', video, telemetry, { ranges: null, fullRecordingLabel: ' warmup ' });
+    const first = await call('training-write', video, telemetry, { ranges: [] });
     const { sessionKey, videoSourceId, telemetrySourceId } = first;
     const keys = { sessionKey, videoSourceId, telemetrySourceId };
     for (const key of Object.values(keys)) expect(key).toMatch(/^[a-f0-9]{64}$/);
@@ -293,7 +294,7 @@ it('keeps session keys across restarts and source edits while renewing media acc
     expect(reopened.id).not.toBe(first.id);
     expect(reopened.videoUrl).not.toBe(first.videoUrl);
     expect(reopened.telemetryUrl).not.toBe(first.telemetryUrl);
-    await expect(call('training-update', sessionKey, { ranges: null })).rejects.toThrow('Open the training annotation');
+    await expect(call('training-update', sessionKey, { ranges: [] })).rejects.toThrow('Open the training annotation');
 
     const other = path.join(directory, 'other.json');
     await fs.copyFile(annotation, other);
@@ -348,20 +349,21 @@ it('edits renamed annotations in place and streams byte ranges for video seeking
     }
 });
 
-it('migrates a full recording label and clears it when clips are selected', async () => {
+it('opens legacy null ranges as zero clips and requires explicit arrays on save', async () => {
     const video = path.join(directory, 'aligned.mp4');
+    const annotation = video + '.training-ranges.json';
+    const legacy = { version: 2, videoFileName: 'aligned.mp4', telemetryFileName: 'acc.jsonl', ranges: null };
     await fs.writeFile(video, 'video');
-    await expect(call('training-write', video, telemetry, { ranges: null, fullRecordingLabel: 'Cornering' }))
-        .resolves.toHaveProperty('selection', { version: 2, videoFileName: 'aligned.mp4', telemetryFileName: 'acc.jsonl', ranges: null });
-    const { id, selection } = await call('training-write', video, telemetry, { ranges: null, fullRecordingLabel: '  Warmup ' });
-    expect(selection.fullRecordingLabels).toEqual({ action: 'Warmup' });
-    expect(selection).not.toHaveProperty('fullRecordingLabel');
+    await fs.writeFile(annotation, JSON.stringify(legacy));
+    const { id, selection } = await call('training-open', annotation);
+    expect(selection).toEqual({ ...legacy, ranges: [] });
     await expect(call('training-read', video)).resolves.toEqual(selection);
-    await expect(call('training-update', id, { ranges: null })).resolves.toMatchObject({ selection: { ranges: null } });
-    expect(await call('training-read', video)).not.toHaveProperty('fullRecordingLabels');
-    await call('training-update', id, { ranges: null, fullRecordingLabels: selection.fullRecordingLabels });
-    await call('training-update', id, { ranges: [{ start: 0, end: 1 }], fullRecordingLabels: selection.fullRecordingLabels });
-    expect(await call('training-read', video)).not.toHaveProperty('fullRecordingLabels');
+    await expect(call('training-write', video, telemetry, { ranges: null })).rejects.toThrow('Invalid training range file');
+    await expect(call('training-update', id, { ranges: null })).rejects.toThrow('Invalid training range file');
+    expect(JSON.parse(await fs.readFile(annotation, 'utf8'))).toEqual(legacy);
+    const ranges = [{ start: 0, end: 1 }];
+    await call('training-update', id, { ranges });
+    await expect(call('training-read', video)).resolves.toEqual({ ...selection, ranges });
 });
 
 it('round-trips independent clip outcomes and rejects invalid changes without replacing the saved selection', async () => {
@@ -378,28 +380,23 @@ it('round-trips independent clip outcomes and rejects invalid changes without re
     await expect(call('training-read', video)).resolves.toEqual(selection);
     await expect(call('training-write', video, telemetry, { ranges: [{ start: 1, end: 2, outcome: 'maybe' }] }))
         .rejects.toThrow('Training clip outcome');
-    await expect(call('training-update', id, { ranges: null, fullRecordingOutcome: 1 })).rejects.toThrow('Training clip outcome');
+    await expect(call('training-update', id, { ranges: [{ ...ranges[0], outcome: 1 }] })).rejects.toThrow('Training clip outcome');
     await expect(call('training-read', video)).resolves.toEqual(selection);
-
-    const full = { ranges: null, fullRecordingLabels: labels, fullRecordingOutcome: 'failed' };
-    await call('training-update', id, full);
-    await expect(call('training-read', video)).resolves.toEqual({ ...selection, ...full });
-    await call('training-update', id, { ranges: null });
-    await expect(call('training-read', video)).resolves.toEqual({ ...selection, ranges: null });
-    await call('training-write', video, telemetry, full);
-    await expect(call('training-read', video)).resolves.toEqual({ ...selection, ...full });
-    await call('training-update', id, { ...full, ranges });
-    await expect(call('training-read', video)).resolves.toEqual(selection);
+    await call('training-update', id, { ranges: [] });
+    await expect(call('training-read', video)).resolves.toEqual({ ...selection, ranges: [] });
 });
 
 it('rejects misplaced and malformed clip labels without overwriting valid annotations', async () => {
     const video = path.join(directory, 'categories.mp4');
     await fs.writeFile(video, 'video');
-    const { id, selection } = await call('training-write', video, telemetry, { ranges: null, fullRecordingLabels: { action: 'Warmup' } });
+    const { id, selection } = await call('training-write', video, telemetry, {
+        ranges: [{ start: 0, end: 1, labels: { action: 'Warmup' } }],
+    });
     for (const labels of [{ action: 'Configured corner' }, { cornerType: 'Warmup' }, { cornerAngle: 'Unknown' },
         { action: 42 }, { outcome: 'success' }, ['Warmup'], null]) {
-        await expect(call('training-update', id, { ranges: null, fullRecordingLabels: labels })).rejects.toThrow(/label/);
-        await expect(call('training-write', video, telemetry, { ranges: [{ start: 0, end: 1, labels }] })).rejects.toThrow(/label/);
+        const ranges = [{ start: 0, end: 1, labels }];
+        await expect(call('training-update', id, { ranges })).rejects.toThrow(/label/);
+        await expect(call('training-write', video, telemetry, { ranges })).rejects.toThrow(/label/);
     }
     await expect(call('training-read', video)).resolves.toEqual(selection);
 });
@@ -425,23 +422,23 @@ it('migrates legacy clip labels and drops obsolete timing metadata only on save'
 it('retains legacy sidecars and rejects missing or out-of-folder media in imported JSON', async () => {
     const video = `${telemetry}.video-1-abc.mp4`;
     const annotation = `${video}.training-ranges.json`;
-    const legacy = { version: 1, ranges: null };
+    const legacy = { version: 1, ranges: [] };
     await fs.writeFile(video, 'video');
-    await fs.writeFile(annotation, JSON.stringify({ ...legacy, fullRecordingLabel: 'Cornering' }));
+    await fs.writeFile(annotation, JSON.stringify(legacy));
     await expect(call('training-read', video)).resolves.toEqual(legacy);
     const opened = await call('training-open', annotation);
     expect(opened).toMatchObject({ selection: {
         ...legacy, version: 2, videoFileName: path.basename(video), telemetryFileName: 'acc.jsonl',
     } });
     const updated = { ...opened.selection, game: 'acc' };
-    await expect(call('training-write', video, telemetry, { ranges: null, game: 'acc' }))
+    await expect(call('training-write', video, telemetry, { ranges: [], game: 'acc' }))
         .resolves.toMatchObject({ selection: updated });
     await expect(call('training-read', video)).resolves.toEqual(updated);
     const correctedTelemetry = path.join(directory, 'corrected.jsonl');
     await fs.writeFile(correctedTelemetry, '{}\n');
-    await expect(call('training-write', video, correctedTelemetry, { ranges: null }))
+    await expect(call('training-write', video, correctedTelemetry, { ranges: [] }))
         .resolves.toHaveProperty('selection', { version: 2, videoFileName: path.basename(video), telemetryFileName: 'corrected.jsonl',
-            ranges: null });
+            ranges: [] });
     const changed = { ...legacy, version: 2, videoFileName: path.basename(video), telemetryFileName: 'missing.jsonl' };
     await fs.writeFile(annotation, JSON.stringify(changed));
     await expect(call('training-open', annotation)).rejects.toThrow('Put missing.jsonl in the same folder');
@@ -475,7 +472,7 @@ it('finds legacy and renamed annotations in a folder selection and reports broke
     const files = [sidecar, unrelated, renamed, missing, malformed];
     const found = await call('training-scan', files);
     expect(found).toEqual([
-        expect.objectContaining({ name: path.basename(sidecar), selection: { ...legacy, version: 2,
+        expect.objectContaining({ name: path.basename(sidecar), selection: { version: 2, ranges: [],
             videoFileName: path.basename(legacyVideo), telemetryFileName: path.basename(telemetry) } }),
         null,
         expect.objectContaining({ name: 'corners.json', selection }),

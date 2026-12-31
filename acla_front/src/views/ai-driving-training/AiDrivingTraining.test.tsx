@@ -1155,6 +1155,7 @@ it('removes retired saves and leaves a new model empty until recorded training',
     expect(screen.getByRole('button', { name: 'Run trained model' })).toBeDisabled();
     expect(screen.getByLabelText('AI start status')).toHaveTextContent('temporary, untrained model');
     expect(screen.getByRole('button', { name: 'Run with random exploration' })).toBeEnabled();
+    expect(screen.getByText(/uniformly across the full range/)).toHaveTextContent(/full brake to full throttle/);
     const document = JSON.parse(files.get(MODEL_PATH)!);
     expect(document.format).toBe('kestrel-self-driving-model');
     expect(document).not.toHaveProperty('version');
@@ -1613,7 +1614,8 @@ it('saves exploration settings with an empty model and discards temporary weight
     setValue('Throttle/brake exploration', '0.15');
     setValue('Steering exploration', '0.35');
     setValue('Direction exploration', '0.6');
-    setValue('Steering exploration duration (s)', '2');
+    expect(settings.queryByLabelText(/^(Steering|Throttle\/brake) exploration duration/)).not.toBeInTheDocument();
+    setValue('Direction exploration duration (s)', '2');
     expect(settings.queryByLabelText(/new plan interval/i)).not.toBeInTheDocument();
     setValue('Throttle exploration speed limit', '120');
     expect(settings.getByLabelText('Reverse duration (s)')).toBeDisabled();
@@ -1624,7 +1626,7 @@ it('saves exploration settings with an empty model and discards temporary weight
     const saved = files.get(MODEL_PATH)!;
     expect(JSON.parse(saved)).toMatchObject({ model: null, configuration: { learning: {
         pedalExplorationSigma: 0.15, steeringExplorationSigma: 0.35, shiftTemperature: 0.6,
-        steeringExplorationUpdateHz: 0.5,
+        gearExplorationUpdateHz: 0.5,
         throttleExplorationSpeedLimitKmh: 120, reverseExplorationEnabled: true,
         reverseExplorationDurationSeconds: 2.4, reverseSteeringExploration: 0.45,
     } } });
@@ -1632,7 +1634,7 @@ it('saves exploration settings with an empty model and discards temporary weight
     await renderTraining();
     const restored = openSettings();
     expect(JSON.parse(saved).configuration.learning).not.toHaveProperty('explorationPlanIntervalSeconds');
-    expect(restored.getByLabelText('Steering exploration duration (s)')).toHaveValue(2);
+    expect(restored.getByLabelText('Direction exploration duration (s)')).toHaveValue(2);
     expect(restored.getByLabelText('Reverse duration (s)')).toBeEnabled();
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     fireEvent.click(screen.getByRole('button', { name: 'Run with random exploration' })); await flush();
@@ -1662,6 +1664,7 @@ it('keeps the random exploration plan on screen for four seconds before switchin
         return decision;
     });
     await renderTraining();
+    expect(screen.getByText(/around the trained model’s predictions/)).toHaveTextContent(/100 ms by default/);
     const interval = screen.getByRole('spinbutton', { name: 'Plan swap interval (s)' });
     fireEvent.change(interval, { target: { value: '4' } });
     fireEvent.blur(interval); await flush();

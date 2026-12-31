@@ -6,11 +6,7 @@ import { isRecordedClipOutcome, type RecordedClipOutcome, type RecordedGearShift
 
 export interface TrainingRange { start: number; end: number; labels?: RecordedClipLabels; label?: string; outcome?: RecordedClipOutcome }
 export interface TrainingRangeDraft {
-    /** Null uses the full overlap. An empty list selects no footage. */
-    ranges: TrainingRange[] | null;
-    fullRecordingLabels?: RecordedClipLabels;
-    fullRecordingLabel?: string;
-    fullRecordingOutcome?: RecordedClipOutcome;
+    ranges: TrainingRange[];
     /** Null clears a saved simulator override. */
     game?: DesktopGame | null;
 }
@@ -56,11 +52,10 @@ const rangeTime = ({ start, end }: TrainingRange) => `${timestamp(start)} – ${
 const rangeDescription = (range: TrainingRange) =>
     [recordedClipLabelText(range.labels, range.label), range.outcome, rangeTime(range)].filter(Boolean).join(', ');
 
-function LabelTimeline({ selection, overlap, duration, time, disabled, selectedIndices, select, selectMany }: {
-    selection: TrainingSelection; overlap: TrainingRange | null; duration: number; time: number;
+function LabelTimeline({ ranges, overlap, duration, time, disabled, selectedIndices, select, selectMany }: {
+    ranges: TrainingRange[]; overlap: TrainingRange | null; duration: number; time: number;
     disabled: boolean; selectedIndices: Set<number>; select: (index: number) => void; selectMany: (indices: Set<number>) => void;
 }) {
-    const { ranges, fullRecordingLabels, fullRecordingLabel, fullRecordingOutcome } = selection;
     const [zoom, setZoom] = useState(1);
     const viewport = useRef<HTMLDivElement>(null);
     const ruler = useRef<HTMLDivElement>(null);
@@ -68,21 +63,18 @@ function LabelTimeline({ selection, overlap, duration, time, disabled, selectedI
     const drag = useRef<{ pointerId: number; x: number; y: number } | null>(null);
     const [marquee, setMarquee] = useState<{ left: number; top: number; width: number; height: number }>();
     const [tooltip, setTooltip] = useState<{ description: string; left: number; top: number }>();
-    const canSelect = !disabled && Boolean(ranges?.length);
-    const overlapStart = overlap?.start, overlapEnd = overlap?.end;
+    const canSelect = !disabled && ranges.length > 0;
     const { clips, rowCount } = useMemo(() => {
         const rowEnds: number[] = [];
-        const fullRange = overlapStart === undefined || overlapEnd === undefined ? []
-            : [{ start: overlapStart, end: overlapEnd, labels: fullRecordingLabels, label: fullRecordingLabel, outcome: fullRecordingOutcome }];
-        const clips = (ranges ?? fullRange).map((range, index) => {
+        const clips = ranges.map((range, index) => {
             // Ranges are sorted by start time. Only simultaneous clips need another row.
             const availableRow = rowEnds.findIndex(end => end <= range.start);
             const row = availableRow === -1 ? rowEnds.length : availableRow;
             rowEnds[row] = range.end;
-            return { range, index: ranges === null ? null : index, row, description: rangeDescription(range) };
+            return { range, index, row, description: rangeDescription(range) };
         });
         return { clips, rowCount: rowEnds.length };
-    }, [ranges, fullRecordingLabels, fullRecordingLabel, fullRecordingOutcome, overlapStart, overlapEnd]);
+    }, [ranges]);
     const hideLabels = () => setTooltip(undefined);
     const showLabels = (target: HTMLElement, description: string) => {
         const scroll = viewport.current;
@@ -174,7 +166,7 @@ function LabelTimeline({ selection, overlap, duration, time, disabled, selectedI
                 <button type="button" aria-label="Zoom out timeline" title="Zoom out" disabled={zoom === 1} onClick={() => changeZoom(zoom / 2)}>−</button>
                 <output aria-label="Timeline zoom level">{zoom}×</output>
                 <button type="button" aria-label="Zoom in timeline" title="Zoom in" disabled={zoom === MAX_TIMELINE_ZOOM} onClick={() => changeZoom(zoom * 2)}>+</button>
-                <button type="button" aria-label="Fit timeline to view" title="Fit the full recording" disabled={zoom === 1} onClick={() => changeZoom(1)}>Fit</button>
+                <button type="button" aria-label="Fit timeline to view" title="Fit timeline to view" disabled={zoom === 1} onClick={() => changeZoom(1)}>Fit</button>
             </div>
         </div>
         {tooltip && <div role="tooltip" className="recorded-label-timeline-tooltip"
@@ -198,32 +190,22 @@ function LabelTimeline({ selection, overlap, duration, time, disabled, selectedI
                     <span className="recorded-label-timeline-playhead" style={{ left: percent(clamp(time)) }} />
                 </div>
                 {clips.length ? <div className="recorded-label-timeline-lane" style={{ '--clip-rows': rowCount } as React.CSSProperties}>
-                    {clips.map(({ range, index, row, description }) => {
-                        const props = {
-                            className: 'recorded-label-timeline-clip',
-                            style: { ...position(range), '--clip-row': row } as React.CSSProperties,
-                            'data-outcome': range.outcome,
-                            onMouseEnter: (event: React.MouseEvent<HTMLElement>) => showLabels(event.currentTarget, description),
-                            onFocus: (event: React.FocusEvent<HTMLElement>) => showLabels(event.currentTarget, description),
-                            onMouseLeave: hideLabels, onBlur: hideLabels,
-                        };
-                        return index === null
-                            ? <span {...props} key="full" role="img" tabIndex={0} aria-label={`Full aligned recording: ${description}`} />
-                            : <button {...props} type="button" key={`${index}-${range.start}`} data-at-end={range.start >= duration || undefined}
-                                data-range-index={index} aria-label={`Range ${index + 1}: ${description}`}
-                                disabled={disabled} aria-pressed={selectedIndices.has(index)} onClick={() => select(index)} />;
-                    })}
-                </div> : <div className="recorded-label-timeline-empty">
-                    {ranges === null ? 'No aligned footage to show.' : 'No clips on the timeline yet.'}
-                </div>}
+                    {clips.map(({ range, index, row, description }) => <button type="button" key={`${index}-${range.start}`}
+                        className="recorded-label-timeline-clip" style={{ ...position(range), '--clip-row': row } as React.CSSProperties}
+                        data-outcome={range.outcome} data-at-end={range.start >= duration || undefined} data-range-index={index}
+                        aria-label={`Range ${index + 1}: ${description}`} disabled={disabled} aria-pressed={selectedIndices.has(index)}
+                        onMouseEnter={event => showLabels(event.currentTarget, description)}
+                        onFocus={event => showLabels(event.currentTarget, description)}
+                        onMouseLeave={hideLabels} onBlur={hideLabels} onClick={() => select(index)} />)}
+                </div> : <div className="recorded-label-timeline-empty">No clips on the timeline yet.</div>}
                 {canSelect && marquee && <div className="recorded-label-timeline-marquee" style={marquee} aria-hidden="true" />}
             </div>
         </div>
     </>;
 }
 
-function ClipLabelRow({ heading, full, labels, outcome, disabled, onChange }: {
-    heading: string; full?: boolean; labels: RecordedClipLabels; outcome?: RecordedClipOutcome; disabled: boolean;
+function ClipLabelRow({ heading, labels, outcome, disabled, onChange }: {
+    heading: string; labels: RecordedClipLabels; outcome?: RecordedClipOutcome; disabled: boolean;
     onChange(labels: RecordedClipLabels, outcome?: RecordedClipOutcome): void;
 }) {
     return <tr>
@@ -231,7 +213,7 @@ function ClipLabelRow({ heading, full, labels, outcome, disabled, onChange }: {
         {RECORDED_LABEL_DIMENSIONS.map((key) => {
             const title = RECORDED_LABEL_TITLES[key];
             return <td key={key} data-title={title}>
-                <select aria-label={full ? `Full recording ${title.toLowerCase()}` : title}
+                <select aria-label={title}
                     value={labels[key] ?? ''} disabled={disabled} onChange={({ target }) => {
                         const next = { ...labels };
                         if (target.value) next[key] = target.value;
@@ -244,7 +226,7 @@ function ClipLabelRow({ heading, full, labels, outcome, disabled, onChange }: {
             </td>;
         })}
         <td data-title="Clip outcome">
-            <select aria-label={full ? 'Full recording outcome' : 'Clip outcome'} value={outcome ?? ''} disabled={disabled}
+            <select aria-label="Clip outcome" value={outcome ?? ''} disabled={disabled}
                 onChange={({ target }) => onChange(labels, isRecordedClipOutcome(target.value) ? target.value : undefined)}>
                 <option value="">Unspecified</option>
                 <option value="success">Success</option>
@@ -255,7 +237,7 @@ function ClipLabelRow({ heading, full, labels, outcome, disabled, onChange }: {
 }
 
 interface Props {
-    selection: TrainingSelection;
+    ranges: TrainingRange[];
     duration: number;
     time: number;
     step: number;
@@ -266,13 +248,12 @@ interface Props {
     canSave: boolean;
     playhead(): number;
     seek(seconds: number): void;
-    change(draft: TrainingRangeDraft): void;
+    change(ranges: TrainingRange[]): void;
     save(): void;
 }
 
-export default function RecordedTrainingRanges({ selection, duration, time, step, overlap, gearShifts, disabled, dirty, canSave,
+export default function RecordedTrainingRanges({ ranges, duration, time, step, overlap, gearShifts, disabled, dirty, canSave,
     playhead, seek, change, save }: Props) {
-    const ranges = selection.ranges ?? [];
     const [start, setStart] = useState('');
     const [end, setEnd] = useState('');
     const [labels, setLabels] = useState<RecordedClipLabels>({});
@@ -304,7 +285,7 @@ export default function RecordedTrainingRanges({ selection, duration, time, step
         else editRange(index);
     };
     const removeSelection = () => {
-        change({ ranges: ranges.filter((_, index) => !selectedIndices.has(index)) });
+        change(ranges.filter((_, index) => !selectedIndices.has(index)));
         setSelectedIndices(new Set());
         reset();
     };
@@ -317,7 +298,7 @@ export default function RecordedTrainingRanges({ selection, duration, time, step
         if (editing === null) next.push(range);
         else next[editing] = range;
         next.sort((a, b) => a.start - b.start);
-        change({ ranges: next });
+        change(next);
         setSelectedIndices(new Set([next.indexOf(range)]));
         setError('');
     };
@@ -337,11 +318,10 @@ export default function RecordedTrainingRanges({ selection, duration, time, step
             return;
         }
         const at = playhead();
-        const shiftRanges = (selection.ranges ?? [{ ...overlap, labels: selection.fullRecordingLabels, label: selection.fullRecordingLabel }])
-            .filter(({ labels, label }) => {
-                const name = (labels?.action ?? label)?.trim().toLowerCase();
-                return name === 'shift up' || name === 'shift down';
-            });
+        const shiftRanges = ranges.filter(({ labels, label }) => {
+            const name = (labels?.action ?? label)?.trim().toLowerCase();
+            return name === 'shift up' || name === 'shift down';
+        });
         let nearest: { at: number; range: TrainingRange } | undefined;
         for (let index = 0; index < gearShifts.length; index++) {
             const shift = gearShifts[index];
@@ -396,7 +376,7 @@ export default function RecordedTrainingRanges({ selection, duration, time, step
     return <section className="recorded-training-ranges" aria-label="Training ranges">
         <h3>Training ranges</h3>
         {duration > 0 && <section className="recorded-label-timeline" aria-label="Label timeline">
-            <LabelTimeline selection={selection} overlap={overlap}
+            <LabelTimeline ranges={ranges} overlap={overlap}
                 duration={duration} time={time} disabled={disabled} selectedIndices={selectedIndices} selectMany={selectRanges}
                 select={(index) => { selectRanges(new Set([index])); seek(ranges[index].start); }} />
             {selected && selectedIndex !== null ? <div className="recorded-label-timeline-actions" role="group" aria-label={`Range ${selectedIndex + 1} controls`}>
@@ -414,9 +394,8 @@ export default function RecordedTrainingRanges({ selection, duration, time, step
         </section>}
         <p className="driving-note">
             {overlap ? `Video and telemetry overlap from ${timestamp(overlap.start)} to ${timestamp(overlap.end)}. ` : ''}
-            {selection.ranges === null ? 'Full aligned recording'
-                : ranges.length ? `${ranges.length} selected ${ranges.length === 1 ? 'range' : 'ranges'} · ${timestamp(ranges.reduce((total, range) => total + range.end - range.start, 0))} of footage`
-                    : 'No footage selected.'}
+            {ranges.length ? `${ranges.length} selected ${ranges.length === 1 ? 'range' : 'ranges'} · ${timestamp(ranges.reduce((total, range) => total + range.end - range.start, 0))} of footage`
+                : 'No footage selected.'}
         </p>
         <div className="recorded-clip-labels">
             <table aria-label="Clip labels">
@@ -426,10 +405,6 @@ export default function RecordedTrainingRanges({ selection, duration, time, step
                     <th scope="col">Clip outcome</th>
                 </tr></thead>
                 <tbody>
-                    {selection.ranges === null && <ClipLabelRow heading="Full recording" full disabled={disabled}
-                        labels={recordedClipLabels(selection.fullRecordingLabels, selection.fullRecordingLabel)}
-                        outcome={selection.fullRecordingOutcome} onChange={(next, fullRecordingOutcome) =>
-                            change({ ranges: null, fullRecordingLabels: Object.keys(next).length ? next : undefined, fullRecordingOutcome })} />}
                     <ClipLabelRow heading={editing === null ? 'New range' : `Range ${editing + 1}`} disabled={disabled}
                         labels={labels} outcome={outcome} onChange={(next, result) => { setLabels(next); setOutcome(result); }} />
                 </tbody>
@@ -455,10 +430,8 @@ export default function RecordedTrainingRanges({ selection, duration, time, step
             <p className="driving-note">Each button finds the nearest gear change outside existing shift clips, adds up to 1,000 ms of history,
                 and looks ahead 1,000 ms for shifts in the same direction.</p>
         </>}
-        {selection.ranges === null && <p className="driving-note">Adding a range switches training from the full recording to selected ranges.</p>}
         {error && <p className="driving-error" role="alert">{error}</p>}
         <div className="driving-buttons">
-            {selection.ranges !== null && <button disabled={disabled} onClick={() => { change({ ranges: null }); setSelectedIndices(new Set()); reset(); }}>Use full recording</button>}
             <button className="driving-primary" disabled={disabled || !canSave}
                 onClick={save}>Save training annotation</button>
             {dirty && <span role="status">Unsaved annotation changes</span>}

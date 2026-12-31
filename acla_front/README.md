@@ -221,34 +221,44 @@ Repositioning and restarting laps are not automated.
 **Run trained model** uses deterministic inference without updating weights.
 
 To collect a wider range of driving examples, start a recording in Live Session
-and choose **Run with random exploration** on the training page. This samples
-pedals, steering and direction across the whole plan. **New model** also works
-before the first training run. In that case the app creates a temporary,
-untrained policy for each run and discards it on stop. The model file stays
-empty until recorded training. Stop the recording and label the clips **Success**
-or **Failed** before training.
+and choose **Run with random exploration** on the training page. Kestrel adapts
+[GT Sophy's per-car sampling](https://www.cs.utexas.edu/~pstone/Papers/bib2html-links/nature22.pdf#page=23)
+to one active simulator car at a time. Each plan gets independent draws for
+signed throttle/brake and steering at every step, even when plans overlap.
 
-Random exploration generates a new plan on each fresh frame. Expand **Random
-exploration settings** to set the strength and duration of each control's
-variation and the speed above which exploration can no longer add throttle.
+- **Before training**, a temporary policy samples both axes uniformly over
+  their full range. Full braking, full acceleration and sharp turns are all
+  possible. Stopping discards the temporary policy. The model file stays empty.
+- **After training**, each draw uses the model's predicted mean and spread
+  for that step. Train with **QR-SAC** to learn how the spread varies with
+  the car and driving conditions. Imitation and IQL preserve any existing
+  spread weights. With no learned spread, each axis uses its configured strength.
+
+Live runs keep the weights fixed. Stop the recording and label the clips
+**Success** or **Failed** before training. You can also train directly from
+existing clips without a warm-up drive.
+
+In **Random exploration settings**, the throttle/brake and steering sliders
+scale the trained model's variation and the samples used in recorded QR-SAC.
+Uniform warm-up draws ignore these two sliders. The throttle speed limit
+still caps extra throttle in both cases.
 If enabled, **Reverse exploration** interrupts the plan when the car is blocked
 in forward gear. It uses its own reverse duration, then starts a new plan interval.
-The three strength
-settings also control action sampling in recorded QR-SAC training. **Direction
-exploration** sets the temperature for forward and reverse probabilities in
-IQL training. The timing, speed limit and reverse maneuver settings apply only
-to live exploration.
+Kestrel samples forward or reverse separately. **Direction exploration** sets
+the temperature for these probabilities during exploration, QR-SAC and IQL.
+Direction duration, speed limit and reverse recovery apply only to live exploration.
 
 The live controller executes the timed plan on the control timer.
 By default, 51 samples span five seconds at 100 ms spacing. When a plan is ready,
 the live controller counts elapsed time from the RGB capture, accounting for the
 forecast lead used in recorded training. It starts at the step due at that time.
 If the entire forecast has elapsed, the controller uses the final step.
-Between samples, steering and signed throttle/brake are linearly interpolated
-every 20 ms (or faster if the configured control interval is shorter). Pedal
-transitions pass through zero. The controller uses the direction from the current
-plan step. Each step has two continuous controls and two direction logits, one for
-reverse and one for forward.
+**Run trained model** interpolates steering and signed throttle/brake between
+samples every 20 ms (or faster if the configured control interval is shorter).
+Pedal transitions pass through zero. **Run with random exploration** holds
+each sampled pedal and steering command for one plan step, normally 100 ms
+from controller acknowledgement. Each step has two continuous controls and
+two direction logits, one for reverse and one for forward.
 The current plan continues while the next prediction runs. **Plan swap interval (s)**
 under **Live plan settings** applies to both **Run trained model** and
 **Run with random exploration**. For example, `4` keeps the same plan in the table
@@ -261,7 +271,8 @@ the step due at that moment. The interval can be as long as the model's plan
 (five seconds by default).
 
 An interval of `0` (the default) turns off timed swaps. Random exploration then
-uses each new plan. **Run trained model** uses **Plan difference tolerance**
+uses the newest completed forecast after the current sampled command finishes.
+A positive swap interval takes precedence over that hold. **Run trained model** uses **Plan difference tolerance**
 with this interval. Its default of `0` uses each valid new plan.
 With a positive tolerance, the current
 plan can continue for up to four seconds if the pending direction changes agree in order
@@ -486,11 +497,12 @@ All three local velocity and g-force components and yaw rate must be present in 
 ### Train full plans from a recorded session
 
 1. In **Recorded session**, choose the **Working folder** with your video
-   and telemetry JSONL. In the **Clip labels** table, use the **Full recording**
-   row or set a start and end for a **New range**. Choose up to one value each
-   for **Corner type**, **Corner angle** and **Action**, then set **Clip outcome**
-   to **Success** or **Failed**. Leave any unknown fields unspecified. For a range,
-   click **Add range** or **Update range**. Save the annotation and select it for training.
+   and telemetry JSONL. Set a start and end for each clip. In the **New range**
+   row of **Clip labels**, choose up to one value each for **Corner type**,
+   **Corner angle** and **Action**, then set **Clip outcome** to **Success**
+   or **Failed**. Leave any unknown fields unspecified. Click **Add range** for
+   each clip or **Update range** after editing one. Save the annotation and
+   select it for training. Annotations without ranges contribute no clips.
 2. Choose **New model** and a JSON path for fresh weights, or **Open model**
    to continue a saved run. Under **Recorded training settings**, choose a
    **Recorded training method**. **Imitation learning** copies successful
@@ -505,7 +517,7 @@ All three local velocity and g-force components and yaw rate must be present in 
    Each worker loads its own segmentation and depth models. Use fewer workers
    to reduce GPU memory use.
 4. Click **Start**. Kestrel checks the working folder for saved sessions and
-   extracts sessions without a usable saved file or with changed labels or outcomes.
+   extracts sessions without a usable saved file or with changed ranges, labels or outcomes.
    Each completed session has its own
    file in `prepared-driving-samples` with telemetry, frames, segmentation and
    depth. If you stop, the next run reuses completed sessions. Training includes
@@ -537,7 +549,7 @@ All three local velocity and g-force components and yaw rate must be present in 
 
 Use **Prepare samples** to extract missing sessions and rebuild the split without
 training, even before choosing a model. Both **Start** and **Prepare samples**
-reuse the saved data when the selected clip counts, labels and outcomes match.
+reuse the saved data when the selected ranges, labels and outcomes match.
 Changes to the source video or telemetry alone do not refresh the saved data.
 The training seed controls each new split and the order of training batches.
 Reselect the working folder to pick up new recordings.
@@ -623,8 +635,7 @@ uses more GPU memory and never crosses an update boundary. IQL can split GPU
 batches further to keep its projections within the device's buffer limit.
 
 Use **Count training clips** to count the saved ranges in the selected annotations.
-An annotation set to use the full recording counts as one clip. A clip with
-an unrecognized legacy label counts as unspecified in all three maneuver
+A clip with an unrecognized legacy label counts as unspecified in all three maneuver
 categories. Available labels are listed in
 [`recorded-training-labels.json`](src/data/recorded-training-labels.json).
 
@@ -712,9 +723,15 @@ receives feedback from the plan and every measured prefix containing that
 action. The actor and critic objectives give half the weight to the plan
 and split the other half evenly across all configured steps. Short windows
 skip unmeasured steps without increasing the weight of earlier steps.
-The actor uses squashed Gaussian pedals and steering and a categorical drive
-direction. Its control updates include the critic values, entropy and
-calculated control costs.
+For each step the actor projects the current GRU state into separate means and
+log standard deviations for steering and signed pedal. This includes the
+current car's encoded features when enabled. Following
+[GT Sophy's action distribution](https://www.cs.utexas.edu/~pstone/Papers/bib2html-links/nature22.pdf#page=7),
+both training and live exploration sample independent Gaussian values and
+apply `tanh`. Each slider scales the standard deviation relative to 0.05.
+The resulting log standard deviation is bounded to [−20, 2]. The direction
+uses a separate categorical distribution. Control updates include the critic
+values, entropy and calculated control costs.
 The motion forecast still learns measured speed and car-local velocity at every
 available step. Outcome labels stay out of the model inputs. Adam uses
 `learning.actorRate` for the policy and `learning.criticRate` for the critics,
@@ -788,7 +805,11 @@ format on the next save.
 Recorded QR-SAC checkpoints use `algorithm: "qr-sac"` and store motion weights
 (`recordedMotionWeights`), target scales (`recordedPlanCalibration`), both
 online and target quantile critics, the target encoder and policy log spreads
-(`sac`). Each critic row stores the whole-plan network followed by the step
+(`sac`). The per-step biases in `sac.logStds` and optional GRU projection
+`sac.logStdWeights` follow pedal, steering order. Older checkpoints start
+with a zero projection and can learn it by resuming QR-SAC. Opening an older
+file drops the obsolete pedal and steering noise durations.
+Each critic row stores the whole-plan network followed by the step
 networks in time order. Older QR-SAC files retain their whole-plan weights
 and gain the step networks when the next QR-SAC batch commits. Older compatible
 `soft-actor-critic` and `direct-imitation` files can still be opened. Their

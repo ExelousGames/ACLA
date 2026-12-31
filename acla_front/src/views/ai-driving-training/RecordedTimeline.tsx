@@ -55,7 +55,7 @@ export default function RecordedTimeline({ time, duration, disabled, seek, sessi
     const values = session && pairedTime !== null ? recordedTimelineValues(session, pairedTime) : null;
 
     useEffect(() => {
-        // Keep the view still during playback until the playhead leaves it. The full recording stays seekable below.
+        // Keep the view still during playback until the playhead leaves it. The slider always spans the video.
         if (zoom > 1 && (time < start || time > end)) setWindowStart(time - span / 2);
     }, [time, start, end, span, zoom]);
 
@@ -143,7 +143,7 @@ export default function RecordedTimeline({ time, duration, disabled, seek, sessi
                 <span>{zoom}×</span>
                 <button type="button" aria-label="Zoom in telemetry timeline" title="Zoom in" disabled={disabled || zoom >= maxZoom}
                     onClick={() => changeZoom(zoom * 2)}>+</button>
-                <button type="button" aria-label="Fit full recording" disabled={disabled || zoom <= 1} onClick={() => changeZoom(1)}>Fit</button>
+                <button type="button" aria-label="Fit telemetry timeline" disabled={disabled || zoom <= 1} onClick={() => changeZoom(1)}>Fit</button>
             </div>
         </div>
         <dl className="recorded-timeline-legend">
@@ -189,7 +189,7 @@ export default function RecordedTimeline({ time, duration, disabled, seek, sessi
                 {TICKS.map((tick) => <span key={tick} style={{ left: `${tick * 100}%` }}>{timestamp(start + tick * span)}</span>)}
             </div>
         </div>
-        <label className="recorded-timeline-progress">Full recording progress
+        <label className="recorded-timeline-progress">Recording progress
             <input ref={input} type="range" min="0" max={max} step="0.01" value={time} disabled={disabled} aria-label="Recorded frame"
                 aria-valuetext={`${timestamp(time)} of ${timestamp(duration)}`} aria-describedby={hintId}
                 onChange={(event) => seek(event.target.valueAsNumber)} onPointerDown={begin}

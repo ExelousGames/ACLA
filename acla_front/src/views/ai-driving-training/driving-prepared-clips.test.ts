@@ -521,7 +521,31 @@ it('omits explicitly excluded sessions without deleting their cached footage', a
     expect(extract).not.toHaveBeenCalled();
 });
 
-it('refreshes only changed labels and outcomes, reusing equivalent legacy labels and unavailable sources', async () => {
+it.each([{ start: 0, end: 1 }, { start: 1, end: 2 }])('replaces wider cached footage with the selected $start–$end range even when labels match', async ({ start, end }) => {
+    mockArchive();
+    const labels = { cornerType: 'Hairpin' };
+    await prepareArchive(folder, selection('a'), open => writeSession(open, 0, { ...clip('a', 0, 2), clipLabels: labels }), seed(), active);
+    const narrowed = { ...selection('a'), annotations: new Map([['a', [{ start, end, labels }]]]) };
+    const extract = jest.fn((open: OpenPreparedClipWriter) => writeSession(open, 0, { ...clip('a', start, end), clipLabels: labels }));
+    await prepareArchive(folder, narrowed, extract, seed(), active);
+    await prepareArchive(folder, narrowed, extract, seed(), active);
+    expect(extract).toHaveBeenCalledTimes(1);
+    const times = Array.from((await readPartitions()).get('a')!.keys());
+    expect([times[0], times[times.length - 1]]).toEqual([start, end]);
+});
+
+it('reuses a range trimmed to the available media without extending the saved footage', async () => {
+    mockArchive();
+    const selected = { ...selection('a'), annotations: new Map([['a', [{ start: 1, end: 3 }]]]) };
+    const extract = jest.fn((open: OpenPreparedClipWriter) => writeSession(open, 0, clip('a', 1, 2)));
+    await prepareArchive(folder, selected, extract, seed(), active);
+    await prepareArchive(folder, selected, extract, seed(), active);
+    expect(extract).toHaveBeenCalledTimes(1);
+    const times = Array.from((await readPartitions()).get('a')!.keys());
+    expect([times[0], times[times.length - 1]]).toEqual([1, 2]);
+});
+
+it('refreshes changed labels and outcomes, reusing equivalent legacy labels and unavailable sources', async () => {
     const { files } = mockArchive();
     const turn = clip('turn', 0, 2);
     await prepareArchive(folder, selection('a', 'b'), async open => {
@@ -530,14 +554,15 @@ it('refreshes only changed labels and outcomes, reusing equivalent legacy labels
     }, seed(), active);
     const other = files.get('b');
     const labels = { cornerType: 'Hairpin' };
-    const same = { ...selection('a'), annotations: new Map([['a', [{ labels }]]]) };
+    const range = { start: turn.startSeconds, end: turn.endSeconds };
+    const same = { ...selection('a'), annotations: new Map([['a', [{ ...range, labels }]]]) };
     const extract = jest.fn();
     await prepareArchive(folder, same, extract, seed(), active);
     expect(extract).not.toHaveBeenCalled();
 
     const clipLabels = { ...labels, action: 'Defend' };
     for (const outcome of [undefined, 'failed'] as const) {
-        const changed = { ...selection('a'), annotations: new Map([['a', [{ labels: clipLabels, outcome }]]]) };
+        const changed = { ...selection('a'), annotations: new Map([['a', [{ ...range, labels: clipLabels, outcome }]]]) };
         const summary = await prepareArchive(folder, changed, async (open, missing) => {
             expect(Array.from(missing)).toEqual(['a']);
             await writeSession(open, 0, { ...turn, clipLabels, clipOutcome: outcome });

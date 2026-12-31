@@ -1,5 +1,6 @@
 import { DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, type DrivingModelConfig } from './driving-model-config';
 import { DRIVING_PLAN_STATE_OUTPUTS, drivingPlanStepOutputCount } from './driving-plan-state';
+import { drivingSpreadShader } from './driving-sac-shaders';
 
 export function drivingRecordedImitationShaders(config: DrivingModelConfig): Record<string, string> {
     const constants = `
@@ -21,7 +22,8 @@ const BETA_ONE = 0.9;
 const BETA_TWO = 0.999;
 const ADAM_EPSILON = 1e-8;
 `;
-    const applyAdam = (limit: number, controlsOnly = false, rate = 'stats[3]', lower = -limit) => constants + adam + `
+    const applyAdam = (limit: number | 'spread', controlsOnly = false, rate = 'stats[3]') => constants + adam + `
+${limit === 'spread' ? drivingSpreadShader(config) : ''}
 @group(0) @binding(0) var<storage, read_write> weights: array<f32>;
 @group(0) @binding(1) var<storage, read_write> gradient: array<f32>;
 @group(0) @binding(2) var<storage, read> stats: array<f32>;
@@ -47,7 +49,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let mean = m / (1.0 - decay[0]);
     let variance = v / (1.0 - decay[1]);
     let previous = weights[row];
-    let next = clamp(previous + ${rate} * mean / (sqrt(variance) + ADAM_EPSILON), ${lower.toExponential()}f, ${limit.toExponential()}f);
+    let proposed = previous + ${rate} * mean / (sqrt(variance) + ADAM_EPSILON);
+    let next = ${limit === 'spread' ? 'spreadWeight(row, proposed)' : `clamp(proposed, -${limit.toExponential()}f, ${limit.toExponential()}f)`};
     weights[row] = next;
     // The reduction after this dispatch measures the actual, bounded Adam step.
     gradient[row] = next - previous;
@@ -158,7 +161,7 @@ fn main() {
     }
 }`,
         applyRecordedActorAdam: applyAdam(config.learning.weightLimit, true, config.learning.actorRate.toExponential() + 'f'),
-        applyQrSpreadAdam: applyAdam(1, false, config.learning.actorRate.toExponential() + 'f', -7),
+        applyQrSpreadAdam: applyAdam('spread', false, config.learning.actorRate.toExponential() + 'f'),
         applyRecordedAdam: applyAdam(config.learning.weightLimit),
         applyRecordedControlsAdam: applyAdam(config.learning.weightLimit, true),
         applyRecordedAdamNorm: applyAdam(Math.max(1, config.learning.weightLimit)),

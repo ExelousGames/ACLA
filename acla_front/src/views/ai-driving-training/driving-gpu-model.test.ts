@@ -1,7 +1,7 @@
 import { DrivingGpuModel, GpuPolicyPass } from './driving-gpu-model';
 import { DrivingPolicy } from './driving-policy';
 import { drivingGruStateWidth } from './driving-gru-shaders';
-import { cloneConfig, drivingPolicyInputs, drivingObservationInputs } from './driving-model-config';
+import { cloneConfig, DRIVING_ANALOG_AXES, drivingPolicyInputs, drivingObservationInputs } from './driving-model-config';
 import { iqlHiddenFloats } from './driving-iql-shaders';
 import { drivingPlanStateTargetStride } from './driving-learning-shaders';
 import { DRIVING_PLAN_STATE_OUTPUTS, DRIVING_QR_QUANTILES, drivingMotionControlWeightRows, drivingPlanControlCount,
@@ -364,6 +364,17 @@ it.each(['imitation', 'qr-sac', 'iql'])('packs %s samples across decode chunks a
     expect(groups('recordedImitationGradient')).toEqual(method === 'imitation' ? [5, 4] : []);
     expect(groups('qrLoss')).toEqual(method === 'qr-sac' ? [5, 4] : []);
     expect(groups('qrActorGradient')).toEqual(method === 'qr-sac' ? [5, 4] : []);
+    expect(groups('sacSpreadBackward')).toEqual(method === 'qr-sac' ? [5, 4] : []);
+    expect(groups('applyQrSpreadAdam')).toEqual(method === 'qr-sac' ? [1] : []);
+    if (method === 'qr-sac') {
+        const rows = config.actions.planTimesSeconds.length * DRIVING_ANALOG_AXES;
+        const [weights] = buffers('applyQrSpreadAdam', 0);
+        expect(weights.size).toBe(rows * (config.network.hiddenUnits + 1) * 4);
+        expect(buffers('sacSpreadBackward', 0)).toEqual([weights, weights]);
+        expect(buffers('sacSpreadBackward', 1)).toEqual(buffers('qrSample', 1));
+        expect(buffers('sacSpreadBackward', 2)).toEqual(buffers('qrActorGradient', 5));
+        expect(buffers('sacSpreadBackward', 3)).toEqual(buffers('recordedPlanHiddenGradient', 4));
+    }
     expect(groups('iqlActorGradient')).toEqual(method === 'iql' ? [5, 4] : []);
     expect(groups('iqlLoss')).toEqual(method === 'iql' ? [5, 4] : []);
     expect(groups('iqlEncoderGradient')).toEqual(method === 'iql' ? [5, 4] : []);

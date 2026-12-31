@@ -66,18 +66,12 @@ const EXPLORATION_CONTROLS = [
     { key: 'pedalExplorationSigma', label: 'Throttle/brake', control: 'pedal' },
     { key: 'steeringExplorationSigma', label: 'Steering', control: 'steering' },
 ] as const;
-const EXPLORATION_DURATIONS = [
-    { key: 'pedalExplorationUpdateHz', label: 'Throttle/brake' },
-    { key: 'steeringExplorationUpdateHz', label: 'Steering' },
-    { key: 'gearExplorationUpdateHz', label: 'Direction' },
-] as const;
+
 function explorationSettings(learning: DrivingModelConfig['learning']) {
     const { pedalExplorationSigma, throttleExplorationSpeedLimitKmh, steeringExplorationSigma, shiftTemperature,
-        pedalExplorationUpdateHz, steeringExplorationUpdateHz, gearExplorationUpdateHz,
-        reverseExplorationEnabled, reverseExplorationDurationSeconds, reverseSteeringExploration } = learning;
+        gearExplorationUpdateHz, reverseExplorationEnabled, reverseExplorationDurationSeconds, reverseSteeringExploration } = learning;
     return { pedalExplorationSigma, throttleExplorationSpeedLimitKmh, steeringExplorationSigma, shiftTemperature,
-        pedalExplorationUpdateHz, steeringExplorationUpdateHz, gearExplorationUpdateHz,
-        reverseExplorationEnabled, reverseExplorationDurationSeconds, reverseSteeringExploration };
+        gearExplorationUpdateHz, reverseExplorationEnabled, reverseExplorationDurationSeconds, reverseSteeringExploration };
 }
 
 function DrivingNumberInput({ label, value, min, max, descriptionId, disabled, onChange }: {
@@ -107,6 +101,8 @@ function RandomExplorationSettings({ exploration, disabled, changeExploration }:
     return <details className="driving-exploration">
         <summary>Random exploration settings</summary>
         <fieldset className="driving-settings" aria-label="Random exploration" disabled={disabled}>
+            <p className="driving-note">QR-SAC learns how much to vary the pedal and steering from each car’s observations.
+                These two sliders scale the variation during recorded QR-SAC training and when exploring with a trained model.</p>
             {EXPLORATION_CONTROLS.map(({ key, label, control }) => <div className="driving-aggression" key={key}>
                 <div><label htmlFor={`driving-${control}-exploration`}>{label} exploration</label>
                     <output htmlFor={`driving-${control}-exploration`}>{Number(exploration[key].toPrecision(3))}</output></div>
@@ -114,7 +110,7 @@ function RandomExplorationSettings({ exploration, disabled, changeExploration }:
                     max={Math.max(1, exploration[key])} step="0.001" value={exploration[key]}
                     aria-describedby={`driving-${control}-exploration-meaning`}
                     onChange={(event) => changeExploration({ ...exploration, [key]: Number(event.target.value) })} />
-                <p id={`driving-${control}-exploration-meaning`}>Higher values add stronger state-dependent variation to {control} choices. The default is {DEFAULT_DRIVING_CONFIG.learning[key]}.</p>
+                <p id={`driving-${control}-exploration-meaning`}>Higher values allow larger changes around the model’s {control} choice. The default is {DEFAULT_DRIVING_CONFIG.learning[key]}.</p>
             </div>)}
             <div className="driving-aggression">
                 <div><label htmlFor="driving-shift-temperature">Direction exploration</label>
@@ -125,12 +121,12 @@ function RandomExplorationSettings({ exploration, disabled, changeExploration }:
                 <p id="driving-shift-temperature-meaning">Higher values give forward and reverse more similar chances. Lower values favor the model’s preferred direction. The default is {DEFAULT_DRIVING_CONFIG.learning.shiftTemperature}.</p>
             </div>
             <div className="driving-settings-fields">
-                {EXPLORATION_DURATIONS.map(({ key, label }) => <DrivingNumberInput key={key}
-                    label={`${label} exploration duration (s)`} value={Number((1 / exploration[key]).toPrecision(6))} min={0.1} max={10}
+                <DrivingNumberInput label="Direction exploration duration (s)"
+                    value={Number((1 / exploration.gearExplorationUpdateHz).toPrecision(6))} min={0.1} max={10}
                     descriptionId="driving-random-duration-meaning"
-                    onChange={(value) => changeExploration({ ...exploration, [key]: 1 / value })} />)}
+                    onChange={(value) => changeExploration({ ...exploration, gearExplorationUpdateHz: 1 / value })} />
             </div>
-            <p id="driving-random-duration-meaning">Throttle/brake and steering vary smoothly over each interval. Direction exploration starts a fresh interval with each new plan.</p>
+            <p id="driving-random-duration-meaning">Each new plan starts a fresh interval. The model samples one direction per interval.</p>
             <fieldset className="driving-exploration-mode" disabled={!exploration.reverseExplorationEnabled}
                 aria-labelledby="driving-reverse-exploration">
                 <legend><button id="driving-reverse-exploration" type="button" aria-pressed={exploration.reverseExplorationEnabled}
@@ -164,7 +160,7 @@ function RandomExplorationSettings({ exploration, disabled, changeExploration }:
                 <p id="driving-throttle-exploration-speed-limit-meaning">At or above this speed, exploration adds no extra throttle.</p>
             </div>
             <button onClick={() => changeExploration(explorationSettings(DEFAULT_DRIVING_CONFIG.learning))}>Reset exploration</button>
-            <p className="driving-note">Settings save with this model. The three exploration strengths also control sampling during recorded QR-SAC training. Direction exploration sets the forward and reverse probabilities used in IQL training.</p>
+            <p className="driving-note">Settings save with this model. Direction exploration also sets the forward and reverse probabilities used in QR-SAC and IQL training.</p>
         </fieldset>
     </details>;
 }
@@ -1409,7 +1405,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                         <p id="driving-plan-swap-meaning">Both live modes switch to the latest plan generated in the background at the end of each interval (up to {planEnd} seconds). If no new plan is ready, the AI continues the current plan until one is ready.</p>
                         <p id="driving-inference-plan-tolerance-meaning">{swapInterval > 0
                             ? 'Set the interval to 0 to use plan difference tolerance with Run trained model.'
-                            : 'At 0 seconds, random exploration uses each new plan. Run trained model does the same at zero tolerance. A positive tolerance keeps the plan for up to four seconds if average steering and throttle/brake differences are below the tolerance and upcoming direction changes agree.'}</p>
+                            : 'At 0 seconds, random exploration can switch to the latest plan after each step. Run trained model uses each new plan at zero tolerance. A positive tolerance keeps the plan for up to four seconds if average steering and throttle/brake differences are below the tolerance and upcoming direction changes agree.'}</p>
                     </fieldset>
                     <div className="driving-buttons">
                         <button className="driving-primary" disabled={!policy.current || Boolean(liveStartBlocker)} aria-describedby="driving-start-status"
@@ -1418,7 +1414,11 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                             onClick={() => { void startLive('random'); }}>Run with random exploration</button>
                     </div>
                     <p id="driving-start-status" className="driving-note" role="status" aria-label="AI start status">{liveStartStatus}</p>
-                    <p id="driving-random-usage" className="driving-note">Random exploration varies pedals, steering and direction across the plan. Start recording separately in Live Session to collect clips.</p>
+                    <p id="driving-random-usage" className="driving-note">
+                        {modelSteps ? 'Each step samples pedal and steering independently around the trained model’s predictions.'
+                            : 'Before training, each step samples pedal and steering independently and uniformly across the full range, from full brake to full throttle and from full left to full right.'}
+                        {' '}Exploration holds each command for one plan step (100 ms by default). Start recording separately in Live Session to collect clips.
+                    </p>
                     <RandomExplorationSettings key={filePath} exploration={exploration} disabled={liveSettingsDisabled} changeExploration={changeExploration} />
                 </> : <>
                     <div ref={setTrainingPickerContainer} />
@@ -1519,7 +1519,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                         <p className="driving-note">{!window.preparedDrivingSamples
                             ? 'Open the Kestrel desktop app to save or reuse prepared samples.'
                             : !workingFolder ? 'Choose a working folder above to save or reuse training samples.'
-                            : 'Start extracts new sessions and sessions with changed labels or outcomes. It reuses other saved sessions and skips unchecked annotations.'}</p>
+                            : 'Start extracts new sessions and sessions with changed ranges, labels or outcomes. It reuses other saved sessions and skips unchecked annotations.'}</p>
                         <div className="driving-output-options">
                             <label htmlFor="driving-extraction-workers">Extraction workers</label>
                             <select id="driving-extraction-workers" value={extractionWorkers} aria-describedby="driving-workers-description"

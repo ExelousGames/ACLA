@@ -32,8 +32,6 @@ const rewardedSample = (demo: RecordedImitationTransition, reward = 1) => ({
     stepRewards: demo.plan.map(({ step }) => step === demo.plan.length - 1 ? reward : 0),
     stepDiscounts: demo.plan.map(({ step }) => step === demo.plan.length - 1 ? 0 : 1),
 });
-const explorationFrequencies = (frequency: number) => ({ pedalExplorationUpdateHz: frequency,
-    steeringExplorationUpdateHz: frequency, gearExplorationUpdateHz: frequency });
 
 it('requires GPU initialization for every prediction and learning entry point', async () => {
     const { policy, input } = setup();
@@ -655,10 +653,34 @@ it.each([-1, 1])('predicts and learns direction %s', async (gear) => {
     policy.releaseDecision(decision);
 });
 
-it('explores each control independently while keeping fresh-model movements small and favoring forward', async () => {
+it('uses uniform full-range controls for live collection until the first recorded training run', async () => {
+    const draw = 0.625;
+    const { policy, input } = setup(draw);
+    await policy.initializeGpu();
+    const warmup = await policy.decideAsync(input, 'random');
+    expect(warmup.plan).toHaveLength(51);
+    for (const { action, variances } of warmup.plan) {
+        expect(action).toEqual({ pedal: 0.25, steering: 0.25, gear: 1 });
+        expect(variances).toEqual([1 / 3, 1 / 3]);
+    }
+    policy.releaseDecision(warmup);
+    expect(policy.steps).toBe(0);
+    await policy.trainRecordedQrSacAsync([rewardedSample(recordedSample(policy, input))], () => true);
+    const trained = await policy.decideAsync(input, 'random');
+    expect(trained.plan).toHaveLength(warmup.plan.length);
+    const perturbation = 0.05 * Math.sqrt(-2 * Math.log(draw)) * Math.cos(2 * Math.PI * draw);
+    for (const step of trained.plan) {
+        expect(step.variances![0]).toBeCloseTo(0.05 ** 2, 8);
+        expect(step.variances![1]).toBeCloseTo(0.05 ** 2, 8);
+        expect(step.action.pedal).toBeCloseTo(Math.tanh(step.means[0] + perturbation), 8);
+        expect(step.action.steering).toBeCloseTo(Math.tanh(step.means[1] + perturbation), 8);
+    }
+    policy.releaseDecision(trained);
+    policy.dispose();
+});
+
+it('samples the initialized SAC actor independently on both axes and favors forward', async () => {
     let seed = 42;
-    let now = 1000;
-    jest.spyOn(Date, 'now').mockImplementation(() => now);
     const random = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
     const { policy, input } = setup(random);
     await policy.initializeGpu();
@@ -673,7 +695,6 @@ it('explores each control independently while keeping fresh-model movements smal
             choices[drivingGearIndex(action.gear)]++;
         }
         policy.releaseDecision(decision);
-        now += 5100;
     }
     for (const axis of [pedal, steering]) {
         const rms = Math.sqrt(axis.reduce((sum, value) => sum + value * value, 0) / axis.length);
@@ -695,25 +716,28 @@ it('explores each control independently while keeping fresh-model movements smal
     policy.dispose();
 });
 
-it.each([0.1, 2.5, 10])('shares smooth analog exploration at %s Hz across overlapping plans', async (frequency) => {
-    const clock = jest.spyOn(Date, 'now').mockReturnValue(1000);
+it('draws fresh actions across simultaneous cars and overlapping plans even for identical actor predictions', async () => {
     let seed = 42;
     const random = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
-    const { policy, input } = setup(random, explorationFrequencies(frequency));
+    const { policy, input, observation } = setup(random);
     await policy.initializeGpu();
-    const first = await policy.decideAsync(input, true);
-    clock.mockReturnValue(1100);
-    const replacement = await policy.decideAsync(input, true);
-    replacement.plan.slice(0, -1).forEach((step, i) => {
-        step.latent.forEach((value, axis) => expect(value).toBeCloseTo(first.plan[i + 1].latent[axis], 10));
-        expect(step.variances).toEqual(first.plan[i + 1].variances);
+    await policy.trainRecordedQrSacAsync([rewardedSample(recordedSample(policy, input))], () => true);
+    const other = new DrivingMemory(policy.configuration).encode({ ...observation, context: { ...observation.context, car: 'GT4' } });
+    const [first, second, replacement] = await Promise.all([input, other, input].map(car => policy.decideAsync(car, 'random')));
+    first.plan.forEach((step, i) => {
+        expect(step.means).toEqual(second.plan[i].means);
+        expect(step.variances).toEqual(second.plan[i].variances);
+        step.latent.forEach((value, axis) => {
+            expect(value).not.toBe(second.plan[i].latent[axis]);
+            expect(value).not.toBe(replacement.plan[i].latent[axis]);
+            if (i > 0) expect(value).not.toBe(replacement.plan[i - 1].latent[axis]);
+        });
     });
-    [first, replacement].forEach((decision) => policy.releaseDecision(decision));
+    [first, second, replacement].forEach((decision) => policy.releaseDecision(decision));
     policy.dispose();
 });
 
 it('holds a sampled gear target through each plan interval and starts with a fresh draw on replacement', async () => {
-    const clock = jest.spyOn(Date, 'now').mockReturnValue(1000);
     let draw = 0.001;
     const { policy, input } = setup(() => draw, { gearExplorationUpdateHz: 2.5 });
     await policy.initializeGpu();
@@ -731,37 +755,17 @@ it('holds a sampled gear target through each plan interval and starts with a fre
 
     const first = await policy.decideAsync(input, true);
     draw = 0.999;
-    clock.mockReturnValue(1200);
     const replacement = await policy.decideAsync(input, true);
 
     expect(first.plan.slice(0, 5).map(({ action }) => action.gear)).toEqual([-1, -1, -1, -1, -1]);
     expect(replacement.plan.slice(0, 5).map(({ action }) => action.gear)).toEqual([1, 1, 1, 1, -1]);
     expect(replacement.plan[1].gearProbabilities[drivingGearIndex(1)]).toBeGreaterThan(0.99);
-    expect(replacement.plan[0].latent).toEqual(first.plan[2].latent);
+    expect(replacement.plan[0].latent).not.toEqual(first.plan[2].latent);
     policy.releaseDecision(first); policy.releaseDecision(replacement); policy.dispose();
 });
 
-it.each(['pedalExplorationUpdateHz', 'steeringExplorationUpdateHz', 'gearExplorationUpdateHz'] as const)
-('respects the selected control refresh frequency: %s', async (key) => {
-    jest.spyOn(Date, 'now').mockReturnValue(1000);
-    const baseline = setup(0.98, explorationFrequencies(0.1));
-    const adjusted = setup(0.98, { ...explorationFrequencies(0.1), [key]: 2.5 });
-    await baseline.policy.initializeGpu();
-    await adjusted.policy.initializeGpu();
-    const first = await baseline.policy.decideAsync(baseline.input, true);
-    const changed = await adjusted.policy.decideAsync(adjusted.input, true);
-    const changedControl = ['pedalExplorationUpdateHz', 'steeringExplorationUpdateHz', 'gearExplorationUpdateHz'].indexOf(key);
-    changed.plan[2].latent.forEach((value, axis) => {
-        if (axis === changedControl) expect(value).not.toBe(first.plan[2].latent[axis]);
-        else expect(value).toBe(first.plan[2].latent[axis]);
-    });
-    baseline.policy.releaseDecision(first); adjusted.policy.releaseDecision(changed);
-    baseline.policy.dispose(); adjusted.policy.dispose();
-});
-
-it('updates predictions and gear availability while retaining overlapping analog exploration', async () => {
-    const clock = jest.spyOn(Date, 'now').mockReturnValue(1000);
-    const { policy, input } = setup(0.98, explorationFrequencies(1));
+it('uses the current predictions and gear availability with fixed random draws', async () => {
+    const { policy, input } = setup(0.98, { gearExplorationUpdateHz: 1 });
     const seed = policy.checkpoint();
     await policy.initializeGpu();
     const first = await policy.decideAsync(input, true);
@@ -770,7 +774,6 @@ it('updates predictions and gear availability while retaining overlapping analog
     const outputs = seed.model.outputWeights.map((row) => row[policy.configuration.network.hiddenUnits]);
     outputs.splice(0, 2, 0.4, -0.3);
     jest.mocked(gpu.forward).mockResolvedValueOnce({ pass: { released: false } as any, outputs, logStds: seed.model.sac.logStds });
-    clock.mockReturnValue(1100);
     const next = await policy.decideAsync(input, true, { max: -1 });
     expect(next.plan[0].means).toEqual([0.4, -0.3]);
     next.plan[0].latent.forEach((value, axis) => expect(value - next.plan[0].means[axis])
@@ -782,17 +785,14 @@ it('updates predictions and gear availability while retaining overlapping analog
 });
 
 it('uses no random exploration during evaluation and starts fresh when training resumes', async () => {
-    const clock = jest.spyOn(Date, 'now').mockReturnValue(1000);
     const random = jest.fn(() => 0.98);
-    const { policy, input } = setup(random, explorationFrequencies(1));
+    const { policy, input } = setup(random, { gearExplorationUpdateHz: 1 });
     await policy.initializeGpu();
     const first = await policy.decideAsync(input, true);
     random.mockClear().mockReturnValue(0.5);
-    clock.mockReturnValue(1100);
     const evaluation = await policy.decideAsync(input, false);
     evaluation.plan.forEach((step) => expect(step.latent).toEqual(step.means));
     expect(random).not.toHaveBeenCalled();
-    clock.mockReturnValue(1200);
     const resumed = await policy.decideAsync(input, true);
     expect(resumed.plan[0].latent).not.toEqual(first.plan[0].latent);
     expect(resumed.plan[0].action.gear).toBe(1);
@@ -916,7 +916,6 @@ it('does not restore old exploration when inference finishes after an episode re
 });
 
 it('uses actor exploration at every plan step with restored critic weights', async () => {
-    jest.spyOn(Date, 'now').mockReturnValue(1000);
     jest.spyOn(Math, 'random').mockReturnValue(0.98);
     const { policy, input } = setup(0.98);
     const checkpoint = policy.checkpoint();
@@ -943,6 +942,8 @@ it('learns the executed control after weights change without using old latents o
     const original = [...decision.plan[0].variances!];
     policy.releaseDecision(decision);
     const next = { ...input, features: input.features.map(() => 0) };
+    const prediction = await gpu.forward(next);
+    jest.mocked(gpu.forward).mockResolvedValueOnce({ ...prediction, logStds: prediction.logStds.map((value: number) => value + 1) });
     const changed = await policy.decideAsync(next, true);
     expect(changed.plan[0].variances).not.toEqual(original);
     const executed = { pedal: -0.2, steering: -0.1, gear: 1 };
@@ -1154,7 +1155,7 @@ it('uses learned SAC standard deviations while preserving deterministic controls
     const sampled = await restored.decideAsync(input, true);
     const fixed = await restored.decideAsync(input, false);
     expect(sampled.plan[0].latent).not.toEqual(sampled.plan[0].means);
-    expect(sampled.plan[0].variances![0]).toBeGreaterThanOrEqual(0.04);
+    expect(sampled.plan[0].variances![0]).toBeCloseTo(0.04, 10);
     expect(fixed.plan[0].latent).toEqual(fixed.plan[0].means);
     expect(fixed.plan[0].variances![0]).toBeCloseTo(0.04);
     restored.releaseDecision(sampled); restored.releaseDecision(fixed); restored.dispose();

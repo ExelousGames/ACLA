@@ -148,14 +148,11 @@ export function recordedForecastTimes({ runtime, actions }: DrivingModelConfig):
 export const drivingExplorationSigmas = (config: DrivingModelConfig): [number, number] =>
     [config.learning.pedalExplorationSigma, config.learning.steeringExplorationSigma];
 
-/** Match the signed pedal, steering and categorical gear sampling order. */
-export const drivingExplorationFrequencies = (config: DrivingModelConfig): [number, number, number] =>
-    [config.learning.pedalExplorationUpdateHz, config.learning.steeringExplorationUpdateHz, config.learning.gearExplorationUpdateHz];
-
 const REFERENCE_TIMING = 'live-phrase-speed-profile';
 const compatibleLearningKeys = ['throttleExplorationSpeedLimitKmh', 'explorationMode', 'randomExplorationEnabled',
     'reverseExplorationEnabled', 'reverseExplorationDurationSeconds', 'reverseSteeringExploration'] as const;
-const retiredLearningKeys = ['cqlAlpha', 'explorationPlanIntervalSeconds', 'directedExplorationEnabled', 'directedSteeringMin', 'directedSteeringMax',
+const retiredLearningKeys = ['cqlAlpha', 'explorationPlanIntervalSeconds', 'pedalExplorationUpdateHz', 'steeringExplorationUpdateHz',
+    'directedExplorationEnabled', 'directedSteeringMin', 'directedSteeringMax',
     'directedSteeringSamples', 'directedPedalMin', 'directedPedalMax', 'directedPedalSamples',
     'maneuverExplorationEnabled', 'planTargetToleranceMs', 'actionEpsilon', 'criticGradientLimit'] as const;
 
@@ -341,7 +338,7 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
         || !integer(l.replayCapacity, 1, 2048) || !integer(l.replayBatchSize, 1, 64) || l.replayBatchSize > l.replayCapacity
         || l.shiftTemperature < 0.001 || l.shiftTemperature > 1
         || !integer(l.throttleExplorationSpeedLimitKmh, 0, defaults.learning.throttleExplorationSpeedLimitKmh)
-        || drivingExplorationFrequencies(c).some((frequency) => frequency < 0.1 || frequency > 10)
+        || l.gearExplorationUpdateHz < 0.1 || l.gearExplorationUpdateHz > 10
         || l.reverseExplorationDurationSeconds < MIN_REVERSE_EXPLORATION_DURATION_SECONDS
         || l.reverseExplorationDurationSeconds > MAX_REVERSE_EXPLORATION_DURATION_SECONDS
         || l.reverseSteeringExploration > 1

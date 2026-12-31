@@ -44,8 +44,7 @@ export async function extractRecording(job: ExtractionJob, models: RecordedDrivi
         if (!track) throw new Error('This recording has no video track.');
         const videoDuration = await track.computeDuration();
         const recordingEnd = Math.max(videoDuration, session.durationSeconds);
-        const ranges = selection.ranges ?? [{ start: 0, end: recordingEnd,
-            label: selection.fullRecordingLabel, labels: selection.fullRecordingLabels, outcome: selection.fullRecordingOutcome }];
+        const { ranges } = selection;
         const sink = new VideoSampleSink(track);
         let canvas: OffscreenCanvas | undefined;
         for (let index = 0; index < ranges.length; index++) {

@@ -18,7 +18,7 @@ export interface DrivingPolicyInput {
     vision: DrivingVisionFrame;
     /** Consecutive vision and telemetry pairs before the current capture, oldest first. */
     history: readonly DrivingHistoryFrame[];
-    /** Current capture time and episode identity for diagnostics and exploration. */
+    /** Current capture time and episode identity for diagnostics. */
     recurrent?: {
         readonly episode: object;
         readonly capturedAt: number;

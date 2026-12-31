@@ -87,7 +87,7 @@ interface SelectionState {
     error?: string;
 }
 interface ListedAnnotation extends TrainingAnnotation { folderPath?: string; imported?: boolean }
-const FULL_RECORDING: TrainingSelection = { version: 1, ranges: null };
+const EMPTY_SELECTION: TrainingSelection = { version: 1, ranges: [] };
 const videoFile = (file: File) => file.type.startsWith('video/') || /\.(mp4|webm|mkv|mov|m4v|avi|ogv|mpg|mpeg|3gp)$/i.test(file.name);
 const telemetryFile = (file: File) => /\.jsonl$/i.test(file.name);
 const inferRecordedGame = (name?: string): DesktopGame => {
@@ -101,12 +101,9 @@ const fileLabel = (file: File) => file.webkitRelativePath || file.name;
 const folderRelativePath = (file: File) => fileLabel(file).replace(/^[^/]+\//, '');
 const annotationLabel = (item: ListedAnnotation) => item.folderPath ?? item.name;
 const sessionKey = (item: TrainingAnnotation) => item.sessionKey ?? item.id;
-const clipAnnotations = (selection: TrainingSelection) => selection.ranges ?? [{
-    labels: selection.fullRecordingLabels, label: selection.fullRecordingLabel, outcome: selection.fullRecordingOutcome,
-}];
-function outcomeSummary({ ranges, fullRecordingOutcome }: TrainingSelection) {
+function outcomeSummary(ranges: TrainingRange[]) {
     const counts = { success: 0, failed: 0, unspecified: 0 };
-    for (const { outcome } of ranges ?? [{ outcome: fullRecordingOutcome }]) counts[outcome ?? 'unspecified']++;
+    for (const { outcome } of ranges) counts[outcome ?? 'unspecified']++;
     return Object.entries(counts).filter(([, count]) => count > 0).map(([outcome, count]) => `${count} ${outcome}`).join(' · ');
 }
 const sameFile = (a: File, b: File) => fileLabel(a) === fileLabel(b) && a.size === b.size && a.lastModified === b.lastModified;
@@ -275,7 +272,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
     const channelLabel = isDepthChannel ? 'Relative depth' : visionLabels[channel];
     const locked = props.disabled || Boolean(busy) || loadingTelemetry;
     const queued = useMemo(() => annotations.filter((item) => included.includes(item.id)), [annotations, included]);
-    const countTrainingClips = () => queued.reduce((count, { selection }) => count + (selection.ranges?.length ?? 1), 0);
+    const countTrainingClips = () => queued.reduce((count, { selection }) => count + selection.ranges.length, 0);
     const replayReady = queued.length > 0;
     const folderPairCount = annotations.filter((item) => item.folderPath).length;
     const folderError = workingFolder && ((!pickedVideos.length && !folderVideoCount) || !telemetryFiles.length)
@@ -358,9 +355,9 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         };
         const bridge = window.recordedTrainingRanges;
         if (bridge) {
-            void bridge.read(selectedVideo).then((selection) => remember({ selection: selection ?? FULL_RECORDING }))
-                .catch((reason) => remember({ selection: FULL_RECORDING, error: `Could not load saved ranges. ${message(reason)}` }));
-        } else remember({ selection: FULL_RECORDING });
+            void bridge.read(selectedVideo).then((selection) => remember({ selection: selection ?? EMPTY_SELECTION }))
+                .catch((reason) => remember({ selection: EMPTY_SELECTION, error: `Could not load saved ranges. ${message(reason)}` }));
+        } else remember({ selection: EMPTY_SELECTION });
         return () => { active = false; };
     }, [adding, selectedVideo, videoSettings]);
     useEffect(() => {
@@ -471,7 +468,6 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                 checkAbort(active);
                 const item = queued[recordingIndex];
                 const { telemetryUrl, videoUrl, selection } = item;
-                const { ranges, fullRecordingLabels, fullRecordingLabel, fullRecordingOutcome } = selection;
                 const replayGame = selection.game ?? inferRecordedGame(selection.telemetryFileName);
                 const name = annotationLabel(item);
                 try {
@@ -491,11 +487,9 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                         if (!overlap) throw new Error('The video and telemetry timelines do not overlap.');
                         const scheduled = new Map<number, ScheduledReplayFrame>();
                         const inclusiveEnd = Math.min(videoDuration, recording.durationSeconds);
-                        const clips = (ranges ?? [{ start: overlap.start, end: inclusiveEnd, label: fullRecordingLabel,
-                            labels: fullRecordingLabels, outcome: fullRecordingOutcome }]).map((range) => {
+                        const clips = selection.ranges.map((range) => {
                             const start = Math.max(range.start, overlap.start), end = Math.min(range.end, inclusiveEnd);
-                            const clipId = JSON.stringify([videoUrl, telemetryUrl,
-                                ranges === null ? null : [range.start, range.end]]);
+                            const clipId = JSON.stringify([videoUrl, telemetryUrl, [range.start, range.end]]);
                             const bounds = { clipStartSeconds: start, clipEndSeconds: end };
                             const requests = recordedFrameRequests(recording, start, end);
                             for (const { time, rowIndex } of requests) {
@@ -596,10 +590,10 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
     useImperativeHandle(ref, () => ({
         countTrainingClips,
         trainingClipLabels: () => Array.from(new Set(queued.flatMap(({ selection }) =>
-            clipAnnotations(selection).flatMap(({ labels, label }) => recordedSamplingCategories(labels, label))))),
+            selection.ranges.flatMap(({ labels, label }) => recordedSamplingCategories(labels, label))))),
         extractionSelection: () => ({
             sessions: queued.map(sessionKey),
-            annotations: new Map(queued.map(item => [sessionKey(item), clipAnnotations(item.selection)])),
+            annotations: new Map(queued.map(item => [sessionKey(item), item.selection.ranges])),
             excluded: annotations.filter(item => !included.includes(item.id)).map(sessionKey),
         }),
         replay,
@@ -684,7 +678,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         const list = Array.from(next.values());
         const pickedIds = new Set(loaded.map(({ id }) => id));
         setAnnotations(list);
-        setIncluded((previous) => list.filter(({ id, selection }) => selection.ranges?.length !== 0
+        setIncluded((previous) => list.filter(({ id, selection }) => selection.ranges.length > 0
             && (mode === 'training' ? pickedIds.has(id) : !existing.has(id) || previous.includes(id))).map(({ id }) => id));
         if (annotation && !next.has(annotation.id)) openEditor(null);
     };
@@ -747,15 +741,11 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
     const saveSelection = async () => {
         const bridge = window.recordedTrainingRanges;
         if (!canSave || !bridge || !selectionKey || !draft) return;
-        const fullRecordingLabels = draft.ranges === null ? recordedClipLabels(draft.fullRecordingLabels, draft.fullRecordingLabel) : {};
-        const fullRecordingOutcome = draft.ranges === null ? draft.fullRecordingOutcome : undefined;
-        const ranges = draft.ranges?.map(({ label, labels, ...range }) => {
+        const ranges = draft.ranges.map(({ label, labels, ...range }) => {
             const normalized = recordedClipLabels(labels, label);
             return Object.keys(normalized).length ? { ...range, labels: normalized } : range;
-        }) ?? null;
-        const changes: TrainingRangeDraft = { ranges, ...(Object.keys(fullRecordingLabels).length && { fullRecordingLabels }),
-            ...(fullRecordingOutcome && { fullRecordingOutcome }),
-            ...(draft.game !== undefined ? { game: draft.game } : {}) };
+        });
+        const changes: TrainingRangeDraft = { ranges, ...(draft.game !== undefined ? { game: draft.game } : {}) };
         const persist = annotation ? () => bridge.update(annotation.id, changes)
             : selectedVideo && selectedTelemetry ? () => bridge.write(selectedVideo, selectedTelemetry, changes) : null;
         if (!persist) return;
@@ -773,7 +763,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                 current.current.onAnnotationSaved?.();
                 if (annotation) {
                     setAnnotations((previous) => previous.map((item) => item.id === saved.id ? { ...item, ...saved } : item));
-                    if (saved.selection.ranges?.length === 0) setIncluded((previous) => previous.filter((id) => id !== saved.id));
+                    if (!saved.selection.ranges.length) setIncluded((previous) => previous.filter((id) => id !== saved.id));
                 } else {
                     const folderPath = selectedVideo && workingFolder?.includes(selectedVideo)
                         ? folderRelativePath(selectedVideo).replace(/[^/]+$/, () => saved.name) : undefined;
@@ -808,12 +798,13 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         {annotations.length > 0 && <fieldset className="recorded-training-set" disabled={props.disabled || Boolean(busy)}>
             <legend>Annotations for training ({queued.length} selected)</legend>
             {annotations.map((item) => <label key={item.id}>
-                <input type="checkbox" checked={included.includes(item.id)} disabled={item.selection.ranges?.length === 0}
+                <input type="checkbox" checked={included.includes(item.id)} disabled={!item.selection.ranges.length}
                     onChange={(event) => setIncluded(event.target.checked ? [...included, item.id] : included.filter((id) => id !== item.id))} />
                 <span>{annotationLabel(item)}<small>{item.selection.videoFileName} · {item.selection.telemetryFileName}</small>
-                    <small>{item.selection.ranges === null ? 'Full aligned recording'
-                        : item.selection.ranges.length ? `${item.selection.ranges.length} selected ranges` : 'No footage selected'}</small>
-                    {item.selection.ranges?.length !== 0 && <small>Outcomes · {outcomeSummary(item.selection)}</small>}</span>
+                    {item.selection.ranges.length ? <>
+                        <small>{item.selection.ranges.length} selected {item.selection.ranges.length === 1 ? 'range' : 'ranges'}</small>
+                        <small>Outcomes · {outcomeSummary(item.selection.ranges)}</small>
+                    </> : <small>No footage selected</small>}</span>
             </label>)}
         </fieldset>}
     </div>;
@@ -921,13 +912,11 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                     value={playbackSpeed} aria-valuetext={`${playbackSpeed} times normal speed`} disabled={locked}
                     onChange={(event) => setPlaybackSpeed(event.target.valueAsNumber)} /></label>
             {draft && !selectedSettings?.error && <RecordedTrainingRanges key={annotation?.id ?? JSON.stringify([url, selectedTelemetry && fileLabel(selectedTelemetry)])}
-                selection={draft}
+                ranges={draft.ranges}
                 duration={duration} time={time} step={recordedReplayIntervalMs(props.configuration.runtime.controlIntervalMs) / 1000}
                 overlap={session ? alignedRange(duration, session) : null} gearShifts={gearShifts}
                 disabled={locked || !duration} dirty={dirty} canSave={canSave}
-                playhead={playhead} seek={seek}
-                change={({ ranges, fullRecordingLabels, fullRecordingOutcome }) =>
-                    editSelection({ ranges, fullRecordingLabels, fullRecordingLabel: undefined, fullRecordingOutcome })}
+                playhead={playhead} seek={seek} change={ranges => editSelection({ ranges })}
                 save={() => { void saveSelection(); }} />}
             <h3>Driving vision inspection</h3>
             <div className="recorded-settings">

@@ -49,8 +49,6 @@
     "throttleExplorationSpeedLimitKmh": 400,
     "steeringExplorationSigma": 0.05,
     "shiftTemperature": 0.25,
-    "pedalExplorationUpdateHz": 2,
-    "steeringExplorationUpdateHz": 2,
     "gearExplorationUpdateHz": 10,
     "discount": 0.99,
     "discountIntervalSeconds": 0.2,

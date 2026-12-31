@@ -19,7 +19,6 @@ import { circuitMapFixture, trainingFixture } from './training-fixtures';
 beforeEach(() => { mockDrivingGpu(); });
 afterEach(() => { jest.restoreAllMocks(); });
 
-const frequencyKeys = ['pedalExplorationUpdateHz', 'steeringExplorationUpdateHz', 'gearExplorationUpdateHz'];
 const defaultSamplingWeights = DEFAULT_DRIVING_CONFIG.recordedSamplingWeights;
 const neutralCorners = { 'Unspecified corner type': 1, 'Unspecified corner angle': 1 };
 
@@ -347,7 +346,8 @@ it.each([
     (c: any) => { c.model.cameraConvolutionWeights[0][0] = Infinity; },
     (c: any) => { delete c.model.sac; },
     (c: any) => { c.model.sac.logStds[0] = NaN; },
-    (c: any) => { c.model.sac.logStds[0] = -8; },
+    (c: any) => { c.model.sac.logStds[0] = -21; },
+    (c: any) => { c.model.sac.logStds[0] = 3; },
     (c: any) => { c.model.sac.logStds.pop(); },
     (c: any) => { c.model.sac.criticWeights.pop(); },
     (c: any) => { c.model.sac.targetCriticWeights[0].pop(); },
@@ -363,6 +363,26 @@ it.each([
     const document = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
     change(document);
     expect(() => readTrainingDocument(document)).toThrow(/checkpoint/);
+});
+
+it('round-trips a learned exploration spread for every axis and step and validates its weights', () => {
+    const config = cloneConfig();
+    config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
+    const { observation } = trainingFixture();
+    const document = new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint();
+    const { sac } = document.model;
+    sac.logStds[0] = -20;
+    sac.logStds[sac.logStds.length - 1] = 2;
+    const weights = sac.logStds.map(() => [0.1, -0.2]);
+    sac.logStdWeights = weights;
+    expect(readTrainingDocument(document)).toEqual(document);
+    for (const invalid of [weights.slice(1), [...weights.slice(1), [0]], [...weights.slice(1), [0, NaN]],
+        [...weights.slice(1), [config.learning.weightLimit + 1, 0]]]) {
+        sac.logStdWeights = invalid;
+        expect(() => readTrainingDocument(document)).toThrow(/checkpoint/);
+    }
+    delete sac.logStdWeights;
+    expect(readTrainingDocument(document)).toEqual(document);
 });
 
 function addLegacyRecordedWeights(document: PolicyCheckpoint) {
@@ -777,7 +797,7 @@ it.each([false, true])('rejects shared exploration from older models without mig
     legacy.configuration.learning.explorationSigma = 0.25;
     delete legacy.configuration.learning.pedalExplorationSigma;
     delete legacy.configuration.learning.steeringExplorationSigma;
-    frequencyKeys.forEach((key) => { delete legacy.configuration.learning[key]; });
+    delete legacy.configuration.learning.gearExplorationUpdateHz;
     const before = JSON.stringify(legacy);
     expect(() => readTrainingDocument(legacy)).toThrow(/configuration/);
     if (trained) expect(() => DrivingPolicy.restore(legacy)).toThrow(/configuration/);
@@ -791,8 +811,6 @@ it('preserves explicit exploration settings and rejects missing settings', () =>
     current.configuration.learning.pedalExplorationSigma = 0.15;
     current.configuration.learning.steeringExplorationSigma = 0.35;
     current.configuration.learning.shiftTemperature = 0.5;
-    current.configuration.learning.pedalExplorationUpdateHz = 2.5;
-    current.configuration.learning.steeringExplorationUpdateHz = 0.5;
     current.configuration.learning.gearExplorationUpdateHz = 5;
     expect(readTrainingDocument(current)).toEqual(current);
     for (const key of ['pedalExplorationSigma', 'steeringExplorationSigma', 'shiftTemperature']) {
@@ -800,13 +818,6 @@ it('preserves explicit exploration settings and rejects missing settings', () =>
         delete missing.configuration.learning[key];
         expect(() => readTrainingDocument(missing)).toThrow(/configuration/);
         missing.configuration.learning.explorationSigma = 0.12;
-        expect(() => readTrainingDocument(missing)).toThrow(/configuration/);
-    }
-    for (const key of frequencyKeys) {
-        const missing = JSON.parse(JSON.stringify(current));
-        delete missing.configuration.learning[key];
-        expect(() => readTrainingDocument(missing)).toThrow(/configuration/);
-        missing.configuration.learning.explorationUpdateHz = 2;
         expect(() => readTrainingDocument(missing)).toThrow(/configuration/);
     }
     current.configuration.learning.explorationUpdateHz = 2;
@@ -831,7 +842,7 @@ it.each([false, true])('rejects old shared exploration frequencies instead of fi
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
     const document: any = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
-    frequencyKeys.forEach((key) => { delete document.configuration.learning[key]; });
+    delete document.configuration.learning.gearExplorationUpdateHz;
     for (const frequency of [undefined, 0.1, 2.5, 10]) {
         if (frequency !== undefined) document.configuration.learning.explorationUpdateHz = frequency;
         const before = JSON.stringify(document);
@@ -841,10 +852,10 @@ it.each([false, true])('rejects old shared exploration frequencies instead of fi
     }
 });
 
-it.each([...frequencyKeys, 'explorationUpdateHz'])('rejects invalid exploration frequencies for %s', (key) => {
+it.each(['gearExplorationUpdateHz', 'explorationUpdateHz'])('rejects invalid exploration frequencies for %s', (key) => {
     for (const frequency of [0, -1, 0.01, 10.1, Infinity, NaN, '2', null, undefined]) {
         const document: any = emptyTrainingDocument();
-        if (key === 'explorationUpdateHz') frequencyKeys.forEach((field) => { delete document.configuration.learning[field]; });
+        if (key === 'explorationUpdateHz') delete document.configuration.learning.gearExplorationUpdateHz;
         document.configuration.learning[key] = frequency;
         expect(() => readTrainingDocument(document)).toThrow(/configuration/);
     }
@@ -934,9 +945,11 @@ it.each([false, true])('removes retired exploration settings while preserving ra
     const { observation } = trainingFixture(), config = cloneConfig();
     config.network.hiddenUnits = config.network.cameraProjectionUnits = 2;
     config.learning.randomExplorationEnabled = false;
+    config.learning.gearExplorationUpdateHz = 5;
     const checkpoint = trained ? new DrivingPolicy(observation.context, observation.features.length, Math.random, config).checkpoint()
         : emptyTrainingDocument(config);
     const learning = { ...checkpoint.configuration.learning, explorationPlanIntervalSeconds: 0.75,
+        pedalExplorationUpdateHz: 2.5, steeringExplorationUpdateHz: 0.5,
         maneuverExplorationEnabled: true, directedExplorationEnabled: false,
         directedSteeringMin: -0.65, directedSteeringMax: 1, directedSteeringSamples: 7,
         directedPedalMin: -1, directedPedalMax: 1, directedPedalSamples: 9 };

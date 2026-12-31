@@ -64,7 +64,7 @@ fn main(@builtin(local_invocation_index) local: u32) {
     }
 }`;
     return {
-        // LayerNorm and QR-SAC spread gradients are computed independently per sample.
+        // LayerNorm gradients are computed independently per sample.
         // Only this reduction writes their shared optimizer buffers.
         reduceSampleGradients: `
 @group(0) @binding(0) var<storage, read> partials: array<f32>;

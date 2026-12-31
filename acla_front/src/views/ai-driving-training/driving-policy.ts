@@ -1,8 +1,9 @@
 import { DrivingAction, DrivingObservation } from './driving-observation';
 import { DrivingPolicyInput } from './driving-memory';
 import type { RecordedTrainingMethod } from './driving-prepare-recorded-training';
-import { cloneConfig, DEFAULT_DRIVING_CONFIG, DRIVING_ANALOG_AXES, DRIVING_CRITIC_RETURN_SCALE, DRIVING_FORWARD_TARGET, DRIVING_GRU_GATES, DRIVING_MIN_GEAR, DrivingModelConfig, drivingCameraInputs, drivingExplorationSigmas, drivingFeatureEncoding, drivingGearFromIndex, drivingGearIndex, drivingObservationInputs, drivingPolicyInputs, isDrivingTargetGear, readDrivingConfig, recordedForecastTimes, validateDrivingConfig } from './driving-model-config';
-import { DrivingExploration, DrivingExplorationSample, gearExplorationBucket } from './driving-exploration';
+import { cloneConfig, DEFAULT_DRIVING_CONFIG, DRIVING_ANALOG_AXES, DRIVING_CRITIC_RETURN_SCALE, DRIVING_FORWARD_TARGET, DRIVING_GRU_GATES, DRIVING_MIN_GEAR, DrivingModelConfig, drivingCameraInputs, drivingFeatureEncoding, drivingGearFromIndex, drivingGearIndex, drivingObservationInputs, drivingPolicyInputs, isDrivingTargetGear, readDrivingConfig, recordedForecastTimes, validateDrivingConfig } from './driving-model-config';
+import { drivingAnalogDecision, drivingLogStdOffsets, gearExplorationBucket, MAX_LOG_STD, MIN_LOG_STD, REFERENCE_SIGMA,
+    type DrivingSamplingMode } from './driving-exploration';
 import { DrivingGpuModel, GpuPolicyPass } from './driving-gpu-model';
 import { drivingPlanOrigin, drivingPlanScore, type DrivingPlanScore } from './driving-plan-costs';
 import { DrivingRolloutInterval, drivingSequenceTargets } from './driving-rollout';
@@ -29,7 +30,7 @@ export interface PlannedAction extends DrivingPlanState {
 interface ActionDecision extends PlannedAction {
     means: number[];
     latent: number[];
-    /** Sampling variances for exploration diagnostics. */
+    /** Latent Gaussian variances, or control-space variances during uniform warm-up. */
     variances?: number[];
     /** Categorical probabilities in direction order: reverse, then forward. */
     gearProbabilities: number[];
@@ -146,8 +147,10 @@ function copyIql({ qWeights, targetQWeights, valueWeights }: DrivingIqlWeights):
 }
 
 export interface DrivingSacWeights {
-    /** Learned log spread at reference sigma 0.05; configured exploration scales it. */
+    /** One log standard deviation bias per plan step and analog axis. */
     logStds: number[];
+    /** Projection of the current GRU state. Older checkpoints have zero weights. */
+    logStdWeights?: number[][];
     criticWeights: number[][];
     targetCriticWeights: number[][];
     targetEncoder: DrivingEncoderWeights;
@@ -213,7 +216,6 @@ export class DrivingPolicy {
     private gpuInitialization?: Promise<void>;
     private gpuBatch?: Promise<void>;
     private disposed = false;
-    private exploration: DrivingExploration;
     private explorationRevision = 0;
     private replayBuffer: ReplayTransition[] = [];
     private latestReplayActionAt = -Infinity;
@@ -245,7 +247,6 @@ export class DrivingPolicy {
         this.configuration = cloneConfig(configuration);
         this.recordedForecastTimes = recordedForecastTimes(this.configuration);
         this.dynamics = new DrivingDynamicsModel(this.configuration, restoredDynamics);
-        this.exploration = new DrivingExploration(this.configuration, () => this.random());
         this.context = { game: context.game, car: context.car, map: context.map };
         const inputs = this.inputs = drivingPolicyInputs(this.configuration);
         if (observationInputs !== drivingObservationInputs(this.configuration)
@@ -299,7 +300,7 @@ export class DrivingPolicy {
             return readout ? weight * DRIVING_CRITIC_RETURN_SCALE : weight;
         }));
         this.initialWeights = { ...encoder, outputWeights, sac: {
-            logStds: new Array(this.planTimes.length * DRIVING_ANALOG_AXES).fill(Math.log(0.05)),
+            logStds: new Array(this.planTimes.length * DRIVING_ANALOG_AXES).fill(Math.log(REFERENCE_SIGMA)),
             criticWeights, targetCriticWeights: criticWeights.map((weights) => weights.slice()),
             targetEncoder: JSON.parse(JSON.stringify(encoder)),
         } };
@@ -383,15 +384,18 @@ export class DrivingPolicy {
             const useMpc = !useRecordedMotion && current && (explore === false || (explore === true && explorationMode === 'mpc'))
                 && this.dynamics.ready;
             const random = explore === 'random' || (explore === true && explorationMode === 'random' && randomExplorationEnabled);
-            const samples = current && random ? this.exploration.plan(input, Date.now()) : undefined;
+            // Live weights are frozen. A blank model collects uniform examples until the
+            // first recorded training run. Legacy SAC replay samples its current actor.
+            const sampling = !current || !random ? undefined : explore === 'random' && !this.steps ? 'uniform' : 'policy';
+            const offsets = drivingLogStdOffsets(this.configuration);
             const gearTargets = new Map<number, number>();
             const plan = this.planTimes.map((timeSeconds, step) => this.actionDecision(
                 outputs.slice(step * this.planStepOutputs, (step + 1) * this.planStepOutputs), timeSeconds,
-                samples?.[step], logStds.slice(step * DRIVING_ANALOG_AXES, (step + 1) * DRIVING_ANALOG_AXES), gears, gearTargets));
+                sampling, logStds.slice(step * DRIVING_ANALOG_AXES, (step + 1) * DRIVING_ANALOG_AXES), offsets, gears, gearTargets));
             // Keep the time offset the shared controls learned from recorded targets in both modes.
             const decision: PolicyDecision = { input, gpu: pass, value: outputs[this.criticOutput], plan,
                 ...(recordedPlan && { forecastLeadMs: this.recordedForecastTimes[0] * 1000 }),
-                explorationGearAt: samples ? (elapsed) => gearTargets.get(gearExplorationBucket(elapsed, gearExplorationUpdateHz)) : undefined };
+                explorationGearAt: sampling ? (elapsed) => gearTargets.get(gearExplorationBucket(elapsed, gearExplorationUpdateHz)) : undefined };
             if (useMpc) {
                 const active = () => !this.disposed && revision === this.explorationRevision;
                 const actions = explore ? await this.dynamics.planTrainingAsync(input, plan, limits, active)
@@ -450,7 +454,6 @@ export class DrivingPolicy {
 
     resetExploration() {
         this.explorationRevision++;
-        this.exploration.reset();
     }
 
     private requireGpu(): DrivingGpuModel {
@@ -461,21 +464,18 @@ export class DrivingPolicy {
 
     releaseDecision(decision?: PolicyDecision) { if (decision?.gpu) this.gpu?.release(decision.gpu); }
 
-    private actionDecision(outputs: number[], timeSeconds: number, exploration: DrivingExplorationSample | undefined,
-        logStds: number[], gears: GearAvailability, gearTargets: Map<number, number>): ActionDecision {
+    private actionDecision(outputs: number[], timeSeconds: number, sampling: DrivingSamplingMode,
+        logStds: number[], offsets: number[], gears: GearAvailability, gearTargets: Map<number, number>): ActionDecision {
         const means = outputs.slice(0, DRIVING_ANALOG_AXES);
-        const initialSigmas = drivingExplorationSigmas(this.configuration);
-        const sigmas = logStds.map((value, axis) => Math.exp(value) * initialSigmas[axis] / 0.05);
-        const latent = means.map((mean, axis) => mean + (exploration ? sigmas[axis] * exploration.axes[axis] : 0));
+        const { controls, latent, variances } = drivingAnalogDecision(means, logStds, offsets, sampling, this.random);
         // The execution mask is also retained with the off-policy transition.
         const gearLogits = outputs.slice(DRIVING_ANALOG_AXES, this.actionOutputs);
         const gearProbabilities = this.gearProbabilities(gearLogits, gears);
-        const heldGear = exploration ? gearTargets.get(exploration.gearBucket) : undefined;
-        const gear = heldGear ?? this.chooseGear(gearProbabilities, exploration?.gear);
-        if (exploration && heldGear === undefined) gearTargets.set(exploration.gearBucket, gear);
-        const action = { pedal: Math.tanh(latent[0]), steering: Math.tanh(latent[1]), gear };
-        return { timeSeconds, means, latent, variances: sigmas.map((sigma, axis) => sigma * sigma
-            * (exploration ? exploration.variances[axis] / initialSigmas[axis] ** 2 : 1)),
+        const bucket = gearExplorationBucket(timeSeconds, this.configuration.learning.gearExplorationUpdateHz);
+        const gear = gearTargets.get(bucket) ?? this.chooseGear(gearProbabilities, sampling ? this.random() : undefined);
+        if (sampling) gearTargets.set(bucket, gear);
+        const action = { pedal: controls[0], steering: controls[1], gear };
+        return { timeSeconds, means, latent, variances,
             gearProbabilities, gears: { ...gears }, action, ...decodeDrivingPlanState(this.configuration, outputs, this.actionOutputs) };
     }
 
@@ -845,9 +845,10 @@ export class DrivingPolicy {
                 : data.recordedPlanWeights !== undefined || data.recordedMotionWeights !== undefined || calibration !== undefined)
             || (data.recordedCriticWeights !== undefined && !matrix(data.recordedCriticWeights, 2, drivingRecordedCriticWeightCount(config)))
             || (data.motionControlWeights !== undefined && !matrix(data.motionControlWeights, drivingMotionControlWeightRows(config), drivingPlanControlCount(config)))
-            || !data.sac || Object.keys(data.sac).some((key) => !['logStds', 'criticWeights', 'targetCriticWeights', 'targetEncoder'].includes(key))
+            || !data.sac || Object.keys(data.sac).some((key) => !['logStds', 'logStdWeights', 'criticWeights', 'targetCriticWeights', 'targetEncoder'].includes(key))
             || !Array.isArray(data.sac.logStds) || data.sac.logStds.length !== config.actions.planTimesSeconds.length * DRIVING_ANALOG_AXES
-            || !data.sac.logStds.every((v) => typeof v === 'number' && Number.isFinite(v) && v >= -7 && v <= 1)
+            || !data.sac.logStds.every((v) => typeof v === 'number' && Number.isFinite(v) && v >= MIN_LOG_STD && v <= MAX_LOG_STD)
+            || (data.sac.logStdWeights !== undefined && !matrix(data.sac.logStdWeights, data.sac.logStds.length, units))
             || !criticSizes.some(size => matrix(data.sac.criticWeights, 2, size) && matrix(data.sac.targetCriticWeights, 2, size))
             || !validEncoder(data.sac.targetEncoder)
             || Object.keys(data.sac.targetEncoder).some((key) => !encoderKeys.includes(key))) return invalidCheckpoint();
@@ -878,6 +879,7 @@ export class DrivingPolicy {
             }),
             ...(data.motionControlWeights && { motionControlWeights: data.motionControlWeights.map((row) => row.slice()) }),
             sac: { logStds: data.sac.logStds.slice(), criticWeights: copyCritics(data.sac.criticWeights),
+                ...(data.sac.logStdWeights && { logStdWeights: data.sac.logStdWeights.map(row => row.slice()) }),
                 targetCriticWeights: copyCritics(data.sac.targetCriticWeights), targetEncoder: JSON.parse(JSON.stringify(data.sac.targetEncoder)) },
         }, dynamics);
         policy.algorithm = algorithm;

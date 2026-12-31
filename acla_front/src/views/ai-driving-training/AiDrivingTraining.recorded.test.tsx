@@ -68,6 +68,14 @@ function mockRecordingJobs() {
     return Array.from(sessions, ([key, clips]) => ({ key, clips }));
 }
 
+function mockClipRange(frames: RecordedDrivingFrame[]) {
+    const first = frames[0];
+    const start = first.clipStartSeconds ?? first.videoSeconds;
+    // Most fixtures supply only the captured rows needed by the test's plan.
+    const end = first.clipEndSeconds ?? Math.max(frames[frames.length - 1].videoSeconds, start + 5.1);
+    return { start, end, labels: first.clipLabels, label: first.clipLabel, outcome: first.clipOutcome };
+}
+
 jest.mock('contexts/OperationComponentRefContext', () => ({ useOptionalOperationComponentRefDirectory: () => null }));
 jest.mock('./recorded-driving-reference', () => ({
     ...jest.requireActual('./recorded-driving-reference'), loadRecordedDrivingReferences: jest.fn(),
@@ -97,9 +105,7 @@ jest.mock('./RecordedFrameViewer', () => {
                 for (const frames of jobs[index].clips) {
                     const first = frames[0];
                     const last = frames[frames.length - 1];
-                    const startSeconds = first.clipStartSeconds ?? first.videoSeconds;
-                    // Most fixtures supply only the captured rows needed by the test's plan.
-                    const endSeconds = first.clipEndSeconds ?? Math.max(last.videoSeconds, startSeconds + 5.1);
+                    const { start: startSeconds, end: endSeconds } = mockClipRange(frames);
                     const clipId = `${first.clipId ?? first.session.id}/${startSeconds}/${endSeconds}`;
                     const rows = first.session.rows.filter(row => row.timeSeconds >= first.videoSeconds && row.timeSeconds <= last.videoSeconds);
                     await consumer.beginClip({ clipId, startSeconds, endSeconds, session: { ...first.session, rows },
@@ -141,8 +147,7 @@ jest.mock('./RecordedFrameViewer', () => {
                 const jobs = loaded.current && mockSelectedTrainingClips ? mockRecordingJobs() : [];
                 return {
                     sessions: jobs.map(({ key }) => key), excluded: [],
-                    annotations: new Map(jobs.map(({ key, clips }) => [key, clips.map(([frame]) =>
-                        ({ labels: frame.clipLabels, label: frame.clipLabel, outcome: frame.clipOutcome }))])),
+                    annotations: new Map(jobs.map(({ key, clips }) => [key, clips.map(mockClipRange)])),
                 };
             },
             countTrainingClips: () => mockSelectedTrainingClips,

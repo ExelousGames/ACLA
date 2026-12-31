@@ -1,4 +1,5 @@
-import { drivingExplorationSigmas, type DrivingModelConfig } from './driving-model-config';
+import type { DrivingModelConfig } from './driving-model-config';
+import { drivingSpreadShader } from './driving-sac-shaders';
 import { drivingPlanCostShader } from './driving-plan-cost-shaders';
 import { DRIVING_QR_QUANTILES, drivingPlanStepOutputCount, drivingQrCriticWeightCount, drivingQrPlanCriticWeightCount,
     drivingQrStepUnits } from './driving-plan-state';
@@ -73,13 +74,12 @@ fn weight(pair: u32, index: u32) -> f32 {
     return weights[offset];
 }`;
     return {
-        qrSample: constants + `
+        qrSample: constants + drivingSpreadShader(config) + `
 @group(0) @binding(0) var<storage, read> outputs: array<PlanRows>;
-@group(0) @binding(1) var<storage, read> logStds: array<f32>;
+@group(0) @binding(1) var<storage, read> logStds: array<array<vec2f, STEPS>>;
 @group(0) @binding(2) var<storage, read> measured: array<PlanRows>;
 @group(0) @binding(3) var<storage, read> transition: array<Transition>;
 @group(0) @binding(4) var<storage, read_write> plans: array<Plans>;
-const OFFSETS = vec2f(${drivingExplorationSigmas(config).map(sigma => Math.log(sigma / 0.05).toExponential() + 'f').join(', ')});
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     let step = id.x;
@@ -98,7 +98,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     var logDensity = 0.0;
     for (var axis = 0u; axis < 2u; axis++) {
         let noise = transition[id.y][base + axis];
-        let logStd = clamp(logStds[step * 2u + axis], -7.0, 1.0) + OFFSETS[axis];
+        let logStd = boundedLogStd(logStds[id.y][step][axis] + STD_OFFSETS[axis]);
         let perturbation = exp(logStd) * noise;
         let latent = outputs[id.y][row + axis] + perturbation;
         plans[id.y][index].perturbation[axis] = perturbation;

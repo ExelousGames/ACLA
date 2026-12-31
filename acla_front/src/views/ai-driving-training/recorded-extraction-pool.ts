@@ -30,7 +30,7 @@ export async function extractRecordings(jobs: ExtractionJob[], openWriter: OpenP
     }
     if (signal.aborted) throw cancelled();
     const workerCount = Math.min(workerLimit, jobs.length);
-    const clipCounts = jobs.map(({ selection }) => selection.ranges?.length ?? 1);
+    const clipCounts = jobs.map(({ selection }) => selection.ranges.length);
     const totalClips = clipCounts.reduce((sum, count) => sum + count, 0);
     if (!totalClips) throw new Error('Select at least one training annotation with footage.');
     let completedRecordings = 0;

@@ -1,10 +1,25 @@
-import { DRIVING_ANALOG_AXES, DRIVING_CRITIC_RETURN_SCALE, DRIVING_GEAR_COUNT, DrivingModelConfig, drivingExplorationSigmas } from './driving-model-config';
+import { DRIVING_ANALOG_AXES, DRIVING_CRITIC_RETURN_SCALE, DRIVING_GEAR_COUNT, DrivingModelConfig } from './driving-model-config';
+import { drivingLogStdOffsets, MAX_LOG_STD, MIN_LOG_STD } from './driving-exploration';
 import { drivingLearningRate } from './driving-update-shaders';
 import { drivingPlanStepOutputCount } from './driving-plan-state';
 
 export const sacPolicySampleFloats = 5 * DRIVING_ANALOG_AXES + 1 + DRIVING_GEAR_COUNT;
 export const sacCurrentGearLimitOffset = 7;
 export const sacNextGearLimitOffset = 8;
+
+/** Both training paths scale the learned spread before imposing the covariance bounds. */
+export const drivingSpreadShader = (config: DrivingModelConfig) => `
+const STD_OFFSETS = vec2f(${drivingLogStdOffsets(config).map(offset => offset.toExponential() + 'f').join(', ')});
+fn boundedLogStd(value: f32) -> f32 {
+    return clamp(value, ${MIN_LOG_STD}.0, ${MAX_LOG_STD}.0);
+}
+fn spreadWeight(index: u32, value: f32) -> f32 {
+    // Each row ends in the log standard deviation bias.
+    if (index % ${config.network.hiddenUnits + 1}u == ${config.network.hiddenUnits}u) { return boundedLogStd(value); }
+    let limit = ${config.learning.weightLimit.toExponential()}f;
+    return clamp(value, -limit, limit);
+}
+`;
 
 /** Hybrid SAC with reparameterized analog controls and exact gear expectations. */
 export function drivingSacShaders(config: DrivingModelConfig): Record<string, string> {
@@ -26,8 +41,6 @@ const ACTOR_RATE = ${(learning.actorRate / rate).toExponential()}f;
 const CRITIC_RATE = ${(learning.criticRate / rate).toExponential()}f;
 const POLICY_LIMIT = ${learning.policyGradientLimit.toExponential()}f;
 const TEMPERATURE = ${learning.shiftTemperature.toExponential()}f;
-// Retain the user-facing exploration controls as multipliers on learned spread.
-const STD_OFFSETS = vec2f(${drivingExplorationSigmas(config).map((sigma) => `${Math.log(sigma / 0.05).toExponential()}f`).join(', ')});
 fn stableTanh(value: f32) -> f32 { return tanh(clamp(value, -10.0, 10.0)); }
 `;
     const sampleType = `
@@ -104,12 +117,13 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lo
     if (local == 0u) { values[group.x] = sums[0] + weightValue(useTarget, offset + QSIZE - 1u); }
 }`;
     return {
-        sacSample: constants + sampleType + `
+        sacSample: constants + sampleType + drivingSpreadShader(config) + `
 @group(0) @binding(0) var<storage, read> outputs: array<f32>;
 @group(0) @binding(1) var<storage, read> nextOutputs: array<f32>;
 @group(0) @binding(2) var<storage, read> logStds: array<f32>;
 @group(0) @binding(3) var<storage, read> transition: array<f32>;
 @group(0) @binding(4) var<storage, read_write> samples: array<PolicySample>;
+@group(0) @binding(5) var<storage, read> nextLogStds: array<f32>;
 fn outputValue(next: bool, index: u32) -> f32 {
     if (next) { return nextOutputs[index]; }
     return outputs[index];
@@ -121,7 +135,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     var logProbability = 0.0;
     for (var axis = 0u; axis < AXES; axis++) {
         let mean = outputValue(next, slot * PLAN_STRIDE + axis);
-        let logStd = clamp(logStds[slot * AXES + axis], -7.0, 1.0) + STD_OFFSETS[axis];
+        let prediction = select(logStds[slot * AXES + axis], nextLogStds[axis], next);
+        let logStd = boundedLogStd(prediction + STD_OFFSETS[axis]);
         let sigma = exp(logStd); let noise = transition[NOISE + id.x * AXES + axis];
         let perturbation = sigma * noise;
         let latent = mean + perturbation; let squashed = stableTanh(latent);
@@ -275,14 +290,37 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 fn main(@builtin(global_invocation_id) id: vec3u) {
     if (id.x < H) { upstream[id.x] += critic[id.x]; }
 }`,
-        sacApplyLogStd: `
+        sacSpreadBackward: constants + drivingSpreadShader(config) + `
+const ROWS = ${config.actions.planTimesSeconds.length}u * AXES;
+@group(0) @binding(0) var<storage, read> weights: array<f32>;
+@group(0) @binding(1) var<storage, read> logStds: array<array<f32, ROWS>>;
+@group(0) @binding(2) var<storage, read_write> gradient: array<array<f32, ROWS>>;
+@group(0) @binding(3) var<storage, read_write> upstream: array<array<f32, H>>;
+// One workgroup per sample. Mask the derivative of the clamp before both the
+// recurrent and dense weight gradients consume these per-step derivatives.
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    for (var row = id.x; row < ROWS; row += 64u) {
+        let raw = logStds[id.y][row] + STD_OFFSETS[row % AXES];
+        if (raw != boundedLogStd(raw)) { gradient[id.y][row] = 0.0; }
+    }
+    storageBarrier();
+    for (var unit = id.x; unit < H; unit += 64u) {
+        var sum = 0.0;
+        for (var row = 0u; row < ROWS; row++) {
+            sum += gradient[id.y][row] * weights[row * (H + 1u) + unit];
+        }
+        upstream[id.y][unit] += sum;
+    }
+}`,
+        sacApplyLogStd: drivingSpreadShader(config) + `
 @group(0) @binding(0) var<storage, read_write> weights: array<f32>;
 @group(0) @binding(1) var<storage, read> gradients: array<f32>;
 @group(0) @binding(2) var<storage, read> stats: array<f32>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     if (id.x >= arrayLength(&weights) || stats[5] == 0.0) { return; }
-    weights[id.x] = clamp(weights[id.x] + gradients[id.x] * stats[1] * stats[3], -7.0, 1.0);
+    weights[id.x] = spreadWeight(id.x, weights[id.x] + gradients[id.x] * stats[1] * stats[3]);
 }`,
         sacTargetUpdate: `
 @group(0) @binding(0) var<storage, read> weights: array<f32>;

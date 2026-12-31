@@ -607,11 +607,12 @@ it('samples full plans in random mode across a handoff without training or retai
     expect(await policy.checkpointAsync()).toEqual(before);
 });
 
-it('replaces a random plan on every fresh frame when timed swaps are off, even if the plans agree', async () => {
+it('queues fast random forecasts and keeps each sampled command for a full step across swaps', async () => {
     const run = setup();
     run.policy.configuration.runtime.inferencePlanTolerance = 0.5;
-    const decision = await plannedDecision(run);
-    const decide = jest.spyOn(run.policy, 'decideAsync').mockResolvedValue(decision);
+    const first = await plannedDecision(run), older = await plannedDecision(run), latest = await plannedDecision(run, -1);
+    const decide = jest.spyOn(run.policy, 'decideAsync').mockResolvedValueOnce(first)
+        .mockResolvedValueOnce(older).mockResolvedValueOnce(latest);
     await run.loop.start(run.policy, 'random'); await flush();
     const original = run.loop.state.plan;
     const tick = async (capturedAt: number, now = capturedAt) => {
@@ -620,14 +621,62 @@ it('replaces a random plan on every fresh frame when timed swaps are off, even i
     };
     await tick(1020);
     expect(decide).toHaveBeenCalledTimes(2);
-    expect(run.loop.state.plan).not.toBe(original);
-    const second = run.loop.state.plan;
     await tick(1020, 1040);
     expect(decide).toHaveBeenCalledTimes(2);
-    expect(run.loop.state.plan).toBe(second);
     await tick(1060);
     expect(decide.mock.calls.map(([input]) => input.recurrent?.capturedAt)).toEqual([1000, 1020, 1060]);
-    expect(run.loop.state.plan).not.toBe(second);
+    await tick(1060, 1099);
+    expect(run.loop.state.plan).toBe(original);
+    expect(run.controller.apply.mock.calls.every(([action]) => action.steering === first.plan[0].action.steering)).toBe(true);
+    expect(older.gpu.released).toBe(true);
+    await tick(1060, 1100);
+    expect(run.loop.state.plan?.map(({ action }) => action)).toEqual(latest.plan.map(({ action }) => action));
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(latest.plan[0].action));
+    // This forecast's second knot is due at 1160, only 60 ms after the swap.
+    await tick(1060, 1199);
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(latest.plan[0].action));
+    await tick(1060, 1200);
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(latest.plan[1].action));
+    await tick(1060, 1450);
+    expect(run.loop.state.action).toMatchObject(drivingControllerAction(latest.plan[3].action));
+    expect(decide).toHaveBeenCalledTimes(3);
+    await run.loop.stop();
+});
+
+it('holds every random pedal and steering sample without blending across the entire plan', async () => {
+    const run = setup();
+    const decision = await plannedDecision(run);
+    decision.plan.forEach(({ action }, step) => {
+        action.pedal = step % 2 ? 0.7 : -0.8;
+        action.steering = step % 2 ? -0.9 : 0.6;
+    });
+    jest.spyOn(run.policy, 'decideAsync').mockResolvedValueOnce(decision);
+    await run.loop.start(run.policy, 'random'); await flush();
+    for (const { action, timeSeconds } of decision.plan) {
+        for (const offset of [0, 80]) {
+            run.input({ observation: run.fixture.observation }, 1000 + timeSeconds * 1000 + offset);
+            jest.advanceTimersByTime(20); await flush();
+            expect(run.loop.state.action).toMatchObject(drivingControllerAction(action));
+        }
+    }
+    await run.loop.stop();
+});
+
+it('holds random actions on a nonuniform timeline and starts the hold at acknowledgement', async () => {
+    const run = setup();
+    run.policy.configuration.actions.planTimesSeconds = [0, 0.2, 0.5];
+    const decision = await plannedDecision(run);
+    jest.spyOn(run.policy, 'decideAsync').mockResolvedValueOnce(decision);
+    let acknowledge!: () => void;
+    run.controller.apply.mockImplementationOnce(() => new Promise<void>((resolve) => { acknowledge = resolve; }));
+    await run.loop.start(run.policy, 'random'); await flush();
+    run.input({ observation: run.fixture.observation }, 1050);
+    acknowledge(); await flush();
+    for (const [at, step] of [[1249, 0], [1250, 1], [1549, 1], [1550, 2], [1800, 2]]) {
+        run.input({ observation: run.fixture.observation }, at);
+        jest.advanceTimersByTime(20); await flush();
+        expect(run.loop.state.action).toMatchObject(drivingControllerAction(decision.plan[step].action));
+    }
     await run.loop.stop();
 });
 
@@ -652,13 +701,13 @@ it('holds a random plan for four seconds and swaps to the latest forecast with i
     await tick(4550, 4999);
     expect(decide).toHaveBeenCalledTimes(3);
     expect(run.loop.state.plan).toBe(original);
-    expect(run.loop.state.action.steering).toBeCloseTo(first.plan[40].action.steering);
+    expect(run.loop.state.action.steering).toBeCloseTo(first.plan[39].action.steering);
     expect(run.loop.state.action.shiftDown).toBe(false);
 
     // The newest forecast is 350 ms old. Its sampled direction changes between steps 3 and 4.
     await tick(4550, 5000);
     expect(run.loop.state.plan?.map(({ action }) => action)).toEqual(latest.plan.map(({ action }) => action));
-    expect(run.loop.state.action.steering).toBeCloseTo(-0.09);
+    expect(run.loop.state.action.steering).toBeCloseTo(latest.plan[3].action.steering);
     expect(run.loop.state.action.shiftDown).toBe(true);
     await run.loop.stop();
 });
@@ -695,8 +744,8 @@ it.each([false, 'random'] as const)('limits only extra exploration throttle at s
         jest.advanceTimersByTime(20); await flush();
     };
     await updateSpeed(120, 1050);
-    expect(run.loop.state.action.throttle).toBeCloseTo(mode === 'random' ? 0.15 : 0.21);
-    expect(run.loop.state.action.steering).toBeCloseTo(0.03);
+    expect(run.loop.state.action.throttle).toBeCloseTo(mode === 'random' ? 0.1 : 0.21);
+    expect(run.loop.state.action.steering).toBeCloseTo(mode === 'random' ? 0.02 : 0.03);
     expect(run.controller.apply).toHaveBeenLastCalledWith(run.loop.state.action);
     await updateSpeed(130, 1200);
     expect(run.loop.state.action.throttle).toBeCloseTo(mode === 'random' ? 0 : 0.24);
@@ -1935,8 +1984,8 @@ it.each([false, 'random'] as const)('returns at the step due after neutral ackno
     run.input({ observation }, 1550);
     acknowledge(); await flush();
     expect(run.loop.state).toMatchObject({ source: 'ai', reward: null, action: { brake: 0, shiftDown: mode === 'random' } });
-    expect(run.loop.state.action.throttle).toBeCloseTo(0.27);
-    expect(run.loop.state.action.steering).toBeCloseTo(-0.09);
+    expect(run.loop.state.action.throttle).toBeCloseTo(mode === 'random' ? 0.26 : 0.27);
+    expect(run.loop.state.action.steering).toBeCloseTo(mode === 'random' ? -0.08 : -0.09);
     expect(run.controller.apply).toHaveBeenLastCalledWith(run.loop.state.action);
     expect(decide).toHaveBeenCalledTimes(2);
     expect(learn).not.toHaveBeenCalled();

@@ -11,6 +11,7 @@ import { isRecordedClipLabels, RECORDED_LABEL_DIMENSIONS, recordedClipLabels, ty
 import { recordedSamplingCategories } from './recorded-driving-balance';
 import { findRecordedFrameTelemetry, isRecordedClipOutcome, type RecordedClipOutcome, type RecordedDrivingRow,
     type RecordedDrivingSession } from './recorded-driving-session';
+import type { TrainingRange } from './RecordedTrainingRanges';
 
 export interface PreparedRecordedClip {
     recordingId: string;
@@ -254,7 +255,7 @@ const dataBatches = (clips: readonly Omit<ClipIndex, 'split'>[]) => clips.reduce
 const SPLIT_BATCH_ROWS = 32768;
 const SESSION_FORMAT = 'recorded-driving-session';
 type SavedSession = { key: string; revision: string };
-type SessionClip = Omit<ClipInfo, 'rows' | 'lastFrame'>;
+type SessionClip = Omit<ClipInfo, 'rows' | 'lastFrame'> & { requestedEnd?: number };
 type SessionManifest = SavedSession & { format: typeof SESSION_FORMAT; version: typeof VERSION; labels: string[]; clips: SessionClip[] };
 type SessionRef = SavedSession & { clipCount: number };
 type ArchiveFile = NonNullable<Awaited<ReturnType<PreparedDrivingSamplesBridge['open']>>>;
@@ -267,7 +268,8 @@ function readSession(file: ArchiveFile, key: string): SessionManifest | null {
     for (const value of saved.clips) {
         const clip = object(value);
         if (!validClipIndex(clip) || !string(clip.sourceId) || !string(clip.telemetrySourceId)
-            || !finite(clip.startSeconds) || !finite(clip.endSeconds) || clip.endSeconds < clip.startSeconds) return null;
+            || !finite(clip.startSeconds) || !finite(clip.endSeconds) || clip.endSeconds < clip.startSeconds
+            || (clip.requestedEnd !== undefined && (!finite(clip.requestedEnd) || clip.requestedEnd < clip.endSeconds))) return null;
         batches += clipBatches(clip) + Math.ceil(clip.rowCount / SPLIT_BATCH_ROWS);
     }
     return batches === file.batchCount ? saved as SessionManifest : null;
@@ -325,19 +327,19 @@ async function readDataset(folder: string) {
     }
 }
 
-type ClipAnnotation = { labels?: RecordedClipLabels; label?: string; outcome?: RecordedClipOutcome };
 export interface PreparedClipSelection {
     sessions: string[];
     excluded: string[];
-    annotations?: ReadonlyMap<string, readonly ClipAnnotation[]>;
+    annotations?: ReadonlyMap<string, readonly TrainingRange[]>;
 }
 
 // Reuse a legacy archive when the same label is now stored under its dimension.
-function annotationsMatch(clips: SessionClip[], annotations: readonly ClipAnnotation[]): boolean {
+function annotationsMatch(clips: SessionClip[], annotations: readonly TrainingRange[]): boolean {
     return clips.length === annotations.length && clips.every((clip, index) => {
         const annotation = annotations[index];
-        return clip.outcome === annotation.outcome && sameClipLabels(
-            recordedClipLabels(clip.clipLabels, clip.label), recordedClipLabels(annotation.labels, annotation.label));
+        return clip.startSeconds === annotation.start && (clip.requestedEnd ?? clip.endSeconds) === annotation.end
+            && clip.outcome === annotation.outcome
+            && sameClipLabels(recordedClipLabels(clip.clipLabels, clip.label), recordedClipLabels(annotation.labels, annotation.label));
     });
 }
 
@@ -398,8 +400,11 @@ export async function prepareRecordedClips(folder: string, selection: PreparedCl
                     }
                     if (written !== dataBatches(clips)) throw invalid();
                     const entries: SessionClip[] = [];
+                    const ranges = selection.annotations?.get(key);
                     for (const { rows, lastFrame: _, ...clip } of clips) {
-                        entries.push(clip);
+                        // Extraction clamps the end to available media. Keep the requested time for cache comparisons.
+                        const requestedEnd = ranges?.[entries.length]?.end;
+                        entries.push(requestedEnd !== undefined && requestedEnd > clip.endSeconds ? { ...clip, requestedEnd } : clip);
                         for (let start = 0; start < rows.length; start += SPLIT_BATCH_ROWS) {
                             if (!active()) return;
                             await api.append(token, rows.slice(start, start + SPLIT_BATCH_ROWS));

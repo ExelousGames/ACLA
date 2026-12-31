@@ -95,6 +95,9 @@ async function checks(soakIterations, targetGearsOnly) {
         assert(Number.isFinite(maximum) && maximum < tolerance, `${label}: max error ${maximum}`);
         return maximum;
     };
+    // Older checkpoints only stored the per-step biases, equivalent to a zero projection.
+    const spreadWeights = ({ model, configuration }) => model.sac.logStdWeights ??
+        model.sac.logStds.map(() => Array(configuration.network.hiddenUnits).fill(0));
     const compare = (a, b, label) => {
         assert(a.algorithm === b.algorithm, `${label}: algorithm`);
         assert(a.model.steps === b.model.steps, `${label}: steps`);
@@ -104,6 +107,7 @@ async function checks(soakIterations, targetGearsOnly) {
             close(a.model[key].flat(2), b.model[key].flat(2), `${label}/${key}`);
         }
         for (const key of ['logStds', 'criticWeights', 'targetCriticWeights']) close(a.model.sac[key].flat(), b.model.sac[key].flat(), `${label}/sac/${key}`);
+        close(spreadWeights(a).flat(), spreadWeights(b).flat(), `${label}/sac/logStdWeights`);
         for (const key of Object.keys(a.model.sac.targetEncoder)) close(a.model.sac.targetEncoder[key].flat(2), b.model.sac.targetEncoder[key].flat(2), `${label}/sac/targetEncoder/${key}`);
         assert(!!a.model.iql === !!b.model.iql, `${label}: IQL state`);
         if (a.model.iql) for (const key of ['qWeights', 'targetQWeights', 'valueWeights']) {
@@ -119,7 +123,7 @@ async function checks(soakIterations, targetGearsOnly) {
             if (!checkpoint.model[key]) continue;
             assert(checkpoint.model[key].flat(2).every(Number.isFinite), `Finite ${key}`);
         }
-        assert([checkpoint.model.sac.logStds, checkpoint.model.sac.criticWeights,
+        assert([checkpoint.model.sac.logStds, spreadWeights(checkpoint), checkpoint.model.sac.criticWeights,
             checkpoint.model.sac.targetCriticWeights, ...Object.values(checkpoint.model.sac.targetEncoder)]
             .flat(3).every(Number.isFinite), 'Finite SAC parameters and targets');
         if (checkpoint.model.iql) assert(Object.values(checkpoint.model.iql).flat(2).every(Number.isFinite), 'Finite IQL parameters and targets');
@@ -244,7 +248,8 @@ async function checks(soakIterations, targetGearsOnly) {
         });
         const serial = await create({ ...config, recordedGpuBatchSize: 1 });
         const batched = await create({ ...config, recordedGpuBatchSize: 3 });
-        for (const method of ['trainRecordedImitationAsync', 'trainRecordedQrSacAsync', 'trainRecordedIqlAsync']) {
+        // Repeat QR-SAC so the batched sampler also sees a learned, nonzero spread projection.
+        for (const method of ['trainRecordedImitationAsync', 'trainRecordedQrSacAsync', 'trainRecordedQrSacAsync', 'trainRecordedIqlAsync']) {
             const batch = method === 'trainRecordedImitationAsync' ? examples : examples.map(item => rewardedTransition(item));
             const remaining = async function* () { yield batch.slice(2); };
             for (const policy of [serial, batched]) {
@@ -266,6 +271,7 @@ async function checks(soakIterations, targetGearsOnly) {
         const h = 24; // Exercise different widths for plan and step networks.
         config.network.hiddenUnits = h;
         config.network.cameraProjectionUnits = 16;
+        config.learning.steeringExplorationSigma = 0.08;
         const input = makeInput(config);
         const sample = rewardedTransition(recordedTransition(config, input));
         const n = sample.plan.length, M = DRIVING_QR_QUANTILES;
@@ -280,11 +286,13 @@ async function checks(soakIterations, targetGearsOnly) {
         compare(fresh, await policy.checkpointAsync(), 'Canceled QR-SAC leaves the original model intact');
         await withoutReadbacks('Recorded QR-SAC', () => fit(sample));
         const saved = await policy.checkpointAsync();
-        const { criticWeights, targetCriticWeights, logStds } = saved.model.sac;
+        const { criticWeights, targetCriticWeights, logStds, logStdWeights } = saved.model.sac;
         assert(saved.algorithm === 'qr-sac' && saved.model.steps === 1, 'QR-SAC checkpoint');
         assert(criticWeights.length === 2 && criticWeights.every(row => row.length === drivingQrCriticWeightCount(config)), 'Twin plan and step critics');
         assert(changed(criticWeights, targetCriticWeights), 'Target critics move more slowly');
         assert(changed(logStds, fresh.model.sac.logStds), 'Policy spread learns');
+        assert(logStdWeights?.length === n * DRIVING_ANALOG_AXES &&
+            logStdWeights.every(row => row.length === h && row.some(w => w !== 0)), 'QR-SAC learns spread weights for every control and step');
         assertTrained(fresh, saved, 'QR-SAC encoder');
         for (const { step } of sample.plan) {
             const [start, end] = controlRows(step);
@@ -307,8 +315,9 @@ async function checks(soakIterations, targetGearsOnly) {
         const { entropyTemperature: alpha, shiftTemperature, policyGradientLimit } = config.learning;
         const clip = g => Math.max(-policyGradientLimit, Math.min(policyGradientLimit, g));
         const checkLoss = async item => {
-            const [states, values, errors, plans, control, spread, gradients] = await Promise.all(
-                ['qrStates', 'qrValues', 'qrErrors', 'qrPlans', 'recordedControlOutputGradient', 'logStdGradient', 'qrCriticGradient'].map(read));
+            const [states, values, errors, plans, control, spread, gradients, projection] = await Promise.all(
+                ['qrStates', 'qrValues', 'qrErrors', 'qrPlans', 'recordedControlOutputGradient', 'logStdGradient',
+                    'qrCriticGradient', 'logStdWeightGradient'].map(read));
             assert(states.length === 2 * h && plans.length === 2 * n * 8, 'QR-SAC uses only the origin and its replay and policy plans');
             const measured = item.plan.length;
             const mean = (head, pair) => {
@@ -408,6 +417,9 @@ async function checks(soakIterations, targetGearsOnly) {
             }
             assert(control.slice(measured * planStride).every(x => x === 0) && spread.slice(2 * measured).every(x => x === 0),
                 'QR-SAC masks unmeasured actor steps');
+            const hidden = [...states.slice(0, h), 1];
+            close(projection, Array.from(spread).flatMap(g => hidden.map(x => g * x)),
+                'QR-SAC spread gradient includes hidden features and bias at every step', 1e-7);
             assert(errors.slice((measured + 1) * (2 * M + 2)).every(x => x === 0), 'QR-SAC masks unmeasured returns');
             if (measured < n) for (const q of [0, 1]) {
                 assert(gradients.slice(q * size + networks[measured + 1].base, (q + 1) * size).every(x => x === 0),
@@ -419,7 +431,7 @@ async function checks(soakIterations, targetGearsOnly) {
             commands.clearBuffer(upstream);
             gpu.dispatch(commands, 'qrEncoderGradient', [gpu.criticWeights, gpu.training.get('qrDeltas'), upstream], Math.ceil(h / 64));
             close(await gpu.download([upstream], commands), encoder, 'QR-SAC encoder gradient across all critics', 1e-6);
-            return { values, control };
+            return { values, control, plans, states };
         };
         const inspect = async item => {
             seed = 137;
@@ -437,6 +449,20 @@ async function checks(soakIterations, targetGearsOnly) {
         };
         // Hold actor noise and rewards fixed. Only the plan and final prefix see a changed final action.
         const left = await inspect(sample);
+        // Repeat the QR-SAC draws in live exploration. Both control axes must agree over the entire plan.
+        seed = 137;
+        policy.random = policy.gpu.random;
+        const live = await policy.decideAsync(input, 'random');
+        policy.releaseDecision(live);
+        const scales = [config.learning.pedalExplorationSigma, config.learning.steeringExplorationSigma];
+        const expectedSpread = logStdWeights.map((row, i) =>
+            Math.exp(row.reduce((sum, w, j) => Math.fround(sum + w * left.states[j]), logStds[i])) * scales[i % DRIVING_ANALOG_AXES] / 0.05);
+        close(live.plan.flatMap(step => step.variances.map(Math.sqrt)), expectedSpread, 'Live spread follows the learned QR-SAC projection', 1e-7);
+        live.plan.forEach(({ means, latent, action }, step) => {
+            const row = (n + step) * 8;
+            close([action.pedal, action.steering], left.plans.slice(row, row + 2), 'Live and QR-SAC controls at step ' + step, 1e-6);
+            close(latent.map((x, i) => x - means[i]), left.plans.slice(row + 4, row + 6), 'Live and QR-SAC noise at step ' + step, 1e-6);
+        });
         const right = await inspect({ ...sample, plan: sample.plan.map(item => item.step === n - 1
             ? { ...item, action: { ...item.action, steering: 0.8 } } : item) });
         for (let head = 0; head <= n; head++) {
@@ -465,6 +491,7 @@ async function checks(soakIterations, targetGearsOnly) {
         checkTargets(saved, terminal, 'QR-SAC');
         // A plan-only checkpoint must retain both twins until the first successful update.
         const legacy = JSON.parse(JSON.stringify(saved));
+        delete legacy.model.sac.logStdWeights;
         for (const key of ['criticWeights', 'targetCriticWeights']) {
             legacy.model.sac[key] = legacy.model.sac[key].map(row => row.slice(0, networks[1].base));
         }
@@ -880,11 +907,15 @@ async function checks(soakIterations, targetGearsOnly) {
             after.model.sac.criticWeights.forEach((rows, index) =>
                 assert(changed(before.model.sac.criticWeights[index], rows), `SAC critic ${index} learns`));
             for (const key of ['criticWeights', 'targetCriticWeights']) assert(changed(before.model.sac[key], after.model.sac[key]), `SAC ${key} updates`);
+            const beforeSpread = spreadWeights(before), afterSpread = spreadWeights(after);
             for (let step = 0; step < decision.plan.length; step++) {
                 const from = before.model.outputWeights.slice(...controlRows(step));
                 const to = after.model.outputWeights.slice(...controlRows(step));
                 if (executed.includes(step)) assert(changed(from, to), `Executed plan slot ${step} receives reward`);
                 else close(from.flat(), to.flat(), `Unexecuted slot ${step} receives no reward`);
+                const start = step * DRIVING_ANALOG_AXES, end = start + DRIVING_ANALOG_AXES;
+                assert(changed(beforeSpread.slice(start, end), afterSpread.slice(start, end)) === executed.includes(step),
+                    `SAC trains spread only at credited step ${step}`);
             }
             if (available.max === reverseOnly.max) close(before.model.outputWeights.slice(DRIVING_ANALOG_AXES, actionOutputs).flat(), after.model.outputWeights.slice(DRIVING_ANALOG_AXES, actionOutputs).flat(), 'A single available gear receives no categorical gradient');
         }
@@ -1215,14 +1246,36 @@ async function checks(soakIterations, targetGearsOnly) {
     const entropyTemperature = 0.2;
     entropySeed.configuration.learning.entropyTemperature = entropyTemperature;
     entropySeed.model.outputWeights.forEach(row => row.fill(0));
+    // Replace the one speed scalar with a single car bit. Only that bit drives the first
+    // GRU candidate. Its update gate is 1/2, so both cars' hidden states are known.
+    entropySeed.configuration.observation.features = ['vision', 'car', 'centerline'];
+    entropySeed.configuration.observation.categoryBits = 1;
+    entropySeed.model.gruWeights.forEach(row => row.fill(0));
+    entropySeed.model.gruWeights[2 * sacConfig.network.hiddenUnits][2 + drivingCameraInputs(sacConfig)] = 0.8;
+    entropySeed.model.sac.logStdWeights = entropySeed.model.sac.logStds.map((_, i) => [(i + 1) / 2, 0]);
+    const setCarBit = frame => ({ ...frame, features: [1, ...frame.features.slice(1)] });
+    const otherCar = { ...setCarBit(sacInput), history: sacInput.history.map(setCarBit) };
     const entropyPolicy = await create(entropySeed.configuration, entropySeed);
-    const entropyReward = 25;
-    await directSac(entropyPolicy, sacNext, false, [sacCredit], entropyReward);
-    const entropyAfter = await entropyPolicy.checkpointAsync();
     const sigmas = [sacConfig.learning.pedalExplorationSigma, sacConfig.learning.steeringExplorationSigma];
+    const recurrentGain = 1 - 0.5 ** (otherCar.history.length + 1);
+    const otherHidden = recurrentGain * Math.tanh(0.8);
+    const otherSigmas = entropySeed.model.sac.logStdWeights.map(([w], i) => sigmas[i % DRIVING_ANALOG_AXES] * Math.exp(w * otherHidden));
+    for (const [input, expected] of [[sacInput, entropySeed.model.sac.logStds.map((_, i) => sigmas[i % DRIVING_ANALOG_AXES])],
+        [otherCar, otherSigmas]]) {
+        const decision = await predict(entropyPolicy, input);
+        close(decision.plan.flatMap(step => step.variances.map(Math.sqrt)), expected, 'Car-conditioned spread at every step', 1e-6);
+    }
+    const entropyReward = 25;
+    await directSac(entropyPolicy, otherCar, false, [sacCredit], entropyReward);
+    const entropyAfter = await entropyPolicy.checkpointAsync();
     const perturbations = sigmas.map(sigma => sigma * noise);
-    const logProbability = perturbations.reduce((sum, perturbation, axis) =>
-        sum - 0.5 * noise ** 2 - Math.log(sigmas[axis] * Math.sqrt(2 * Math.PI) * (1 - Math.tanh(perturbation) ** 2)), 0);
+    const nextSigmas = otherSigmas.slice(0, DRIVING_ANALOG_AXES);
+    const logProbability = nextSigmas.reduce((sum, sigma) =>
+        sum - 0.5 * noise ** 2 - Math.log(sigma * Math.sqrt(2 * Math.PI) * (1 - Math.tanh(sigma * noise) ** 2)), 0);
+    const samples = await entropyPolicy.gpu.download([entropyPolicy.gpu.training.get('sacSamples')]);
+    close(samples.slice(0, DRIVING_ANALOG_AXES), perturbations.map(Math.tanh), 'SAC samples the current observation');
+    close(samples.slice(sacPolicySampleFloats, sacPolicySampleFloats + DRIVING_ANALOG_AXES),
+        nextSigmas.map(sigma => Math.tanh(sigma * noise)), 'SAC bootstraps from the next observation');
     const entropyDiscount = sacConfig.learning.discount ** (0.4 / sacConfig.learning.discountIntervalSeconds);
     const entropyTarget = entropyReward * DRIVING_CRITIC_RETURN_SCALE
         + entropyDiscount * (2 - entropyTemperature * DRIVING_CRITIC_RETURN_SCALE * logProbability);
@@ -1233,6 +1286,10 @@ async function checks(soakIterations, targetGearsOnly) {
         + sacConfig.learning.actorRate * entropyTemperature * (1 - 2 * Math.tanh(perturbation) * perturbation));
     close(entropyAfter.model.sac.logStds.slice(0, DRIVING_ANALOG_AXES), expectedLogStds,
         'SAC actor keeps the configured entropy strength', 3e-7);
+    const candidateBias = recurrentGain * expectedLogStds.reduce((sum, value, axis) =>
+        sum + (value - entropySeed.model.sac.logStds[axis]) * entropySeed.model.sac.logStdWeights[axis][0], 0);
+    close([entropyAfter.model.gruWeights[2 * sacConfig.network.hiddenUnits].at(-1)], [candidateBias],
+        'The spread gradient reaches the encoder even with zero mean and critic weights', 1e-7);
     finite(entropyAfter); entropyPolicy.dispose();
 
     // Check the signed policy density, action Jacobian, and entropy gradients
@@ -1246,7 +1303,8 @@ async function checks(soakIterations, targetGearsOnly) {
     const distributionStds = distributionGpu.upload(new Array(distributionConfig.actions.planTimesSeconds.length * DRIVING_ANALOG_AXES).fill(Math.log(0.05)));
     const distributionTransition = distributionGpu.upload([0, 0.2, 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, -1, -0.5, -1, -0.5]);
     const distributionSamples = distributionGpu.buffer(2 * sacPolicySampleFloats * 4), sampleCommands = distributionGpu.device.createCommandEncoder();
-    distributionGpu.dispatch(sampleCommands, 'sacSample', [distributionOutputs, distributionOutputs, distributionStds, distributionTransition, distributionSamples], 2);
+    distributionGpu.dispatch(sampleCommands, 'sacSample',
+        [distributionOutputs, distributionOutputs, distributionStds, distributionTransition, distributionSamples, distributionStds], 2);
     distributionGpu.device.queue.submit([sampleCommands.finish()]);
     const measuredSamples = await distributionGpu.download([distributionSamples]);
     const [signedPedal, steering] = [Math.tanh(-0.1), Math.tanh(0.075)];
@@ -1257,6 +1315,16 @@ async function checks(soakIterations, targetGearsOnly) {
         2 * signedPedal * -0.1 - 1, 2 * steering * -0.025 - 1, 1, ...Array(DRIVING_GEAR_COUNT - 1).fill(0)];
     close(Array.from(measuredSamples.slice(0, sacPolicySampleFloats)), expectedSample, 'Signed pedal density, action Jacobian and entropy gradient');
     close(Array.from(measuredSamples.slice(sacPolicySampleFloats)), expectedSample, 'Next actor distribution matches current sampler');
+    // The configured pedal scale doubles its spread, putting 1.9 above the upper log bound.
+    const rows = distributionConfig.actions.planTimesSeconds.length * DRIVING_ANALOG_AXES;
+    distributionGpu.device.queue.writeBuffer(distributionStds, 0, new Float32Array([1.9, -24]));
+    const spreadGradient = distributionGpu.upload(Array(rows).fill(1));
+    const hiddenGradient = distributionGpu.buffer(distributionConfig.network.hiddenUnits * 4);
+    const spreadCommands = distributionGpu.device.createCommandEncoder();
+    distributionGpu.dispatch(spreadCommands, 'sacSpreadBackward',
+        [distributionGpu.logStdWeights, distributionStds, spreadGradient, hiddenGradient], 1);
+    close(await distributionGpu.download([spreadGradient], spreadCommands), [0, 0, ...Array(rows - 2).fill(1)],
+        'Clamping after configured scaling masks only the saturated spread gradients');
     distribution.dispose();
 
     // Fit a critic from an observed outcome, then check policy improvement at
@@ -1741,7 +1809,7 @@ async function checks(soakIterations, targetGearsOnly) {
     normalizedReload.dispose(); normalizedPolicy.dispose();
 
     const flattenWeights = checkpoint => [...allWeightKeys.flatMap(key => checkpoint.model[key]?.flat(2) ?? []),
-        ...checkpoint.model.sac.criticWeights.flat(), ...checkpoint.model.sac.logStds];
+        ...checkpoint.model.sac.criticWeights.flat(), ...checkpoint.model.sac.logStds, ...spreadWeights(checkpoint).flat()];
     const normOf = values => Math.sqrt(values.reduce((sum, value) => sum + value * value, 0));
     const deltaFrom = (before, after) => {
         const initial = flattenWeights(before);
