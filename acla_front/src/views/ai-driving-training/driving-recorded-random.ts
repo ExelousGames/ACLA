@@ -1,4 +1,4 @@
-const DEFAULT_RECORDED_TRAINING_SEED = 42;
+export const DEFAULT_RECORDED_TRAINING_SEED = 42;
 export const MAX_RECORDED_TRAINING_SEED = 0xffffffff;
 export const RECORDED_TRAINING_SEED_KEY = 'acla-ai-driving-recorded-training-seed';
 

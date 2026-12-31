@@ -24,6 +24,7 @@ import {
 } from "@radix-ui/themes";
 import { useAuth } from 'hooks/AuthProvider';
 import { useNavigate } from 'react-router-dom';
+import { productName } from 'utils/desktop-product';
 
 
 import { useEffect, useState, createContext } from 'react';
@@ -43,7 +44,7 @@ const HeaderMenu = () => {
 
     return (
         <div className='menu-header'>
-            <Box className="MainDashboardTitle Title">Kestrel Motorsport Analyst</Box>
+            <Box className="MainDashboardTitle Title">{productName}</Box>
             <DropdownMenu.Root>
                 <DropdownMenu.Trigger>
                     <button className='header-menu-button'>

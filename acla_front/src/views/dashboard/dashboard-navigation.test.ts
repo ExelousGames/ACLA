@@ -1,13 +1,12 @@
 import { DASHBOARD_TABS, getDashboardTabs, getDefaultDashboardTab } from './dashboard-navigation';
 
 describe('dashboard navigation', () => {
-    it('puts Live Session first and selects it by default in Electron', () => {
+    it('keeps live driving and analysis in Analyst', () => {
         expect(getDashboardTabs('electron').map((tab) => tab.label)).toEqual([
             'Live Session',
-            'AI Self-Driving Training',
+            'AI Self-Driving',
             'Analysis',
             'User Summary',
-            'Circuit Maps',
         ]);
         expect(getDefaultDashboardTab('electron')).toBe(DASHBOARD_TABS.LIVE_SESSION);
     });

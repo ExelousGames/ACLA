@@ -1,6 +1,26 @@
-# Kestrel Motorsport Analyst Frontend & Desktop Companion
+# Kestrel Motorsport Analyst and web frontend
 
-This package contains the React UI and the Electron desktop shell that executes all Python automation located in `src/py-scripts/`.
+Run `npm run start:electron` from `acla_front` to launch Analyst on port 3000.
+The desktop tabs are Live Session, AI Self-Driving, Analysis and User Summary.
+The web app keeps Analysis, User Summary and Circuit Maps.
+
+[Kestrel Motorsport Pit House](../acla_pit_house/README.md) is a separate project
+for recording, AI Self-Driving Training and Circuit Maps. Both apps use the same
+accounts and backend. Each keeps its own sign-in, local drafts and model cache.
+
+### Record, train and run a model
+
+1. In either desktop app, share the game screen in **Live Session** before
+   **Start Recording**. Stop recording and choose **Show local video**. Copy
+   the MP4 and matching JSONL to your training folder **before uploading or
+   discarding the session**. Both actions remove the local originals.
+2. In Pit House, save the matching map in **Circuit Maps**. Open **AI Self-Driving
+   Training**, select the working folder, [label and train on the clips](#train-full-plans-from-a-recorded-session)
+   and save the model JSON.
+3. After training finishes, use **AI Self-Driving → Open model** in Analyst to
+   select that JSON. Avoid saving changes to the same file from both apps at once.
+   **Run trained model** and **Run with random exploration** both keep the
+   weights fixed. **New model** also supports exploration before training.
 
 ## Prerequisites
 
@@ -39,12 +59,12 @@ car positions expire after two seconds without an update.
 
 ## AI Self-Driving Training (Windows desktop)
 
-**AI Self-Driving Training** opens on **Recorded session**. Record a video and
+In Pit House, **AI Self-Driving Training** opens on **Recorded session**. Record a video and
 its telemetry in Live Session, [label the clips and train a model](#train-full-plans-from-a-recorded-session),
 then evaluate it on held-out clips. All learning uses recordings. No virtual
 controller or running simulator is needed for training.
 
-Select **Live Session** on the training page to drive manually, evaluate a saved
+Open **AI Self-Driving** in Analyst or select **Live Session** on the Pit House training page to drive manually, evaluate a saved
 model or collect examples with random exploration. Live runs keep model weights
 fixed. For AI driving, start live telemetry, add **Live Map**
 with a matching reference lap and enable screen capture in **Track Vision**.
@@ -79,7 +99,7 @@ when driving outside the training page.
    range; each pedal has its own independent axis. Check that neutral shows zero
    throttle/brake and centered steering; invert a pedal in the simulator if needed.
 3. **ACC:** save your existing controls preset, then select **Install ACC preset**
-   in AI Self-Driving Training. In **Options → Controls → Wheel**, load the displayed
+   in the live driving controls. In **Options → Controls → Wheel**, load the displayed
    **ACLA AI Training - vJoy N** preset. Restart ACC if the new preset is not listed.
    The app reads ACC's saved device GUID, binds X/Y/Z to steering/throttle/brake
    and buttons 1/2 to shift up/down,
@@ -891,7 +911,7 @@ npm run setup:vision-models
 
 > **Tip:** Set `PYTHON=/path/to/python3` if your system Python command is named differently.
 
-### Run the desktop app in development
+### Run Analyst in development
 
 ```bash
 npm run start:electron
@@ -903,13 +923,13 @@ The pre-script will:
 2. Install every package in `src/py-scripts/requirements.txt`
 3. Launch the React dev server and Electron shell
 
-### Build the production bundle
+### Build the Analyst installer
 
 ```bash
 npm run build:electron
 ```
 
-This command:
+The build writes the renderer to `build/` and the installer to `dist/`.
 
 1. Creates/refreshes the production env in `.venv/py-scripts-prod`
 2. Installs requirements inside that env
@@ -929,7 +949,8 @@ Use `npm run setup:vjoy` to cache the driver before an offline build. The binary
 git-ignored; every Windows packaging run checks its SHA-256 and fails if it differs
 from the pinned release. Direct `electron-builder` invocations use the same hook.
 
-The packaged app ships with the Python runtime under `resources/python-env`. The Electron
+Windows builds include the Python interpreter, standard library and desktop packages
+under `resources/python-env` so recording works without the build machine's Python installation. The Electron
 main process automatically selects that interpreter; override it with the environment variable
 `ACLA_PYTHON_PATH=/absolute/path/to/python` if needed.
 

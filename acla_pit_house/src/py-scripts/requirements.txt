@@ -1,0 +1,12 @@
+# Core dependencies for Electron desktop Python scripts
+pyaccsharedmemory
+pandas==2.1.4
+numpy==1.24.4
+scikit-learn==1.3.2
+pydantic==2.5.0
+pydantic-settings==2.1.0
+joblib==1.3.2
+scipy==1.11.1
+# Physical controller input, including bundled SDL binaries for packaged Windows apps.
+PySDL2==0.9.17
+pysdl2-dll==2.32.10

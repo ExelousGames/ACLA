@@ -164,7 +164,7 @@ async function streamTrainingMedia(request, filePath, type) {
   finally { await file?.close(); }
 }
 
-function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, shell, recordVideoFrame, waitForVideoFrames }) {
+function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, shell, recordVideoFrame, waitForVideoFrames, trainingEnabled = true }) {
   const writers = new Map();
   const creating = new Set();
   const watched = new WeakSet();
@@ -234,7 +234,10 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
       telemetryUrl: grant(telemetryPath, 'text/plain; charset=utf-8'),
     };
   };
-  ipcMain.handle('session-video-training-read', async (event, filePath) => {
+  const trainingHandler = (name, handler) => {
+    if (trainingEnabled) ipcMain.handle(`session-video-training-${name}`, handler);
+  };
+  trainingHandler('read', async (event, filePath) => {
     owner(event);
     const video = await trainingVideo(filePath);
     let selection;
@@ -266,13 +269,13 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     const [video, telemetry] = await Promise.all([sibling(selection.videoFileName), sibling(selection.telemetryFileName)]);
     return { selection, video, telemetry };
   };
-  ipcMain.handle('session-video-training-open', async (event, filePath) => {
+  trainingHandler('open', async (event, filePath) => {
     owner(event);
     const annotation = await regularFile(filePath);
     const { selection, video, telemetry } = await readAnnotation(annotation);
     return describeAnnotation(event, annotation, selection, video, telemetry);
   });
-  ipcMain.handle('session-video-training-scan', async (event, filePaths) => {
+  trainingHandler('scan', async (event, filePaths) => {
     owner(event);
     const results = [];
     for (const filePath of filePaths) {
@@ -286,7 +289,7 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     }
     return results;
   });
-  ipcMain.handle('session-video-training-update', async (event, id, draft) => {
+  trainingHandler('update', async (event, id, draft) => {
     owner(event);
     const source = annotations.get(id);
     if (source?.sender !== event.sender) throw new Error('Open the training annotation before editing it.');
@@ -296,7 +299,7 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     await writeTrainingSelection(source.filePath, updated);
     return describeAnnotation(event, source.filePath, updated, video, telemetry);
   });
-  ipcMain.handle('session-video-training-write', async (event, filePath, telemetryPath, draft) => {
+  trainingHandler('write', async (event, filePath, telemetryPath, draft) => {
     owner(event);
     const video = await trainingVideo(filePath);
     const telemetry = await regularFile(telemetryPath);

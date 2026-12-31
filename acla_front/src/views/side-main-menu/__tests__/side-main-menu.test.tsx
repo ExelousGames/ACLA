@@ -44,14 +44,16 @@ jest.mock('views/recorded-session/session-analysis', () => ({ source }: any) => 
 jest.mock('views/user-summary/user-summary', () => () => <div>User Summary Content</div>);
 jest.mock('views/circuit-maps/circuit-maps', () => () => <div>Circuit Maps Content</div>);
 jest.mock('views/live-session/LiveSessionView', () => () => <div>Live Session Content</div>);
-jest.mock('views/ai-driving-training/AiDrivingTraining', () => () => <div>AI Training Content</div>);
+jest.mock('views/ai-driving-training/AiDrivingTraining', () => ({ liveOnly }: { liveOnly: boolean }) =>
+    <div>{liveOnly ? 'Live Driving Content' : 'AI Training Content'}</div>);
 jest.mock('components/ProtectedComponent', () => ({ children }: any) => <>{children}</>);
 
 describe('SideMainMenu', () => {
     beforeEach(() => mockUseEnvironment.mockReturnValue('web'));
 
-    it('renders Circuit Maps as the third main tab', () => {
+    it('renders Circuit Maps as the third main tab', async () => {
         render(<SideMainMenu />);
+        expect(await screen.findByText('Analysis Content: cloud')).toBeInTheDocument();
 
         const tabs = screen.getAllByRole('tab');
         expect(tabs.map((tab) => tab.textContent)).toEqual([
@@ -61,24 +63,31 @@ describe('SideMainMenu', () => {
         ]);
     });
 
-    it('renders Live Session first only in Electron', () => {
+    it('keeps the live data source available for driving in Analyst', () => {
         mockUseEnvironment.mockReturnValue('electron');
-        render(<SideMainMenu />);
+        render(<SideMainMenu activeTab="aiDriving" />);
 
         expect(screen.getAllByRole('tab').map((tab) => tab.textContent)).toEqual([
             'Live Session',
-            'AI Self-Driving Training',
+            'AI Self-Driving',
             'Analysis',
             'User Summary',
-            'Circuit Maps',
         ]);
+        expect(screen.getByText('Live Driving Content')).toBeInTheDocument();
+        expect(screen.getByText('Live Session Content')).toBeInTheDocument();
     });
 
-    it('mounts training and keeps the live data source available when training is selected directly', () => {
+    it('keeps the circuit map editor available on the web', async () => {
+        render(<SideMainMenu activeTab="circuitMaps" />);
+        expect(await screen.findByText('Circuit Maps Content')).toBeInTheDocument();
+    });
+
+    it.each(['aiDrivingTraining', 'circuitMaps'])('rejects stale %s selections in Analyst', (activeTab) => {
         mockUseEnvironment.mockReturnValue('electron');
-        render(<SideMainMenu activeTab="aiDrivingTraining" />);
-        expect(screen.getByText('AI Training Content')).toBeInTheDocument();
+        render(<SideMainMenu activeTab={activeTab} />);
         expect(screen.getByText('Live Session Content')).toBeInTheDocument();
+        expect(screen.queryByText('Circuit Maps Content')).not.toBeInTheDocument();
+        expect(screen.queryByText('AI Training Content')).not.toBeInTheDocument();
     });
 
     it('renders a distinct icon and tooltip for every menu option', () => {
@@ -105,10 +114,10 @@ describe('SideMainMenu', () => {
         expect(screen.getByRole('button', { name: 'Expand main menu' })).toHaveAttribute('aria-expanded', 'false');
     });
 
-    it('switches between cloud and local recorded analysis, including with the menu collapsed', () => {
+    it('switches between cloud and local recorded analysis, including with the menu collapsed', async () => {
         render(<SideMainMenu />);
         expect(screen.getByRole('button', { name: 'Cloud saved' })).toHaveAttribute('aria-pressed', 'true');
-        expect(screen.getByText('Analysis Content: cloud')).toBeInTheDocument();
+        expect(await screen.findByText('Analysis Content: cloud')).toBeInTheDocument();
         fireEvent.click(screen.getByRole('button', { name: 'Collapse main menu' }));
         fireEvent.click(screen.getByRole('button', { name: 'iRacing recorded telemetry' }));
         expect(screen.getByText('Analysis Content: iracing')).toBeInTheDocument();

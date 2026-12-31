@@ -1,0 +1,150 @@
+{
+  "name": "kestrel-motorsport-pit-house",
+  "productName": "Kestrel Motorsport Pit House",
+  "description": "Desktop session recording, self-driving model training and circuit map editing",
+  "version": "0.1.0",
+  "private": true,
+  "author": "Captain Electron",
+  "dependencies": {
+    "@radix-ui/react-icons": "1.3.2",
+    "@radix-ui/themes": "3.2.1",
+    "@testing-library/dom": "10.4.0",
+    "@testing-library/jest-dom": "6.6.3",
+    "@testing-library/react": "16.3.0",
+    "@testing-library/user-event": "13.5.0",
+    "@types/jest": "29.5.14",
+    "@types/node": "22.15.29",
+    "@types/react": "19.1.6",
+    "@types/react-dom": "19.1.5",
+    "axios": "1.9.0",
+    "echarts": "6.1.0",
+    "js-yaml": "4.1.1",
+    "jsonata": "2.2.2",
+    "mediabunny": "1.66.4",
+    "onnxruntime-web": "1.22.0",
+    "python-shell": "5.0.0",
+    "radix-ui": "1.4.2",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "react-router-dom": "7.6.1",
+    "react-scripts": "5.0.1",
+    "web-vitals": "2.1.4"
+  },
+  "scripts": {
+    "prestart": "node scripts/prepare-vision-runtime.js && node scripts/setup-python.js --mode=dev",
+    "start": "concurrently --kill-others --success first \"env-cmd -f ../.dev.env react-scripts start\" \"wait-on http://localhost:3001 && electron .\"",
+    "prebuild": "node scripts/setup-python.js --mode=prod",
+    "build": "npm run build:ui && electron-builder",
+    "prebuild:ui": "node scripts/prepare-vision-runtime.js",
+    "build:ui": "env-cmd -f ../.prod.env react-scripts build",
+    "test": "react-scripts test",
+    "setup:all": "node scripts/setup-all.js",
+    "setup:python": "node scripts/setup-python.js",
+    "setup:vjoy": "node scripts/prepare-vjoy.js",
+    "setup:vision": "node scripts/prepare-vision-runtime.js",
+    "setup:vision-models": "node scripts/setup-vision-models.js"
+  },
+  "eslintConfig": {
+    "extends": [
+      "react-app",
+      "react-app/jest"
+    ]
+  },
+  "browserslist": {
+    "production": [
+      ">0.2%",
+      "not dead",
+      "not op_mini all"
+    ],
+    "development": [
+      "last 1 chrome version",
+      "last 1 firefox version",
+      "last 1 safari version"
+    ]
+  },
+  "devDependencies": {
+    "@webgpu/types": "0.1.74",
+    "concurrently": "9.1.2",
+    "electron": "36.9.5",
+    "electron-builder": "26.0.12",
+    "env-cmd": "10.1.0",
+    "typescript": "4.9.5",
+    "wait-on": "8.0.3"
+  },
+  "main": "public/electron.js",
+  "build": {
+    "extends": null,
+    "appId": "com.kestrelmotorsport.pithouse",
+    "productName": "Kestrel Motorsport Pit House",
+    "beforeBuild": "./scripts/desktop-dependencies.js",
+    "beforePack": "./scripts/prepare-vjoy.js",
+    "afterPack": "./scripts/bundle-python.js",
+    "win": {
+      "target": [{ "target": "nsis", "arch": ["x64"] }],
+      "extraResources": [
+        { "from": "assets/vjoy", "to": "vjoy", "filter": ["vJoySetup.exe", "LICENSE.txt"] }
+      ]
+    },
+    "nsis": {
+      "include": "assets/installer.nsh",
+      "oneClick": false,
+      "perMachine": true
+    },
+    "files": [
+      "public/electron.js",
+      "public/desktop-game-detection.js",
+      "src/common/preload.js",
+      "src/data/live-telemetry-dataset.js",
+      "src/data/recorded-training-labels.json",
+      "electron/**/*",
+      {
+        "from": "node_modules",
+        "to": "node_modules",
+        "filter": ["{python-shell,js-yaml,argparse,mediabunny}/**/*"]
+      },
+      {
+        "from": "build",
+        "to": "build",
+        "filter": ["**/*", "!vision-models/depth-anything-v2-large.onnx", "!vision-models/yolo*.onnx"]
+      }
+    ],
+    "extraResources": [
+      {
+        "from": ".venv/py-scripts-prod",
+        "to": "python-env",
+        "filter": [
+          "**/*",
+          "!Scripts/**",
+          "!pyvenv.cfg",
+          "!**/__pycache__/**",
+          "!**/*.lib",
+          "!Lib/site-packages/torch*/**"
+        ]
+      },
+      {
+        "from": "src/py-scripts",
+        "to": "py-scripts",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc",
+          "!**/*.pyo"
+        ]
+      }
+    ],
+    "directories": {
+      "buildResources": "assets"
+    }
+  },
+  "homepage": "./",
+  "jest": {
+    "transformIgnorePatterns": [
+      "node_modules/(?!(axios|react-router|react-router-dom)/)"
+    ],
+    "moduleNameMapper": {
+      "^react-router-dom$": "<rootDir>/node_modules/react-router-dom/dist/index.js",
+      "^react-router$": "<rootDir>/node_modules/react-router/dist/development/index.js",
+      "^react-router/dom$": "<rootDir>/node_modules/react-router/dist/development/dom-export.js"
+    }
+  }
+}

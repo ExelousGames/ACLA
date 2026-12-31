@@ -3,11 +3,13 @@ import ReactDOM from 'react-dom/client';
 import './index.css';
 import './styles/design-tokens.css';
 import App from './App';
+import { productName } from 'utils/desktop-product';
 import reportWebVitals from './reportWebVitals';
 import { Theme } from "@radix-ui/themes";
 import "@radix-ui/themes/styles.css";
 
 //The purpose of the function is to define the HTML element where a React component should be displayed.
+document.title = productName;
 const root = ReactDOM.createRoot(document.getElementById('root'));
 
 //define the React component that should be rendered.

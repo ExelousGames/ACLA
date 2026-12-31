@@ -14,10 +14,7 @@ import {
     PersonIcon,
     RocketIcon,
 } from "@radix-ui/react-icons";
-import SessionAnalysis from "views/recorded-session/session-analysis";
 import ProtectedComponent from "components/ProtectedComponent";
-import UserSummary from "views/user-summary/user-summary";
-import CircuitMaps from "views/circuit-maps/circuit-maps";
 import LiveSessionView from "views/live-session/LiveSessionView";
 import AiDrivingTraining from "views/ai-driving-training/AiDrivingTraining";
 import { useEnvironment } from "contexts/EnvironmentContext";
@@ -28,6 +25,12 @@ import {
 } from "views/dashboard/dashboard-navigation";
 import { OPERATION_COMPONENT_NAMES } from "contexts/OperationComponentRefContext";
 
+// Include the map editor only in the web build.
+const CircuitMaps = process.env.REACT_APP_DESKTOP_PRODUCT === 'analyst' ? null
+    : React.lazy(() => import('views/circuit-maps/circuit-maps'));
+const SessionAnalysis = React.lazy(() => import('views/recorded-session/session-analysis'));
+const UserSummary = React.lazy(() => import('views/user-summary/user-summary'));
+
 type SideMainMenuProps = {
     activeTab?: string;
     onTabChange?: (value: string) => void;
@@ -35,7 +38,7 @@ type SideMainMenuProps = {
 
 const TAB_ICONS: Record<string, React.ComponentType<React.ComponentProps<typeof LapTimerIcon>>> = {
     [DASHBOARD_TABS.LIVE_SESSION]: LapTimerIcon,
-    [DASHBOARD_TABS.AI_DRIVING_TRAINING]: RocketIcon,
+    [DASHBOARD_TABS.AI_DRIVING]: RocketIcon,
     [DASHBOARD_TABS.ANALYSIS]: BarChartIcon,
     [DASHBOARD_TABS.USER_SUMMARY]: PersonIcon,
     [DASHBOARD_TABS.CIRCUIT_MAPS]: GlobeIcon,
@@ -48,7 +51,8 @@ const SideMainMenu = ({ activeTab, onTabChange }: SideMainMenuProps) => {
     const [isCollapsed, setIsCollapsed] = React.useState(false);
     const [analysisSource, setAnalysisSource] = React.useState<'cloud' | 'iracing'>('cloud');
     const [uncontrolledTab, setUncontrolledTab] = React.useState(defaultTab);
-    const selectedTab = activeTab ?? uncontrolledTab;
+    const requestedTab = activeTab ?? uncontrolledTab;
+    const selectedTab = dashboardTabs.some(tab => tab.value === requestedTab) ? requestedTab : defaultTab;
     const [openedTabs, setOpenedTabs] = React.useState<Set<string>>(
         () => new Set([selectedTab]),
     );
@@ -172,33 +176,37 @@ const SideMainMenu = ({ activeTab, onTabChange }: SideMainMenuProps) => {
             </Tooltip.Provider>
 
             <Box className="Container">
-                {environment === 'electron' && (isOpened('liveSession') || isOpened(DASHBOARD_TABS.AI_DRIVING_TRAINING)) ? (
+                {environment === 'electron' && (isOpened('liveSession') || isOpened(DASHBOARD_TABS.AI_DRIVING)) ? (
                     <Tabs.Content className="TabsContent" value="liveSession" forceMount>
                         <LiveSessionView name={OPERATION_COMPONENT_NAMES.LIVE_SESSION} />
                     </Tabs.Content>
                 ) : null}
 
-                {environment === 'electron' && isOpened(DASHBOARD_TABS.AI_DRIVING_TRAINING) ? (
-                    <Tabs.Content className="TabsContent" value={DASHBOARD_TABS.AI_DRIVING_TRAINING} forceMount>
-                        <AiDrivingTraining onOpenLiveSession={() => handleTabChange(DASHBOARD_TABS.LIVE_SESSION)} />
+                {environment === 'electron' && isOpened(DASHBOARD_TABS.AI_DRIVING) ? (
+                    <Tabs.Content className="TabsContent" value={DASHBOARD_TABS.AI_DRIVING} forceMount>
+                        <AiDrivingTraining liveOnly onOpenLiveSession={() => handleTabChange(DASHBOARD_TABS.LIVE_SESSION)} />
                     </Tabs.Content>
                 ) : null}
 
                 {isOpened('analysis') ? (
                     <Tabs.Content className="TabsContent" value="analysis" forceMount>
-                        <SessionAnalysis key={analysisSource} name={OPERATION_COMPONENT_NAMES.SESSION_ANALYSIS} source={analysisSource} />
+                        <React.Suspense fallback="Loading analysis…">
+                            <SessionAnalysis key={analysisSource} name={OPERATION_COMPONENT_NAMES.SESSION_ANALYSIS} source={analysisSource} />
+                        </React.Suspense>
                     </Tabs.Content>
                 ) : null}
 
                 {isOpened('userSummary') ? (
                     <Tabs.Content className="TabsContent" value="userSummary" forceMount>
-                        <UserSummary name={OPERATION_COMPONENT_NAMES.USER_SUMMARY} />
+                        <React.Suspense fallback="Loading summary…">
+                            <UserSummary name={OPERATION_COMPONENT_NAMES.USER_SUMMARY} />
+                        </React.Suspense>
                     </Tabs.Content>
                 ) : null}
 
-                {isOpened('circuitMaps') ? (
+                {CircuitMaps && isOpened('circuitMaps') ? (
                     <Tabs.Content className="TabsContent" value="circuitMaps" forceMount>
-                        <CircuitMaps />
+                        <React.Suspense fallback="Loading circuit maps…"><CircuitMaps /></React.Suspense>
                     </Tabs.Content>
                 ) : null}
 

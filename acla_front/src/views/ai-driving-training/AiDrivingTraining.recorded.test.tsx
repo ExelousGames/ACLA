@@ -260,7 +260,7 @@ afterEach(async () => { await flush(); delete window.drivingModelFiles; delete w
     jest.restoreAllMocks(); jest.useRealTimers(); });
 
 async function openRecordedTraining() {
-    const view = render(<AiDrivingTraining onOpenLiveSession={() => undefined} />); await flush();
+    const view = render(<AiDrivingTraining liveOnly={false} onOpenLiveSession={() => undefined} />); await flush();
     expect(screen.getByLabelText('AI observation input source')).toHaveValue('recorded');
     fireEvent.click(screen.getByRole('button', { name: 'Pick test working folder' })); await flush();
     return view;

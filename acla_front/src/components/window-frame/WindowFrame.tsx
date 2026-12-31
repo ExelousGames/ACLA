@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { productName } from 'utils/desktop-product';
 import './WindowFrame.css';
 
 type WindowControlApi = {
@@ -81,14 +82,14 @@ const WindowFrame = () => {
 
     return (
         <header className="window-frame" aria-label="Application window controls">
-            <div className="window-frame__brand" aria-label="Kestrel Motorsport Analyst">
+            <div className="window-frame__brand" aria-label={productName}>
                 <span className="window-frame__mark" aria-hidden="true">
                     <span className="window-frame__mark-wing" />
                     <span className="window-frame__mark-core" />
                 </span>
                 <span className="window-frame__brand-name">Kestrel</span>
                 <span className="window-frame__brand-divider" aria-hidden="true" />
-                <span className="window-frame__product">Motorsport Analyst</span>
+                <span className="window-frame__product">{productName.replace(/^Kestrel /, '')}</span>
             </div>
 
             <div className="window-frame__status" aria-hidden="true">

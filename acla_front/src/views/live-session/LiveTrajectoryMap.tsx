@@ -2,6 +2,7 @@ import React, { forwardRef, useCallback, useContext, useEffect, useImperativeHan
 import { Badge, Box, Button, Card, Checkbox, Flex, Text } from '@radix-ui/themes';
 import { ACC_STATUS } from 'data/live-analysis/live-map-data';
 import { useCircuitMaps } from 'contexts/CircuitMapsContext';
+import { circuitMapsLocation } from 'utils/desktop-product';
 import { CircuitMapDto } from 'views/circuit-maps/circuit-map-types';
 import { getAccTelemetryTrackKey } from 'views/session-shared/visualization/charts/circuitTrackLayout';
 import { Vec3 } from 'views/session-shared/visualization/charts/mapTelemetry';
@@ -335,7 +336,7 @@ const LiveTrajectoryMap = forwardRef<LiveTrajectoryMapHandle, LiveTrajectoryMapP
             : mapStatus === 'error'
                 ? ['Unable to load circuit map', 'The circuit map could not be downloaded.']
                 : middleLine.length < 2
-                    ? ['Circuit middle line unavailable', 'Add a middle line for this circuit in Circuit Maps.']
+                    ? ['Circuit middle line unavailable', `Add a middle line for this circuit in ${circuitMapsLocation}.`]
                     : cars.length === 0
                         ? ['Waiting for live positions', 'Car markers appear when normalized lap positions are available.']
                         : null;

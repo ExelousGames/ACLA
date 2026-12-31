@@ -38,9 +38,9 @@ const screenFrame = ({ vision }: ReturnType<typeof trainingFixture>) => ({ captu
 const MODEL_PATH = 'C:/models/driving.json';
 const files = new Map<string, string>();
 let selectedFile: string | null;
-const renderTraining = async (onOpenLiveSession = () => undefined) => {
-    const view = render(<AiDrivingTraining onOpenLiveSession={onOpenLiveSession} />);
-    fireEvent.change(screen.getByLabelText('AI observation input source'), { target: { value: 'live' } });
+const renderTraining = async (onOpenLiveSession = () => undefined, liveOnly = false) => {
+    const view = render(<AiDrivingTraining liveOnly={liveOnly} onOpenLiveSession={onOpenLiveSession} />);
+    if (!liveOnly) fireEvent.change(screen.getByLabelText('AI observation input source'), { target: { value: 'live' } });
     await flush();
     return view;
 };
@@ -2056,9 +2056,24 @@ it('honors Stop while reading the model before starting', async () => {
     expect(screen.getByLabelText('Current control owner')).toHaveTextContent('No driver');
 });
 
-it('defaults to recorded training and keeps live evaluation and exploration separate from learning', async () => {
-    render(<AiDrivingTraining onOpenLiveSession={() => undefined} />);
+it('opens Analyst directly in live driving without loading or offering recorded training', async () => {
+    const preferences = jest.spyOn(Storage.prototype, 'getItem');
+    const openLiveSession = jest.fn();
+    await renderTraining(openLiveSession, true);
+    expect(screen.getByRole('heading', { name: 'AI Self-Driving' })).toBeInTheDocument();
+    expect(screen.queryByLabelText('AI observation input source')).not.toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: 'Recorded training controls' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Measure last update' })).not.toBeInTheDocument();
+    expect(preferences).not.toHaveBeenCalledWith('acla-ai-driving-recorded-training-seed');
+    expect(preferences).not.toHaveBeenCalledWith('acla-ai-driving-extraction-workers');
+    fireEvent.click(screen.getByRole('button', { name: 'Open Live Session' }));
+    expect(openLiveSession).toHaveBeenCalledTimes(1);
+});
+
+it('defaults Pit House to recorded training and keeps live evaluation and exploration separate from learning', async () => {
+    render(<AiDrivingTraining liveOnly={false} onOpenLiveSession={() => undefined} />);
     await flush();
+    expect(screen.getByRole('heading', { name: 'AI Self-Driving Training' })).toBeInTheDocument();
     const source = screen.getByLabelText('AI observation input source');
     expect(source).toHaveValue('recorded');
     expect(screen.getByRole('group', { name: 'Recorded training settings' })).toBeInTheDocument();
@@ -2076,7 +2091,7 @@ it.each([
     ['Run trained model', 'unmount'],
     ['Run with random exploration', 'stop'],
     ['Run with random exploration', 'unmount'],
-])('keeps the loaded model unchanged during %s and on %s', async (run, end) => {
+])('keeps the loaded model unchanged in Analyst during %s and on %s', async (run, end) => {
     const { observation } = trainingFixture(Date.now());
     mockInput = { observation };
     const before = files.get(MODEL_PATH);
@@ -2084,7 +2099,7 @@ it.each([
     const learn = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedQrSacAsync');
     const decide = jest.spyOn(DrivingPolicy.prototype, 'decideAsync');
     const dynamics = jest.spyOn(DrivingPolicy.prototype, 'observeDynamicsSequence');
-    const view = await renderTraining();
+    const view = await renderTraining(undefined, true);
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     fireEvent.click(screen.getByRole('button', { name: run })); await flush();
     expect(screen.getByLabelText('Current control owner')).toHaveTextContent('AI');

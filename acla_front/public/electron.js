@@ -1,8 +1,8 @@
-const { app, BrowserWindow, ipcMain, utilityProcess, MessageChannelMain, dialog, desktopCapturer, shell, protocol } = require('electron');
+const { app, BrowserWindow, ipcMain, utilityProcess, MessageChannelMain, dialog, desktopCapturer, shell } = require('electron');
 const { Worker } = require('worker_threads');
 const { PythonShell } = require('python-shell');
 const path = require('path');
-const isDev = require('electron-is-dev');
+const { pathToFileURL } = require('url');
 const { execFile } = require('child_process');
 const fs = require('fs');
 const os = require('os');
@@ -10,11 +10,10 @@ const crypto = require('crypto');
 const { detectSupportedDesktopGame } = require('./desktop-game-detection');
 const { RecordingSessionManager } = require('../electron/recording/recording-session-manager');
 const { registerScreenCapture } = require('../electron/screen-capture');
-const { registerSessionVideo, TRAINING_MEDIA_SCHEME } = require('../electron/session-video');
+const { registerSessionVideo } = require('../electron/session-video');
 const { registerTrackVisionModels } = require('../electron/track-vision-models');
 const { registerVirtualController } = require('../electron/virtual-controller');
 const { registerDrivingModelFiles } = require('../electron/driving-model-files');
-const { registerPreparedDrivingSamples } = require('../electron/prepared-driving-samples');
 const {
   DESKTOP_GAME_SET,
   recordingStartFailure,
@@ -51,14 +50,18 @@ function getPythonExecutable() {
   return process.platform === 'win32' ? 'python' : 'python3';
 }
 
-const devMode = app.isPackaged ? false : isDev;
+const productName = 'Kestrel Motorsport Analyst';
+const devMode = !app.isPackaged && process.env.ELECTRON_IS_DEV !== '0';
+const rendererURL = devMode
+  ? 'http://localhost:3000'
+  : pathToFileURL(path.join(__dirname, '../build/index.html')).href;
+const sharedPreload = path.join(__dirname, '../src/common/preload.js');
 let mainWindow;
 let recordingManager = null;
 const configureScreenCapture = registerScreenCapture({ ipcMain, desktopCapturer, getMainWindow: () => mainWindow });
-protocol.registerSchemesAsPrivileged([{ scheme: TRAINING_MEDIA_SCHEME,
-  privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true, corsEnabled: true } }]);
-const serveTrainingMedia = registerSessionVideo({
+registerSessionVideo({
   ipcMain,
+  trainingEnabled: false,
   getMainWindow: () => mainWindow,
   getRecordingDirectory,
   shell,
@@ -73,8 +76,7 @@ const serveTrainingMedia = registerSessionVideo({
 });
 registerTrackVisionModels({ app, ipcMain, getMainWindow: () => mainWindow });
 registerVirtualController({ app, ipcMain, getMainWindow: () => mainWindow, getPythonExecutable });
-registerDrivingModelFiles({ app, ipcMain, dialog, getMainWindow: () => mainWindow });
-registerPreparedDrivingSamples({ ipcMain, getMainWindow: () => mainWindow });
+registerDrivingModelFiles({ app, ipcMain, dialog, getMainWindow: () => mainWindow, trainingEnabled: false });
 let isAppQuitting = false;
 let latestDetectedGame = null;
 let recordingIpcRegistered = false;
@@ -474,7 +476,7 @@ function finalizeShell(shellId, extra = {}) {
 
 function createWindow() {
   mainWindow = new BrowserWindow({
-    title: 'Kestrel Motorsport Analyst',
+    title: productName,
     width: 1066, height: 720,
     minWidth: 1066,
     minHeight: 720,
@@ -487,7 +489,7 @@ function createWindow() {
       // By default, the renderer process has no Node.js or Electron module access. 
       // As an app developer, you need to choose which APIs to expose from your preload script using the contextBridge API.
       // !!!!!! We don't directly expose the whole ipcRenderer.send API for security reasons. Make sure to limit the renderer's access to Electron APIs as much as possible.
-      preload: path.join(__dirname, '../src/common/preload.js'),
+      preload: sharedPreload,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
@@ -495,7 +497,7 @@ function createWindow() {
   });
 
   configureScreenCapture(mainWindow);
-  mainWindow.loadURL(devMode ? 'http://localhost:3000' : `file://${path.join(__dirname, '../build/index.html')}`);
+  mainWindow.loadURL(rendererURL);
   const ownerWebContentsId = mainWindow.webContents.id;
   mainWindow.webContents.on('destroyed', () => {
     cancelRecordedFileReadsForOwner(ownerWebContentsId);
@@ -986,7 +988,7 @@ function createFloatingChatWindow() {
 
   // Start hidden; once ready, the renderer reports the unified shell dimensions.
   floatingChatWindow = new BrowserWindow({
-    title: 'Kestrel Motorsport Analyst',
+    title: productName,
     width: 300,
     height: 64,
     frame: false,
@@ -1007,7 +1009,7 @@ function createFloatingChatWindow() {
     show: false,
     useContentSize: true,
     webPreferences: {
-      preload: path.join(__dirname, '../src/common/preload.js'),
+      preload: sharedPreload,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
@@ -1025,10 +1027,7 @@ function createFloatingChatWindow() {
   floatingChatWindow.setAlwaysOnTop(true, 'screen-saver');
   floatingChatWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
 
-  const base = devMode
-    ? 'http://localhost:3000'
-    : `file://${path.join(__dirname, '../build/index.html')}`;
-  floatingChatWindow.loadURL(`${base}#/floating-chat`);
+  floatingChatWindow.loadURL(`${rendererURL}#/floating-chat`);
 
   floatingChatWindow.on('close', (event) => {
     if (!isAppQuitting) event.preventDefault();
@@ -1182,7 +1181,6 @@ ipcMain.handle('resize-floating-chat', (event, payload) => {
 });
 
 app.on('ready', () => {
-  protocol.handle(TRAINING_MEDIA_SCHEME, serveTrainingMedia);
   registerRecordingIpc();
   createWindow();
 });

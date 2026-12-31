@@ -52,25 +52,16 @@ const AuthProvider = ({ children }: { children: ReactNode }) => {
 
     // handles user login by sending a POST request to an authentication endpoint, 
     //  updating the user and token state upon a successful response, and storing the token in local storage.
-    const login = async (data: any) => {
-        try {
-            const response = await apiService.post<{ access_token: string, userId: string }>('/userinfo/auth/login', data);
-
-            if (response) {
-                let tokentemp: string = response.data.access_token;
-                setUserEmail(data.email);
-                setToken(tokentemp);
-                localStorage.setItem("token", tokentemp);
-                localStorage.setItem("username", data.email);
-
-                // Fetch user profile after successful login
-                await fetchUserProfile();
-
-                navigate("/dashboard");
-            }
-        } catch (error) {
-            console.error('Error during login:', error);
-        }
+    const login: AuthContextType['login'] = async (data) => {
+        const response = await apiService.post<{ access_token: string, userId: string }>('/userinfo/auth/login', data);
+        const { access_token, userId } = response.data;
+        localStorage.setItem("token", access_token);
+        localStorage.setItem("username", data.email);
+        localStorage.setItem("userId", userId);
+        setUserEmail(data.email);
+        setToken(access_token);
+        await fetchUserProfile();
+        navigate("/dashboard");
     };
 
     //clears user and token data, removing the token from local storage.
@@ -80,6 +71,7 @@ const AuthProvider = ({ children }: { children: ReactNode }) => {
         setUserProfile(null);
         localStorage.removeItem("token");
         localStorage.removeItem("username");
+        localStorage.removeItem("userId");
         navigate("/");
     };
 

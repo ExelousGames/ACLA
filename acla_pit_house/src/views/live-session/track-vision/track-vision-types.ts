@@ -1,0 +1,112 @@
+import { DEPTH_MODEL_FILE } from 'common/vision/vision-config';
+import type { VisionResult } from 'common/vision/vision-types';
+export type { DepthResult, SegmentationLayer, SegmentResult, VisionImageRect, VisionResult } from 'common/vision/vision-types';
+
+export const DETECTION_TASKS = [
+    { id: 'segment', label: 'Segmentation' },
+    { id: 'depth', label: 'Depth', file: DEPTH_MODEL_FILE },
+] as const;
+
+export type DetectionTask = typeof DETECTION_TASKS[number]['id'];
+
+export interface CameraParameters {
+    heightM: number;
+    /** Positive pitch looks down; positive yaw looks right. Roll is assumed zero. */
+    pitchDeg: number;
+    yawDeg: number;
+    horizontalFovDeg: number;
+    /** Camera position relative to the vehicle origin, in meters. */
+    lateralOffsetM: number;
+    forwardOffsetM: number;
+}
+
+export interface CameraCalibration extends CameraParameters {
+    imageWidth: number;
+    imageHeight: number;
+}
+
+/** Vehicle coordinates in meters: X right, Y forward, Z up. */
+export interface GroundPoint { x: number; y: number; z: number }
+export interface TrackBoundaryPoint extends GroundPoint {
+    /** Inferred behind traffic from visible edge points; not a depth observation. */
+    estimated?: boolean;
+}
+export interface ReconstructedCar {
+    classId: number;
+    confidence: number;
+    pack: boolean;
+    points: GroundPoint[];
+    center: GroundPoint;
+    min: GroundPoint;
+    max: GroundPoint;
+    /** Road support just below this instance in the captured image. */
+    roadSupported: boolean;
+}
+export interface LocalTrackScene {
+    /** Visible edges plus marked occlusion estimates; lengths and rows can differ. */
+    leftBoundary: TrackBoundaryPoint[];
+    rightBoundary: TrackBoundaryPoint[];
+    cars: ReconstructedCar[];
+    geometry: TrackGeometry | null;
+}
+export interface RoadPolynomial {
+    /** X(Y) = c0 + c1 Y + c2 Y², in meters. */
+    coefficients: [number, number, number];
+    minY: number;
+    maxY: number;
+    rmseM: number;
+}
+export interface TrackGeometry {
+    leftBoundary: TrackBoundaryPoint[];
+    rightBoundary: TrackBoundaryPoint[];
+    left: RoadPolynomial;
+    right: RoadPolynomial;
+    center: RoadPolynomial;
+    /** Position is evaluated at this observed distance, never extrapolated to the unseen car. */
+    referenceY: number;
+    trackWidthM: number;
+    lateralOffsetM: number;
+    headingDeg: number;
+    curvaturePerM: number;
+}
+export const VISION_MAX_AGE_MS = 2000;
+
+export interface PositionReferences {
+    /** Reference-lap XYZ in unchanged world/source coordinates, used only as model input. */
+    reference: { x: number; y: number; z: number };
+}
+
+export interface TrackPositionResult {
+    coordinateFrame: 'car_local';
+    /** Driver-to-reference offset in car-local X right, Y forward, Z up, in source units. */
+    referenceDelta: [number, number, number];
+    inferenceMs: number;
+}
+
+export interface TrackVisionFrame {
+    capturedAt: number;
+    /** Original capture timings; retained when calibration or display settings change. */
+    timing?: import('./vision-timing').VisionTimingSnapshot;
+    /** Immutable telemetry paired with the image before asynchronous inference. */
+    telemetry?: import('../live-telemetry-store').LiveTelemetrySnapshot;
+    position?: TrackPositionResult & { normalizedPosition: number; references: PositionReferences;
+        referenceLap?: import('services/topLapReferenceService').TopLapReferenceEntry };
+    /** Motion sampled at capture time, before inference; contains no simulator position. */
+    motion?: import('./track-history').VisionMotion;
+    width: number;
+    height: number;
+    /** Explicitly applied calibration for this capture resolution. No implicit default. */
+    calibration?: CameraCalibration;
+    /** Minimum confidence for filtering, scene reconstruction and coaching. */
+    filterConfidence?: number;
+    detections: Partial<Record<DetectionTask, VisionResult>>;
+}
+
+export interface TrackVisionDetection extends TrackVisionFrame {
+    reconstruction: LocalTrackScene | null;
+    /** Fitted 50-pair track ribbons and accepted traffic boxes in the capture, independent of depth and calibration. */
+    reconstructedScene?: import('./reconstructed-scene').ReconstructedScene | null;
+    /** Shared flat-road projection for the BEV display and Live Phrases, independent of metric depth. */
+    birdsEyeScene?: import('./birds-eye-scene').BirdsEyeScene | null;
+    geometry: TrackGeometry | null;
+}

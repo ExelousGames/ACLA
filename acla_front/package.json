@@ -51,10 +51,11 @@
     "setup:vision-models": "node scripts/setup-vision-models.js",
     "prestart:electron": "node scripts/prepare-vision-runtime.js && node scripts/setup-python.js --mode=dev",
     "prebuild:electron": "node scripts/prepare-vision-runtime.js && node scripts/setup-python.js --mode=prod",
-    "start:electron": "concurrently \"env-cmd -f ../.dev.env react-scripts start\" \"wait-on http://localhost:3000 && electron .\"",
+    "start:electron": "env-cmd -f electron/analyst.env concurrently \"env-cmd -f ../.dev.env react-scripts start\" \"wait-on http://localhost:3000 && electron .\"",
     "prestart:prod": "node scripts/prepare-vision-runtime.js",
-    "start:prod": "env-cmd -f ../.prod.env react-scripts build && set ELECTRON_IS_DEV=0 && electron .",
-    "build:electron": "env-cmd -f ../.prod.env react-scripts build && npx electron-builder"
+    "start:prod": "npm run build:analyst:ui && set ELECTRON_IS_DEV=0&& electron .",
+    "build:analyst:ui": "env-cmd -f electron/analyst.env env-cmd -f ../.prod.env react-scripts build",
+    "build:electron": "npm run build:analyst:ui && electron-builder"
   },
   "eslintConfig": {
     "extends": [
@@ -79,16 +80,18 @@
     "concurrently": "9.1.2",
     "electron": "36.9.5",
     "electron-builder": "26.0.12",
-    "electron-is-dev": "3.0.1",
     "env-cmd": "10.1.0",
     "typescript": "4.9.5",
     "wait-on": "8.0.3"
   },
   "main": "public/electron.js",
   "build": {
+    "extends": null,
     "appId": "com.example.myapp",
     "productName": "Kestrel Motorsport Analyst",
+    "beforeBuild": "./scripts/desktop-dependencies.js",
     "beforePack": "./scripts/prepare-vjoy.js",
+    "afterPack": "./scripts/bundle-python.js",
     "win": {
       "target": [{ "target": "nsis", "arch": ["x64"] }],
       "extraResources": [
@@ -101,21 +104,34 @@
       "perMachine": true
     },
     "files": [
-      "build/**/*",
-      "node_modules/**/*",
       "public/electron.js",
       "public/desktop-game-detection.js",
       "src/common/preload.js",
       "src/data/live-telemetry-dataset.js",
       "src/data/recorded-training-labels.json",
-      "electron/**/*"
+      "electron/**/*",
+      {
+        "from": "node_modules",
+        "to": "node_modules",
+        "filter": ["{python-shell,js-yaml,argparse,mediabunny}/**/*"]
+      },
+      {
+        "from": "build",
+        "to": "build",
+        "filter": ["**/*", "!vision-models/depth-anything-v2-large.onnx", "!vision-models/yolo*.onnx"]
+      }
     ],
     "extraResources": [
       {
         "from": ".venv/py-scripts-prod",
         "to": "python-env",
         "filter": [
-          "**/*"
+          "**/*",
+          "!Scripts/**",
+          "!pyvenv.cfg",
+          "!**/__pycache__/**",
+          "!**/*.lib",
+          "!Lib/site-packages/torch*/**"
         ]
       },
       {

@@ -28,6 +28,7 @@ const LoginUser = () => {
         email: "",
         password: "",
     });
+    const [error, setError] = useState('');
 
     //use Auth custom context
     const auth = useAuth();
@@ -36,18 +37,12 @@ const LoginUser = () => {
     //when user tries to press login button
     const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
         e.preventDefault();
-        if (input.email !== "" && input.password !== "") {
-            auth.login(input).then(
-                () => {
-                    return;
-                }
-            ).catch(error => console.error('Error during login:', error));
-
+        if (!input.email || !input.password) {
+            setError('Please provide email and password.');
+            return;
         }
-        else {
-            alert("please provide a valid input");
-        }
-
+        setError('');
+        auth.login(input).catch(() => setError('Login failed. Please try again.'));
     };
 
     //check changes in the input
@@ -84,6 +79,8 @@ const LoginUser = () => {
                         </Flex>
                         <TextField.Root placeholder="Enter your password" id="example-password-field" name="password" type="password" onChange={handleInput} />
                     </Box>
+
+                    {error && <Text as="p" role="alert" size="2">{error}</Text>}
 
                     <Flex mt="6" justify="end" gap="3">
                         <Button

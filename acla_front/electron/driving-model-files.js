@@ -50,7 +50,7 @@ async function readValidationPlan(report, filePath, offset, length) {
   } finally { await file.close(); }
 }
 
-function registerDrivingModelFiles({ app, ipcMain, dialog, getMainWindow }) {
+function registerDrivingModelFiles({ app, ipcMain, dialog, getMainWindow, trainingEnabled = true }) {
   const owners = new WeakMap();
   const pending = new Map();
   const queue = (filePath, operation) => {
@@ -137,6 +137,7 @@ function registerDrivingModelFiles({ app, ipcMain, dialog, getMainWindow }) {
     });
   });
 
+  if (!trainingEnabled) return;
   handle('validation-begin', (_window, owner, modelPath) => queue(owner, async () => {
     requireSelected(owner, modelPath);
     const token = randomUUID();
