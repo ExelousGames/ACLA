@@ -10,7 +10,7 @@ interface DrivingHistoryFrame {
     readonly vision: DrivingVisionFrame;
 }
 
-type DrivingCaptureBoundary = Pick<DrivingObservation, 'capturedAt' | 'measuredAt' | 'session' | 'reference' | 'context'>;
+type DrivingCaptureBoundary = Pick<DrivingObservation, 'capturedAt' | 'measuredAt' | 'session' | 'centerlineKey' | 'context'>;
 export type DrivingHistoryCapture = DrivingCaptureBoundary & Pick<DrivingObservation, 'features' | 'vision'>;
 
 export interface DrivingPolicyInput {
@@ -20,7 +20,7 @@ export interface DrivingPolicyInput {
     history: readonly DrivingHistoryFrame[];
     /** Current capture time and episode identity for diagnostics. */
     recurrent?: {
-        readonly episode: object;
+        readonly episode: object | string;
         readonly capturedAt: number;
     };
 }
@@ -47,7 +47,7 @@ export class DrivingMemory {
         const previous = this.last;
         if (previous && this.crossesBoundary(previous, observation, historyByFrame)) this.reset();
 
-        const { capturedAt, measuredAt, session, reference, context } = observation;
+        const { capturedAt, measuredAt, session, centerlineKey, context } = observation;
         // The caller can supply exact predecessors when the source has them.
         const history = preceding
             ? this.captureHistory(observation, preceding, historyByFrame)
@@ -55,7 +55,7 @@ export class DrivingMemory {
         const vision = this.copyVision(observation.vision);
         if (preceding || this.last?.capturedAt !== capturedAt) {
             this.frames = [...history, { capturedAt, features: observation.features.slice(), vision }];
-            this.last = { capturedAt, measuredAt, session, reference, context };
+            this.last = { capturedAt, measuredAt, session, centerlineKey, context };
         }
         return { features: observation.features.slice(), vision, history,
             recurrent: { episode: this.episode, capturedAt } };
@@ -67,7 +67,7 @@ export class DrivingMemory {
         const maxGap = this.config.runtime.maxTransitionSeconds * 1000;
         return captureGap < 0 || (captureGap > 0 && telemetryGap < 0)
             || (!historyByFrame && (captureGap > maxGap || (captureGap > 0 && telemetryGap > maxGap)))
-            || next.session !== previous.session || next.reference !== previous.reference
+            || next.session !== previous.session || next.centerlineKey !== previous.centerlineKey
             || next.context.game !== previous.context.game || next.context.car !== previous.context.car
             || next.context.map !== previous.context.map;
     }

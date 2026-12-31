@@ -57,7 +57,7 @@ export async function extractRecording(job: ExtractionJob, models: RecordedDrivi
             // Media grants change on restart. Keep overlapping clips linked across extraction runs.
             await writer.beginClip({ recordingId: id, recordingName: name,
                 sourceId: job.videoSourceId ?? videoUrl, telemetrySourceId: job.telemetrySourceId ?? telemetryUrl,
-                clipId: JSON.stringify([id, index]), clipLabel: range.label, clipLabels: range.labels, clipOutcome: range.outcome,
+                clipId: JSON.stringify([id, index]), clipLabel: range.label, clipLabels: range.labels,
                 startSeconds, endSeconds,
                 session: { ...session, id, rows } });
             if (startSeconds > videoDuration) continue;

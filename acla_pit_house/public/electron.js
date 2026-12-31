@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, utilityProcess, MessageChannelMain, dialog, desktopCapturer, shell, protocol } = require('electron');
+const { app, BrowserWindow, ipcMain, utilityProcess, MessageChannelMain, dialog, desktopCapturer, shell, protocol, nativeImage } = require('electron');
 const { Worker } = require('worker_threads');
 const { PythonShell } = require('python-shell');
 const path = require('path');
@@ -15,6 +15,7 @@ const { registerTrackVisionModels } = require('../electron/track-vision-models')
 const { registerVirtualController } = require('../electron/virtual-controller');
 const { registerDrivingModelFiles } = require('../electron/driving-model-files');
 const { registerPreparedDrivingSamples } = require('../electron/prepared-driving-samples');
+const { registerSegmentationCapture } = require('../electron/segmentation/capture');
 const { productName } = require('../package.json');
 const {
   DESKTOP_GAME_SET,
@@ -84,6 +85,10 @@ registerTrackVisionModels({ app, ipcMain, getMainWindow: () => mainWindow });
 registerVirtualController({ app, ipcMain, getMainWindow: () => mainWindow, getPythonExecutable });
 registerDrivingModelFiles({ app, ipcMain, dialog, getMainWindow: () => mainWindow });
 registerPreparedDrivingSamples({ ipcMain, getMainWindow: () => mainWindow });
+registerSegmentationCapture({
+  app, ipcMain, dialog, nativeImage, getMainWindow: () => mainWindow,
+  detectGame: async () => detectSupportedDesktopGame(await getWindowsTasklist()),
+});
 let isAppQuitting = false;
 let latestDetectedGame = null;
 let recordingIpcRegistered = false;

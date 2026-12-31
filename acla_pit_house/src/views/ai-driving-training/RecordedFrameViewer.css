@@ -172,10 +172,6 @@
     background: color-mix(in srgb, var(--clip-color) 48%, #232934);
 }
 .recorded-label-timeline-clip[data-at-end] { transform: translateX(-100%); }
-.recorded-label-timeline-clip[data-outcome] { display: grid; place-items: center; overflow: hidden; }
-.recorded-label-timeline-clip[data-outcome]::after { width: 16px; border-radius: 3px; background: #171c25; font: bold 13px/16px sans-serif; text-align: center; }
-.recorded-label-timeline-clip[data-outcome="success"]::after { content: "✓"; color: #62e6a9; }
-.recorded-label-timeline-clip[data-outcome="failed"]::after { content: "×"; color: #ff9a7a; }
 .recorded-label-timeline .recorded-label-timeline-clip:not(:disabled):hover,
 .recorded-label-timeline button.recorded-label-timeline-clip[aria-pressed="true"] {
     border-color: #edf3f2;

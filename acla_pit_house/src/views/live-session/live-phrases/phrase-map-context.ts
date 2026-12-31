@@ -46,7 +46,7 @@ export function createPhraseMapContext(map: CircuitMapDto | null) {
     }, 0);
     // Bound lookahead to 150 m and at most 3% of a lap on sparse maps.
     const lookahead = Math.min(0.03, trackLength > 0 ? 150 / trackLength : 0);
-    const groundAxis = map?.game === 'acc' ? 'y' : 'z';
+    const groundAxis = map?.game === 'iracing' ? 'z' : 'y';
     const geometry = new Map(corners.map((corner) => [corner, getPhraseCornerGeometry(line, corner, groundAxis)]));
     const sequences = tags.filter((tag) => labels(tag).includes('consecutive corners')).map((area) => {
         const members = corners.filter((corner) =>

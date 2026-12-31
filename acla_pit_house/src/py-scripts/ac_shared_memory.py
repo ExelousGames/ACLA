@@ -21,7 +21,7 @@ PHYSICS = (
     (88, '4f', 'wheelsPressure'), (104, '4f', 'wheelAngularSpeed'),
     (152, '4f', 'tyreCoreTemperature'), (184, '4f', 'suspensionTravel'),
     (204, 'f', 'tc'), (208, 'f', 'heading'), (212, 'f', 'pitch'), (216, 'f', 'roll'),
-    (224, '4f', 'carDamage'), (248, 'i', 'pitLimiterOn'), (252, 'f', 'abs'),
+    (224, '4f', 'carDamage'), (244, 'i', 'numberOfTyresOut'), (248, 'i', 'pitLimiterOn'), (252, 'f', 'abs'),
     (264, 'i', 'autoShifterOn'), (276, 'f', 'turboBoost'), (288, 'f', 'airTemp'),
     (292, 'f', 'roadTemp'), (296, '3f', 'localAngularVel'), (308, 'f', 'finalFF'),
     (348, '4f', 'brakeTemp'), (364, 'f', 'clutch'), (368, '4f', 'tyreTempI'),

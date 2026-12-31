@@ -1,7 +1,6 @@
 import { drivingControllerAction, drivingReward, encodeDrivingAction, NEUTRAL, readDrivingObservation } from './driving-observation';
 import { DrivingControlChanges } from './driving-control-changes';
-import { circuitMapFixture, trainingFixture } from './training-fixtures';
-import { getLiveMapReferenceLine } from 'views/live-session/live-map-reference';
+import { trainingFixture } from './training-fixtures';
 import { DrivingMemory } from './driving-memory';
 import { cloneConfig, drivingFeatureSizes } from './driving-model-config';
 import { IMPACT_PENALTY_WEIGHT } from './driving-impact';
@@ -18,20 +17,20 @@ it('keeps the model gear target and physical shift buttons on their respective s
 
 it.each(['missing', 'distant', 'invalid', 'mismatched'])(
     'ignores %s position-model output in observations, memory and rewards', (kind) => {
-        const { live, vision, referenceLap, observation: before } = trainingFixture();
-        const next = trainingFixture(1200, 50, referenceLap);
+        const { live, vision, circuitMap, observation: before } = trainingFixture();
+        const next = trainingFixture(1200, 50, circuitMap);
         next.live.currentTelemetry.Graphics_normalized_car_position = 0.252;
         next.live.currentTelemetry.Physics_speed_kmh = 106;
         next.vision.position!.normalizedPosition = 0.252;
-        const expected = readDrivingObservation(next.live, next.vision, referenceLap, 50, 1200, undefined, circuitMapFixture(referenceLap)).observation!;
+        const expected = readDrivingObservation(next.live, next.vision, circuitMap, 50, 1200).observation!;
         for (const frame of [vision, next.vision]) {
             if (kind === 'missing') delete frame.position;
             if (kind === 'distant') frame.position!.referenceDelta = frame === vision ? [30, 40, 0] : [-90, 0, 0];
             if (kind === 'invalid') frame.position!.referenceDelta = [NaN, Infinity, -Infinity];
             if (kind === 'mismatched') Object.assign(frame.position!, { coordinateFrame: 'world', normalizedPosition: 0.75, referenceLap: null });
         }
-        const start = readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).observation!;
-        const after = readDrivingObservation(next.live, next.vision, referenceLap, 50, 1200, undefined, circuitMapFixture(referenceLap)).observation!;
+        const start = readDrivingObservation(live, vision, circuitMap, 50, 1000).observation!;
+        const after = readDrivingObservation(next.live, next.vision, circuitMap, 50, 1200).observation!;
         expect(start).toEqual(before);
         expect(after).toEqual(expected);
         expect(after).not.toHaveProperty('referenceError');
@@ -205,7 +204,7 @@ describe('impact reward', () => {
             Object.defineProperty(fixture.vision.telemetry!.currentTelemetry, `Physics_car_damage_${side}`,
                 { get: () => { throw new Error('Damage telemetry must not be read.'); } });
         }
-        const before = readDrivingObservation(fixture.live, fixture.vision, fixture.referenceLap, 50, 1000, undefined, circuitMapFixture(fixture.referenceLap)).observation!;
+        const before = readDrivingObservation(fixture.live, fixture.vision, fixture.circuitMap, 50, 1000).observation!;
         const after = { ...before, capturedAt: 1200, measuredAt: 1200, localVelocity: [0, 0, 0] as [number, number, number] };
         const impact = drivingReward(before, after).impactEstimate;
         expect(impact.detected).toBe(true);
@@ -219,8 +218,8 @@ describe('impact reward', () => {
 });
 
 it('uses telemetry and the encoded segmentation and depth from the capture time', () => {
-    const { live, vision, referenceLap, observation } = trainingFixture();
-    expect(observation.features).toHaveLength(365);
+    const { live, vision, circuitMap, observation } = trainingFixture();
+    expect(observation.features).toHaveLength(364);
     expect(observation).toMatchObject({ gear: 3, rpm: 6000 });
     expect(observation.features.slice(57, 59)).toEqual([3 / 8, 6000 / 20000]);
     expect(observation.vision).toBe(vision.vision);
@@ -230,14 +229,14 @@ it('uses telemetry and the encoded segmentation and depth from the capture time'
     expect(observation.context).not.toHaveProperty('classes');
     // Learning keeps the sample paired with the image as live telemetry advances.
     const latest = readDrivingObservation({ ...live, currentTelemetry: { ...live.currentTelemetry, Physics_speed_kmh: 200 } },
-        vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap));
+        vision, circuitMap, 50, 1000);
     expect(latest).toMatchObject({ telemetry: { speed: 200 }, observation });
     expect(latest.observation?.speed).toBe(108);
 });
 
 it.each(['missing', 'older than its paired telemetry', 'invalid', 'unpaired'])(
     'keeps current timestamped telemetry available when the vision frame is %s', (fault) => {
-        const { live, vision, referenceLap } = trainingFixture();
+        const { live, vision, circuitMap } = trainingFixture();
         live.receivedAt = 2000;
         live.currentTelemetry.Physics_gas = 0.7;
         live.currentTelemetry.Physics_speed_kmh = 180;
@@ -245,7 +244,7 @@ it.each(['missing', 'older than its paired telemetry', 'invalid', 'unpaired'])(
         if (fault === 'invalid') delete vision.vision;
         if (fault === 'unpaired') delete vision.telemetry;
         const result = readDrivingObservation(live, fault === 'missing' ? null : vision,
-            referenceLap, 50, 2000, undefined, circuitMapFixture(referenceLap));
+            circuitMap, 50, 2000);
         expect(result.observation).toBeUndefined();
         expect(result.error).toBeTruthy();
         expect(result.telemetry).toMatchObject({ measuredAt: 2000, speed: 180, gear: 3, rpm: 6000,
@@ -262,21 +261,21 @@ it.each([
     { capturedAt: 1000, receivedAt: 1200, now: 4000 },
     { capturedAt: 1900, receivedAt: 1950, now: 2000 },
 ])('retains the capture-time sample across vision and telemetry delays %j', ({ capturedAt, receivedAt, now }) => {
-    const { live, vision, referenceLap, circuitMap, observation } = trainingFixture(1000);
+    const { live, vision, circuitMap, observation } = trainingFixture(1000);
     const latest = { ...live, receivedAt, currentTelemetry: { ...live.currentTelemetry,
         Physics_speed_kmh: 200, Physics_steer_angle: -0.3, Physics_gear: 5 } };
-    const result = readDrivingObservation(latest, { ...vision, capturedAt }, referenceLap, 50, now, undefined, circuitMap);
+    const result = readDrivingObservation(latest, { ...vision, capturedAt }, circuitMap, 50, now);
     expect(result.observation).toEqual({ ...observation, capturedAt });
     expect(result.telemetry).toMatchObject({ measuredAt: receivedAt, speed: 200, gear: 4, controls: { steering: -0.3 } });
 });
 
 it('does not pass simulator car coordinates or Track Vision position predictions into history', () => {
-    const { live, vision, referenceLap, circuitMap, observation } = trainingFixture();
+    const { live, vision, circuitMap, observation } = trainingFixture();
     Object.assign(vision.telemetry!.currentTelemetry, {
         Graphics_player_car_id: 8, Graphics_car_id: [8], Graphics_car_coordinates: [{ x: 150, y: -200, z: 33 }],
     });
     vision.position!.referenceDelta = [10, -20, 30];
-    const changed = readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMap).observation!;
+    const changed = readDrivingObservation(live, vision, circuitMap, 50, 1000).observation!;
     expect(changed.features).toEqual(observation.features);
     expect(changed.vision).toEqual(observation.vision);
     const encode = (first: typeof changed) => {
@@ -288,51 +287,51 @@ it('does not pass simulator car coordinates or Track Vision position predictions
     expect(encode(changed)).toEqual(encode(observation));
 });
 
-it('reports reference errors alongside current telemetry', () => {
-    const { live, vision, referenceLap } = trainingFixture();
-    const result = readDrivingObservation(live, vision, { ...referenceLap, car: 'other' }, 50, 1000,
-        undefined, circuitMapFixture(referenceLap));
-    expect(result.error).toMatch(/does not match/);
-    expect(result.telemetry).toBeDefined();
+it('keeps the map revision out of policy features and separates rewards across revisions', () => {
+    const { live, vision, circuitMap, observation } = trainingFixture();
+    const map = { ...circuitMap, updated_at: '2026-12-31T00:00:00Z' };
+    const next = readDrivingObservation(live, vision, map, 50, 1000).observation!;
+    expect(next.features).toEqual(observation.features);
+    expect(() => drivingReward(observation, { ...next, capturedAt: 1200, measuredAt: 1200 })).toThrow(/centerline changed/);
 });
 
 it.each(['invalid-time', 'future', 'paused', 'missing-context', 'invalid-control'])(
     'does not collect %s telemetry independently of the vision frame', (fault) => {
-        const { live, referenceLap } = trainingFixture();
+        const { live, circuitMap } = trainingFixture();
         if (fault === 'invalid-time') live.receivedAt = NaN;
         if (fault === 'future') live.receivedAt = 1001;
         if (fault === 'paused') live.telemetryStatus = 3;
         if (fault === 'missing-context') delete live.currentTelemetry.Static_car_model;
         if (fault === 'invalid-control') live.currentTelemetry.Physics_gas = NaN;
-        expect(readDrivingObservation(live, null, referenceLap, 50, 1000).telemetry).toBeUndefined();
+        expect(readDrivingObservation(live, null, circuitMap, 50, 1000).telemetry).toBeUndefined();
     });
 
-it.each(['telemetry', 'capture', 'pair', 'paused', 'pending-vision', 'invalid-vision', 'reference'])(
+it.each(['telemetry', 'capture', 'pair', 'paused', 'pending-vision', 'invalid-vision', 'centerline'])(
     'only retries delayed input delivery during startup (%s)', (fault) => {
-        const { live, vision, referenceLap, circuitMap } = trainingFixture();
+        const { live, vision, circuitMap } = trainingFixture();
         if (fault === 'telemetry') live.receivedAt = 1001;
         if (fault === 'capture') vision.capturedAt = 1001;
         if (fault === 'pair') delete vision.telemetry;
         if (fault === 'paused') live.telemetryStatus = 3;
         if (fault === 'pending-vision') delete vision.vision;
         if (fault === 'invalid-vision') vision.vision = { ...vision.vision!, features: new Float32Array(1) };
-        const result = readDrivingObservation(live, vision, fault === 'reference' ? null : referenceLap, 50, 1000, undefined, circuitMap);
+        const result = readDrivingObservation(live, vision, fault === 'centerline' ? null : circuitMap, 50, 1000);
         expect(result.observation).toBeUndefined();
         expect(Boolean(result.waitingForFreshInputs)).toBe(['telemetry', 'capture', 'pair', 'pending-vision'].includes(fault));
     });
 
 it.each(['missing', 'length', 'type', 'nonfinite', 'range'])('rejects %s vision data instead of fabricating visual history', (fault) => {
-    const { live, vision, referenceLap } = trainingFixture();
+    const { live, vision, circuitMap } = trainingFixture();
     if (fault === 'missing') delete vision.vision;
     if (fault === 'length') vision.vision!.features = new Float32Array(1);
     if (fault === 'type') Object.assign(vision.vision!, { features: new Array(drivingVisionInputs(vision.vision!.classNames.length)).fill(0) });
     if (fault === 'nonfinite') vision.vision!.features[0] = NaN;
     if (fault === 'range') vision.vision!.features[0] = -0.1;
-    expect(readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).error).toMatch(/segmentation and (relative )?depth/);
+    expect(readDrivingObservation(live, vision, circuitMap, 50, 1000).error).toMatch(/segmentation and (relative )?depth/);
 });
 
 it('preserves adapted ACC axes and signs in the current capture-time policy input', () => {
-    const { live, vision, referenceLap } = trainingFixture();
+    const { live, vision, circuitMap } = trainingFixture();
     Object.assign(vision.telemetry!.currentTelemetry, new AccAdapter().adapt({ type: 'sample', broadcasting: {}, sharedMemory: {
         Physics: {
             local_velocity: { x: -12, y: 2.5, z: 40 }, velocity: { x: 40, y: 2.5, z: 12 },
@@ -344,7 +343,7 @@ it('preserves adapted ACC axes and signs in the current capture-time policy inpu
     const later = { ...live, currentTelemetry: { ...live.currentTelemetry,
         Physics_local_velocity_x: 90, Physics_heading: 0, Physics_local_angular_vel_z: 1,
         Physics_g_force_x: 4, Physics_g_force_y: 3, Physics_g_force_z: -2 } };
-    const observation = readDrivingObservation(later, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).observation!;
+    const observation = readDrivingObservation(later, vision, circuitMap, 50, 1000).observation!;
     expect(observation).toMatchObject({ localVelocity: [-12, 40, 2.5], gForce: [-1.5, 2.5, 1],
         yawRate: Math.PI / 8 });
     expect(observation.features.slice(0, 3)).toEqual([-0.12, 0.4, 0.025]);
@@ -358,60 +357,60 @@ it('preserves adapted ACC axes and signs in the current capture-time policy inpu
 });
 
 it.each(['acc', 'iracing'] as const)('normalizes g-force in adapter XYZ order for %s using the configured scale', (game) => {
-    const { live, vision, referenceLap } = trainingFixture();
+    const { live, vision, circuitMap } = trainingFixture();
     live.game = vision.telemetry!.game = game;
-    referenceLap.game = game;
+    circuitMap.game = game;
     Object.assign(vision.telemetry!.currentTelemetry, {
         Physics_g_force_x: -8, Physics_g_force_y: 1, Physics_g_force_z: 6,
     });
     const config = cloneConfig();
     config.observation.gForceScale = 4;
-    const observation = readDrivingObservation(live, vision, referenceLap, 50, 1000, config, circuitMapFixture(referenceLap)).observation!;
+    const observation = readDrivingObservation(live, vision, circuitMap, 50, 1000, config).observation!;
     expect(observation.gForce).toEqual([-8, 1, 6]);
     expect(observation.features.slice(60, 63)).toEqual([-1, 0.25, 1]);
 });
 
 describe.each(['x', 'y', 'z'])('g-force %s validation', (axis) => {
     it.each([undefined, NaN, Infinity, -Infinity, '0'])('rejects invalid g-force %s', (value) => {
-        const { live, vision, referenceLap } = trainingFixture();
+        const { live, vision, circuitMap } = trainingFixture();
         Object.assign(vision.telemetry!.currentTelemetry, { [`Physics_g_force_${axis}`]: value });
-        expect(readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).error).toMatch(/g-force XYZ/);
+        expect(readDrivingObservation(live, vision, circuitMap, 50, 1000).error).toMatch(/g-force XYZ/);
     });
 });
 
 it('ignores world-space velocity when building policy inputs', () => {
-    const { live, vision, referenceLap, observation: before } = trainingFixture();
+    const { live, vision, circuitMap, observation: before } = trainingFixture();
     // The fixture has local velocity only; world-space telemetry is optional and unused.
     expect(before.localVelocity).toEqual([1, 30, 0]);
     Object.assign(vision.telemetry!.currentTelemetry, {
         Physics_velocity_x: -30, Physics_velocity_y: NaN, Physics_velocity_z: Infinity,
     });
-    const after = readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).observation!;
+    const after = readDrivingObservation(live, vision, circuitMap, 50, 1000).observation!;
     expect(after.localVelocity).toEqual(before.localVelocity);
     expect(after.features).toEqual(before.features);
 });
 
 describe.each(['x', 'y', 'z'])('local velocity %s validation', (axis) => {
     it.each([undefined, NaN, Infinity, -Infinity, '0'])('rejects invalid velocity %s even with valid world-space velocity', (velocity) => {
-        const { live, vision, referenceLap } = trainingFixture();
+        const { live, vision, circuitMap } = trainingFixture();
         Object.assign(vision.telemetry!.currentTelemetry, {
             [`Physics_local_velocity_${axis}`]: velocity,
             Physics_velocity_x: 1, Physics_velocity_y: 30, Physics_velocity_z: 0,
         });
-        expect(readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).error).toMatch(/Local velocity/);
+        expect(readDrivingObservation(live, vision, circuitMap, 50, 1000).error).toMatch(/Local velocity/);
     });
 });
 
 it('ignores orientation angles in both policy inputs and the reward', () => {
-    const { live, vision, referenceLap, observation: before } = trainingFixture();
+    const { live, vision, circuitMap, observation: before } = trainingFixture();
     Object.assign(vision.telemetry!.currentTelemetry, { Physics_heading: 1.2, Physics_pitch: -0.2, Physics_roll: 0.3 });
-    const after = readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).observation!;
+    const after = readDrivingObservation(live, vision, circuitMap, 50, 1000).observation!;
     expect(after.features).toEqual(before.features);
     const stable = drivingReward(before, { ...before, capturedAt: 1200, measuredAt: 1200 });
     const rotated = drivingReward(before, { ...after, capturedAt: 1200, measuredAt: 1200 });
     expect(rotated).toEqual(stable);
     Object.assign(vision.telemetry!.currentTelemetry, { Physics_heading: undefined, Physics_pitch: NaN, Physics_roll: undefined });
-    expect(readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).observation).toEqual(after);
+    expect(readDrivingObservation(live, vision, circuitMap, 50, 1000).observation).toEqual(after);
 });
 
 describe.each(['acc', 'iracing'] as const)('%s yaw-only rotation inputs', (game) => {
@@ -419,37 +418,37 @@ describe.each(['acc', 'iracing'] as const)('%s yaw-only rotation inputs', (game)
         const result = trainingFixture();
         result.live.game = game;
         result.vision.telemetry!.game = game;
-        result.referenceLap.game = game;
+        result.circuitMap.game = game;
         return result;
     }
 
     it.each([-4 * Math.PI, 4 * Math.PI])('bounds the yaw feature while retaining measured rate %s', (rate) => {
-        const { live, vision, referenceLap } = fixture();
+        const { live, vision, circuitMap } = fixture();
         Object.assign(vision.telemetry!.currentTelemetry, {
             Physics_local_angular_vel_x: 9,
             Physics_local_angular_vel_y: game === 'iracing' ? rate : 8,
             Physics_local_angular_vel_z: game === 'iracing' ? 8 : rate,
         });
-        const observation = readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).observation!;
+        const observation = readDrivingObservation(live, vision, circuitMap, 50, 1000).observation!;
         expect(observation.yawRate).toBe(rate);
         expect(observation.features[59]).toBe(Math.sign(rate));
         expect(observation).not.toHaveProperty('rotationRates');
     });
 
     it.each([undefined, NaN, Infinity, -Infinity, '0'])('rejects invalid yaw rate %s', (rate) => {
-        const { live, vision, referenceLap } = fixture();
+        const { live, vision, circuitMap } = fixture();
         Object.assign(vision.telemetry!.currentTelemetry, { [`Physics_local_angular_vel_${game === 'iracing' ? 'y' : 'z'}`]: rate });
-        expect(readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).error).toMatch(/yaw rate/);
+        expect(readDrivingObservation(live, vision, circuitMap, 50, 1000).error).toMatch(/yaw rate/);
     });
 
     it.each([undefined, NaN, Infinity, -4, 4])('omits pitch and roll rates even when they are %s', (rate) => {
-        const { live, vision, referenceLap } = fixture();
-        const before = readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).observation!;
+        const { live, vision, circuitMap } = fixture();
+        const before = readDrivingObservation(live, vision, circuitMap, 50, 1000).observation!;
         Object.assign(vision.telemetry!.currentTelemetry, {
             Physics_local_angular_vel_x: rate,
             [`Physics_local_angular_vel_${game === 'iracing' ? 'z' : 'y'}`]: rate,
         });
-        const after = readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).observation!;
+        const after = readDrivingObservation(live, vision, circuitMap, 50, 1000).observation!;
         expect(after).toEqual(before);
         expect(new DrivingMemory().encode(after).features).toEqual(new DrivingMemory().encode(before).features);
     });
@@ -457,61 +456,58 @@ describe.each(['acc', 'iracing'] as const)('%s yaw-only rotation inputs', (game)
 
 it.each(['telemetry', 'capture', 'session', 'velocity', 'nonfinite'])(
     'rejects unusable %s instead of training on fabricated defaults', (fault) => {
-        const { live, vision, referenceLap } = trainingFixture();
+        const { live, vision, circuitMap } = trainingFixture();
         if (fault === 'telemetry') live.receivedAt = NaN;
         if (fault === 'capture') vision.capturedAt = NaN;
         if (fault === 'session') live.streamGeneration++;
         if (fault === 'velocity') delete live.currentTelemetry.Physics_local_velocity_x;
         if (fault === 'nonfinite') live.currentTelemetry.Physics_speed_kmh = NaN;
-        expect(readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).error).toBeTruthy();
+        expect(readDrivingObservation(live, vision, circuitMap, 50, 1000).error).toBeTruthy();
     },
 );
 
-it.each([['acc', undefined], ['acc', NaN], ['acc', 0.8], ['iracing', undefined], ['iracing', 0.8]] as const)(
-    '%s encodes lap progress and its reference inputs when available (%s)', (game, position) => {
-        const { live, vision, referenceLap } = trainingFixture();
-        live.game = vision.telemetry!.game = referenceLap.game = game;
-        const map = circuitMapFixture(referenceLap);
-        const config = cloneConfig();
-        const lapFeatures = ['position', 'referenceSpeed', 'centerline'];
-        config.observation.features = [...lapFeatures, ...config.observation.features.filter((name) => !lapFeatures.includes(name))];
-        const width = drivingFeatureSizes(config).centerline;
-        const before = readDrivingObservation(live, vision, referenceLap, 50, 1000, config, map).observation!;
-        live.currentTelemetry.Graphics_normalized_car_position = position;
-        const read = readDrivingObservation(live, vision, referenceLap, 50, 1000, config, map);
-        const after = read.observation!;
-        expect(after.features.slice(width + 3)).toEqual(before.features.slice(width + 3));
-        expect(after.normalizedPosition).toBe(position === 0.8 ? position : null);
-        expect(read.telemetry?.normalizedPosition).toBe(after.normalizedPosition);
-        expect(after.centerlineAvailable).toBe(after.normalizedPosition !== null);
-        if (after.normalizedPosition === null) {
-            expect(after.features.slice(0, width + 3)).toEqual(new Array(width + 3).fill(0));
-            expect(after.referenceSpeed).toBeNull();
-            const reward = drivingReward(before, { ...after, capturedAt: 1200, measuredAt: 1200 });
-            expect(reward).toMatchObject({ steeringPedal: 0, progress: 0 });
-            expect(Number.isFinite(reward.total)).toBe(true);
-        } else {
-            expect(after.features[0]).toBeCloseTo(Math.sin(1.6 * Math.PI));
-            expect(after.features[1]).toBeCloseTo(Math.cos(1.6 * Math.PI));
-            expect(after.features.slice(3, width + 3)).not.toEqual(before.features.slice(3, width + 3));
-        }
-    });
+it.each(['acc', 'ac', 'iracing'] as const)('samples the centerline at the paired %s lap position', (game) => {
+    const { live, vision, circuitMap } = trainingFixture();
+    live.game = vision.telemetry!.game = circuitMap.game = game;
+    const config = cloneConfig();
+    const lapFeatures = ['position', 'centerline'];
+    config.observation.features = [...lapFeatures, ...config.observation.features.filter((name) => !lapFeatures.includes(name))];
+    const width = drivingFeatureSizes(config).centerline;
+    const read = () => readDrivingObservation(live, vision, circuitMap, 50, 1000, config);
+    const before = read().observation!;
+    live.currentTelemetry.Graphics_normalized_car_position = 0.8;
+    const after = read().observation!;
+    expect(after.features.slice(width + 2)).toEqual(before.features.slice(width + 2));
+    expect(after.normalizedPosition).toBe(0.8);
+    expect(after.features[0]).toBeCloseTo(Math.sin(1.6 * Math.PI));
+    expect(after.features[1]).toBeCloseTo(Math.cos(1.6 * Math.PI));
+    expect(after.features.slice(2, width + 2)).not.toEqual(before.features.slice(2, width + 2));
+});
+
+it.each([undefined, NaN, -0.1, 1.1])('keeps telemetry but waits for a valid lap position when it is %s', (position) => {
+    const { live, vision, circuitMap } = trainingFixture();
+    live.currentTelemetry.Graphics_normalized_car_position = position;
+    const read = readDrivingObservation(live, vision, circuitMap, 50, 1000);
+    expect(read.telemetry?.normalizedPosition).toBeNull();
+    expect(read.observation).toBeUndefined();
+    expect(read.error).toMatch(/lap position.*centerline/i);
+});
 
 it('encodes the start and finish as the same lap phase', () => {
-    const { live, vision, referenceLap, circuitMap } = trainingFixture();
+    const { live, vision, circuitMap } = trainingFixture();
     const config = cloneConfig();
     config.observation.features = ['position', ...config.observation.features.filter((name) => name !== 'position')];
     for (const position of [0, 1]) {
         live.currentTelemetry.Graphics_normalized_car_position = position;
-        const { observation } = readDrivingObservation(live, vision, referenceLap, 50, 1000, config, circuitMap);
+        const { observation } = readDrivingObservation(live, vision, circuitMap, 50, 1000, config);
         expect(observation?.features.slice(0, 2)).toEqual([0, 1]);
     }
 });
 
 it.each([0, 1, 2, 4])('normalizes standard gear %s and keeps RPM paired with the image', (gear) => {
-    const { live, vision, referenceLap } = trainingFixture();
+    const { live, vision, circuitMap } = trainingFixture();
     vision.telemetry!.currentTelemetry = { ...live.currentTelemetry, Physics_gear: gear, Physics_rpm: 4500 };
-    const result = readDrivingObservation({ ...live, currentTelemetry: { ...live.currentTelemetry, Physics_gear: 6, Physics_rpm: 8000 } }, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap));
+    const result = readDrivingObservation({ ...live, currentTelemetry: { ...live.currentTelemetry, Physics_gear: 6, Physics_rpm: 8000 } }, vision, circuitMap, 50, 1000);
     expect(result.observation).toMatchObject({ gear: gear - 1, gearAvailable: true, rpm: 4500 });
     expect(result.telemetry).toMatchObject({ gear: 5, gearAvailable: true });
 });
@@ -521,9 +517,9 @@ it.each([
     { Physics_gear: 2, Physics_rpm: 0 }, { Physics_gear: -1, Physics_rpm: -1 },
     { Physics_gear: 2.5, Physics_rpm: 12.5 },
 ])('accepts stalled and nonstandard gear/RPM telemetry %j', (fields) => {
-    const { live, vision, referenceLap } = trainingFixture();
+    const { live, vision, circuitMap } = trainingFixture();
     Object.assign(live.currentTelemetry, fields);
-    const result = readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap));
+    const result = readDrivingObservation(live, vision, circuitMap, 50, 1000);
     expect(result.error).toBeUndefined();
     expect(result.observation).toMatchObject({ gear: fields.Physics_gear - 1,
         gearAvailable: Number.isInteger(fields.Physics_gear) && fields.Physics_gear >= 0, rpm: fields.Physics_rpm });
@@ -532,9 +528,9 @@ it.each([
 
 describe.each(['Physics_gear', 'Physics_rpm'])('unavailable %s telemetry', (field) => {
     it.each([undefined, null, NaN, Infinity, -Infinity])('keeps policy inputs usable when the reading is %s', (value) => {
-        const { live, vision, referenceLap } = trainingFixture();
+        const { live, vision, circuitMap } = trainingFixture();
         Object.assign(live.currentTelemetry, { [field]: value });
-        const result = readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap));
+        const result = readDrivingObservation(live, vision, circuitMap, 50, 1000);
         expect(result.error).toBeUndefined();
         const gear = field === 'Physics_gear' ? 0 : 3;
         const rpm = field === 'Physics_rpm' ? 0 : 6000;
@@ -546,12 +542,11 @@ describe.each(['Physics_gear', 'Physics_rpm'])('unavailable %s telemetry', (fiel
 });
 
 it('accepts measured gears with automatic shifting enabled for both telemetry paths', () => {
-    const { live, vision, referenceLap } = trainingFixture();
+    const { live, vision, circuitMap } = trainingFixture();
     live.currentTelemetry.Physics_autoshifter_on = true;
     live.currentTelemetry.Physics_gear = 6;
-    const map = circuitMapFixture(referenceLap);
-    expect(readDrivingObservation(live, null, referenceLap, 50, 1000, undefined, map).telemetry).toMatchObject({ gear: 5 });
-    expect(readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, map).observation).toMatchObject({ gear: 5 });
+    expect(readDrivingObservation(live, null, circuitMap, 50, 1000).telemetry).toMatchObject({ gear: 5 });
+    expect(readDrivingObservation(live, vision, circuitMap, 50, 1000).observation).toMatchObject({ gear: 5 });
 });
 
 describe('normalized position progress reward', () => {
@@ -747,43 +742,15 @@ it('does not reward parking or reverse progress and handles the lap boundary', (
 });
 
 it.each([0, 50, 100])('changes only the aggression input and leaves the recorded speed unchanged at %s', (aggression) => {
-    const { live, vision, referenceLap } = trainingFixture();
+    const { live, vision, circuitMap } = trainingFixture();
     const config = cloneConfig();
     config.observation.speedScale = 125;
-    const map = circuitMapFixture(referenceLap);
-    const baseline = readDrivingObservation(live, vision, referenceLap, 50, 1000, config, map).observation!;
-    const next = readDrivingObservation(live, vision, referenceLap, aggression, 1000, config, map).observation!;
+    const baseline = readDrivingObservation(live, vision, circuitMap, 50, 1000, config).observation!;
+    const next = readDrivingObservation(live, vision, circuitMap, aggression, 1000, config).observation!;
     expect(config.observation.features).not.toContain('targetSpeed');
-    expect(next.features.slice(0, -2)).toEqual(baseline.features.slice(0, -2));
-    expect(next.features.slice(-2)).toEqual([(aggression - 50) / 50, 100 / 125]);
-    expect(next.referenceSpeed).toBe(100);
+    expect(config.observation.features).not.toContain('referenceSpeed');
+    expect(next.features.slice(0, -1)).toEqual(baseline.features.slice(0, -1));
+    expect(next.features.slice(-1)).toEqual([(aggression - 50) / 50]);
+    expect(next.features[3]).toBe(108 / 125);
     expect(next).not.toHaveProperty('pedals');
-});
-
-it('requires a usable selected speed reference without a paired position estimate', () => {
-    const { live, vision, referenceLap } = trainingFixture();
-    expect(readDrivingObservation(live, vision, null, 50, 1000).error).toMatch(/reference lap/);
-    expect(readDrivingObservation(live, vision, { ...referenceLap, target_features: [] }, 50, 1000, undefined, circuitMapFixture({ ...referenceLap, target_features: [] })).error).toMatch(/missing raw X coordinates, raw Y coordinates, raw Z coordinates, speed/);
-    expect(readDrivingObservation(live, vision, { ...referenceLap, car: 'other' }, 50, 1000, undefined, circuitMapFixture({ ...referenceLap, car: 'other' })).error).toMatch(/does not match the current game, car or circuit/);
-    expect(readDrivingObservation(live, vision, { ...referenceLap }, 50, 1000, undefined, circuitMapFixture({ ...referenceLap })).observation).toBeDefined();
-    delete vision.position!.referenceLap;
-    expect(readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, circuitMapFixture(referenceLap)).observation).toBeDefined();
-});
-
-it('explains missing speed even when Live Map can draw the reference line', () => {
-    const { live, vision, referenceLap } = trainingFixture();
-    const lap = { ...referenceLap, target_features: referenceLap.target_features.map((name) =>
-        name === 'expert_optimal_speed' ? 'unrelated' : name) };
-    vision.position!.referenceLap = lap;
-    expect(getLiveMapReferenceLine(lap)).toHaveLength(lap.x.length);
-    expect(readDrivingObservation(live, vision, lap, 50, 1000, undefined, circuitMapFixture(lap)).error).toContain('missing speed data');
-});
-
-it('allows a drawable reference lap with different recorded start and finish coordinates', () => {
-    const { live, vision, referenceLap } = trainingFixture();
-    const lap = { ...referenceLap, y: referenceLap.y.map((row) => [...row]) };
-    lap.y[lap.y.length - 1][0] = 0.5;
-    vision.position!.referenceLap = lap;
-    expect(getLiveMapReferenceLine(lap)).toHaveLength(lap.x.length);
-    expect(readDrivingObservation(live, vision, lap, 50, 1000, undefined, circuitMapFixture(lap)).observation).toBeDefined();
 });

@@ -1,11 +1,9 @@
-import { DEFAULT_DRIVING_CONFIG, type DrivingModelConfig } from './driving-model-config';
 import type { DrivingPolicy, RecordedImitationTransition, RecordedRewardedTransition } from './driving-policy';
 import type { PreparedRecordedManeuver, RecordedTrainingMethod } from './driving-prepare-recorded-training';
 import { calibrateRecordedPlan } from './driving-plan-state';
 import { readPreparedRecordedInput, type PreparedRecordedSamples } from './driving-prepared-samples';
 import type { RecordedInputReads } from './driving-recorded-input-archive';
-import { eligibleRecordedSamples, interleaveRecordedSamples, recordedLabelBalance, recordedSamplingCategories, recordedSampleWeight,
-    type RecordedLabelBalance } from './recorded-driving-balance';
+import { eligibleRecordedSamples, interleaveRecordedSamples } from './recorded-driving-balance';
 
 export { prepareRecordedTraining, type PreparedRecordedManeuver, type RecordedTrainingMethod } from './driving-prepare-recorded-training';
 
@@ -28,36 +26,7 @@ function decodeChunk<T>(frames: Frames, maneuvers: readonly PreparedRecordedMane
     return Promise.all(maneuvers.map(maneuver => decode(frames, maneuver, reads)));
 }
 
-function successPercent(config: DrivingModelConfig, method: RecordedTrainingMethod, labeled: boolean) {
-    if (method !== 'direct-imitation') return config.recordedSuccessPercent;
-    return labeled ? 100 : DEFAULT_DRIVING_CONFIG.recordedSuccessPercent;
-}
-
-export function eligibleRecordedManeuvers(frames: Frames, maneuvers: readonly PreparedRecordedManeuver[],
-    config: DrivingModelConfig, method: RecordedTrainingMethod, onBalance?: (balance: RecordedLabelBalance) => void) {
-    const candidates = maneuvers.map(maneuver => {
-        const { clipLabels, clipLabel, clipId, recordingId, clipOutcome } = frames[maneuver.input.frame];
-        return { ...maneuver, clipOutcome, categories: recordedSamplingCategories(clipLabels, clipLabel), clipId: clipId ?? recordingId };
-    });
-    const { recordedSamplingWeights } = config;
-    const labeled = candidates.some(sample => sample.clipOutcome !== undefined);
-    const percent = successPercent(config, method, labeled);
-    let selected: typeof candidates | undefined;
-    try {
-        if (method === 'direct-imitation' && labeled && !candidates.some(sample =>
-            sample.clipOutcome === 'success' && recordedSampleWeight(sample, recordedSamplingWeights) > 0)) {
-            throw new Error('Imitation learning needs a successful clip with a positive sampling weight. Label a successful clip and prepare the samples again.');
-        }
-        selected = eligibleRecordedSamples(candidates, recordedSamplingWeights, percent);
-        return selected;
-    } finally {
-        // Keep the available counts visible even if the requested outcome mix cannot be selected.
-        onBalance?.(recordedLabelBalance(candidates, selected, recordedSamplingWeights, percent));
-    }
-}
-
 export class RecordedPlanTraining {
-    private epochIndex = 0;
     private readonly selected;
     private readonly calibration;
 
@@ -65,7 +34,7 @@ export class RecordedPlanTraining {
         maneuvers: readonly PreparedRecordedManeuver[], private readonly random: () => number,
         private readonly method: RecordedTrainingMethod) {
         const { configuration } = policy;
-        this.selected = eligibleRecordedManeuvers(frames, maneuvers, configuration, method);
+        this.selected = eligibleRecordedSamples(maneuvers, configuration);
         this.calibration = calibrateRecordedPlan(configuration, this.selected.map(({ input, plan }) =>
             ({ features: frames[input.frame].observation!.features, plan })));
     }
@@ -98,9 +67,8 @@ export class RecordedPlanTraining {
 
     async trainEpoch(active: () => boolean, onBatch: (completedBatches: number) => void | Promise<void>) {
         if (!active()) return;
-        const { recordedSamplingWeights, recordedBatchSize } = this.policy.configuration;
-        const percent = successPercent(this.policy.configuration, this.method, this.selected[0]?.clipOutcome !== undefined);
-        const ordered = Array.from(interleaveRecordedSamples(this.selected, recordedSamplingWeights, this.random, percent, this.epochIndex++));
+        const { recordedBatchSize } = this.policy.configuration;
+        const ordered = Array.from(interleaveRecordedSamples(this.selected, this.policy.configuration, this.random));
         for (let offset = 0; offset < ordered.length && active(); offset += recordedBatchSize) {
             const batch = ordered.slice(offset, offset + recordedBatchSize);
             const committed = this.method === 'direct-imitation'

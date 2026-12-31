@@ -26,12 +26,9 @@ export default function CenterlineObservation({ observation, config }: {
     if (!observation) return null;
     const samples = readSamples(observation, config);
     if (!samples.length) return null;
-    if (!observation.centerlineAvailable) {
-        return <p className="driving-note">The model receives zero centerline offsets while the map centerline is unavailable.</p>;
-    }
 
     // Use Live Map's default projection.
-    const mapAxis = observation.context.game === 'acc' ? 1 : 2;
+    const mapAxis = observation.context.game === 'iracing' ? 2 : 1;
     const mapDirection = observation.context.game === 'iracing' ? -1 : 1;
     const x = samples.map((sample) => sample[0]);
     const y = samples.map((sample) => sample[mapAxis]);

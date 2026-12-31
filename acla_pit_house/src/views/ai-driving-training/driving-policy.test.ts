@@ -4,7 +4,7 @@ import { mockDrivingGpu } from './driving-gpu-test-model';
 import { DrivingMemory } from './driving-memory';
 import { DrivingDynamicsModel } from './driving-mpc';
 import { drivingPlanCosts, drivingPlanOrigin } from './driving-plan-costs';
-import { circuitMapFixture, trainingFixture } from './training-fixtures';
+import { trainingFixture } from './training-fixtures';
 import { cloneConfig, DRIVING_GEAR_COUNT, DRIVING_FORWARD_TARGET, DRIVING_MIN_GEAR, drivingGearIndex } from './driving-model-config';
 import { readDrivingObservation } from './driving-observation';
 import { drivingIqlWeightCount, drivingQrCriticWeightCount, drivingQrPlanCriticWeightCount, DRIVING_PLAN_STATE_OUTPUTS, decodeDrivingPlanState, drivingPlanOutputCount, drivingPlanStepOutputCount,
@@ -1127,8 +1127,8 @@ it.each([
     const restored = DrivingPolicy.restore(JSON.parse(JSON.stringify(saved)));
     const live = { ...fixture.live, game: context.game, currentTelemetry: { ...fixture.live.currentTelemetry,
         Static_car_model: context.car, Static_track: context.map } };
-    const lap = { ...fixture.referenceLap, game: context.game, car: context.car, track: context.map };
-    const result = readDrivingObservation(live, { ...fixture.vision, telemetry: live }, lap, 50, 1000, restored.configuration, circuitMapFixture(lap));
+    const map = { ...fixture.circuitMap, game: context.game, source_track_key: context.map };
+    const result = readDrivingObservation(live, { ...fixture.vision, telemetry: live }, map, 50, 1000, restored.configuration);
     expect(result.error).toBeUndefined();
     expect(result.observation!.context).toEqual(context);
     expect(result.observation!.features).not.toEqual(fixture.observation.features);

@@ -238,54 +238,51 @@ it('covers consecutive maneuvers without reusing the frames where annotations me
     expect(labels.fullValidation).toEqual(labels.train);
 });
 
-it.each([1, 2])('holds out separate footage for each long label across %i source(s) and keeps the only short failure for training',
+it.each([1, 2])('holds out separate footage for each long label across %i source(s) and keeps the only short example for training',
     async sources => {
         const hairpin = sources === 1 ? clip('hairpin', 14, 26) : clip('hairpin', 0, 12, 'video-b', 'telemetry-b');
         const labels = await preparedLabelCoverage([
-            { ...clip('only failure', 0, 0.4), clipLabel: 'Pit entry', clipOutcome: 'failed' },
-            { ...clip('straight', 1, 13), clipLabel: 'Straight', clipOutcome: 'success' },
-            { ...clip('overlap', 2, 12, 'video', 'telemetry-c'), clipLabel: 'Straight', clipOutcome: 'success' },
-            { ...hairpin, clipLabel: 'Hairpin', clipOutcome: 'success' },
+            { ...clip('short', 0, 0.4), clipLabel: 'Pit entry' },
+            { ...clip('straight', 1, 13), clipLabel: 'Straight' },
+            { ...clip('overlap', 2, 12, 'video', 'telemetry-c'), clipLabel: 'Straight' },
+            { ...hairpin, clipLabel: 'Hairpin' },
         ]);
         expect(labels.train).toEqual(new Set(['Pit entry', 'Straight', 'Hairpin']));
         expect(labels.validation).toEqual(new Set(['Straight', 'Hairpin']));
     });
 
-it('round-trips outcomes to replay, keeping the only failed source available for training', async () => {
-    const { batches } = mockArchive();
-    const inputs: PreparedRecordedClip[] = [
-        { ...clip('first', 0, 4), clipLabel: 'Traffic', clipOutcome: 'success' },
-        { ...clip('second', 0, 4, 'video-b', 'telemetry-b'), clipOutcome: 'success' },
-        { ...clip('only failure', 0, 2, 'video-c', 'telemetry-c'), clipLabel: 'Traffic', clipOutcome: 'failed' },
-    ];
-    await prepareRecordedClips(folder, async consumer => {
-        for (const input of inputs) await writeTrainingFootage(consumer, input);
-    }, seed(), active);
-    const training = new Set<string>();
-    const heldOut = new Set<string>();
+it('reuses footage from old outcome-based splits and drops manual outcomes from the new index and replay', async () => {
+    const { batches, files } = mockArchive();
+    const input = { ...clip('first', 0, 4), clipLabel: 'Traffic' };
+    await prepareRecordedClips(folder, consumer => writeTrainingFootage(consumer, input), seed(), active);
+    const session = files.get('a')!.metadata as { clips: { outcome?: string }[] };
+    const dataset = files.get('dataset')!.metadata as { splitVersion: number; clips: { outcome?: string }[] };
+    expect(session.clips[0]).not.toHaveProperty('outcome');
+    expect(batches()[0][0]).not.toHaveProperty('clipOutcome');
+    dataset.splitVersion = 2;
+    dataset.clips[0].outcome = session.clips[0].outcome = 'failed';
+    batches()[0][0] = { ...batches()[0][0] as object, clipOutcome: 'failed' };
+
+    const extract = jest.fn();
+    const annotations = new Map([['a', [{ start: 0, end: 4, labels: { action: 'Traffic' } }]]]);
+    await prepareArchive(folder, { ...selection('a'), annotations }, extract, seed(), active);
+    expect(extract).not.toHaveBeenCalled();
+    const rebuilt = files.get('dataset')!.metadata as typeof dataset;
+    expect(rebuilt.clips[0]).not.toHaveProperty('outcome');
+    const replayed = jest.fn();
     await forEachPreparedRecordedClip(folder, async (saved, frames, partition) => {
-        const source = inputs.find(input => input.clipId === saved.clipId)!;
-        expect(saved.clipOutcome).toBe(source.clipOutcome);
-        if (partition(0) === 'validation') heldOut.add(saved.clipId);
-        await replayPreparedClip(saved, frames, partition, 'train', async frame => {
-            expect(frame.clipOutcome).toBe(source.clipOutcome);
-            expect(frame.clipLabel).toBe(source.clipLabel);
-            training.add(frame.clipOutcome!);
-        }, active);
+        expect(saved).not.toHaveProperty('clipOutcome');
+        await replayPreparedClip(saved, frames, partition, 'train', replayed, active);
     }, active);
-    expect(training).toEqual(new Set(['success', 'failed']));
-    expect(heldOut.size).toBe(1);
-    expect(heldOut).not.toContain('only failure');
-    const first = batches()[0][0] as PreparedRecordedClip;
-    first.clipOutcome = 'failed';
-    await expect(forEachPreparedRecordedClip(folder, jest.fn(), active)).rejects.toThrow(/incomplete or unsupported/);
+    expect(replayed).toHaveBeenCalledWith(expect.objectContaining({ clipLabel: 'Traffic' }));
+    expect(replayed.mock.calls[0][0]).not.toHaveProperty('clipOutcome');
 });
 
 it('keeps label dimensions together through preparation and replay and lists each label once for evaluation', async () => {
     const { batches, files } = mockArchive();
     const clipLabels = { action: 'Traffic', cornerAngle: 'Decreasing radius corner', cornerType: 'Hairpin' };
     const summary = await prepareRecordedClips(folder, async consumer => {
-        await writeTrainingFootage(consumer, { ...clip('turn', 0, 3), clipLabels, clipOutcome: 'success' });
+        await writeTrainingFootage(consumer, { ...clip('turn', 0, 3), clipLabels });
         await writeTrainingFootage(consumer, { ...clip('legacy', 4, 6), clipLabel: 'Traffic' });
         await writeTrainingFootage(consumer, clip('empty', 7, 9));
     }, seed(), active);
@@ -298,7 +295,7 @@ it('keeps label dimensions together through preparation and replay and lists eac
         expect(saved.clipLabel).toBeUndefined();
         await replayPreparedClip(saved, frames, partition, 'train', replayed, active);
     }, active);
-    expect(replayed).toHaveBeenCalledWith(expect.objectContaining({ clipLabels, clipOutcome: 'success' }));
+    expect(replayed).toHaveBeenCalledWith(expect.objectContaining({ clipLabels }));
 
     const first = batches()[0][0] as PreparedRecordedClip;
     first.clipLabels = { ...clipLabels, action: 'Defend' };
@@ -308,26 +305,17 @@ it('keeps label dimensions together through preparation and replay and lists eac
     await expect(inspectPreparedRecordedClips(folder)).rejects.toThrow(/incomplete or unsupported/);
 });
 
-it('keeps a short failure at the end of a recording in training even when the preferred holdout is the suffix', async () => {
+it('keeps a unique short action at the end of a recording in training even when the preferred holdout is the suffix', async () => {
     mockArchive();
     await prepareRecordedClips(folder, async consumer => {
-        await writeTrainingFootage(consumer, { ...clip('first', 0, 4), clipOutcome: 'success' });
-        await writeTrainingFootage(consumer, { ...clip('last', 5, 5.4), clipOutcome: 'failed' });
+        await writeTrainingFootage(consumer, { ...clip('first', 0, 4), clipLabel: 'Traffic' });
+        await writeTrainingFootage(consumer, { ...clip('last', 5, 5.4), clipLabel: 'Pit entry' });
     }, () => 0.1, active);
     const assignments = new Set<string>();
     await forEachPreparedRecordedClip(folder, async (saved, frames, partition) => {
-        for await (const frame of frames) assignments.add(`${saved.clipOutcome} ${partition(frame.videoSampleTime)}`);
+        for await (const frame of frames) assignments.add(`${saved.clipId} ${partition(frame.videoSampleTime)}`);
     }, active);
-    expect(assignments).toEqual(new Set(['success validation', 'success train', 'failed train']));
-});
-
-it('rejects unknown outcomes before writing prepared clips', async () => {
-    const { api } = mockArchive();
-    const input = { ...clip('invalid', 0, 2), clipOutcome: 'invalid' } as unknown as PreparedRecordedClip;
-    await expect(prepareRecordedClips(folder, consumer => consumer.beginClip(input), seed(), active))
-        .rejects.toThrow(/incomplete or unsupported/);
-    expect(api.commit).not.toHaveBeenCalled();
-    expect(api.cancel).toHaveBeenCalled();
+    expect(assignments).toEqual(new Set(['first validation', 'first train', 'last train']));
 });
 
 it('rejects labels from the wrong dimension before writing prepared clips', async () => {
@@ -545,7 +533,7 @@ it('reuses a range trimmed to the available media without extending the saved fo
     expect([times[0], times[times.length - 1]]).toEqual([1, 2]);
 });
 
-it('refreshes changed labels and outcomes, reusing equivalent legacy labels and unavailable sources', async () => {
+it('refreshes changed labels, reusing equivalent legacy labels and unavailable sources', async () => {
     const { files } = mockArchive();
     const turn = clip('turn', 0, 2);
     await prepareArchive(folder, selection('a', 'b'), async open => {
@@ -561,23 +549,20 @@ it('refreshes changed labels and outcomes, reusing equivalent legacy labels and 
     expect(extract).not.toHaveBeenCalled();
 
     const clipLabels = { ...labels, action: 'Defend' };
-    for (const outcome of [undefined, 'failed'] as const) {
-        const changed = { ...selection('a'), annotations: new Map([['a', [{ ...range, labels: clipLabels, outcome }]]]) };
-        const summary = await prepareArchive(folder, changed, async (open, missing) => {
-            expect(Array.from(missing)).toEqual(['a']);
-            await writeSession(open, 0, { ...turn, clipLabels, clipOutcome: outcome });
-        }, seed(), active);
-        expect(summary).toMatchObject({ clipCount: 2,
-            clipLabels: ['Hairpin', 'Unspecified corner angle', 'Defend', 'Unspecified corner type', 'Unspecified action'] });
-        expect(files.get('b')).toBe(other);
-        await prepareArchive(folder, changed, extract, seed(), active);
-        expect(extract).not.toHaveBeenCalled();
-        const restored: PreparedRecordedClip[] = [];
-        await forEachPreparedRecordedClip(folder, async saved => { restored.push(saved); }, active);
-        expect(restored.map(({ clipId }) => clipId)).toEqual(['turn', 'other']);
-        expect(restored[0].clipLabels).toEqual(clipLabels);
-        expect(restored[0].clipOutcome).toBe(outcome);
-    }
+    const changed = { ...selection('a'), annotations: new Map([['a', [{ ...range, labels: clipLabels }]]]) };
+    const summary = await prepareArchive(folder, changed, async (open, missing) => {
+        expect(Array.from(missing)).toEqual(['a']);
+        await writeSession(open, 0, { ...turn, clipLabels });
+    }, seed(), active);
+    expect(summary).toMatchObject({ clipCount: 2,
+        clipLabels: ['Hairpin', 'Unspecified corner angle', 'Defend', 'Unspecified corner type', 'Unspecified action'] });
+    expect(files.get('b')).toBe(other);
+    await prepareArchive(folder, changed, extract, seed(), active);
+    expect(extract).not.toHaveBeenCalled();
+    const restored: PreparedRecordedClip[] = [];
+    await forEachPreparedRecordedClip(folder, async saved => { restored.push(saved); }, active);
+    expect(restored.map(({ clipId }) => clipId)).toEqual(['turn', 'other']);
+    expect(restored[0].clipLabels).toEqual(clipLabels);
 });
 
 it.each(['missing', 'invalid', 'incomplete'])('replaces only the %s session and keeps the other recording', async cause => {

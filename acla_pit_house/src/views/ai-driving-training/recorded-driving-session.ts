@@ -1,7 +1,6 @@
 import { ACC_STATUS } from 'data/live-analysis/live-map-data';
 import { validateLiveTelemetryRow } from 'data/live-telemetry-dataset';
 import { isDesktopGame, type DesktopGame } from 'contexts/DesktopGameContext';
-import type { TopLapReferenceEntry } from 'services/topLapReferenceService';
 import type { CircuitMapDto } from 'views/circuit-maps/circuit-map-types';
 import type { LiveTelemetrySnapshot } from 'views/live-session/live-telemetry-store';
 import type { StandardTelemetrySample } from 'views/live-session/live-session-types';
@@ -9,12 +8,6 @@ import type { DrivingHistoryCapture } from './driving-memory';
 import { DEFAULT_DRIVING_CONFIG, DRIVING_HISTORY_FRAMES, type DrivingModelConfig } from './driving-model-config';
 import { readDrivingObservation, readDrivingObservationMetadata, type ObservationMetadataResult, type ObservationResult } from './driving-observation';
 import type { DrivingVisionFrame } from './driving-vision-frame';
-
-/** A human judgment about the clip, kept separate from the model's observations. */
-export type RecordedClipOutcome = 'success' | 'failed';
-export function isRecordedClipOutcome(value: unknown): value is RecordedClipOutcome {
-    return value === 'success' || value === 'failed';
-}
 
 export interface RecordedDrivingRow {
     sample: StandardTelemetrySample;
@@ -70,11 +63,12 @@ export function recordedPlayerTrajectory({ trajectory, sample }: RecordedDriving
 const REPLAY_TELEMETRY_FIELDS = [
     'Graphics_current_time', 'Graphics_session_time_left',
     'Graphics_status', 'Graphics_normalized_car_position',
-    'Graphics_track_grip_status', 'Graphics_player_track_surface', 'Static_car_model', 'Static_track', 'Static_number_of_session',
+    'Graphics_player_track_surface', 'Static_car_model', 'Static_track', 'Static_number_of_session',
     'Physics_gas', 'Physics_brake', 'Physics_steer_angle', 'Physics_gear', 'Physics_rpm', 'Physics_speed_kmh',
     'Physics_local_velocity_x', 'Physics_local_velocity_y', 'Physics_local_velocity_z',
     'Physics_g_force_x', 'Physics_g_force_y', 'Physics_g_force_z',
     'Physics_local_angular_vel_y', 'Physics_local_angular_vel_z', 'Physics_autoshifter_on',
+    'Physics_number_of_tyres_out',
     'Physics_tyre_contact_point_front_left_x', 'Physics_tyre_contact_point_front_left_y',
     'Physics_tyre_contact_point_front_right_x', 'Physics_tyre_contact_point_front_right_y',
     'Physics_tyre_contact_point_rear_left_x', 'Physics_tyre_contact_point_rear_left_y',
@@ -276,23 +270,22 @@ export function recordedFrameRequests(session: { rows: readonly Pick<RecordedDri
 
 const recordedSessionKey = (session: RecordedDrivingSession, row: RecordedDrivingRow): string =>
     JSON.stringify([session.id, row.segment, session.game, row.sample.Static_car_model, row.sample.Static_track]);
-const recordedError = (error: string): string => error.replace(/Live Map/g, 'Reference map').replace(/in Live Session/g, 'for this recording');
 
 /** Replay tools that request an individual predecessor use the same encoder as plan origins. */
 export function readRecordedDrivingHistory(session: RecordedDrivingSession, row: RecordedDrivingRow | null, vision: DrivingVisionFrame | undefined,
-    referenceLap: TopLapReferenceEntry | null, config: DrivingModelConfig, circuitMap: CircuitMapDto | null): RecordedHistoryResult {
-    return readRecordedDrivingObservation(session, row, vision, referenceLap, config.aggression, config, circuitMap);
+    circuitMap: CircuitMapDto | null, config: DrivingModelConfig): RecordedHistoryResult {
+    return readRecordedDrivingObservation(session, row, vision, circuitMap, config.aggression, config);
 }
 
 /** Uses the recording's clock and vision features without touching the live telemetry store. */
 export function readRecordedDrivingObservation(session: RecordedDrivingSession, row: RecordedDrivingRow | null, vision: DrivingVisionFrame | undefined,
-    referenceLap: TopLapReferenceEntry | null, aggression: number, config: DrivingModelConfig, circuitMap: CircuitMapDto | null,
+    circuitMap: CircuitMapDto | null, aggression: number, config: DrivingModelConfig,
     options: { requireVision: false }): RecordedObservationMetadataResult;
 export function readRecordedDrivingObservation(session: RecordedDrivingSession, row: RecordedDrivingRow | null, vision: DrivingVisionFrame | undefined,
-    referenceLap: TopLapReferenceEntry | null, aggression?: number, config?: DrivingModelConfig, circuitMap?: CircuitMapDto | null): RecordedObservationResult;
+    circuitMap: CircuitMapDto | null, aggression?: number, config?: DrivingModelConfig): RecordedObservationResult;
 export function readRecordedDrivingObservation(session: RecordedDrivingSession, row: RecordedDrivingRow | null, vision: DrivingVisionFrame | undefined,
-    referenceLap: TopLapReferenceEntry | null, aggression = DEFAULT_DRIVING_CONFIG.aggression,
-    config: DrivingModelConfig = DEFAULT_DRIVING_CONFIG, circuitMap: CircuitMapDto | null = null,
+    circuitMap: CircuitMapDto | null, aggression = DEFAULT_DRIVING_CONFIG.aggression,
+    config: DrivingModelConfig = DEFAULT_DRIVING_CONFIG,
     { requireVision = true }: { requireVision?: boolean } = {}): RecordedObservationMetadataResult {
     if (!row) return { error: 'No telemetry is paired with this recorded frame. Choose another frame.' };
     const sample = row.sample;
@@ -308,7 +301,7 @@ export function readRecordedDrivingObservation(session: RecordedDrivingSession, 
     };
     const frame = { capturedAt, vision, telemetry: snapshot };
     const readObservation = requireVision ? readDrivingObservation : readDrivingObservationMetadata;
-    const result = readObservation(snapshot, frame, referenceLap, aggression, capturedAt, config, circuitMap);
-    if (!result.observation) return { error: recordedError(result.error) };
+    const result = readObservation(snapshot, frame, circuitMap, aggression, capturedAt, config);
+    if (!result.observation) return { error: result.error };
     return { ...result, observation: { ...result.observation, session: recordedSessionKey(session, row) } };
 }

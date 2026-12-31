@@ -8,7 +8,7 @@ import { emptyTrainingDocument, readTrainingDocument } from './driving-policy';
 import { parseRecordedDrivingSession, readRecordedDrivingObservation } from './recorded-driving-session';
 import { circuitMapFixture, trainingFixture } from './training-fixtures';
 
-it.each(['acc', 'iracing'] as const)('encodes 50 five-meter steps on each side in relative map XYZ for %s', (game) => {
+it.each(['acc', 'ac', 'iracing'] as const)('encodes 50 five-meter steps on each side in relative map XYZ for %s', (game) => {
     const map = circuitMapFixture();
     map.game = game;
     // The sparse and unordered samples define a long diagonal section through all three axes.
@@ -80,10 +80,10 @@ it('ignores map resolution and preserves offsets larger than the input scale', (
 });
 
 it('uses each capture’s lap progress to encode its own centerline window', () => {
-    const { live, vision, referenceLap, circuitMap } = trainingFixture();
+    const { live, vision, circuitMap } = trainingFixture();
     const config = cloneConfig();
     config.segmentationLabels = [...vision.vision!.classNames];
-    const read = () => readDrivingObservation(live, vision, referenceLap, 50, vision.capturedAt, config, circuitMap).observation!;
+    const read = () => readDrivingObservation(live, vision, circuitMap, 50, vision.capturedAt, config).observation!;
     // The live telemetry can be newer than the sample paired with the capture.
     live.currentTelemetry = { ...live.currentTelemetry, Graphics_normalized_car_position: 0.75,
         Graphics_car_coordinates: [{ x: 10000, y: -10000, z: 2000 }], Physics_speed_kmh: 200 };
@@ -112,17 +112,17 @@ it('uses each capture’s lap progress to encode its own centerline window', () 
     expect(input.features.slice(offset, offset + 300)).toEqual(expectedBefore);
     expect(input.features.slice(drivingPolicyInputs(config) + offset, drivingPolicyInputs(config) + offset + 300)).toEqual(expectedAfter);
     expect(drivingFeatureSizes(config).centerline).toBe(300);
-    expect(drivingObservationInputs(config)).toBe(365);
-    expect(drivingPolicyInputs(config)).toBe(623);
+    expect(drivingObservationInputs(config)).toBe(364);
+    expect(drivingPolicyInputs(config)).toBe(622);
 });
 
 it('uses the same centerline window at different recorded speeds', () => {
-    const { live, observation, referenceLap, circuitMap } = trainingFixture();
+    const { live, observation, circuitMap } = trainingFixture();
     const rows = [0, 72].map((speed, i) => JSON.stringify({ ...live.currentTelemetry,
         Physics_speed_kmh: speed, Graphics_analyst_session_time: i }));
     const recording = parseRecordedDrivingSession(rows.join('\n'), 'acc');
     const read = (index: number) => readRecordedDrivingObservation(recording, recording.rows[index], observation.vision,
-        referenceLap, 50, cloneConfig(), circuitMap).observation!;
+        circuitMap, 50, cloneConfig()).observation!;
     const stopped = read(0), moving = read(1);
     expect(stopped.speed).toBe(0);
     expect(moving.speed).toBe(72);
@@ -131,9 +131,9 @@ it('uses the same centerline window at different recorded speeds', () => {
 });
 
 it.each(['missing', 'empty', 'single', 'collapsed', 'invalid coordinates', 'wrong game', 'wrong circuit'])(
-    'zero-fills centerline features for %s map data', (fault) => {
-        const { live, vision, referenceLap, observation } = trainingFixture();
-        let map: CircuitMapDto | null = circuitMapFixture(referenceLap);
+    'requires a usable matching centerline for %s map data', (fault) => {
+        const { live, vision } = trainingFixture();
+        let map: CircuitMapDto | null = circuitMapFixture();
         if (fault === 'missing') map = null;
         if (fault === 'empty') map!.samples.middle_line = [];
         if (fault === 'single') map!.samples.middle_line = map!.samples.middle_line!.slice(0, 1);
@@ -141,14 +141,30 @@ it.each(['missing', 'empty', 'single', 'collapsed', 'invalid coordinates', 'wron
         if (fault === 'invalid coordinates') map!.samples.middle_line!.forEach((p) => { p.x = NaN; });
         if (fault === 'wrong game') map!.game = 'iracing';
         if (fault === 'wrong circuit') map!.source_track_key = 'spa';
-        // Use a new selected map object so it has no previously prepared centerline.
-        const result = readDrivingObservation(live, vision, referenceLap, 50, 1000, undefined, map ? { ...map } : null);
-        expect(result.error).toBeUndefined();
-        expect(result.observation?.centerlineAvailable).toBe(false);
-        expect(result.observation?.features).toEqual([
-            ...observation.features.slice(0, 63), ...new Array(300).fill(0), ...observation.features.slice(363),
-        ]);
+        const result = readDrivingObservation(live, vision, map, 50, 1000);
+        expect(result.error).toMatch(/centerline/);
+        expect(result.observation).toBeUndefined();
+        expect(result.telemetry?.speed).toBe(108);
     });
+
+it('uses the centerline without a reference lap, track boundaries or a position prediction', () => {
+    const { live, vision, circuitMap } = trainingFixture();
+    delete vision.position;
+    const { observation } = readDrivingObservation(live, vision, circuitMap, 50, 1000);
+    expect(observation?.features.slice(63, 363)).toEqual(drivingCenterlineInput(circuitMap, 'acc', 'monza', 0.25));
+    expect(observation).not.toHaveProperty('reference');
+    expect(observation).not.toHaveProperty('referenceSpeed');
+    expect(observation?.offTrack).toBeNull();
+});
+
+it('removes reference speed from blank models and explains incompatible learned weights', () => {
+    const current = emptyTrainingDocument();
+    const legacy = emptyTrainingDocument();
+    legacy.configuration.observation.features.unshift('referenceSpeed');
+    expect(readTrainingDocument(legacy)).toEqual(current);
+    expect(legacy.configuration.observation.features[0]).toBe('referenceSpeed');
+    expect(() => readTrainingDocument({ ...legacy, model: { steps: 1 } })).toThrow(/reference speed.*New model/i);
+});
 
 it('matches ACC display names and reads an updated selected centerline', () => {
     const map = circuitMapFixture();

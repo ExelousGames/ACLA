@@ -1,9 +1,10 @@
 import { DRIVING_HISTORY_FRAMES, recordedForecastTimes, type DrivingModelConfig } from './driving-model-config';
+import { lapProgress } from './driving-observation';
 import type { RecordedEpochPartition } from './driving-recorded-epochs';
 import type { RecordedClipLabels } from './recorded-clip-labels';
 import { recordedSamplingCategories } from './recorded-driving-balance';
 import { isConsecutiveRecordedTiming, RECORDED_SAMPLE_STRIDE_SECONDS, recordedSampleWindows, type RecordedPlanOrigin } from './recorded-driving-replay';
-import { recordedFrameRequests, type RecordedClipOutcome, type RecordedDrivingRow } from './recorded-driving-session';
+import { recordedFrameRequests, type RecordedDrivingRow } from './recorded-driving-session';
 
 export type ClipSplit = { prefix: RecordedEpochPartition; cut?: number };
 type TimedRow = Pick<RecordedDrivingRow, 'index' | 'timeSeconds' | 'segment'> & {
@@ -17,15 +18,15 @@ export interface RecordedSplitClip {
     telemetrySourceId: string;
     label: string | null;
     clipLabels?: RecordedClipLabels;
-    outcome?: RecordedClipOutcome;
     startSeconds: number;
     endSeconds: number;
     rows: TimedRow[];
 }
 
 const HOLDOUT_FRACTION = 0.2;
+const hasPairedInputs = (row: TimedRow) => row.vision && lapProgress(row.normalizedPosition) !== null;
 
-// Use the replay clock and target alignment before loading a model or any reference laps.
+// Use the replay clock and target alignment before loading a model or any circuit maps.
 // A long range alone does not guarantee a usable history or a complete forecast.
 function measuredSteps(clip: RecordedSplitClip, config: DrivingModelConfig, from = -Infinity, to = Infinity): number {
     const rows = from === -Infinity && to === Infinity ? clip.rows
@@ -39,11 +40,11 @@ function measuredSteps(clip: RecordedSplitClip, config: DrivingModelConfig, from
         if (request.replayRole !== 'origin') continue;
         const index = request.rowIndex - rows[0].index;
         const row = rows[index];
-        if (!row.vision) { previous = undefined; continue; }
+        if (!hasPairedInputs(row)) { previous = undefined; continue; }
         const capturedAt = row.timeSeconds * 1000;
         const timing = { capturedAt, measuredAt: capturedAt, normalizedPosition: row.normalizedPosition ?? null, segment: row.segment };
         const first = index - DRIVING_HISTORY_FRAMES;
-        const hasHistory = first >= 0 && rows.slice(first, index).every(prior => prior.vision && prior.segment === row.segment);
+        const hasHistory = first >= 0 && rows.slice(first, index).every(prior => hasPairedInputs(prior) && prior.segment === row.segment);
         origins.push({ replayRole: 'origin', sampleSeconds: request.sampleSeconds, videoSeconds: row.timeSeconds, observation: timing,
             clipStartSeconds: start, clipEndSeconds: end, historyStart: hasHistory ? first : null,
             consecutive: previous?.segment === row.segment && isConsecutiveRecordedTiming(previous, timing, config) });
@@ -131,9 +132,9 @@ function cutOptions({ entries, start, end }: Block, config: DrivingModelConfig) 
         const { rows } = entry.clip;
         // Place the boundary between paired rows. Try leaving history plus the
         // entire horizon on either side, then fall back to a shorter plan.
-        const firstVision = rows.findIndex(row => row.vision);
+        const firstVision = rows.findIndex(hasPairedInputs);
         let lastVision = rows.length - 1;
-        while (!rows[lastVision].vision) lastVision--;
+        while (!hasPairedInputs(rows[lastVision])) lastVision--;
         const lastTime = rows[lastVision].timeSeconds;
         cuts.add((rows[firstVision].timeSeconds + lastTime) / 2);
         const horizon = forecast[forecast.length - 1];
@@ -166,17 +167,11 @@ export function splitRecordedClips(clips: readonly RecordedSplitClip[], random: 
     const target = sources.reduce((sum, source) => sum + source.duration, 0) * HOLDOUT_FRACTION;
     const training = new Map<string, number>();
     const evaluated = new Map<string, number>();
-    const categories = new Set<string>();
-    const keys = ({ categories, clip }: Entry) => clip.outcome ? [...categories, clip.outcome] : categories;
     for (const entry of entries) {
         if (!entry.steps) continue;
-        for (const category of entry.categories) categories.add(category);
-        for (const key of keys(entry)) training.set(key, (training.get(key) ?? 0) + 1);
+        for (const key of entry.categories) training.set(key, (training.get(key) ?? 0) + 1);
     }
 
-    // Successful and legacy demonstrations contribute to imitation error. Failed
-    // examples have a separate comparison in the evaluation summary.
-    const quality = (entry: Entry, steps: number) => steps + Number(steps === horizon && entry.clip.outcome !== 'failed');
     function candidate(group: Entry[], prefix: RecordedEpochPartition, cuts: number[] = []) {
         const lost = new Map<string, number>();
         const coverage = new Map<string, number>();
@@ -202,10 +197,10 @@ export function splitRecordedClips(clips: readonly RecordedSplitClip[], random: 
             }
             retainedSteps += train;
             if (validation) {
-                for (const key of keys(entry)) coverage.set(key, Math.max(coverage.get(key) ?? 0, quality(entry, validation)));
+                for (const key of entry.categories) coverage.set(key, Math.max(coverage.get(key) ?? 0, validation));
             }
             if (!train) {
-                for (const key of keys(entry)) {
+                for (const key of entry.categories) {
                     const count = (lost.get(key) ?? 0) + 1;
                     if (count >= training.get(key)!) return;
                     lost.set(key, count);
@@ -234,16 +229,14 @@ export function splitRecordedClips(clips: readonly RecordedSplitClip[], random: 
             if (!choice) return [];
             const distance = Math.abs(source.duration - budget);
             if (budget < target && distance >= budget) return [];
-            const maneuvers = Array.from(choice.coverage).filter(([label]) => categories.has(label));
+            const maneuvers = Array.from(choice.coverage);
             const labels = maneuvers.filter(([label]) => !evaluated.has(label)).length;
             const full = maneuvers.filter(([label, score]) => score >= horizon && (evaluated.get(label) ?? 0) < horizon).length;
-            const addsOutcome = (evaluated.has('success') && !evaluated.has('failed') && choice.coverage.has('failed'))
-                || (evaluated.has('failed') && !evaluated.has('success') && choice.coverage.has('success'));
-            return [{ source, choice, labels, full, addsOutcome, distance }];
+            return [{ source, choice, labels, full, distance }];
         });
         if (!choices.length) break;
         const [best] = choices.sort((a, b) => Number(a.distance >= budget) - Number(b.distance >= budget)
-            || b.labels - a.labels || Number(b.addsOutcome) - Number(a.addsOutcome) || b.full - a.full
+            || b.labels - a.labels || b.full - a.full
             || a.distance - b.distance || a.source.tie - b.source.tie);
         assign(best.choice);
         needed -= best.source.duration;
@@ -256,13 +249,13 @@ export function splitRecordedClips(clips: readonly RecordedSplitClip[], random: 
     const used = new Set<Block>();
     function cover(label: string) {
         const current = evaluated.get(label) ?? 0;
-        if (current > horizon) return;
+        if (current >= horizon) return;
         let bestPossible = current;
         const relevant = blocks.filter(block => {
             if (used.has(block)) return false;
             let possible = 0;
             for (const entry of block.entries) {
-                if (keys(entry).includes(label)) possible = Math.max(possible, quality(entry, entry.steps));
+                if (entry.categories.includes(label)) possible = Math.max(possible, entry.steps);
             }
             bestPossible = Math.max(bestPossible, possible);
             return possible > current;
@@ -275,7 +268,7 @@ export function splitRecordedClips(clips: readonly RecordedSplitClip[], random: 
             // A longer partial comparison is useful if available as a separate
             // range. Do not cut into a training plan just to extend a partial one.
             if (!choice || score <= current || (cuts.length && current && score < horizon)) return;
-            const newLabels = Array.from(choice.coverage.keys()).filter(key => categories.has(key) && !evaluated.has(key)).length;
+            const newLabels = Array.from(choice.coverage.keys()).filter(key => !evaluated.has(key)).length;
             let duration = 0, start = block.start, validation = prefix === 'validation';
             for (const end of [...cuts, block.end]) {
                 if (validation) duration += end - start;
@@ -304,7 +297,7 @@ export function splitRecordedClips(clips: readonly RecordedSplitClip[], random: 
         }
         // With two sources, prefer keeping some of each in training. Two short
         // recordings of the same maneuver can still be split one per side.
-        if (remaining.length === 2 && categories.has(label) && !options.some(option => option.score >= bestPossible)) {
+        if (remaining.length === 2 && !options.some(option => option.score >= bestPossible)) {
             for (const block of relevant) consider(block, 'validation');
         }
         const best = options.sort((a, b) => b.newLabels - a.newLabels || b.score - a.score
@@ -314,8 +307,6 @@ export function splitRecordedClips(clips: readonly RecordedSplitClip[], random: 
         used.add(best.block);
         needed -= best.duration;
     }
-    Array.from(categories).sort((a, b) => training.get(a)! - training.get(b)!).forEach(cover);
-    // Where the holdout contains annotated outcomes, keep both comparisons available.
-    if (evaluated.has('success') !== evaluated.has('failed')) cover(evaluated.has('success') ? 'failed' : 'success');
+    Array.from(training.keys()).sort((a, b) => training.get(a)! - training.get(b)!).forEach(cover);
     return splits;
 }

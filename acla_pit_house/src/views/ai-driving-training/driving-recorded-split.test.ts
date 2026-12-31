@@ -2,18 +2,23 @@ import { DEFAULT_DRIVING_CONFIG } from './driving-model-config';
 import { recordedTrainingRandom } from './driving-recorded-random';
 import { splitRecordedClips, type RecordedSplitClip } from './driving-recorded-split';
 
-function clip(id: string, label: string | null, ticks: number, outcome?: RecordedSplitClip['outcome']): RecordedSplitClip {
+function clip(id: string, label: string | null, ticks: number): RecordedSplitClip {
     return {
-        label, sourceId: id, telemetrySourceId: id, outcome, startSeconds: 0, endSeconds: ticks / 10,
-        rows: Array.from({ length: ticks + 1 }, (_, index) => ({ timeSeconds: index / 10, index, segment: 0, vision: true })),
+        label, sourceId: id, telemetrySourceId: id, startSeconds: 0, endSeconds: ticks / 10,
+        rows: Array.from({ length: ticks + 1 }, (_, index) => ({ timeSeconds: index / 10, index, segment: 0,
+            normalizedPosition: 0.25, vision: true })),
     };
 }
 
 const split = (clips: RecordedSplitClip[]) => splitRecordedClips(clips, recordedTrainingRandom(42, 'split'), DEFAULT_DRIVING_CONFIG);
 
-it('finds the usable cut inside a recording with missing Track Vision at both ends', () => {
+it.each(['vision', 'lap position'])('finds the usable cut inside a recording with missing %s at both ends', (missing) => {
     const only = clip('one', 'Pit entry', 120);
-    for (const row of only.rows) row.vision = row.index >= 42 && row.index <= 51;
+    for (const row of only.rows) {
+        if (row.index >= 42 && row.index <= 51) continue;
+        if (missing === 'vision') row.vision = false;
+        else row.normalizedPosition = null;
+    }
     const [{ cut }] = split([only]);
     // Exactly five paired frames on each side for history, origin and a measured target.
     expect(cut).toBeGreaterThan(4.6);
@@ -75,11 +80,8 @@ it('uses a separate complete demonstration when a held-out source covers only pa
     expect(splits[4]).toEqual({ prefix: 'train' });
 });
 
-it('keeps both success and failure comparisons when independent examples of each are available', () => {
-    const clips = ['a', 'b', 'c', 'd'].map((id, index) => clip(id, 'Chicane', 60, index < 2 ? 'success' : 'failed'));
-    const splits = split(clips);
-    for (const partition of ['train', 'validation']) {
-        const outcomes = clips.filter((_, index) => splits[index].prefix === partition).map(entry => entry.outcome);
-        expect(new Set(outcomes)).toEqual(new Set(['success', 'failed']));
-    }
+it('ignores legacy outcomes when choosing training and held-out examples', () => {
+    const clips = ['a', 'b', 'c', 'd'].map(id => clip(id, 'Chicane', 60));
+    const legacy = clips.map((entry, index) => ({ ...entry, outcome: index < 2 ? 'success' : 'failed' }));
+    expect(split(legacy)).toEqual(split(clips));
 });

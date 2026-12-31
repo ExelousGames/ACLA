@@ -335,9 +335,9 @@ it('does not use a reward first predicted beyond the 400 ms window', () => {
     expect(model.plan(observation(), actorPlan, drivingLimits)).toBeUndefined();
 });
 
-it('encodes dynamics independently of lap progress and reference speed', () => {
+it('encodes dynamics independently of lap progress', () => {
     const model = new DrivingDynamicsModel(config);
     const baseline = model.encode(observation({ speed: [0.25] }));
-    const poisoned = observation({ speed: [0.25], position: [31, -24], referenceSpeed: [NaN] });
+    const poisoned = observation({ speed: [0.25], position: [31, -24] });
     expect(model.encode(poisoned)).toEqual(baseline);
 });

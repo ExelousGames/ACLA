@@ -1,4 +1,3 @@
-import type { TopLapReferenceEntry } from 'services/topLapReferenceService';
 import type { CircuitMapDto } from 'views/circuit-maps/circuit-map-types';
 import type { TrackVisionHandle } from 'views/live-session/track-vision/LiveTrackVision';
 import type { TrackVisionFrame } from 'views/live-session/track-vision/track-vision-types';
@@ -17,7 +16,6 @@ export class LiveDrivingVisionReader {
     private frame: LiveDrivingFrame | null = null;
     private history: readonly LiveDrivingFrame[] = [];
     private historyCache?: {
-        referenceLap: TopLapReferenceEntry | null;
         circuitMap: CircuitMapDto | null;
         aggression: number;
         config: DrivingModelConfig;
@@ -29,12 +27,11 @@ export class LiveDrivingVisionReader {
 
     getHistory() { return this.history; }
 
-    readHistory(referenceLap: TopLapReferenceEntry | null, aggression: number,
-        config: DrivingModelConfig, circuitMap: CircuitMapDto | null) {
+    readHistory(circuitMap: CircuitMapDto | null, aggression: number, config: DrivingModelConfig) {
         let cache = this.historyCache;
-        if (!cache || cache.referenceLap !== referenceLap || cache.circuitMap !== circuitMap
+        if (!cache || cache.circuitMap !== circuitMap
             || cache.aggression !== aggression || cache.config !== config || cache.labels !== config.segmentationLabels) {
-            cache = this.historyCache = { referenceLap, circuitMap, aggression, config,
+            cache = this.historyCache = { circuitMap, aggression, config,
                 labels: config.segmentationLabels, captures: new WeakMap() };
         }
         const { captures } = cache;
@@ -44,11 +41,11 @@ export class LiveDrivingVisionReader {
             if (cached !== undefined) return cached;
             // Encode the telemetry paired with this capture, even if newer readings have arrived.
             const { observation } = readDrivingObservation(frame.telemetry, frame,
-                referenceLap, aggression, frame.capturedAt, config, circuitMap);
+                circuitMap, aggression, frame.capturedAt, config);
             let capture: LiveDrivingHistoryCapture | null = null;
             if (observation) {
-                const { capturedAt, features, vision, measuredAt, session, reference, context, normalizedPosition } = observation;
-                capture = { capturedAt, features, vision, measuredAt, session, reference, context, normalizedPosition };
+                const { capturedAt, features, vision, measuredAt, session, centerlineKey, context, normalizedPosition } = observation;
+                capture = { capturedAt, features, vision, measuredAt, session, centerlineKey, context, normalizedPosition };
             }
             captures.set(frame, capture);
             return capture;

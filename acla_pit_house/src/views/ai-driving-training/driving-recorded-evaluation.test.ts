@@ -60,44 +60,42 @@ it('keeps different clips with the same label distinct and puts each clip’s fo
     expect(append.mock.calls[1][1].steps[2].predicted.localVelocityMps).toEqual([-3, 2, 26]);
 });
 
-it('separates full-horizon errors on successful driving from differences on failed driving', async () => {
+it('averages errors over every step of every full plan and excludes partial plans', async () => {
     const { evaluation } = createEvaluation();
     const full = plan.map(({ action, speedKmh }, step) => ({ step, ...action, speedKmh }));
-    await evaluation.consume(input, full, { ...origin, outcome: 'success' });
+    await evaluation.consume(input, full, origin);
     await evaluation.consume(input, full.map(target => target.step < 2 ? target : { ...target, steering: -0.5 }),
-        { ...origin, id: 'failed', outcome: 'failed' });
-    await evaluation.consume(input, targets, { ...origin, id: 'partial', outcome: 'failed' });
-    expect(evaluation.result.metrics.byOutcome).toEqual([
-        { outcome: 'success', planCount: 1, fullPlanCount: 1,
-            meanAbsoluteDifference: { pedalPercentagePoints: 0, steeringPercentagePoints: 0, speedKmh: 0 } },
-        { outcome: 'failed', planCount: 2, fullPlanCount: 1,
-            meanAbsoluteDifference: { pedalPercentagePoints: 0, steeringPercentagePoints: 50 / 3, speedKmh: 0 } },
-    ]);
+        { ...origin, id: 'clip-2' });
+    await evaluation.consume(input, targets, { ...origin, id: 'partial' });
+    expect(evaluation.result.metrics).toEqual({
+        planCount: 3, clipCount: 3, fullPlanCount: 2,
+        meanAbsoluteDifference: { pedalPercentagePoints: 0, steeringPercentagePoints: 50 / 6, speedKmh: 0 },
+    });
     const summary = recordedEvaluationSummary(evaluation.result);
     expect(summary).toContain('3 plans across 3 clips');
-    expect(summary).toContain('Mean absolute error across those plans is 0.0 percentage points for pedal, 0.0 percentage points for steering');
-    expect(summary).toContain('Mean absolute difference from failed driving is 0.0 percentage points for pedal, 16.7 percentage points for steering');
+    expect(summary).toContain('Mean absolute error across those plans is 0.0 percentage points for pedal, 8.3 percentage points for steering');
     expect(summary).not.toContain('prepared maneuver');
 });
 
-it('reports distinct evaluated labels and identifies missing and partial coverage across outcomes', async () => {
+it('reports distinct evaluated labels and identifies missing and partial coverage across clips', async () => {
     const { evaluation } = createEvaluation();
     const full = plan.map(({ action, speedKmh }, step) => ({ step, ...action, speedKmh }));
-    await evaluation.consume(input, targets, { ...origin, label: 'Straight', outcome: 'success' });
-    await evaluation.consume(input, targets, { ...origin, id: 'partial', label: ' pit EXIT ', outcome: 'success' });
-    await evaluation.consume(input, full, { ...origin, id: 'complete', label: 'straight', outcome: 'failed' });
+    await evaluation.consume(input, targets, { ...origin, label: 'Straight' });
+    await evaluation.consume(input, targets, { ...origin, id: 'partial', label: ' pit EXIT ' });
+    await evaluation.consume(input, full, { ...origin, id: 'complete', label: 'straight' });
     await evaluation.consume(input, [], { ...origin, id: 'skipped', label: 'Hairpin' });
 
     const summary = recordedEvaluationSummary(evaluation.result, ['Straight', ' straight ', 'Pit exit', 'Hairpin']);
     expect(summary).toContain('Evaluated 2 of 3 prepared maneuver labels. No evaluation plans for Hairpin. Only partial plans for Pit exit.');
-    expect(summary).toContain('Successful clips. The held-out clips cover only part of the forecast horizon.');
-    expect(summary).toContain('Failed clips. 1 plan covers the full forecast horizon.');
+    expect(summary).toContain('1 plan covers the full forecast horizon.');
 });
 
 it('expands blank and unknown legacy labels into the three unspecified categories once', async () => {
     const { evaluation } = createEvaluation();
     await evaluation.consume(input, targets, origin);
     const summary = recordedEvaluationSummary(evaluation.result, [null, 'Unknown', 'Unlabeled']);
+    expect(evaluation.result.metrics.meanAbsoluteDifference).toBeNull();
+    expect(summary).toContain('The held-out clips cover only part of the forecast horizon.');
     expect(summary).toContain('Evaluated 3 of 3 prepared maneuver labels. Only partial plans for Unspecified corner type, Unspecified corner angle, Unspecified action.');
     expect(summary).not.toContain('No evaluation plans');
 });
@@ -121,9 +119,9 @@ it('counts each label for coverage and each full forecast once for driving error
     const full = plan.map(({ action, speedKmh }, step) => ({ step, ...action, speedKmh }));
     const clipLabels = { cornerType: 'Hairpin', cornerAngle: 'Decreasing radius corner', action: 'Overtake' };
     await evaluation.consume(input, full.map(target => target.step === 2 ? { ...target, steering: 0.6 } : target),
-        { ...origin, clipLabels, outcome: 'success' });
-    await evaluation.consume(input, full, { ...origin, id: 'legacy', label: 'Kink', outcome: 'success' });
-    await evaluation.consume(input, targets, { ...origin, id: 'partial', outcome: 'failed',
+        { ...origin, clipLabels });
+    await evaluation.consume(input, full, { ...origin, id: 'legacy', label: 'Kink' });
+    await evaluation.consume(input, targets, { ...origin, id: 'partial',
         clipLabels: { cornerType: 'Hairpin', cornerAngle: 'Constant radius corner', action: 'Defend' } });
 
     expect(evaluation.result.clips[0].clipLabels).toEqual(clipLabels);
@@ -132,7 +130,7 @@ it('counts each label for coverage and each full forecast once for driving error
     expect(summary).toContain('3 plans across 3 clips');
     expect(summary).toContain('Evaluated 6 of 7 prepared maneuver labels. No evaluation plans for Warmup.');
     expect(summary).toContain('Only partial plans for Constant radius corner, Defend.');
-    expect(summary).toContain('Successful clips. 2 plans cover the full forecast horizon.');
+    expect(summary).toContain('2 plans cover the full forecast horizon.');
     expect(summary).toContain('10.0 percentage points for steering');
 });
 

@@ -6,6 +6,7 @@ const vm = require('node:vm');
 const { registerDrivingModelFiles } = require('../../electron/driving-model-files');
 const { registerSessionVideo } = require('../../electron/session-video');
 const { registerPreparedDrivingSamples } = require('../../electron/prepared-driving-samples');
+const { registerSegmentationCapture } = require('../../electron/segmentation/capture');
 
 test('Pit House connects the recording and training preloads to local IPC handlers', async () => {
     const channels = new Set();
@@ -13,6 +14,7 @@ test('Pit House connects the recording and training preloads to local IPC handle
     registerSessionVideo({ ipcMain });
     registerDrivingModelFiles({ ipcMain });
     registerPreparedDrivingSamples({ ipcMain });
+    registerSegmentationCapture({ ipcMain });
 
     const api = {};
     const electron = {
@@ -35,6 +37,8 @@ test('Pit House connects the recording and training preloads to local IPC handle
     assert.equal(api.electronAPI.stopRecordingSession(), 'recording-session-stop');
     for (const channel of [
         api.sessionVideo.create(), api.drivingModelFiles.read(),
+        api.segmentationCapture.chooseFolder(), api.segmentationCapture.install(),
+        api.segmentationCapture.frame(), api.segmentationCapture.stop(),
         api.drivingValidationFiles.read(), api.preparedDrivingSamples.read(),
         await api.recordedTrainingRanges.read({ name: 'recording.mp4' }),
     ]) {

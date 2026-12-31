@@ -8,7 +8,7 @@ const { verifyVideoPairs } = require('./recording/verify-video-pairs');
 
 const CHUNK_BYTES = 512 * 1024;
 const MAX_TRAINING_RANGES = 2000;
-// Allow all 2,000 ranges to include three labels, an outcome and full-precision times.
+// Allow all 2,000 ranges to include three labels and full-precision times.
 const MAX_SIDECAR_BYTES = 640 * 1024;
 const TRAINING_LABELS = new Map(Object.entries(trainingLabels).flatMap(([dimension, labels]) =>
   labels.map((label) => [label.trim().toLowerCase(), { dimension, label }])));
@@ -51,13 +51,6 @@ function trainingClipLabels(labels, legacyLabel) {
   return Object.keys(selected).length ? selected : undefined;
 }
 
-function trainingOutcome(outcome) {
-  if (outcome !== undefined && outcome !== 'success' && outcome !== 'failed') {
-    throw new Error('Training clip outcome must be "success" or "failed".');
-  }
-  return outcome;
-}
-
 function trainingSelection(document) {
   const { version, ranges, videoFileName, telemetryFileName, game } = document ?? {};
   if ((version !== 1 && version !== 2)
@@ -76,8 +69,7 @@ function trainingSelection(document) {
     if (start < previousStart) throw new Error('Training ranges must be sorted by start time.');
     previousStart = start;
     const labels = trainingClipLabels(range.labels, range.label);
-    const outcome = trainingOutcome(range.outcome);
-    return { start, end, ...(labels && { labels }), ...(outcome && { outcome }) };
+    return { start, end, ...(labels && { labels }) };
   });
   const metadata = game === undefined ? {} : { game };
   return version === 1 ? { version, ...metadata, ranges: validated }

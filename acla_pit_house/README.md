@@ -1,8 +1,8 @@
 # Kestrel Motorsport Pit House
 
 Pit House is a standalone Electron desktop app for Live Session recording,
-AI Self-Driving Training and Circuit Maps. It has its own dependencies, Python
-environments, desktop profile and installer. It uses the same accounts and
+AI Self-Driving Training, Circuit Maps and Segmentation Capture. It has its own
+dependencies, Python environments, desktop profile and installer. It uses the same accounts and
 backend as Kestrel Motorsport Analyst. You can install and build either app
 independently.
 
@@ -53,8 +53,51 @@ to five seconds for live telemetry. Pause and replay suspend driver samples.
 Leaving the session or changing cars or track layouts ends the recording.
 
 Recordings include controls, motion, wheel data, lap times, track layout and
-car model. AC reports only the player's position. The Live Session map viewer,
-opponent timing and self-driving training are unavailable for AC.
+car model. In **Live Session**, choose **Add Visualization → Live Map** to see
+your car on the saved middle line for the current AC track and layout.
+The marker follows normalized lap progress. AC reports only the player's
+position. Reference laps and opponent timing are unavailable for AC.
+
+## AI observation inputs
+
+For AC, ACC and iRacing, save a centerline for the matching track and layout
+in **Circuit Maps**. Live driving and recorded training use each frame's
+lap progress to sample the centerline alongside telemetry, segmentation
+and depth. No reference lap is required.
+
+If a trained checkpoint used reference speed, choose **New model** and
+retrain. Blank model files upgrade automatically. Rebuild older prepared
+training samples from the original annotations if prompted.
+
+## Capture Assetto Corsa segmentation data
+
+1. Open **Segmentation Capture** and choose an output folder. For the local
+   trainer, a subfolder of `../acla_ai_training/storage/annotation_images` works.
+2. With Custom Shaders Patch (CSP) 0.2.11 or newer installed, select
+   **Install companion** and choose the game folder containing `acs.exe`.
+   This adds `apps/lua/KestrelSegmentation` or upgrades an unmodified v1.0
+   companion to support see-through grids. If CSP does not pick up the app
+   while driving, restart the session.
+3. Use a single-screen camera in the original Assetto Corsa. Hide the HUD
+   and close in-game menus because the PNG includes visible overlays. Once
+   the game is detected, select **Start capture**. Switch back to the game.
+   Capture continues across Pit House tabs until you select **Stop capture**,
+   exit the game or leave the dashboard.
+4. Review the most recent frame by toggling outlines or selecting a label.
+   Up to once per second the chosen folder receives an original-resolution
+   PNG and same-name Labelme JSON. Only the preview has outlines.
+
+The companion projects track surfaces, cars and markings, and see-through
+grids into separate masks using the same camera. Wire fences, nets and grilles
+get whole outlines that overlap the objects visible through them. Solid walls
+and guardrails still block the view. The companion uses transparency settings
+and mesh, material and texture names to identify grids. Road regions stay
+continuous behind traffic while excluding the cockpit. Known route
+meshes get a driving-use polygon alongside the asphalt polygon. The exporter
+uses the trainer's road-surface and driving-use label names. It skips tiny
+fragments and leaves unknown materials unlabeled. Check modded tracks,
+transparent surfaces, road splits and paint baked into textures in Labelme
+before training. The label rules live in `electron/segmentation/KestrelSegmentation/labels.lua`.
 
 ## Build an Assetto Corsa circuit map
 

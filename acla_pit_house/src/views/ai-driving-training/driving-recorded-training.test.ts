@@ -2,8 +2,9 @@ import { cloneConfig } from './driving-model-config';
 import { mockDrivingGpu } from './driving-gpu-test-model';
 import { DrivingPolicy, type RecordedImitationTransition, type RecordedRewardedTransition } from './driving-policy';
 import * as preparedSamples from './driving-prepared-samples';
-import { RecordedPlanTraining, eligibleRecordedManeuvers } from './driving-recorded-training';
+import { RecordedPlanTraining } from './driving-recorded-training';
 import { archiveRecordedVisionFrame } from './driving-recorded-input-archive';
+import { recordedSamplingCategories } from './recorded-driving-balance';
 import { trainingFixture } from './training-fixtures';
 
 function fixture() {
@@ -26,6 +27,7 @@ function fixture() {
         const stepRewards = measured.map(({ step }) => step === measured.length - 1 ? index : 0);
         const stepDiscounts = measured.map(({ step }) => step === measured.length - 1 ? 0 : 0.99);
         return {
+            rank: 5, score: 0, categories: recordedSamplingCategories(undefined, frames[index + 3].clipLabel), clipId: 'recording',
             input: { frame: index + 3, history: [index, index + 1, index + 2] }, plan: measured, stepRewards, stepDiscounts,
             reward: index * 0.99 ** (measured.length - 1), discount: 0,
         };
@@ -57,10 +59,10 @@ it('calibrates on measured steps of eligible plans before streaming the first ba
     }
 });
 
-it.each(['qr-sac', 'iql'] as const)('streams %s plan and step returns across decode chunks using the saved outcome mix', async method => {
+it.each(['qr-sac', 'iql'] as const)('streams %s plan and step returns across decode chunks using the saved rank weights', async method => {
     const { configuration, frames, maneuvers } = fixture();
-    configuration.recordedSuccessPercent = 0;
-    frames.forEach((frame, index) => { frame.clipOutcome = index === 13 ? 'success' : 'failed'; });
+    configuration.recordedRankWeights[0] = 0;
+    maneuvers[10].rank = 1;
     const chunks: (readonly RecordedRewardedTransition[])[] = [];
     const train = jest.fn(async (initial: readonly RecordedRewardedTransition[], active: () => boolean,
         remaining?: () => AsyncIterable<readonly RecordedRewardedTransition[]>) => {
@@ -144,15 +146,11 @@ it('trains IQL on measured prefixes without imitation and rejects nonconsecutive
     }
 });
 
-it.each([true, false])('streams only demonstrations to imitation learning, with labeled clips = %s', async labeled => {
+it.each([true, false])('streams only demonstrations to imitation learning, with low ranks excluded = %s', async filtered => {
     const { configuration, frames, maneuvers } = fixture();
-    configuration.recordedSuccessPercent = 0;
-    if (labeled) {
-        frames.forEach(frame => { frame.clipOutcome = 'success'; });
-        frames[12].clipOutcome = 'failed';
-        frames[13].clipOutcome = undefined;
-    }
-    const demonstrations = maneuvers.map(({ input, plan }) => ({ input, plan }));
+    if (filtered) configuration.recordedRankWeights[0] = 0;
+    maneuvers[9].rank = maneuvers[10].rank = 1;
+    const demonstrations = maneuvers.map(({ reward, discount, stepRewards, stepDiscounts, ...sample }) => sample);
     const chunks: (readonly RecordedImitationTransition[])[] = [];
     const trainRecordedImitationAsync = jest.fn(async (initial: readonly RecordedImitationTransition[], active: () => boolean,
         remaining?: () => AsyncIterable<readonly RecordedImitationTransition[]>) => {
@@ -163,27 +161,20 @@ it.each([true, false])('streams only demonstrations to imitation learning, with 
     const policy = { configuration, trainBatchAsync: jest.fn(async (run: () => Promise<void>) => run()),
         trainRecordedImitationAsync, trainRecordedQrSacAsync: jest.fn() };
     const trainer = new RecordedPlanTraining(policy as unknown as DrivingPolicy, frames, demonstrations, () => 0.999, 'direct-imitation');
-    expect(trainer.trainingSamples).toBe(labeled ? 9 : 11);
-    expect(trainer.fullPlans).toBe(labeled ? 9 : 10);
+    expect(trainer.trainingSamples).toBe(filtered ? 9 : 11);
+    expect(trainer.fullPlans).toBe(filtered ? 9 : 10);
     const onBatch = jest.fn();
     await trainer.trainEpoch(() => true, onBatch);
-    expect(onBatch).toHaveBeenCalledTimes(labeled ? 1 : 2);
-    expect(trainRecordedImitationAsync).toHaveBeenCalledTimes(labeled ? 1 : 2);
+    expect(onBatch).toHaveBeenCalledTimes(filtered ? 1 : 2);
+    expect(trainRecordedImitationAsync).toHaveBeenCalledTimes(filtered ? 1 : 2);
     expect(policy.trainRecordedQrSacAsync).not.toHaveBeenCalled();
-    expect(chunks.map(chunk => chunk.length)).toEqual(labeled ? [8, 1] : [8, 1, 2]);
+    expect(chunks.map(chunk => chunk.length)).toEqual(filtered ? [8, 1] : [8, 1, 2]);
     const ordered = chunks.flat().sort((a, b) => a.input.recurrent!.capturedAt - b.input.recurrent!.capturedAt);
-    const expected = demonstrations.slice(0, labeled ? 9 : 11);
+    const expected = demonstrations.slice(0, filtered ? 9 : 11);
     expect(ordered.map(sample => sample.input.recurrent!.capturedAt)).toEqual(expected.map(sample => sample.input.frame * 100));
     ordered.forEach((sample, i) => {
         expect(Object.keys(sample).sort()).toEqual(['input', 'plan']);
         expect(sample.input.history).toHaveLength(3);
         expect(sample.plan).toBe(expected[i].plan);
     });
-});
-
-it('rejects failed or zero-weight demonstrations before opening the GPU', () => {
-    const { frames, maneuvers, configuration } = fixture();
-    frames.forEach(frame => { frame.clipOutcome = 'failed'; });
-    frames[14].clipOutcome = 'success';
-    expect(() => eligibleRecordedManeuvers(frames, maneuvers, configuration, 'direct-imitation')).toThrow(/successful clip/);
 });

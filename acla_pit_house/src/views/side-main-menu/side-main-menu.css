@@ -140,7 +140,8 @@ input {
     transition: opacity 0.12s ease;
 }
 
-.TabsTrigger[aria-label="AI Self-Driving Training"] .TabsTriggerLabel {
+.TabsTrigger[aria-label="AI Self-Driving Training"] .TabsTriggerLabel,
+.TabsTrigger[aria-label="Segmentation Capture"] .TabsTriggerLabel {
     white-space: normal;
     line-height: 1.5;
 }

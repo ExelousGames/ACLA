@@ -1,7 +1,7 @@
 import { memo, useId } from 'react';
 import type { RecordedLabelBalance } from './recorded-driving-balance';
 
-const statuses = { excluded: 'Excluded', unused: 'Unused', missing: 'Missing', filtered: 'Filtered', low: 'Low', ok: 'OK', unavailable: '—' };
+const statuses = { excluded: 'Excluded', unused: 'Unused', missing: 'Missing', filtered: 'Filtered', low: 'Low', ok: 'OK' };
 
 function warnings(rows: RecordedLabelBalance['groups'][number]['rows']) {
     return (['missing', 'filtered', 'low'] as const).flatMap(status => {
@@ -19,16 +19,15 @@ export default memo(function RecordedLabelBalancePanel({ balance }: { balance: R
         <div className="driving-label-total">
             <h3 id={title}>Label balance</h3>
             <span>{clips.toLocaleString()} {clips === 1 ? 'clip' : 'clips'} · {samples.toLocaleString()} {samples === 1 ? 'sample' : 'samples'}
-                {eligible !== null && ` · ${eligible.toLocaleString()} eligible`}</span>
+                {` · ${eligible.toLocaleString()} eligible`}</span>
         </div>
         <div className="driving-label-summary" role="status">
             {summary && <><strong>Warning</strong><span>{summary}</span></>}
-            {eligible === null && <span>Eligible counts are unavailable for this outcome mix.</span>}
-            {!summary && eligible !== null && <span>No imbalance detected among enabled labels.</span>}
+            {!summary && <span>No imbalance detected among enabled labels.</span>}
         </div>
-        <p className="driving-note">Each training plan counts once in the total and once per category before repeated draws.
-            Blank fields count under Unspecified in their category.
-            {rows.some(row => row.status === 'filtered') && ' Filtered labels have samples, but none pass the training method, outcome mix and label weights.'}
+        <p className="driving-note">Each plan counts once per category and once under its final rank before repeated draws.
+            Unused ranks have no samples in this training set.
+            {rows.some(row => row.status === 'filtered') && ' Filtered rows have samples, but none pass the rank and label weights.'}
             {rows.some(row => row.status === 'low') && ' Low means fewer than half the highest eligible count in that category.'}</p>
         <div className="driving-label-scroll" role="region" tabIndex={0} aria-label="Scrollable label counts">
             <table aria-label="Training samples by label">
@@ -46,7 +45,7 @@ export default memo(function RecordedLabelBalancePanel({ balance }: { balance: R
                             <th scope="row">{category}</th>
                             <td>{clips.toLocaleString()}</td>
                             <td>{samples.toLocaleString()}</td>
-                            <td>{eligible?.toLocaleString() ?? '—'}</td>
+                            <td>{eligible.toLocaleString()}</td>
                             <td><span>{statuses[status]}</span></td>
                         </tr>)}
                 </tbody>)}

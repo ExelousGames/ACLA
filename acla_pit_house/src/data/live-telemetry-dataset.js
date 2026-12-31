@@ -55,6 +55,7 @@ const LIVE_TELEMETRY_DATASET = Object.freeze(/** @type {const} */ ({
   Physics_local_velocity_y: 'number',
   Physics_local_velocity_z: 'number',
   Physics_manifold_pressure: 'number',
+  Physics_number_of_tyres_out: 'integer',
   Physics_oil_level: 'number',
   Physics_oil_pressure: 'number',
   Physics_oil_temp: 'number',

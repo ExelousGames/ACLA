@@ -18,7 +18,7 @@ function livePacket() {
       Physics: {
         packetId: 27, gas: 0.8, brake: 0, gear: 4, rpms: 6200, speedKmh: 132.5, steerAngle: -0.1,
         velocity: [1, 2, 3], heading: 0.3, localAngularVel: [4, 5, 6], accG: [0.2, 1, -0.4],
-        pitLimiterOn: 0, isAIControlled: 0, wheelsPressure: [23, 24, 25, 26], brakeBias: 0.55,
+        numberOfTyresOut: 4, pitLimiterOn: 0, isAIControlled: 0, wheelsPressure: [23, 24, 25, 26], brakeBias: 0.55,
         tyreContactPoint: Array.from({ length: 12 }, (_, index) => index), tyreTempM: [85, 84, 83, 82],
       },
       Graphics: {
@@ -57,6 +57,18 @@ describe('Assetto Corsa recording', () => {
     expect(sample.Graphics_car_coordinates).toEqual([{ x: 150, y: -75, z: 12 }, ...Array(59).fill({ x: 0, y: 0, z: 0 })]);
     expect(sample).not.toHaveProperty('Graphics_active_cars');
     expect(sample).not.toHaveProperty('Graphics_game_time');
+  });
+
+  it.each([0, 1, 2, 3, 4])('preserves a count of %i tyres out', count => {
+    const packet = livePacket();
+    packet.sharedMemory.Physics.numberOfTyresOut = count;
+    expect(new AcAdapter().adapt(packet).Physics_number_of_tyres_out).toBe(count);
+  });
+
+  it.each([undefined, null, -1, 5, 1.5, '4'])('omits an unavailable or invalid tyre count (%p)', count => {
+    const packet = livePacket();
+    packet.sharedMemory.Physics.numberOfTyresOut = count;
+    expect(new AcAdapter().adapt(packet)).not.toHaveProperty('Physics_number_of_tyres_out');
   });
 
   it('omits invalid positions, an untimed countdown and unavailable fields', () => {
@@ -147,7 +159,7 @@ describe('Assetto Corsa recording', () => {
       await writer.end();
       expect(updates).toHaveLength(2);
       expect(updates[0]).toMatchObject({ game: 'ac', capturedAtUs: 1234567,
-        sample: { Physics_packed_id: 27, Graphics_analyst_session_time: 0.25 } });
+        sample: { Physics_packed_id: 27, Physics_number_of_tyres_out: 4, Graphics_analyst_session_time: 0.25 } });
       expect(updates[1]).not.toHaveProperty('capturedAtUs');
       const rows = fs.readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
       expect(rows).toEqual(updates.map(update => update.sample));

@@ -12,7 +12,7 @@ import type { DrivingPolicyInput } from './driving-memory';
 import { circuitMapFixture, trainingFixture, withFixtureVision } from './training-fixtures';
 import { parseRecordedDrivingSession } from './recorded-driving-session';
 import type { RecordedDrivingFrame, RecordedExtractionPosition, RecordedFrameViewerHandle } from './RecordedFrameViewer';
-import { loadRecordedDrivingReferences } from './recorded-driving-reference';
+import { loadRecordedDrivingMaps } from './recorded-driving-maps';
 import { RecordedDrivingEvaluation, type RecordedClipPlan } from './driving-recorded-evaluation';
 import { recordedSamplingCategories as mockSamplingCategories } from './recorded-driving-balance';
 import { archiveRecordedVisionFrame as mockArchiveRecordedVisionFrame } from './driving-recorded-input-archive';
@@ -73,12 +73,12 @@ function mockClipRange(frames: RecordedDrivingFrame[]) {
     const start = first.clipStartSeconds ?? first.videoSeconds;
     // Most fixtures supply only the captured rows needed by the test's plan.
     const end = first.clipEndSeconds ?? Math.max(frames[frames.length - 1].videoSeconds, start + 5.1);
-    return { start, end, labels: first.clipLabels, label: first.clipLabel, outcome: first.clipOutcome };
+    return { start, end, labels: first.clipLabels, label: first.clipLabel };
 }
 
 jest.mock('contexts/OperationComponentRefContext', () => ({ useOptionalOperationComponentRefDirectory: () => null }));
-jest.mock('./recorded-driving-reference', () => ({
-    ...jest.requireActual('./recorded-driving-reference'), loadRecordedDrivingReferences: jest.fn(),
+jest.mock('./recorded-driving-maps', () => ({
+    ...jest.requireActual('./recorded-driving-maps'), loadRecordedDrivingMaps: jest.fn(),
 }));
 jest.mock('./RecordedFrameViewer', () => {
     const React = require('react');
@@ -112,7 +112,7 @@ jest.mock('./RecordedFrameViewer', () => {
                         recordingId: first.recordingId ?? first.session.id, recordingName: first.recordingName ?? 'Test recording',
                         sourceId: first.sourceId ?? first.session.id,
                         telemetrySourceId: first.telemetrySourceId ?? first.session.id, clipLabel: first.clipLabel,
-                        clipLabels: first.clipLabels, clipOutcome: first.clipOutcome });
+                        clipLabels: first.clipLabels });
                     for (const frame of frames) {
                         if (signal.aborted) return;
                         await consumer.frame({ videoSampleTime: frame.videoSampleTime ?? frame.videoSeconds,
@@ -243,7 +243,7 @@ beforeEach(() => {
         Graphics_analyst_session_time: index / 10, Graphics_status: 2 })).join('\n'), 'acc');
     mockFrames = session.rows.slice(3).map((row) => ({ session, videoSeconds: row.timeSeconds,
         telemetry: row, vision: fixture.observation.vision }));
-    (loadRecordedDrivingReferences as jest.Mock).mockResolvedValue({ laps: [fixture.referenceLap], maps: new Map([['monza', fixture.circuitMap]]) });
+    jest.mocked(loadRecordedDrivingMaps).mockResolvedValue(new Map([['monza', fixture.circuitMap]]));
     const config = cloneConfig(); config.network.hiddenUnits = 2; config.network.cameraProjectionUnits = 2;
     config.recordedEpochCount = 1;
     config.actions.planTimesSeconds = [0];
@@ -401,7 +401,7 @@ it('prepares, trains with QR-SAC and evaluates a local recording after one Start
     expect(trainingMethod()).toBeDisabled();
     await flush(500);
     expect(trainingSection.getByRole('progressbar', { name: 'Training sample preparation progress' }))
-        .toHaveAttribute('aria-valuetext', 'Aligning recorded controls into training plans…');
+        .toHaveAttribute('aria-valuetext', 'Aligning and ranking training plans by category…');
     expect(stages[0]).toHaveTextContent('Complete · 100%');
     expect(stages[1]).toHaveAttribute('aria-current', 'step');
     expect(stages[1]).toHaveTextContent('33%');
@@ -442,7 +442,7 @@ it('prepares, trains with QR-SAC and evaluates a local recording after one Start
         'Corner type': [...trainingLabels.cornerType, 'Unspecified corner type'],
         'Corner angle': [...trainingLabels.cornerAngle, 'Unspecified corner angle'],
         Action: [...trainingLabels.action, 'Unspecified action'],
-        'Clip outcome': ['Success', 'Failed', 'Unspecified'],
+        'Sample rank': Array.from({ length: 10 }, (_, index) => `Rank ${index + 1}`),
     })) {
         const group = groups.find(group => within(group).queryByText(title));
         expect(group).toBeDefined();
@@ -487,7 +487,7 @@ it('archives recorded frames, telemetry, segmentation and depth without reading 
     window.drivingModelFiles!.current = jest.fn(async () => null);
     mockFrames = [...mockFrames, ...recordedManeuverClip('Hairpin', 4, 0.5)];
     await loadRecording();
-    jest.mocked(loadRecordedDrivingReferences).mockClear();
+    jest.mocked(loadRecordedDrivingMaps).mockClear();
     expect(mockDecodedReplays).toBe(0);
     await prepareRecording();
     const stages = trainingStages();
@@ -521,7 +521,7 @@ it('archives recorded frames, telemetry, segmentation and depth without reading 
     expect(mockTrainingReplays).toBe(0);
     expect(initializeGpu).not.toHaveBeenCalled();
     expect(predict).not.toHaveBeenCalled();
-    expect(loadRecordedDrivingReferences).not.toHaveBeenCalled();
+    expect(loadRecordedDrivingMaps).not.toHaveBeenCalled();
     expect(window.drivingModelFiles!.read).not.toHaveBeenCalled();
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
 });
@@ -920,9 +920,8 @@ it('graphs the saved model’s full action plan against a held-out clip', async 
     expect(validation.finish).toHaveBeenCalledWith('validation-1', expect.objectContaining({
         forecastTimes: [0.1, 0.2], modelSteps: 10,
         metrics: expect.objectContaining({
-            planCount: predict.mock.calls.length, clipCount: 1, byOutcome: [expect.objectContaining({
-                meanAbsoluteDifference: expect.objectContaining({ speedKmh: 7.5 }),
-            })],
+            planCount: predict.mock.calls.length, clipCount: 1,
+            meanAbsoluteDifference: expect.objectContaining({ speedKmh: 7.5 }),
         }),
         clips: expect.arrayContaining([expect.objectContaining({ id: hairpin.value, label: 'Hairpin' })]),
     }));
@@ -1180,7 +1179,6 @@ it('saves sampling weights and trains only on the weighted labels', async () => 
     expect(trainingLabelCells('Unspecified corner type')).toEqual(['1', '1', '0', 'Filtered']);
     expect(trainingLabelCells('Unspecified corner angle')).toEqual(['2', '2', '0', 'Filtered']);
     expect(trainingLabelCells('Unspecified action')).toEqual(['1', '1', '0', 'Filtered']);
-    expect(trainingLabelCounts('Unspecified')).toEqual(['3', '3', '1']);
     expect(screen.getByRole('region', { name: 'Label balance' })).toHaveTextContent('3 clips · 3 samples · 1 eligible');
 });
 
@@ -1353,11 +1351,13 @@ it('reuses measured targets in a legacy prepared archive for QR-SAC training', a
     expect(mockDecodedReplays).toBe(0);
 });
 
-it('keeps a chronological holdout separate from training histories and future targets', async () => {
+it.each(['ac', 'acc', 'iracing'] as const)('keeps full %s holdout plans separate from training histories and targets', async (game) => {
     const document = JSON.parse(savedJson);
     document.configuration.actions.planTimesSeconds = DEFAULT_DRIVING_CONFIG.actions.planTimesSeconds;
     savedJson = JSON.stringify(document);
     mockFrames = recordedManeuverClip('Warmup', 112, 0.15);
+    mockFrames[0].session.game = game;
+    jest.mocked(loadRecordedDrivingMaps).mockResolvedValue(new Map([['monza', { ...circuitMapFixture(), game }]]));
     const trainQrSac = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedQrSacAsync');
     const evaluate = jest.spyOn(RecordedDrivingEvaluation.prototype, 'consume');
     await loadPreparedRecording();
@@ -1366,14 +1366,17 @@ it('keeps a chronological holdout separate from training histories and future ta
 
     expect(await screen.findByText(/Recorded plan training complete/)).toBeInTheDocument();
     const trainingTimes = new Set<number>();
-    for (const { input, plan } of trainQrSac.mock.calls.flatMap(([batch]) => batch)) {
+    const training = trainQrSac.mock.calls.flatMap(([batch]) => batch);
+    const steps = DEFAULT_DRIVING_CONFIG.actions.planTimesSeconds.map((_, step) => step);
+    expect(training.map(({ plan }) => plan.map(({ step }) => step))).toContainEqual(steps);
+    for (const { input, plan } of training) {
         const time = Math.round(input.recurrent!.capturedAt);
         trainingTimes.add(time);
         plan.forEach(({ step }) => trainingTimes.add(time + (step + 1) * 100));
         input.history.forEach(({ capturedAt }) => trainingTimes.add(Math.round(capturedAt)));
     }
     expect(trainingTimes.size).toBeGreaterThan(0);
-    expect(evaluate).toHaveBeenCalled();
+    expect(evaluate.mock.calls.map(([, targets]) => targets.map(({ step }) => step))).toContainEqual(steps);
     for (const [input, targets] of evaluate.mock.calls) {
         const time = Math.round(input.recurrent!.capturedAt);
         const validationTimes = [time, ...targets.map(({ step }) => time + (step + 1) * 100),
@@ -1555,14 +1558,20 @@ it('extracts telemetry even when a frame cannot produce a driving observation', 
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
 });
 
-it('reports unavailable recording references and supports retry', async () => {
-    (loadRecordedDrivingReferences as jest.Mock).mockRejectedValueOnce(new Error('Reference download failed.'));
+it('reports unavailable circuit maps and retries using only the recorded track centerline', async () => {
+    jest.mocked(loadRecordedDrivingMaps).mockRejectedValueOnce(new Error('Map download failed.')).mockResolvedValueOnce(new Map());
     await loadRecording();
-    expect(screen.getByText(/Could not load recorded training references/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Reload recorded references' })); await flush();
-    act(() => { jest.advanceTimersByTime(250); }); await flush();
     const inputs = within(screen.getByLabelText('AI observation inputs'));
+    const reload = async () => {
+        fireEvent.click(inputs.getByRole('button', { name: 'Reload recorded maps' })); await flush();
+        act(() => { jest.advanceTimersByTime(250); }); await flush();
+    };
+    expect(inputs.getByText(/Could not load recorded circuit maps/)).toBeInTheDocument();
+    await reload();
+    expect(inputs.getByText(/matching circuit map with a usable centerline/)).toBeInTheDocument();
+    await reload();
     expect(inputs.getByText('Current frame ready')).toBeInTheDocument();
+    expect(inputs.queryByText(/reference lap|reference speed/i)).not.toBeInTheDocument();
     expect(inputs.getByText('3 consecutive previous frames required for policy input')).toBeInTheDocument();
 });
 
@@ -1573,10 +1582,10 @@ it('trains one model across recordings and clears policy history between close r
     mockFrames = [...first, ...second, ...recordedManeuverClip('Warmup', 4, 0.3)];
     const trainBatch = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedQrSacAsync');
     await loadPreparedRecording();
-    jest.mocked(loadRecordedDrivingReferences).mockClear();
+    jest.mocked(loadRecordedDrivingMaps).mockClear();
     fireEvent.click(screen.getByRole('button', { name: 'Start' })); await finishRecordedRun();
     expect(JSON.parse(savedJson).model.steps).toBe(3);
-    expect(loadRecordedDrivingReferences).toHaveBeenCalledTimes(1);
+    expect(loadRecordedDrivingMaps).toHaveBeenCalledTimes(1);
     const inputs = trainBatch.mock.calls.flatMap(([batch]) => batch.map(({ input }) => input));
     inputs.forEach(input => expectConsecutiveInput(input));
     expect(inputs.map(input => Math.round(input.recurrent!.capturedAt)).sort((a, b) => a - b)).toEqual([300, 300, 500]);
@@ -1596,7 +1605,7 @@ it('saves independent sampling weights by category and trains on tagged origins'
     await loadPreparedRecording();
     const weights = within(screen.getByRole('group', { name: 'Recorded training settings' }));
     const categories = [...Object.values(trainingLabels).flat(), ...unspecifiedLabels];
-    expect(weights.getAllByRole('spinbutton', { name: /\(×\)$/ })).toHaveLength(categories.length);
+    expect(weights.getAllByRole('spinbutton', { name: /\(×\)$/ })).toHaveLength(categories.length + 10);
     categories.forEach((label) => expect(weights.getByRole('spinbutton', { name: `${label} (×)` })).toBeInTheDocument());
     const warmup = within(weights.getByRole('group', { name: 'Action' })).getByRole('spinbutton', { name: 'Warmup (×)' });
     const hairpin = within(weights.getByRole('group', { name: 'Corner type' })).getByRole('spinbutton', { name: 'Hairpin (×)' });
@@ -1640,78 +1649,83 @@ it('saves independent sampling weights by category and trains on tagged origins'
     expect(JSON.parse(savedJson).configuration.recordedSamplingWeights.Warmup).toBe(15);
 });
 
-it('keeps outcome percentages complementary and only trains after a valid mix is saved', async () => {
+it('validates, resets and saves the ten rank weights across training methods', async () => {
     const view = await loadRecording();
-    const success = () => screen.getByRole('spinbutton', { name: 'Success clips (%)' });
-    const failed = () => screen.getByRole('spinbutton', { name: 'Failed clips (%)' });
-    const saveMix = screen.getByRole('button', { name: 'Save outcome mix' });
+    const ranks = within(screen.getByRole('group', { name: 'Rank weights' }));
+    const inputs = ranks.getAllByRole('spinbutton');
+    const save = screen.getByRole('button', { name: 'Save sampling weights' });
     const train = screen.getByRole('button', { name: 'Start' });
     const write = jest.mocked(window.drivingModelFiles!.write);
-    expect(success()).toHaveValue(50);
-    expect(failed()).toHaveValue(50);
-    expect(saveMix).toBeDisabled();
+    expect(screen.queryByRole('spinbutton', { name: /Success clips|Failed clips/ })).not.toBeInTheDocument();
+    expect(inputs).toHaveLength(10);
+    inputs.forEach((input, index) => {
+        expect(input).toHaveAccessibleName(`Rank ${index + 1} (×)`);
+        expect(input).toHaveValue(1);
+    });
+    expect(save).toBeDisabled();
     expect(train).toBeEnabled();
 
-    for (const value of ['', '-1', '40.5', '101']) {
-        fireEvent.change(success(), { target: { value } });
-        expect(saveMix).toBeDisabled();
+    for (const value of ['', '-1', '101']) {
+        fireEvent.change(inputs[0], { target: { value } });
+        expect(save).toBeDisabled();
         expect(train).toBeDisabled();
     }
+    for (const input of inputs) fireEvent.change(input, { target: { value: '0' } });
+    expect(save).toBeDisabled();
+    expect(train).toBeDisabled();
     expect(write).not.toHaveBeenCalled();
-    fireEvent.change(success(), { target: { value: '0' } });
-    expect(failed()).toHaveValue(100);
-    expect(saveMix).toBeEnabled();
-    fireEvent.change(failed(), { target: { value: '0' } });
-    expect(success()).toHaveValue(100);
-    expect(saveMix).toBeEnabled();
-    fireEvent.change(failed(), { target: { value: '35' } });
-    expect(success()).toHaveValue(65);
-    expect(train).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Reset all to 1×' }));
+    for (const input of inputs) expect(input).toHaveValue(1);
+    expect(train).toBeEnabled();
 
-    write.mockRejectedValueOnce(new Error('Outcome mix save failed'));
-    fireEvent.click(saveMix); await flush();
-    expect(screen.getByRole('alert')).toHaveTextContent('Outcome mix save failed');
-    expect(JSON.parse(savedJson).configuration.recordedSuccessPercent).toBe(50);
-    expect(saveMix).toBeEnabled();
+    fireEvent.change(inputs[0], { target: { value: '0' } });
+    fireEvent.change(inputs[1], { target: { value: '0.5' } });
+    fireEvent.change(inputs[9], { target: { value: '100' } });
+    fireEvent.change(trainingMethod(), { target: { value: 'direct-imitation' } });
+    expect(save).toBeEnabled();
     expect(train).toBeDisabled();
-    fireEvent.click(saveMix); await flush();
-    expect(JSON.parse(savedJson).configuration.recordedSuccessPercent).toBe(65);
-    expect(saveMix).toBeDisabled();
+    write.mockRejectedValueOnce(new Error('Rank weight save failed'));
+    fireEvent.click(save); await flush();
+    expect(screen.getByRole('alert')).toHaveTextContent('Rank weight save failed');
+    expect(JSON.parse(savedJson).configuration.recordedRankWeights).toEqual(Array(10).fill(1));
+    expect(save).toBeEnabled();
+    expect(train).toBeDisabled();
+    fireEvent.click(save); await flush();
+    expect(JSON.parse(savedJson).configuration.recordedRankWeights).toEqual([0, 0.5, 1, 1, 1, 1, 1, 1, 1, 100]);
+    expect(save).toBeDisabled();
     expect(train).toBeEnabled();
 
     view.unmount(); await flush();
     await openRecordedTraining();
-    expect(success()).toHaveValue(65);
-    expect(failed()).toHaveValue(35);
+    expect(screen.getByRole('spinbutton', { name: 'Rank 1 (×)' })).toHaveValue(0);
+    expect(screen.getByRole('spinbutton', { name: 'Rank 2 (×)' })).toHaveValue(0.5);
+    expect(screen.getByRole('spinbutton', { name: 'Rank 10 (×)' })).toHaveValue(100);
 });
 
-it('trains only successful plans with imitation, then reuses the prepared clips with QR-SAC and back again', async () => {
+it('filters imitation by automatic rank and reuses the same plans when switching to QR-SAC and back', async () => {
     const document = JSON.parse(savedJson);
     document.configuration.actions.planTimesSeconds = [0, 0.1, 0.2];
     savedJson = JSON.stringify(document);
     mockFrames = [
-        ...recordedManeuverClip('Warmup', 5, 0.25).map(frame => ({ ...frame, clipOutcome: 'success' as const })),
-        ...recordedManeuverClip('Warmup', 5, -0.75).map(frame => ({ ...frame, clipOutcome: 'failed' as const })),
+        ...recordedManeuverClip('Warmup', 5, 0.25),
+        ...recordedManeuverClip('Warmup', 5, -0.75),
         ...recordedManeuverClip('Warmup', 4, 0.7),
     ];
     const imitate = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedImitationAsync');
     const qr = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedQrSacAsync');
     const view = await loadRecording();
     const start = () => screen.getByRole('button', { name: 'Start' });
-    const success = () => screen.queryByRole('spinbutton', { name: 'Success clips (%)' });
-    fireEvent.change(success()!, { target: { value: '10' } });
-    expect(start()).toBeDisabled();
     fireEvent.change(trainingMethod(), { target: { value: 'direct-imitation' } });
-    expect(success()).not.toBeInTheDocument();
-    expect(start()).toBeEnabled();
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Rank 1 (×)' }), { target: { value: '0' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save sampling weights' })); await flush();
     fireEvent.click(start()); await finishRecordedRun(300);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(qr).not.toHaveBeenCalled();
     expect(imitate).toHaveBeenCalledTimes(1);
     expect(trainingLabelCounts('Warmup')).toEqual(['2', '2', '1']);
-    expect(trainingLabelCounts('Success')).toEqual(['1', '1', '1']);
-    expect(trainingLabelCells('Failed')).toEqual(['1', '1', '0', 'Excluded']);
-    expect(trainingLabelsTable().queryByRole('rowheader', { name: 'Unspecified' })).not.toBeInTheDocument();
+    expect(trainingLabelCounts('Rank 10')).toEqual(['1', '1', '1']);
+    expect(trainingLabelCells('Rank 1')).toEqual(['1', '1', '0', 'Excluded']);
+    expect(trainingLabelsTable().queryByText('Clip outcome')).not.toBeInTheDocument();
     const [samples] = imitate.mock.calls[0];
     expect(samples).toHaveLength(1);
     expect(Object.keys(samples[0]).sort()).toEqual(['input', 'plan']);
@@ -1719,31 +1733,32 @@ it('trains only successful plans with imitation, then reuses the prepared clips 
     expect(samples[0].plan.map(step => step.action.steering)).toEqual([0.25, 0.25, 0.25]);
     expect(JSON.parse(savedJson)).toMatchObject({ algorithm: 'direct-imitation', model: { steps: 1 } });
     expect(screen.getByText(/Checkpoint saved.*Clip evaluation complete/)).toBeInTheDocument();
-    fireEvent.change(trainingMethod(), { target: { value: 'qr-sac' } });
-    expect(success()).toHaveValue(10);
-    expect(start()).toBeDisabled();
-    view.unmount();
+
+    view.unmount(); await flush();
     await loadRecording();
     expect(trainingMethod()).toHaveValue('direct-imitation');
     fireEvent.change(trainingMethod(), { target: { value: 'qr-sac' } });
-    expect(success()).toHaveValue(50);
+    expect(screen.getByRole('spinbutton', { name: 'Rank 1 (×)' })).toHaveValue(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Reset all to 1×' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save sampling weights' })); await flush();
     fireEvent.click(start()); await finishRecordedRun(300);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(imitate).toHaveBeenCalledTimes(1);
     expect(qr).toHaveBeenCalledTimes(1);
     expect(trainingLabelCounts('Warmup')).toEqual(['2', '2', '2']);
-    expect(trainingLabelCounts('Success')).toEqual(['1', '1', '1']);
-    expect(trainingLabelCounts('Failed')).toEqual(['1', '1', '1']);
-    expect(qr.mock.calls[0][0].map(({ plan }) => plan.map(step => step.action.steering)))
-        .toEqual(expect.arrayContaining([[0.25, 0.25, 0.25], [-0.75, -0.75, -0.75]]));
+    expect(trainingLabelCounts('Rank 1')).toEqual(['1', '1', '1']);
+    expect(trainingLabelCounts('Rank 10')).toEqual(['1', '1', '1']);
+    const plans = [[0.25, 0.25, 0.25], [-0.75, -0.75, -0.75]];
+    expect(qr.mock.calls[0][0].map(({ plan }) => plan.map(step => step.action.steering))).toEqual(expect.arrayContaining(plans));
     const saved = JSON.parse(savedJson);
     expect(saved).toMatchObject({ algorithm: 'qr-sac', model: { steps: 3 } });
     fireEvent.change(trainingMethod(), { target: { value: 'direct-imitation' } });
     fireEvent.click(start()); await finishRecordedRun(300);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(imitate).toHaveBeenCalledTimes(2);
+    expect(imitate.mock.calls[1][0].map(({ plan }) => plan.map(step => step.action.steering))).toEqual(expect.arrayContaining(plans));
     expect(qr).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(savedJson)).toMatchObject({ algorithm: 'direct-imitation', model: { steps: 4, sac: saved.model.sac } });
+    expect(JSON.parse(savedJson)).toMatchObject({ algorithm: 'direct-imitation', model: { steps: 5, sac: saved.model.sac } });
     expect(mockDecodedReplays).toBe(1);
 });
 
@@ -1754,46 +1769,39 @@ it('selects IQL for a legacy CQL configuration without overwriting the file on o
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
 });
 
-it('trains with combined IQL on the saved outcome mix and restores the method after evaluation', async () => {
+it('trains IQL with measured full and partial plans and restores the method after evaluation', async () => {
     const document = JSON.parse(savedJson);
     document.configuration.actions.planTimesSeconds = DEFAULT_DRIVING_CONFIG.actions.planTimesSeconds;
     document.configuration.learning.demonstrationRate = 0;
     savedJson = JSON.stringify(document);
-    mockFrames = [
-        ...recordedManeuverClip('Warmup', 52, 0.25).map(frame => ({ ...frame, clipOutcome: 'success' as const })),
-        ...recordedManeuverClip('Warmup', 52, -0.75).map(frame => ({ ...frame, clipOutcome: 'failed' as const })),
-        ...recordedManeuverClip('Warmup', 26, 0.7),
-    ];
+    mockFrames = [0.25, -0.75, 0.7].flatMap(steering => recordedManeuverClip('Warmup', 52, steering));
     const imitate = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedImitationAsync');
     const train = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedIqlAsync');
     const view = await loadPreparedRecording();
     fireEvent.change(trainingMethod(), { target: { value: 'iql' } });
     expect(trainingMethod()).toHaveAccessibleDescription(/Implicit Q-learning.*recorded actions and rewards to train the critics.*actor learns.*its own full plan and each step/i);
-    const start = screen.getByRole('button', { name: 'Start' });
-    fireEvent.change(screen.getByRole('spinbutton', { name: 'Failed clips (%)' }), { target: { value: '100' } });
-    expect(start).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: 'Save outcome mix' })); await flush();
-    fireEvent.click(start); await finishRecordedRun(300);
+    fireEvent.click(screen.getByRole('button', { name: 'Start' })); await finishRecordedRun(300);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByText(/Checkpoint saved.*Clip evaluation complete/)).toBeInTheDocument();
     expect(imitate).not.toHaveBeenCalled();
     expect(train).toHaveBeenCalledTimes(1);
     const [batch] = train.mock.calls[0];
-    expect(batch.map(({ plan }) => plan.length).sort()).toEqual([50, 51]);
+    expect(batch.map(({ plan }) => plan.length).sort()).toEqual([50, 50, 51, 51]);
+    expect(trainingLabelCounts('Warmup')).toEqual(['2', '4', '4']);
     for (const sample of batch) {
         const { plan, stepRewards, stepDiscounts } = sample;
-        expect(plan.map(step => step.action.steering)).toEqual(Array(plan.length).fill(-0.75));
+        expect(plan.map(step => step.action.steering)).toEqual(Array(plan.length).fill(plan[0].action.steering));
         expect(stepRewards).toHaveLength(plan.length);
         expect(stepDiscounts).toHaveLength(plan.length);
         expect(stepDiscounts[plan.length - 1]).toBe(0);
         expect(sample.discount).toBe(0);
         expect(sample).not.toHaveProperty('next');
+        expect(sample).not.toHaveProperty('rank');
     }
-    expect(JSON.parse(savedJson)).toMatchObject({ algorithm: 'iql', model: { steps: 2 } });
+    expect(JSON.parse(savedJson)).toMatchObject({ algorithm: 'iql', model: { steps: 4 } });
     view.unmount(); await flush();
     await loadRecording();
     expect(trainingMethod()).toHaveValue('iql');
-    expect(screen.getByRole('spinbutton', { name: 'Failed clips (%)' })).toHaveValue(100);
 });
 
 it.each(['actorRate', 'criticRate'])('blocks IQL before updating the model when %s is zero', async rate => {
@@ -1807,10 +1815,9 @@ it.each(['actorRate', 'criticRate'])('blocks IQL before updating the model when 
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
 });
 
-it('supports imitation from legacy unmarked clips even with QR-SAC rates disabled', async () => {
+it('imitates unlabeled plans with neutral rank weights and QR-SAC rates disabled', async () => {
     const document = JSON.parse(savedJson);
     Object.assign(document.configuration.learning, { actorRate: 0, criticRate: 0 });
-    document.configuration.recordedSuccessPercent = 75;
     document.algorithm = 'direct-imitation';
     savedJson = JSON.stringify(document);
     const imitate = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedImitationAsync');
@@ -1819,122 +1826,61 @@ it('supports imitation from legacy unmarked clips even with QR-SAC rates disable
     fireEvent.click(screen.getByRole('button', { name: 'Start' })); await finishRecordedRun();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(imitate).toHaveBeenCalled();
-    for (const label of unspecifiedLabels) expect(trainingLabelCounts(label)).toEqual(trainingLabelCounts('Unspecified'));
-    expect(trainingLabelCells('Success')).toEqual(['0', '0', '0', 'Unused']);
-    expect(trainingLabelCells('Failed')).toEqual(['0', '0', '0', 'Unused']);
+    const total = imitate.mock.calls.flatMap(([batch]) => batch).length.toString();
+    for (const label of unspecifiedLabels) expect(trainingLabelCounts(label).slice(1)).toEqual([total, total]);
     expect(JSON.parse(savedJson).algorithm).toBe('direct-imitation');
 });
 
-it('protects the model when only failed clips are available for imitation', async () => {
-    mockFrames = recordedManeuverClip('Warmup', 5, -0.5).map(frame => ({ ...frame, clipOutcome: 'failed' }));
-    const imitate = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedImitationAsync');
+it.each(['direct-imitation', 'qr-sac', 'iql'])('blocks %s when rank weights exclude every plan', async method => {
+    const document = JSON.parse(savedJson);
+    document.configuration.recordedRankWeights[4] = 0;
+    document.algorithm = method;
+    savedJson = JSON.stringify(document);
+    mockFrames = recordedManeuverClip('Warmup', 5, -0.5);
+    const initialize = jest.spyOn(DrivingPolicy.prototype, 'initializeGpu');
     await loadPreparedRecording();
-    fireEvent.change(trainingMethod(), { target: { value: 'direct-imitation' } });
     fireEvent.click(screen.getByRole('button', { name: 'Start' })); await finishRecordedRun();
-    expect(screen.getByRole('alert')).toHaveTextContent(/Imitation learning needs a successful clip/);
-    expect(trainingLabelCounts('Warmup')).toEqual(['1', '1', '—']);
-    expect(trainingLabelCells('Success')).toEqual(['0', '0', '—', 'Missing']);
-    expect(trainingLabelCounts('Failed')).toEqual(['1', '1', '—']);
-    expect(screen.getByRole('region', { name: 'Label balance' })).toHaveTextContent('Warning');
-    expect(imitate).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent('The prepared samples have no training plans with a positive sampling weight.');
+    expect(trainingLabelCounts('Warmup')).toEqual(['1', '1', '0']);
+    expect(trainingLabelCells('Rank 5')).toEqual(['1', '1', '0', 'Excluded']);
+    expect(initialize).not.toHaveBeenCalled();
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
 });
 
-it('trains QR-SAC on the saved outcome mix across batches, excluding unmarked clips', async () => {
+it('weights QR-SAC draws by rank across batches without changing measured rewards', async () => {
     const document = JSON.parse(savedJson);
     document.configuration.actions.planTimesSeconds = [0, 0.1, 0.2];
     document.configuration.recordedBatchSize = 2;
+    document.configuration.recordedRankWeights[9] = 9;
     savedJson = JSON.stringify(document);
-    // The 0.9 s unmarked source is closest to the 20% holdout. Another unmarked source remains in the training split.
-    mockFrames = [
-        ...(['success', 'success', 'failed', 'failed'] as const).flatMap(clipOutcome =>
-            recordedManeuverClip('Warmup', 5, clipOutcome === 'success' ? 0.15 : -0.15).map(frame => ({ ...frame, clipOutcome }))),
-        ...recordedManeuverClip('Warmup', 4, 0.7),
-        ...recordedManeuverClip('Warmup', 7, 0.8),
-    ];
+    mockFrames = [0.15, 0.25, 0.35, 0.45, 0.55].flatMap(steering => recordedManeuverClip('Warmup', 5, steering));
     const trainQrSac = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedQrSacAsync');
-    const view = await loadRecording();
-    fireEvent.change(screen.getByRole('spinbutton', { name: 'Success clips (%)' }), { target: { value: '75' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save outcome mix' })); await flush();
+    await loadRecording();
     fireEvent.click(screen.getByRole('button', { name: 'Start' })); await finishRecordedRun(300);
 
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByText(/Checkpoint saved.*Clip evaluation complete/)).toBeInTheDocument();
     expect(trainQrSac.mock.calls.map(([batch]) => batch.length)).toEqual([2, 2]);
-    // The table reports the original candidates, before the 75/25 mix repeats a successful plan.
-    expect(trainingLabelCounts('Success')).toEqual(['2', '2', '2']);
-    expect(trainingLabelCounts('Failed')).toEqual(['2', '2', '2']);
-    expect(trainingLabelCounts('Unspecified')).toEqual(['1', '1', '0']);
+    expect(trainingLabelCounts('Warmup')).toEqual(['4', '4', '4']);
+    expect(trainingLabelCounts('Rank 10')).toEqual(['1', '1', '1']);
     const samples = trainQrSac.mock.calls.flatMap(([batch]) => batch);
-    // The clips use different constant steering values so we can identify the draw without passing its label to the learner.
-    const steering = samples.map(({ plan }) => plan.map(step => step.action.steering));
-    expect(steering.filter(values => values.length === 3 && values.every(value => value === 0.15))).toHaveLength(3);
-    expect(steering.filter(values => values.length === 3 && values.every(value => value === -0.15))).toHaveLength(1);
+    // With four distinct scores the top plan gets 9 / (9 + 1 + 1 + 1) of the draws.
+    const steering = samples.map(({ plan }) => plan[0].action.steering);
+    const best = Math.min(...steering);
+    expect(steering.filter(value => value === best)).toHaveLength(3);
     for (const sample of samples) {
-        expect(sample).not.toHaveProperty('outcome');
+        expect(sample).not.toHaveProperty('rank');
         expect(sample).not.toHaveProperty('clipOutcome');
         const { input, reward, discount, plan, stepDiscounts } = sample;
         expectConsecutiveInput(input);
+        expect(plan.map(step => step.action.steering)).toEqual(Array(3).fill(plan[0].action.steering));
         expect(sample).not.toHaveProperty('next');
         expect(discount).toBe(0);
         expect(stepDiscounts[plan.length - 1]).toBe(0);
         expect(Number.isFinite(reward)).toBe(true);
         expect(reward).toBeCloseTo(samples[0].reward);
     }
-    expect(JSON.parse(savedJson)).toMatchObject({ algorithm: 'qr-sac', configuration: { recordedSuccessPercent: 75 }, model: { steps: 4 } });
-    view.unmount(); await flush();
-    await loadRecording();
-    expect(screen.getByRole('spinbutton', { name: 'Success clips (%)' })).toHaveValue(75);
-});
-
-it.each(['success', 'failed'] as const)('requires a missing outcome to have zero share for an all-%s recording', async (clipOutcome) => {
-    // Isolate the outcome warning by enabling only the maneuver present in this recording.
-    const document = JSON.parse(savedJson);
-    document.configuration.recordedSamplingWeights = { ...emptyRecordedSamplingWeights(), Warmup: 1,
-        'Unspecified corner type': 1, 'Unspecified corner angle': 1 };
-    savedJson = JSON.stringify(document);
-    const missing = clipOutcome === 'success' ? 'failed' : 'success';
-    const presentLabel = clipOutcome === 'success' ? 'Success' : 'Failed';
-    const missingLabel = missing === 'success' ? 'Success' : 'Failed';
-    mockFrames = recordedManeuverClip('Warmup', 4, 0.15).map(frame => ({ ...frame, clipOutcome }));
-    const trainQrSac = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedQrSacAsync');
-    await loadPreparedRecording();
-    const start = screen.getByRole('button', { name: 'Start' });
-    fireEvent.click(start); await finishRecordedRun();
-    expect(screen.getByRole('alert')).toHaveTextContent(`No eligible ${missing} clips`);
-    const balance = screen.getByRole('region', { name: 'Label balance' });
-    expect(balance).toHaveTextContent('Warning');
-    expect(balance).toHaveTextContent(/eligible counts are unavailable/i);
-    expect(trainingLabelCells(missingLabel)).toEqual(['0', '0', '—', 'Missing']);
-    expect(trainingLabelCounts(presentLabel)).toEqual(['1', '1', '—']);
-    expect(trainQrSac).not.toHaveBeenCalled();
-    expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
-
-    fireEvent.change(screen.getByRole('spinbutton', { name: 'Success clips (%)' }),
-        { target: { value: clipOutcome === 'success' ? '100' : '0' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save outcome mix' })); await flush();
-    fireEvent.click(start); await finishRecordedRun();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-    expect(trainingLabelCells(missingLabel)).toEqual(['0', '0', '0', 'Excluded']);
-    expect(trainingLabelCounts(presentLabel)).toEqual(['1', '1', '1']);
-    expect(screen.getByRole('region', { name: 'Label balance' })).not.toHaveTextContent('Warning');
-    const samples = trainQrSac.mock.calls.flatMap(([batch]) => batch);
-    expect(samples).toHaveLength(1);
-    expect(samples[0]).not.toHaveProperty('outcome');
-    expect(mockDecodedReplays).toBe(1);
-    expect(JSON.parse(savedJson)).toMatchObject({ algorithm: 'qr-sac', model: { steps: 1 } });
-});
-
-it('explains how to label old clips before using a custom outcome mix', async () => {
-    const document = JSON.parse(savedJson);
-    document.configuration.recordedSuccessPercent = 75;
-    savedJson = JSON.stringify(document);
-    const trainQrSac = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedQrSacAsync');
-    await loadPreparedRecording();
-    fireEvent.click(screen.getByRole('button', { name: 'Start' })); await finishRecordedRun();
-    expect(screen.getByRole('alert')).toHaveTextContent(/Label the clips as success or failed and prepare them again/);
-    expect(trainQrSac).not.toHaveBeenCalled();
-    expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
+    expect(JSON.parse(savedJson)).toMatchObject({ algorithm: 'qr-sac', model: { steps: 4 } });
 });
 
 it.each([
@@ -2223,13 +2169,12 @@ it('keeps decoded pairs shared by overlapping ranges in one partition', async ()
     expect(new Set(seen.values())).toEqual(new Set(['train', 'validation']));
 });
 
-it('samples across simulators and tracks and loads each recording reference once', async () => {
+it('samples across simulators and tracks and loads each circuit map once', async () => {
     const fixture = trainingFixture();
-    const references = jest.mocked(loadRecordedDrivingReferences);
-    references.mockClear().mockImplementation(async ({ game, rows }) => {
+    const loadMaps = jest.mocked(loadRecordedDrivingMaps);
+    loadMaps.mockClear().mockImplementation(async ({ game, rows }) => {
         const track = rows[0].sample.Static_track!;
-        const lap = { ...fixture.referenceLap, game, track };
-        return { laps: [lap], maps: new Map([[track, circuitMapFixture(lap)]]) };
+        return new Map([[track, { ...circuitMapFixture(), game, source_track_key: track, circuit_name: track }]]);
     });
     const recordings = [
         { game: 'acc', track: 'monza', frames: 7 },
@@ -2245,12 +2190,12 @@ it('samples across simulators and tracks and loads each recording reference once
     });
 
     await loadPreparedRecording();
-    references.mockClear();
+    loadMaps.mockClear();
     fireEvent.click(screen.getByRole('button', { name: 'Start' })); await finishRecordedRun();
 
     expect(screen.getByText(/Recorded plan training complete/)).toBeInTheDocument();
     expect(JSON.parse(savedJson).model.steps).toBe(2);
-    expect(references).toHaveBeenCalledTimes(recordings.length);
-    expect(new Set(references.mock.calls.map(([{ game, rows }]) => `${game}/${rows[0].sample.Static_track}`)))
+    expect(loadMaps).toHaveBeenCalledTimes(recordings.length);
+    expect(new Set(loadMaps.mock.calls.map(([{ game, rows }]) => `${game}/${rows[0].sample.Static_track}`)))
         .toEqual(new Set(recordings.map(({ game, track }) => `${game}/${track}`)));
 });

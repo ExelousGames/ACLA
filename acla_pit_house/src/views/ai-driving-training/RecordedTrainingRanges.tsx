@@ -2,9 +2,9 @@ import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { DesktopGame } from 'contexts/DesktopGameContext';
 import { RECORDED_LABEL_DIMENSIONS, RECORDED_LABEL_OPTIONS, RECORDED_LABEL_TITLES,
     recordedClipLabels, recordedClipLabelText, type RecordedClipLabels } from './recorded-clip-labels';
-import { isRecordedClipOutcome, type RecordedClipOutcome, type RecordedGearShift } from './recorded-driving-session';
+import type { RecordedGearShift } from './recorded-driving-session';
 
-export interface TrainingRange { start: number; end: number; labels?: RecordedClipLabels; label?: string; outcome?: RecordedClipOutcome }
+export interface TrainingRange { start: number; end: number; labels?: RecordedClipLabels; label?: string }
 export interface TrainingRangeDraft {
     ranges: TrainingRange[];
     /** Null clears a saved simulator override. */
@@ -50,7 +50,7 @@ const SHIFT_LOOKAHEAD_SECONDS = 1;
 const singleRangeIndex = (indices: Set<number>) => indices.size === 1 ? Array.from(indices)[0] : null;
 const rangeTime = ({ start, end }: TrainingRange) => `${timestamp(start)} – ${timestamp(end)}`;
 const rangeDescription = (range: TrainingRange) =>
-    [recordedClipLabelText(range.labels, range.label), range.outcome, rangeTime(range)].filter(Boolean).join(', ');
+    `${recordedClipLabelText(range.labels, range.label)}, ${rangeTime(range)}`;
 
 function LabelTimeline({ ranges, overlap, duration, time, disabled, selectedIndices, select, selectMany }: {
     ranges: TrainingRange[]; overlap: TrainingRange | null; duration: number; time: number;
@@ -192,7 +192,7 @@ function LabelTimeline({ ranges, overlap, duration, time, disabled, selectedIndi
                 {clips.length ? <div className="recorded-label-timeline-lane" style={{ '--clip-rows': rowCount } as React.CSSProperties}>
                     {clips.map(({ range, index, row, description }) => <button type="button" key={`${index}-${range.start}`}
                         className="recorded-label-timeline-clip" style={{ ...position(range), '--clip-row': row } as React.CSSProperties}
-                        data-outcome={range.outcome} data-at-end={range.start >= duration || undefined} data-range-index={index}
+                        data-at-end={range.start >= duration || undefined} data-range-index={index}
                         aria-label={`Range ${index + 1}: ${description}`} disabled={disabled} aria-pressed={selectedIndices.has(index)}
                         onMouseEnter={event => showLabels(event.currentTarget, description)}
                         onFocus={event => showLabels(event.currentTarget, description)}
@@ -204,9 +204,9 @@ function LabelTimeline({ ranges, overlap, duration, time, disabled, selectedIndi
     </>;
 }
 
-function ClipLabelRow({ heading, labels, outcome, disabled, onChange }: {
-    heading: string; labels: RecordedClipLabels; outcome?: RecordedClipOutcome; disabled: boolean;
-    onChange(labels: RecordedClipLabels, outcome?: RecordedClipOutcome): void;
+function ClipLabelRow({ heading, labels, disabled, onChange }: {
+    heading: string; labels: RecordedClipLabels; disabled: boolean;
+    onChange(labels: RecordedClipLabels): void;
 }) {
     return <tr>
         <th scope="row">{heading}</th>
@@ -218,21 +218,13 @@ function ClipLabelRow({ heading, labels, outcome, disabled, onChange }: {
                         const next = { ...labels };
                         if (target.value) next[key] = target.value;
                         else delete next[key];
-                        onChange(next, outcome);
+                        onChange(next);
                     }}>
                     <option value="">Unspecified</option>
                     {RECORDED_LABEL_OPTIONS[key].map((label) => <option key={label} value={label}>{label}</option>)}
                 </select>
             </td>;
         })}
-        <td data-title="Clip outcome">
-            <select aria-label="Clip outcome" value={outcome ?? ''} disabled={disabled}
-                onChange={({ target }) => onChange(labels, isRecordedClipOutcome(target.value) ? target.value : undefined)}>
-                <option value="">Unspecified</option>
-                <option value="success">Success</option>
-                <option value="failed">Failed</option>
-            </select>
-        </td>
     </tr>;
 }
 
@@ -257,7 +249,6 @@ export default function RecordedTrainingRanges({ ranges, duration, time, step, o
     const [start, setStart] = useState('');
     const [end, setEnd] = useState('');
     const [labels, setLabels] = useState<RecordedClipLabels>({});
-    const [outcome, setOutcome] = useState<RecordedClipOutcome>();
     const [editing, setEditing] = useState<number | null>(null);
     const [selectedIndices, setSelectedIndices] = useState<Set<number>>(() => new Set());
     const selectedIndex = singleRangeIndex(selectedIndices);
@@ -267,13 +258,12 @@ export default function RecordedTrainingRanges({ ranges, duration, time, step, o
         const label = RECORDED_LABEL_OPTIONS.action.find((name) => name.trim().toLowerCase() === `shift ${direction}`);
         return label === undefined ? [] : [{ direction, label }];
     });
-    const reset = () => { setStart(''); setEnd(''); setLabels({}); setOutcome(undefined); setEditing(null); setError(''); };
+    const reset = () => { setStart(''); setEnd(''); setLabels({}); setEditing(null); setError(''); };
     const editRange = (index: number) => {
         const range = ranges[index];
         setStart(String(range.start));
         setEnd(String(range.end));
         setLabels(recordedClipLabels(range.labels, range.label));
-        setOutcome(range.outcome);
         setEditing(index);
         setError('');
     };
@@ -303,7 +293,7 @@ export default function RecordedTrainingRanges({ ranges, duration, time, step, o
         setError('');
     };
     const commit = () => {
-        const range = { start: Number(start), end: Number(end), ...(Object.keys(labels).length ? { labels } : {}), ...(outcome && { outcome }) };
+        const range = { start: Number(start), end: Number(end), ...(Object.keys(labels).length ? { labels } : {}) };
         if (!start || !end || !Number.isFinite(range.start) || !Number.isFinite(range.end)
             || range.start < 0 || range.end > duration || range.end - range.start < step - 1e-7) {
             setError(`Choose a start and end inside the video, at least ${step} s apart.`);
@@ -367,9 +357,8 @@ export default function RecordedTrainingRanges({ ranges, duration, time, step, o
             setError(`No unmarked shift ${direction} found in the aligned recording.`);
             return;
         }
-        commitRange({ ...nearest.range, ...(outcome && { outcome }) });
+        commitRange(nearest.range);
         setLabels({});
-        setOutcome(undefined);
         seek(nearest.at);
     };
 
@@ -402,11 +391,10 @@ export default function RecordedTrainingRanges({ ranges, duration, time, step, o
                 <thead><tr>
                     <th scope="col">Clip</th>
                     {RECORDED_LABEL_DIMENSIONS.map((key) => <th key={key} scope="col">{RECORDED_LABEL_TITLES[key]}</th>)}
-                    <th scope="col">Clip outcome</th>
                 </tr></thead>
                 <tbody>
                     <ClipLabelRow heading={editing === null ? 'New range' : `Range ${editing + 1}`} disabled={disabled}
-                        labels={labels} outcome={outcome} onChange={(next, result) => { setLabels(next); setOutcome(result); }} />
+                        labels={labels} onChange={setLabels} />
                 </tbody>
             </table>
         </div>

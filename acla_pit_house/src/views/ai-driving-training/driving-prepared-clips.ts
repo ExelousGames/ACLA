@@ -9,8 +9,7 @@ import { drivingVisionInputs, sameDrivingVisionLabels, validDrivingVisionLabels 
 import { splitRecordedClips, type ClipSplit, type RecordedSplitClip } from './driving-recorded-split';
 import { isRecordedClipLabels, RECORDED_LABEL_DIMENSIONS, recordedClipLabels, type RecordedClipLabels } from './recorded-clip-labels';
 import { recordedSamplingCategories } from './recorded-driving-balance';
-import { findRecordedFrameTelemetry, isRecordedClipOutcome, type RecordedClipOutcome, type RecordedDrivingRow,
-    type RecordedDrivingSession } from './recorded-driving-session';
+import { findRecordedFrameTelemetry, type RecordedDrivingRow, type RecordedDrivingSession } from './recorded-driving-session';
 import type { TrainingRange } from './RecordedTrainingRanges';
 
 export interface PreparedRecordedClip {
@@ -21,7 +20,6 @@ export interface PreparedRecordedClip {
     clipId: string;
     clipLabel?: string;
     clipLabels?: RecordedClipLabels;
-    clipOutcome?: RecordedClipOutcome;
     startSeconds: number;
     endSeconds: number;
     session: RecordedDrivingSession;
@@ -57,7 +55,6 @@ type ClipIndex = {
     id: string;
     label: string | null;
     clipLabels?: RecordedClipLabels;
-    outcome?: RecordedClipOutcome;
     rowCount: number;
     rowBatches: number;
     frameCount: number;
@@ -70,8 +67,8 @@ type Manifest = { format: typeof FORMAT; version: typeof VERSION; splitVersion?:
 
 const FORMAT = 'recorded-driving-clips';
 const VERSION = 1;
-// Earlier splits used a single fallback for blank annotations. Session files can be reused.
-const SPLIT_VERSION = 2;
+// Rebuild splits that depended on manual outcomes, reusing the extracted session files.
+const SPLIT_VERSION = 3;
 const BATCH_SIZE = 128;
 const TARGET_BATCH_BYTES = 8 * 1024 * 1024;
 // Allow room for the serialized array and entry metadata within Electron's 32 MiB limit.
@@ -103,13 +100,17 @@ function blobBytes(blob: Blob): Promise<ArrayBuffer> {
     });
 }
 
+function clipMetadata({ recordingId, recordingName, sourceId, telemetrySourceId, clipId, clipLabel, clipLabels,
+    startSeconds, endSeconds }: Omit<PreparedRecordedClip, 'session'>) {
+    return { recordingId, recordingName, sourceId, telemetrySourceId, clipId, clipLabel, clipLabels, startSeconds, endSeconds };
+}
+
 function validClip(value: unknown): value is SavedClip {
     const clip = object(value);
     const session = object(clip?.session);
     return !!(clip && session && string(clip.clipId) && string(clip.recordingId) && string(clip.recordingName)
         && string(clip.sourceId) && string(clip.telemetrySourceId) && optionalString(clip.clipLabel)
         && (clip.clipLabels === undefined || isRecordedClipLabels(clip.clipLabels))
-        && (clip.clipOutcome === undefined || isRecordedClipOutcome(clip.clipOutcome))
         && finite(clip.startSeconds) && finite(clip.endSeconds) && clip.startSeconds >= 0 && clip.endSeconds >= clip.startSeconds
         && string(session.id) && isDesktopGame(session.game) && finite(session.durationSeconds) && session.durationSeconds >= 0);
 }
@@ -177,13 +178,13 @@ export function createPreparedClipWriter(append: PreparedClipOutput['append'], a
             if (!active()) return;
             await flushFrames();
             if (!active()) return;
-            const { session: { rows, id, game, durationSeconds }, ...info } = clip;
-            bounds = { ...info, session: { id, game, durationSeconds } };
+            const { rows, id, game, durationSeconds } = clip.session;
+            bounds = { ...clipMetadata(clip), session: { id, game, durationSeconds } };
             if (!validClip(bounds) || ids.has(clip.clipId)) throw invalid();
             ids.add(clip.clipId);
             const entry: ClipInfo = { id: clip.clipId, label: clipLabel(clip.clipLabel), clipLabels: clip.clipLabels,
-                outcome: clip.clipOutcome, sourceId: clip.sourceId,
-                telemetrySourceId: clip.telemetrySourceId, rowCount: rows.length, rowBatches: 0, frameCount: 0, visionFrameCount: 0,
+                sourceId: clip.sourceId, telemetrySourceId: clip.telemetrySourceId, rowCount: rows.length,
+                rowBatches: 0, frameCount: 0, visionFrameCount: 0,
                 frameBatches: 0, startSeconds: clip.startSeconds, endSeconds: clip.endSeconds,
                 rows: rows.map(({ index, timeSeconds, segment, sample }) => ({ index, timeSeconds, segment,
                     normalizedPosition: sample.Graphics_normalized_car_position ?? null,
@@ -338,7 +339,6 @@ function annotationsMatch(clips: SessionClip[], annotations: readonly TrainingRa
     return clips.length === annotations.length && clips.every((clip, index) => {
         const annotation = annotations[index];
         return clip.startSeconds === annotation.start && (clip.requestedEnd ?? clip.endSeconds) === annotation.end
-            && clip.outcome === annotation.outcome
             && sameClipLabels(recordedClipLabels(clip.clipLabels, clip.label), recordedClipLabels(annotation.labels, annotation.label));
     });
 }
@@ -445,8 +445,8 @@ export async function prepareRecordedClips(folder: string, selection: PreparedCl
         if (new Set(clips.map(clip => clip.id)).size !== clips.length) throw invalid();
         const splits = splitRecordedClips(clips, random, config);
         const manifest: Manifest = { format: FORMAT, version: VERSION, splitVersion: SPLIT_VERSION, labels,
-            clips: clips.map(({ id, label, clipLabels, outcome, rowCount, rowBatches, frameCount, visionFrameCount, frameBatches }, index) =>
-                ({ id, label, clipLabels, outcome, rowCount, rowBatches, frameCount, visionFrameCount, frameBatches, split: splits[index] })) };
+            clips: clips.map(({ id, label, clipLabels, rowCount, rowBatches, frameCount, visionFrameCount, frameBatches }, index) =>
+                ({ id, label, clipLabels, rowCount, rowBatches, frameCount, visionFrameCount, frameBatches, split: splits[index] })) };
         const token = await begin('dataset');
         await api.append(token, sessions);
         if (!active()) return null;
@@ -462,7 +462,6 @@ export async function prepareRecordedClips(folder: string, selection: PreparedCl
 function validClipIndex(clip: Record<string, unknown> | undefined): clip is Record<string, unknown> & Omit<ClipIndex, 'split'> {
     return !!clip && string(clip.id) && (clip.label === null || string(clip.label))
         && (clip.clipLabels === undefined || isRecordedClipLabels(clip.clipLabels))
-        && (clip.outcome === undefined || isRecordedClipOutcome(clip.outcome))
         && count(clip.rowBatches) && count(clip.frameBatches) && count(clip.rowCount) && count(clip.frameCount)
         && count(clip.visionFrameCount) && clip.visionFrameCount <= clip.frameCount
         && clip.rowBatches >= Math.ceil(clip.rowCount / BATCH_SIZE) && clip.rowBatches <= clip.rowCount
@@ -537,8 +536,7 @@ export async function forEachPreparedRecordedClip(folder: string,
             if (!header) return;
             const [saved] = header;
             if (!validClip(saved) || saved.clipId !== entry.id || clipLabel(saved.clipLabel) !== entry.label
-                || !sameClipLabels(saved.clipLabels, entry.clipLabels)
-                || saved.clipOutcome !== entry.outcome) throw invalid();
+                || !sameClipLabels(saved.clipLabels, entry.clipLabels)) throw invalid();
             const rows: RecordedDrivingRow[] = [];
             for (let index = 0; index < entry.rowBatches && active(); index++) {
                 const batch = await read(batchIndex++);
@@ -569,7 +567,7 @@ export async function forEachPreparedRecordedClip(folder: string,
             }();
             const { cut, prefix } = entry.split;
             const suffix = prefix === 'train' ? 'validation' : 'train';
-            await consume({ ...saved, session: { ...saved.session, rows } }, frames,
+            await consume({ ...clipMetadata(saved), session: { ...saved.session, rows } }, frames,
                 (seconds) => cut === undefined || seconds < cut ? prefix : suffix);
         }
     };
@@ -602,8 +600,7 @@ export async function forEachPreparedRecordedClip(folder: string,
             if (!session || session.revision !== revision || session.clips.length !== clipCount
                 || (session.labels.length && !sameDrivingVisionLabels(session.labels, manifest.labels))
                 || session.clips.some((clip, index) => clip.id !== entries[index].id || clipBatches(clip) !== clipBatches(entries[index])
-                    || clip.label !== entries[index].label || clip.outcome !== entries[index].outcome
-                    || !sameClipLabels(clip.clipLabels, entries[index].clipLabels))) {
+                    || clip.label !== entries[index].label || !sameClipLabels(clip.clipLabels, entries[index].clipLabels))) {
                 throw invalid();
             }
             await consumeFile(file, entries, manifest.labels, offset, total);

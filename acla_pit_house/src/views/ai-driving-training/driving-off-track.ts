@@ -76,6 +76,10 @@ function wheelOffTrack(point: Point, strips: Strip[]): boolean | null {
 
 /** null means unavailable; reward-only data never changes the policy's feature layout. */
 export function detectDrivingOffTrack(game: string, sample: StandardTelemetrySample, map: CircuitMapDto | null): boolean | null {
+    if (game === 'ac') {
+        const numberOfTyresOut = sample.Physics_number_of_tyres_out;
+        return finite(numberOfTyresOut) && [0, 1, 2, 3, 4].includes(numberOfTyresOut) ? numberOfTyresOut === 4 : null;
+    }
     if (game === 'iracing') {
         const surface = sample.Graphics_player_track_surface;
         // IRSDK TrkLoc: -1 not in world, 0 off track, 1 pit stall, 2 approaching pits, 3 on track.

@@ -52,8 +52,7 @@ export async function replayPreparedClip(clip: PreparedRecordedClip, frames: Asy
         await consume({ ...frame, session, telemetry, videoSeconds: telemetry.timeSeconds,
             recordingId: clip.recordingId, recordingName: clip.recordingName, sourceId: clip.sourceId,
             telemetrySourceId: clip.telemetrySourceId, clipId: clip.clipId, clipLabel: clip.clipLabel,
-            clipLabels: clip.clipLabels, clipOutcome: clip.clipOutcome,
-            clipStartSeconds: start, clipEndSeconds: end, startsRange,
+            clipLabels: clip.clipLabels, clipStartSeconds: start, clipEndSeconds: end, startsRange,
             replayRole, sampleSeconds });
         startsRange = false;
         previousSegment = telemetry.segment;

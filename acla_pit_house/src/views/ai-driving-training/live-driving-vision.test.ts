@@ -78,24 +78,25 @@ it('publishes the same layered feature grid for a live Kestrel observation and d
 it('reuses paired vision and telemetry across polls and rejects invalid captures', () => {
     const reader = new LiveDrivingVisionReader();
     const { publish, source } = publicationSource();
-    const { vision, observation, referenceLap, circuitMap } = trainingFixture();
+    const { vision, observation, circuitMap } = trainingFixture();
     const config = withFixtureVision();
     reader.read(source);
     publish(vision);
     publish({ ...vision, capturedAt: 1200, telemetry: { ...vision.telemetry!, receivedAt: 1220 } });
     publish({ ...vision, capturedAt: 1400 });
 
-    const [original, invalid] = reader.readHistory(referenceLap, 50, config, circuitMap);
+    const [original, invalid] = reader.readHistory(circuitMap, 50, config);
     expect(original).toEqual({
         capturedAt: 1000, measuredAt: 1000, vision: observation.vision, features: observation.features, session: expect.any(String),
-        reference: expect.any(Object), context: expect.any(Object), normalizedPosition: expect.any(Number),
+        centerlineKey: observation.centerlineKey, context: expect.any(Object), normalizedPosition: expect.any(Number),
     });
     expect(invalid).toBeNull();
-    expect(reader.readHistory(referenceLap, 50, config, circuitMap)[0]).toBe(original);
+    expect(reader.readHistory(circuitMap, 50, config)[0]).toBe(original);
+    expect(reader.readHistory(null, 50, config)).toEqual([null, null]);
 
-    const newReferenceLap = { ...referenceLap };
-    const [adjustedReference] = reader.readHistory(newReferenceLap, 50, config, circuitMap);
-    expect(adjustedReference?.reference).not.toBe(original?.reference);
+    const updatedMap = { ...circuitMap, updated_at: '2026-01-01T00:00:00Z' };
+    const [updated] = reader.readHistory(updatedMap, 50, config);
+    expect(updated!.centerlineKey).not.toBe(original!.centerlineKey);
     config.segmentationLabels = [...config.segmentationLabels].reverse();
-    expect(reader.readHistory(newReferenceLap, 50, config, circuitMap)).toEqual([null, null]);
+    expect(reader.readHistory(updatedMap, 50, config)).toEqual([null, null]);
 });

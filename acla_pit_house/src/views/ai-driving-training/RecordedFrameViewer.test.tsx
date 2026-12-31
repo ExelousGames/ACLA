@@ -744,7 +744,7 @@ it('inspects the segmentation and depth grids without a driving policy', async (
 
 it('replays only the overlap, awaits each training consumer, and stops on cancellation', async () => {
     const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl',
-        [{ start: 0, end: 0.5, label: 'Warmup', outcome: 'success' }]);
+        [{ start: 0, end: 0.5, label: 'Warmup' }]);
     mockAnnotationPicker([annotation]);
     const ref = React.createRef<RecordedFrameViewerHandle>();
     const onBusyChange = jest.fn();
@@ -760,7 +760,7 @@ it('replays only the overlap, awaits each training consumer, and stops on cancel
     await act(async () => { pending = ref.current!.replay(consume, abort.signal, onProgress); await Promise.resolve(); });
     expect(consume).toHaveBeenCalledTimes(1);
     expect(consume).toHaveBeenCalledWith(expect.objectContaining({ videoSeconds: 0, telemetry: recording.rows[0],
-        recordingId: annotation.id, clipLabel: 'Warmup', clipOutcome: 'success', vision: visionFrame }));
+        recordingId: annotation.id, clipLabel: 'Warmup', vision: visionFrame }));
     expect(onBusyChange).toHaveBeenLastCalledWith(true);
     const progressCalls = onProgress.mock.calls.length;
     await act(async () => {
@@ -788,11 +788,10 @@ it('marks, edits and removes saved ranges on the timeline, and restores each vid
     const start = () => screen.getByLabelText('Range start (seconds)');
     const end = () => screen.getByLabelText('Range end (seconds)');
     const label = () => screen.getByRole('combobox', { name: 'Corner type' });
-    const outcome = () => screen.getByRole('combobox', { name: 'Clip outcome' });
-    expect(within(outcome()).getAllByRole<HTMLOptionElement>('option').map((option) => option.value)).toEqual(['', 'success', 'failed']);
+    expect(screen.queryByRole('combobox', { name: 'Clip outcome' })).not.toBeInTheDocument();
     const table = within(screen.getByRole('table', { name: 'Clip labels' }));
     expect(table.getAllByRole('columnheader').map(header => header.textContent))
-        .toEqual(['Clip', 'Corner type', 'Corner angle', 'Action', 'Clip outcome']);
+        .toEqual(['Clip', 'Corner type', 'Corner angle', 'Action']);
     for (const [name, labels] of [['Corner type', trainingLabels.cornerType], ['Corner angle', trainingLabels.cornerAngle],
         ['Action', trainingLabels.action]] as const) {
         const select = table.getByRole('combobox', { name });
@@ -808,13 +807,11 @@ it('marks, edits and removes saved ranges on the timeline, and restores each vid
     fireEvent.change(label(), { target: { value: 'Hairpin' } });
     fireEvent.change(table.getByRole('combobox', { name: 'Corner angle' }), { target: { value: 'Decreasing radius corner' } });
     fireEvent.change(table.getByRole('combobox', { name: 'Action' }), { target: { value: 'Overtake' } });
-    fireEvent.change(outcome(), { target: { value: 'success' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add range' }));
     expect(screen.queryByRole('button', { name: 'Use full recording' })).not.toBeInTheDocument();
     expect(label()).toHaveValue('');
     expect(table.getByRole('combobox', { name: 'Corner angle' })).toHaveValue('');
     expect(table.getByRole('combobox', { name: 'Action' })).toHaveValue('');
-    expect(outcome()).toHaveValue('');
     fireEvent.click(screen.getByRole('button', { name: 'Mark start here' }));
     fireEvent.change(end(), { target: { value: '1.5' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add range' }));
@@ -835,15 +832,15 @@ it('marks, edits and removes saved ranges on the timeline, and restores each vid
     expect(props.onAnnotationSaved).toHaveBeenCalledTimes(1);
     const labels = { cornerType: 'Hairpin', cornerAngle: 'Decreasing radius corner', action: 'Overtake' };
     expect(write).toHaveBeenCalledWith(expect.objectContaining({ name: 'drive.mp4' }), expect.objectContaining({ name: 'drive.jsonl' }), {
-        ranges: [{ start: 0, end: 0.4, labels, outcome: 'success' }, { start: 0.3, end: 1.5 }] });
-    expect(screen.getByText('Outcomes · 1 success · 1 unspecified')).toBeVisible();
+        ranges: [{ start: 0, end: 0.4, labels }, { start: 0.3, end: 1.5 }] });
+    expect(screen.queryByText(/^Outcomes ·/)).not.toBeInTheDocument();
     expect(screen.getByRole('checkbox', { name: /drive.mp4.training-ranges.json/ })).toBeChecked();
     view.unmount();
 
     render(<RecordedFrameViewer {...props} />);
     const reopenedVideo = await loadVideo();
     await loadTelemetry();
-    const hairpin = timeline().getByRole('button', { name: 'Range 1: Hairpin · Decreasing radius corner · Overtake, success, 0:00.00 – 0:00.40' });
+    const hairpin = timeline().getByRole('button', { name: 'Range 1: Hairpin · Decreasing radius corner · Overtake, 0:00.00 – 0:00.40' });
     const unlabeled = timeline().getByRole('button', { name: 'Range 2: Unlabeled, 0:00.30 – 0:01.50' });
     expect(hairpin).toBeVisible();
     expect(parseFloat(hairpin.style.left)).toBe(0);
@@ -852,7 +849,7 @@ it('marks, edits and removes saved ranges on the timeline, and restores each vid
     expect(parseFloat(unlabeled.style.width)).toBeCloseTo(48);
     expect(timeline().queryByText(/Hairpin|Overtake|Decreasing radius corner/)).not.toBeInTheDocument();
     fireEvent.mouseEnter(hairpin);
-    expect(screen.getByRole('tooltip')).toHaveTextContent('Hairpin · Decreasing radius corner · Overtake, success, 0:00.00 – 0:00.40');
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Hairpin · Decreasing radius corner · Overtake, 0:00.00 – 0:00.40');
     fireEvent.mouseLeave(hairpin);
     expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
     fireEvent.focus(unlabeled);
@@ -867,7 +864,6 @@ it('marks, edits and removes saved ranges on the timeline, and restores each vid
     expect(start()).toHaveValue(0.3);
     expect(end()).toHaveValue(1.5);
     expect(label()).toHaveValue('');
-    expect(outcome()).toHaveValue('');
     expect(reopenedVideo.currentTime).toBeCloseTo(0.3);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Jump to end of range 2' })); });
     expect(reopenedVideo.currentTime).toBeCloseTo(1.5);
@@ -880,11 +876,9 @@ it('marks, edits and removes saved ranges on the timeline, and restores each vid
     expect(label()).toHaveValue(labels.cornerType);
     expect(screen.getByRole('combobox', { name: 'Corner angle' })).toHaveValue(labels.cornerAngle);
     expect(screen.getByRole('combobox', { name: 'Action' })).toHaveValue(labels.action);
-    expect(outcome()).toHaveValue('success');
     fireEvent.change(screen.getByRole('combobox', { name: 'Action' }), { target: { value: '' } });
-    fireEvent.change(outcome(), { target: { value: 'failed' } });
     fireEvent.click(screen.getByRole('button', { name: 'Update range' }));
-    expect(timeline().getByRole('button', { name: 'Range 1: Hairpin · Decreasing radius corner, failed, 0:00.00 – 0:00.40' })).toBeVisible();
+    expect(timeline().getByRole('button', { name: 'Range 1: Hairpin · Decreasing radius corner, 0:00.00 – 0:00.40' })).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Remove range 1' }));
     expect(screen.getByText(/No footage selected/)).toBeInTheDocument();
     fireEvent.click(save());
@@ -918,11 +912,10 @@ it.each([
     const addShift = screen.getByRole('button', { name: `Add shift ${direction}` });
 
     expect(video.currentTime).toBe(0);
-    fireEvent.change(screen.getByRole('combobox', { name: 'Clip outcome' }), { target: { value: 'failed' } });
     await act(async () => { fireEvent.click(addShift); });
     expect(video.currentTime).toBe(0.875);
     // Include the 1.75 s match. The 2.71875 s shift is outside the one-second lookahead.
-    expect(timeline.getByRole('button', { name: `Range 1: Shift ${direction}, failed, 0:00.00 – 0:01.75` })).toBeVisible();
+    expect(timeline.getByRole('button', { name: `Range 1: Shift ${direction}, 0:00.00 – 0:01.75` })).toBeVisible();
     expect(screen.getByText('Unsaved annotation changes')).toBeVisible();
     expect(update).not.toHaveBeenCalled();
 
@@ -940,7 +933,7 @@ it.each([
     fireEvent.click(screen.getByRole('button', { name: 'Save training annotation' }));
     await screen.findByText('Saved drive.json beside the video.');
     expect(update).toHaveBeenCalledWith(annotation.id, { ranges: [
-        { start: 0, end: 1.75, labels: { action: `Shift ${direction}` }, outcome: 'failed' },
+        { start: 0, end: 1.75, labels: { action: `Shift ${direction}` } },
         { start: 0.5, end: 1.75, labels: { cornerType: 'Hairpin' } },
         { start: 1.75, end: 2.75, labels: { action: `Shift ${direction}` } },
     ] });
@@ -1384,10 +1377,11 @@ it('decodes and replays the clips from each checked annotation in one pass, incl
 });
 
 it('keeps clip IDs stable within a clip and distinguishes same-label ranges', async () => {
-    const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', [
+    const legacyRanges = [
         { start: 0, end: 0.1, label: 'Hairpin', outcome: 'success' },
         { start: 0.2, end: 0.3, label: 'Hairpin', outcome: 'failed' },
-    ]);
+    ];
+    const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', legacyRanges);
     mockAnnotationPicker([annotation]);
     const ref = React.createRef<RecordedFrameViewerHandle>();
     render(<RecordedFrameViewer ref={ref} configuration={cloneConfig()} disabled={false} onFrame={jest.fn()} />);
@@ -1402,7 +1396,7 @@ it('keeps clip IDs stable within a clip and distinguishes same-label ranges', as
         [true, 'Hairpin'], [true, 'Hairpin'], [false, 'Hairpin'], [false, 'Hairpin'], [false, 'Hairpin'],
     ]);
     const clipIds = frames.map(({ clipId }) => clipId);
-    expect(frames.map(({ clipOutcome }) => clipOutcome)).toEqual(['success', 'failed', 'failed', 'failed', 'failed']);
+    for (const frame of frames) expect(frame).not.toHaveProperty('clipOutcome');
     expect(clipIds).toEqual([expect.any(String), expect.any(String), clipIds[1], clipIds[1], clipIds[1]]);
     expect(clipIds[0]).not.toBe(clipIds[1]);
     expect(frames.every(({ sourceId, telemetrySourceId }) =>
@@ -1559,7 +1553,7 @@ it('reports selected sessions and extracts only missing ones with stable recordi
     }));
     const labels = { cornerType: 'Chicane', action: 'Traffic' };
     annotations[0].selection.ranges = [{ start: 0, end: 0.2, labels: { action: 'Overtake' } }];
-    annotations[1].selection.ranges = [{ start: 0.1, end: 0.25, labels, outcome: 'success' }];
+    annotations[1].selection.ranges = [{ start: 0.1, end: 0.25, labels }];
     mockAnnotationPicker(annotations);
     const open = setupExtraction();
     parse.mockResolvedValue({ ...recording, rows: extractionRows() });
@@ -1591,7 +1585,7 @@ it('reports selected sessions and extracts only missing ones with stable recordi
     expect(output.append.mock.calls[0][0][0]).toMatchObject({
         recordingId: 'new', session: { id: 'new' }, clipId: JSON.stringify(['new', 0]),
         startSeconds: 0.1, endSeconds: 0.25,
-        sourceId: 'video-new', telemetrySourceId: 'telemetry-new', clipLabels: labels, clipOutcome: 'success',
+        sourceId: 'video-new', telemetrySourceId: 'telemetry-new', clipLabels: labels,
     });
 });
 
@@ -1637,7 +1631,8 @@ it('tracks extraction across clips and recordings even when a range has no video
 
 it('extracts every native frame and complete telemetry row in the clip, including unmatched data', async () => {
     const labels = { cornerType: 'Kink', cornerAngle: 'Constant radius corner', action: 'Defend' };
-    const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', [{ start: 0.1, end: 0.45, labels, outcome: 'failed' }]);
+    const legacyRange = { start: 0.1, end: 0.45, labels, outcome: 'failed' };
+    const annotation = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', [legacyRange]);
     const rows = [0, 0.1, 0.2, 0.3, 0.6].map((time, index) => {
         const row = recordedRow(index, time, 0.5, 0, 2);
         return { ...row, sample: { ...row.sample, Graphics_analyst_session_time: time, Graphics_car_coordinates: Array.from({ length: 60 }, () => ({ x: 1, y: 2, z: 3 })) } };
@@ -1658,7 +1653,8 @@ it('extracts every native frame and complete telemetry row in the clip, includin
     expect(parse).toHaveBeenCalledWith(telemetryStream('drive.jsonl'), 'acc', undefined, { fullRows: true });
     const { append, finishRecording } = await openWriter.mock.results[0].value;
     const [[header], savedRows, frames, images] = append.mock.calls.map(([batch]: [unknown[]]) => batch);
-    expect(header).toMatchObject({ recordingId: annotation.id, startSeconds: 0.1, endSeconds: 0.45, clipLabels: labels, clipOutcome: 'failed' });
+    expect(header).toMatchObject({ recordingId: annotation.id, startSeconds: 0.1, endSeconds: 0.45, clipLabels: labels });
+    expect(header).not.toHaveProperty('clipOutcome');
     expect(savedRows).toEqual(rows.slice(1, 4));
     expect(frames.map((entry: any) => entry.videoSampleTime)).toEqual([0.1, 0.13, 0.3, 0.44, 0.45]);
     expect(frames.every((entry: any) => entry.vision instanceof ArrayBuffer)).toBe(true);

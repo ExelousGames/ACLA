@@ -5,11 +5,9 @@ import type { DrivingObservationMetadata } from './driving-observation';
 import type { RecordedManeuverStep } from './driving-policy';
 import type { RecordedEpochPartition } from './driving-recorded-epochs';
 import { restoreRecordedVisionFrame, type ArchivedDrivingVisionFrame, type RecordedInputReads } from './driving-recorded-input-archive';
-import type { DrivingReference } from './driving-reference';
 import { drivingVisionInputs, sameDrivingVisionLabels, validDrivingVisionLabels } from './driving-vision-frame';
 import { isRecordedClipLabels, type RecordedClipLabels } from './recorded-clip-labels';
 import { recordedSamplingCategories } from './recorded-driving-balance';
-import { isRecordedClipOutcome, type RecordedClipOutcome } from './recorded-driving-session';
 
 type HistoryMetadata = Omit<DrivingHistoryCapture, 'vision'>;
 
@@ -21,7 +19,6 @@ export interface PreparedRecordedFrame {
     clipId?: string;
     clipLabel?: string;
     clipLabels?: RecordedClipLabels;
-    clipOutcome?: RecordedClipOutcome;
     videoSeconds: number;
     sampleSeconds?: number;
     clipStartSeconds?: number;
@@ -82,7 +79,7 @@ export async function readPreparedRecordedInput(frames: readonly PreparedRecorde
         })),
     ]);
     return { vision, history, features: observation.features.slice(),
-        recurrent: { capturedAt: observation.capturedAt, episode: observation.reference } };
+        recurrent: { capturedAt: observation.capturedAt, episode: observation.session } };
 }
 
 export interface PreparedRecordedSamplesSummary { sampleCount: number; labels: string[] }
@@ -90,18 +87,14 @@ type SavedManifest = PreparedRecordedSamplesSummary & {
     version: typeof VERSION;
     key: string;
     frameCount: number;
-    references: unknown[];
     clipLabels?: (string | null)[];
     partitions: PreparedRecordedSamples['partitions'];
 };
-type SavedObservation<T extends HistoryMetadata> = Omit<T, 'reference'> & { reference: number };
-type SavedFrame = Omit<PreparedRecordedFrame, 'observation' | 'history' | 'vision' | 'sampleSeconds' | 'clipStartSeconds' | 'clipEndSeconds'> & {
-    observation?: SavedObservation<DrivingObservationMetadata>;
-    history?: SavedObservation<HistoryMetadata>;
+type SavedFrame = Omit<PreparedRecordedFrame, 'vision' | 'sampleSeconds' | 'clipStartSeconds' | 'clipEndSeconds'> & {
     vision?: ArrayBuffer | number;
 };
 
-const VERSION = 7;
+const VERSION = 8;
 const FRAME_BATCH_SIZE = 16;
 const SAMPLE_BATCH_SIZE = 128;
 const invalidSamples = () => new Error('The prepared training samples are incomplete or unsupported. Select the original annotations and click Start to rebuild them.');
@@ -130,22 +123,6 @@ function bridge() {
     return window.preparedDrivingSamples;
 }
 
-function archiveReferences() {
-    const references: DrivingReference[] = [];
-    const indices = new Map<DrivingReference, number>();
-    const archive = <T extends HistoryMetadata>(observation: T): SavedObservation<T> => {
-        const { reference, ...metadata } = observation;
-        let index = indices.get(reference);
-        if (index === undefined) {
-            index = references.length;
-            indices.set(reference, index);
-            references.push(reference);
-        }
-        return { ...metadata, reference: index };
-    };
-    return { references, archive };
-}
-
 async function visionBytes(vision: ArchivedDrivingVisionFrame, labels: readonly string[]): Promise<ArrayBuffer> {
     if (!sameDrivingVisionLabels(vision.classNames, labels)) throw invalidSamples();
     const { features } = await restoreRecordedVisionFrame(vision);
@@ -156,17 +133,15 @@ export async function savePreparedRecordedSamples(folder: string, key: string, s
     active = () => true): Promise<PreparedRecordedSamplesSummary | null> {
     if (!active()) return null;
     const api = bridge();
-    const { references, archive } = archiveReferences();
     const { frames, labels, clipLabels, partitions, samples: windows } = samples;
     const sampleCount = windows.length;
     if (!validDrivingVisionLabels(labels) || !validPartitions(partitions, frames.length)
-        || frames.some(frame => (frame.clipOutcome !== undefined && !isRecordedClipOutcome(frame.clipOutcome))
-            || (frame.clipLabels !== undefined && !isRecordedClipLabels(frame.clipLabels)))
+        || frames.some(frame => frame.clipLabels !== undefined && !isRecordedClipLabels(frame.clipLabels))
         || !validSamples(windows, partitions, frames)) throw invalidSamples();
     const visionIndices = new WeakMap<ArchivedDrivingVisionFrame, number>();
     const writeFrame = async (index: number): Promise<SavedFrame> => {
-        const { observation, history, vision, sampleSeconds: _, clipStartSeconds: __, clipEndSeconds: ___, ...frame } = frames[index];
-        const saved: SavedFrame = { ...frame, observation: observation && archive(observation), history: history && archive(history) };
+        const { vision, sampleSeconds: _, clipStartSeconds: __, clipEndSeconds: ___, ...frame } = frames[index];
+        const saved: SavedFrame = frame;
         if (vision) {
             const prior = visionIndices.get(vision);
             if (prior === undefined) {
@@ -193,7 +168,7 @@ export async function savePreparedRecordedSamples(folder: string, key: string, s
         }
         if (!active()) return null;
         const metadata: SavedManifest = {
-            version: VERSION, key, sampleCount, labels, frameCount: frames.length, references, clipLabels, partitions,
+            version: VERSION, key, sampleCount, labels, frameCount: frames.length, clipLabels, partitions,
         };
         await api.commit(token, metadata);
         committed = true;
@@ -239,13 +214,14 @@ function validSamples(value: unknown, partitions: PreparedRecordedSamples['parti
             if (!input || !samePartition(input.frame) || !Array.isArray(input.history)
                 || input.history.length !== DRIVING_HISTORY_FRAMES) return false;
             const frame = frames[input.frame];
-            if (!frame.observation || !frame.vision || frame.historyOnly) return false;
+            if (!frame.observation?.centerlineKey || !frame.vision || frame.historyOnly) return false;
             let previous = -1;
             for (const index of input.history) {
                 if (!samePartition(index) || index <= previous || index >= input.frame) return false;
                 const prior = frames[index];
                 const capture = prior.history ?? prior.observation;
-                if (!prior.vision || capture?.features?.length !== frame.observation.features.length) return false;
+                if (!prior.vision || capture?.centerlineKey !== frame.observation.centerlineKey
+                    || capture?.features?.length !== frame.observation.features.length) return false;
                 previous = index;
             }
             return true;
@@ -259,7 +235,8 @@ function validSamples(value: unknown, partitions: PreparedRecordedSamples['parti
             const target = object(entry);
             if (!target || !count(target.step) || target.step <= lastStep || target.step >= MAX_DRIVING_PLAN_STEPS
                 || !samePartition(target.frame) || target.frame <= origin || target.frame < lastFrame
-                || !frames[target.frame].observation || frames[target.frame].historyOnly) return false;
+                || frames[target.frame].observation?.centerlineKey !== frames[origin].observation!.centerlineKey
+                || frames[target.frame].historyOnly) return false;
             if (target.step === consecutiveTargets && target.frame > lastFrame) consecutiveTargets++;
             lastStep = target.step;
             lastFrame = target.frame;
@@ -282,13 +259,12 @@ function readManifest(metadata: unknown, batchCount: number): SavedManifest {
     if (!saved || saved.version !== VERSION || typeof saved.key !== 'string'
         || !count(saved.sampleCount) || !saved.sampleCount || !count(saved.frameCount) || saved.sampleCount > saved.frameCount
         || batchCount !== Math.ceil(saved.frameCount / FRAME_BATCH_SIZE) + Math.ceil(saved.sampleCount / SAMPLE_BATCH_SIZE)
-        || !validDrivingVisionLabels(saved.labels)
-        || !Array.isArray(saved.references)) throw invalidSamples();
-    const { version, key, sampleCount, labels, frameCount, references, clipLabels, partitions } = saved;
+        || !validDrivingVisionLabels(saved.labels)) throw invalidSamples();
+    const { version, key, sampleCount, labels, frameCount, clipLabels, partitions } = saved;
     if (clipLabels !== undefined && (!Array.isArray(clipLabels)
         || clipLabels.some(label => label !== null && (typeof label !== 'string' || !label.trim())))) throw invalidSamples();
     if (!validPartitions(partitions, frameCount)) throw invalidSamples();
-    return { version, key, sampleCount, labels, frameCount, references, clipLabels, partitions };
+    return { version, key, sampleCount, labels, frameCount, clipLabels, partitions };
 }
 
 export async function readPreparedRecordedSamplesSummary(folder: string, key: string): Promise<PreparedRecordedSamplesSummary | null> {
@@ -303,40 +279,26 @@ export async function readPreparedRecordedSamplesSummary(folder: string, key: st
     }
 }
 
-function restoreReferences(stored: unknown[]): DrivingReference[] {
-    return stored.map((entry) => {
-        const saved = object(entry);
-        if (!saved || !finite(saved.length) || saved.length <= 0 || !Array.isArray(saved.points) || saved.points.length < 2) throw invalidSamples();
-        const { points, length } = saved;
-        if (points.some((point, index) => !point || !finite(point.position) || !finite(point.speed)
-            || point.position < 0 || point.position > 1 || point.speed < 0
-            || (index > 0 && point.position <= points[index - 1].position))) throw invalidSamples();
-        return { points, length };
-    });
-}
-
-function restoreObservation(value: unknown, references: DrivingReference[], history: true): HistoryMetadata;
-function restoreObservation(value: unknown, references: DrivingReference[], history?: false): DrivingObservationMetadata;
-function restoreObservation(value: unknown, references: DrivingReference[], history?: boolean): HistoryMetadata | DrivingObservationMetadata {
+function restoreObservation(value: unknown, history: true): HistoryMetadata;
+function restoreObservation(value: unknown, history?: false): DrivingObservationMetadata;
+function restoreObservation(value: unknown, history?: boolean): HistoryMetadata | DrivingObservationMetadata {
     const saved = object(value);
     const context = object(saved?.context);
-    if (!saved || !count(saved.reference) || !references[saved.reference] || !finite(saved.capturedAt) || !finite(saved.measuredAt)
+    if (!saved || typeof saved.centerlineKey !== 'string' || !saved.centerlineKey || !finite(saved.capturedAt) || !finite(saved.measuredAt)
         || !finiteArray(saved.features) || !saved.features.length
         || typeof saved.session !== 'string' || !context || typeof context.game !== 'string'
         || typeof context.car !== 'string' || typeof context.map !== 'string') throw invalidSamples();
-    const reference = references[saved.reference];
     if (history) {
-        const { capturedAt, measuredAt, session, context, features } = saved as SavedObservation<HistoryMetadata>;
-        return { capturedAt, measuredAt, session, context, reference, features };
+        const { capturedAt, measuredAt, session, context, centerlineKey, features } = saved as HistoryMetadata;
+        return { capturedAt, measuredAt, session, context, centerlineKey, features };
     }
     const controls = object(saved.controls);
     if (typeof saved.featureEncoding !== 'string'
         || !finiteArray(saved.localVelocity) || saved.localVelocity.length !== 3 || !finiteArray(saved.gForce) || saved.gForce.length !== 3
         || ![saved.speed, saved.yawRate, saved.gear, saved.rpm, saved.aggression].every(finite)
         || (saved.normalizedPosition !== null && !finite(saved.normalizedPosition))
-        || (saved.referenceSpeed !== null && !finite(saved.referenceSpeed))
         || !controls || ![controls.throttle, controls.brake, controls.steering].every(finite)) throw invalidSamples();
-    return { ...saved as SavedObservation<DrivingObservationMetadata>, reference };
+    return saved as DrivingObservationMetadata;
 }
 
 function restoreVision(bytes: unknown, labels: string[]): ArchivedDrivingVisionFrame {
@@ -346,7 +308,7 @@ function restoreVision(bytes: unknown, labels: string[]): ArchivedDrivingVisionF
     return { classNames: labels, features: new Blob([features]) };
 }
 
-function restoreFrame(value: unknown, references: DrivingReference[], labels: string[],
+function restoreFrame(value: unknown, labels: string[],
     preceding: readonly PreparedRecordedFrame[]): PreparedRecordedFrame {
     const saved = object(value);
     if (!saved || typeof saved.recordingId !== 'string' || typeof saved.sourceId !== 'string' || !finite(saved.videoSeconds)
@@ -354,13 +316,12 @@ function restoreFrame(value: unknown, references: DrivingReference[], labels: st
         || !optionalString(saved.recordingName) || !optionalString(saved.telemetrySourceId)
         || !optionalString(saved.clipId) || !optionalString(saved.clipLabel)
         || (saved.clipLabels !== undefined && !isRecordedClipLabels(saved.clipLabels))
-        || (saved.clipOutcome !== undefined && !isRecordedClipOutcome(saved.clipOutcome))
         || !optionalString(saved.error) || !optionalString(saved.visionError)
         || (saved.trajectoryLocalVelocity !== undefined
             && (!finiteArray(saved.trajectoryLocalVelocity) || saved.trajectoryLocalVelocity.length !== 3))
         || typeof saved.startsRange !== 'boolean' || typeof saved.historyOnly !== 'boolean'
         || (saved.telemetryIndex !== undefined && !count(saved.telemetryIndex))) throw invalidSamples();
-    const { recordingId, recordingName, sourceId, telemetrySourceId, clipId, clipLabel, clipLabels, clipOutcome, videoSeconds, videoSampleTime, telemetryIndex,
+    const { recordingId, recordingName, sourceId, telemetrySourceId, clipId, clipLabel, clipLabels, videoSeconds, videoSampleTime, telemetryIndex,
         startsRange, historyOnly, observation, trajectoryLocalVelocity, history, vision, error, visionError } = saved as SavedFrame;
     let restoredVision: ArchivedDrivingVisionFrame | undefined;
     if (typeof vision === 'number') {
@@ -370,10 +331,10 @@ function restoreFrame(value: unknown, references: DrivingReference[], labels: st
         restoredVision = restoreVision(vision, labels);
     }
     if (history !== undefined && (!historyOnly || observation !== undefined || !restoredVision)) throw invalidSamples();
-    return { recordingId, recordingName, sourceId, telemetrySourceId, clipId, clipLabel, clipLabels, clipOutcome, videoSeconds, videoSampleTime, telemetryIndex,
+    return { recordingId, recordingName, sourceId, telemetrySourceId, clipId, clipLabel, clipLabels, videoSeconds, videoSampleTime, telemetryIndex,
         startsRange, historyOnly, error, visionError, vision: restoredVision, trajectoryLocalVelocity,
-        observation: observation === undefined ? undefined : restoreObservation(observation, references),
-        history: history === undefined ? undefined : restoreObservation(history, references, true) };
+        observation: observation === undefined ? undefined : restoreObservation(observation),
+        history: history === undefined ? undefined : restoreObservation(history, true) };
 }
 
 export function preparedRecordedLabelsMatch(prepared: readonly string[], configured: readonly string[]): boolean {
@@ -392,14 +353,13 @@ export async function loadPreparedRecordedSamples(folder: string, key: string,
         if (!active()) return null;
         onProgress?.(0, file.batchCount);
         const { labels, frameCount, sampleCount, clipLabels, partitions } = manifest;
-        const references = restoreReferences(manifest.references);
         const frames: PreparedRecordedFrame[] = [];
         const frameBatchCount = Math.ceil(frameCount / FRAME_BATCH_SIZE);
         for (let index = 0; index < frameBatchCount && active(); index++) {
             const batch = await api.read(file.token, index);
             if (!active()) return null;
             if (!Array.isArray(batch) || batch.length !== Math.min(FRAME_BATCH_SIZE, frameCount - frames.length)) throw invalidSamples();
-            for (const frame of batch) frames.push(restoreFrame(frame, references, labels, frames));
+            for (const frame of batch) frames.push(restoreFrame(frame, labels, frames));
             onProgress?.(index + 1, file.batchCount);
         }
         const samples: PreparedRecordedSample[] = [];

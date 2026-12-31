@@ -12,7 +12,7 @@ import { drivingReward, readDrivingObservation, NEUTRAL } from './driving-observ
 import { RecordedPlanAlignment } from './driving-plan-training';
 import { DrivingTrainingLoop } from './driving-training-loop';
 import { DrivingControlOutput } from './driving-control-output';
-import { circuitMapFixture, trainingFixture } from './training-fixtures';
+import { trainingFixture } from './training-fixtures';
 
 
 beforeEach(() => { mockDrivingGpu(); });
@@ -21,24 +21,33 @@ afterEach(() => { jest.restoreAllMocks(); });
 const defaultSamplingWeights = DEFAULT_DRIVING_CONFIG.recordedSamplingWeights;
 const neutralCorners = { 'Unspecified corner type': 1, 'Unspecified corner angle': 1 };
 
-it('opens old sampling settings with the default outcome mix and saves the exact percentage', () => {
+it('replaces legacy outcome percentages with ten neutral rank weights and preserves other settings', () => {
     const blank = emptyTrainingDocument();
     expect(blank.algorithm).toBe('qr-sac');
+    blank.configuration.recordedSamplingWeights.Hairpin = 2.5;
+    expect(blank.configuration.recordedRankWeights).toEqual(Array(10).fill(1));
     const old = JSON.parse(JSON.stringify(blank));
-    delete old.configuration.recordedSuccessPercent;
+    delete old.configuration.recordedRankWeights;
     old.algorithm = 'soft-actor-critic';
-    const migrated = readTrainingDocument(old);
-    expect(migrated.configuration.recordedSuccessPercent).toBe(50);
-    for (const percent of [0, 41, 100]) {
-        migrated.configuration.recordedSuccessPercent = percent;
-        expect(readTrainingDocument(migrated).configuration.recordedSuccessPercent).toBe(percent);
-    }
+    expect(readTrainingDocument(old).configuration).toEqual(blank.configuration);
+    old.configuration.recordedSuccessPercent = 85;
+    expect(readTrainingDocument(old).configuration).toEqual(blank.configuration);
+    expect(old.configuration.recordedSuccessPercent).toBe(85);
+    expect(old.configuration).not.toHaveProperty('recordedRankWeights');
 });
 
-it.each([-1, 101, 60.5, '40', NaN, null])('rejects unsupported outcome mix %s', recordedSuccessPercent => {
+it('saves independent rank weights in order, including zero and fractional multipliers', () => {
+    const blank = emptyTrainingDocument();
+    blank.configuration.recordedRankWeights = [0, 0.25, 0.5, 1, 1, 2, 2, 3, 5, 100];
+    expect(readTrainingDocument(JSON.parse(JSON.stringify(blank)))).toEqual(blank);
+});
+
+it.each([null, {}, Array(9).fill(1), Array(11).fill(1), Array(10).fill(0),
+    ...[-1, 101, NaN, Infinity, '1', null].map(weight => [weight, ...Array(9).fill(1)]),
+].map(recordedRankWeights => ({ recordedRankWeights })))('rejects invalid rank weights %#', ({ recordedRankWeights }) => {
     const blank = emptyTrainingDocument();
     expect(() => readTrainingDocument({ ...blank,
-        configuration: { ...blank.configuration, recordedSuccessPercent } })).toThrow(/configuration/);
+        configuration: { ...blank.configuration, recordedRankWeights } })).toThrow(/configuration/);
 });
 
 it('saves IQL models without a penalty setting', () => {
@@ -616,7 +625,7 @@ it('rebuilds the observation, network and plan from a non-default JSON document'
     config.actions.planTimesSeconds = [0, 0.3, 1.2];
     config.aggression = 75;
     const fixture = trainingFixture();
-    const observation = readDrivingObservation(fixture.live, fixture.vision, fixture.referenceLap, config.aggression, 1000, config, circuitMapFixture(fixture.referenceLap)).observation!;
+    const observation = readDrivingObservation(fixture.live, fixture.vision, fixture.circuitMap, config.aggression, 1000, config).observation!;
     expect(observation.features).toHaveLength(drivingObservationInputs(config));
     expect(observation.features.slice(-3)).toEqual([0.02, 0.6, 0]);
     const memory = new DrivingMemory(config);
@@ -671,7 +680,7 @@ it('detects different feature meaning or ordering even when the vector length is
         const config = cloneConfig();
         if (change === 'order') config.observation.features.reverse();
         else config.observation.yawRateScale = 10;
-        const observation = readDrivingObservation(fixture.live, fixture.vision, fixture.referenceLap, 50, 1000, config, circuitMapFixture(fixture.referenceLap)).observation!;
+        const observation = readDrivingObservation(fixture.live, fixture.vision, fixture.circuitMap, 50, 1000, config).observation!;
         expect(observation.features).toHaveLength(fixture.observation.features.length);
         expect(policy.matches(observation)).toBe(false);
         expect(policy.inputMismatches(observation)).toContain('Input encoding differs from the model JSON. Read live inputs using this model’s configuration.');
@@ -733,7 +742,7 @@ it('accepts delayed pairs with legacy age settings', () => {
     const before = fixture.observation;
     const saved = readTrainingDocument(emptyTrainingDocument(config)).configuration;
     expect(saved.runtime).toEqual(config.runtime);
-    expect(readDrivingObservation(fixture.live, fixture.vision, fixture.referenceLap, 50, 1100, saved, fixture.circuitMap).observation).toEqual(before);
+    expect(readDrivingObservation(fixture.live, fixture.vision, fixture.circuitMap, 50, 1100, saved).observation).toEqual(before);
 });
 
 it('supports a configuration-only JSON and isolates exported values from the running model', () => {
@@ -866,9 +875,9 @@ it.each([0, -1, 0.0001, 1.1, Infinity, NaN, '0.25', null])('rejects an invalid s
     expect(() => validateDrivingConfig(config)).toThrow(/configuration/);
 });
 
-it('rejects old pedal-target models even though the number of inputs is unchanged', () => {
+it('rejects old pedal-target models', () => {
     const legacy: any = emptyTrainingDocument();
-    legacy.configuration.observation.features.splice(-2, 2, 'targetPedals');
+    legacy.configuration.observation.features.splice(-1, 1, 'targetPedals');
     expect(() => readTrainingDocument(legacy)).toThrow(/unsupported/);
 });
 

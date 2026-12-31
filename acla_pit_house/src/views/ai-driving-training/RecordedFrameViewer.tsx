@@ -10,7 +10,7 @@ import { extractRecordings, type RecordedExtractionPosition } from './recorded-e
 import { DRIVING_VISION_HEIGHT, DRIVING_VISION_WIDTH, RecordedDrivingVision,
     type DrivingVisionFrame } from './driving-vision';
 import { findRecordedFrameTelemetry, findRecordedGearShifts, parseRecordedDrivingSessionStream, recordedFrameRequests,
-    type RecordedClipOutcome, type RecordedDrivingRow, type RecordedDrivingSession, type RecordedReplayRole } from './recorded-driving-session';
+    type RecordedDrivingRow, type RecordedDrivingSession, type RecordedReplayRole } from './recorded-driving-session';
 import RecordedTimeline from './RecordedTimeline';
 import RecordedTrainingRanges, { timestamp, TrainingAnnotation, TrainingRange, TrainingRangeDraft, TrainingSelection } from './RecordedTrainingRanges';
 import './RecordedFrameViewer.css';
@@ -40,7 +40,6 @@ export interface RecordedReplayFrame {
     startsRange?: boolean;
     clipLabel?: string;
     clipLabels?: RecordedClipLabels;
-    clipOutcome?: RecordedClipOutcome;
     /** Identifies the original video interval, including across replay gaps. */
     clipId?: string;
     /** Scheduled origin time before matching to the video and telemetry clocks. */
@@ -101,11 +100,6 @@ const fileLabel = (file: File) => file.webkitRelativePath || file.name;
 const folderRelativePath = (file: File) => fileLabel(file).replace(/^[^/]+\//, '');
 const annotationLabel = (item: ListedAnnotation) => item.folderPath ?? item.name;
 const sessionKey = (item: TrainingAnnotation) => item.sessionKey ?? item.id;
-function outcomeSummary(ranges: TrainingRange[]) {
-    const counts = { success: 0, failed: 0, unspecified: 0 };
-    for (const { outcome } of ranges) counts[outcome ?? 'unspecified']++;
-    return Object.entries(counts).filter(([, count]) => count > 0).map(([outcome, count]) => `${count} ${outcome}`).join(' · ');
-}
 const sameFile = (a: File, b: File) => fileLabel(a) === fileLabel(b) && a.size === b.size && a.lastModified === b.lastModified;
 const appendFiles = (existing: File[], added: File[]) => [...existing, ...added.filter((file) => !existing.some((other) => sameFile(file, other)))];
 const folderVideosWithoutAnnotations = (files: File[], annotations: ListedAnnotation[]) => {
@@ -497,7 +491,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                                 if (target) target.count++;
                                 else scheduled.set(time, { count: 1, rowIndex });
                             }
-                            return { requests, clipLabel: range.label, clipLabels: range.labels, clipOutcome: range.outcome, clipId, ...bounds };
+                            return { requests, clipLabel: range.label, clipLabels: range.labels, clipId, ...bounds };
                         });
                         const totalFrames = clips.reduce((total, clip) => total + clip.requests.length, 0);
                         let processedFrames = 0;
@@ -741,9 +735,9 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
     const saveSelection = async () => {
         const bridge = window.recordedTrainingRanges;
         if (!canSave || !bridge || !selectionKey || !draft) return;
-        const ranges = draft.ranges.map(({ label, labels, ...range }) => {
+        const ranges = draft.ranges.map(({ start, end, label, labels }) => {
             const normalized = recordedClipLabels(labels, label);
-            return Object.keys(normalized).length ? { ...range, labels: normalized } : range;
+            return Object.keys(normalized).length ? { start, end, labels: normalized } : { start, end };
         });
         const changes: TrainingRangeDraft = { ranges, ...(draft.game !== undefined ? { game: draft.game } : {}) };
         const persist = annotation ? () => bridge.update(annotation.id, changes)
@@ -801,10 +795,9 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                 <input type="checkbox" checked={included.includes(item.id)} disabled={!item.selection.ranges.length}
                     onChange={(event) => setIncluded(event.target.checked ? [...included, item.id] : included.filter((id) => id !== item.id))} />
                 <span>{annotationLabel(item)}<small>{item.selection.videoFileName} · {item.selection.telemetryFileName}</small>
-                    {item.selection.ranges.length ? <>
-                        <small>{item.selection.ranges.length} selected {item.selection.ranges.length === 1 ? 'range' : 'ranges'}</small>
-                        <small>Outcomes · {outcomeSummary(item.selection.ranges)}</small>
-                    </> : <small>No footage selected</small>}</span>
+                    {item.selection.ranges.length
+                        ? <small>{item.selection.ranges.length} selected {item.selection.ranges.length === 1 ? 'range' : 'ranges'}</small>
+                        : <small>No footage selected</small>}</span>
             </label>)}
         </fieldset>}
     </div>;

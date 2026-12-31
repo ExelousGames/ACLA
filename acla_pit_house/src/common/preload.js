@@ -22,6 +22,12 @@ contextBridge.exposeInMainWorld('screenCapture', {
     listSources: () => ipcRenderer.invoke('screen-capture-sources'),
     selectSource: (id) => ipcRenderer.invoke('screen-capture-select', id),
 });
+contextBridge.exposeInMainWorld('segmentationCapture', {
+    chooseFolder: () => ipcRenderer.invoke('segmentation-folder'),
+    install: () => ipcRenderer.invoke('segmentation-install'),
+    frame: () => ipcRenderer.invoke('segmentation-frame'),
+    stop: () => ipcRenderer.invoke('segmentation-stop'),
+});
 contextBridge.exposeInMainWorld('sessionVideo', {
     create: (filePath) => ipcRenderer.invoke('session-video-create', filePath),
     append: (filePath, bytes) => ipcRenderer.invoke('session-video-append', filePath, bytes),

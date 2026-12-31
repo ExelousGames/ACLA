@@ -21,6 +21,12 @@ const tyreSample = (points: [number, number][] = [[-1, 2], [1, 2], [-1, -2], [1,
     ])),
 });
 
+it.each([[0, false], [1, false], [2, false], [3, false], [4, true], [undefined, null],
+    [-1, null], [5, null], [3.5, null], ['4', null]] as const)(
+    'uses the AC tyre count %s without track boundaries', (count, expected) => {
+        expect(detectDrivingOffTrack('ac', { Physics_number_of_tyres_out: count } as StandardTelemetrySample, null)).toBe(expected);
+    });
+
 it.each([[0, true], [1, false], [2, false], [3, false], [-1, null], [undefined, null], [NaN, null],
     [Infinity, null], [0.5, null], [4, null], ['0', null], [null, null]] as const)(
     'uses only iRacing track surface %s for off-track status', (surface, expected) => {
@@ -96,14 +102,14 @@ it('accepts the ACC track display name when matching a map', () => {
     expect(detectDrivingOffTrack('acc', tyreSample(), map)).toBe(false);
 });
 
-it.each(['acc', 'iracing'] as const)('reads %s off-track data from the image-paired telemetry, not a newer live sample', (game) => {
+it.each(['ac', 'acc', 'iracing'] as const)('reads %s off-track data from the image-paired telemetry, not a newer live sample', (game) => {
     const fixture = trainingFixture();
     fixture.live.game = fixture.vision.telemetry!.game = game;
-    fixture.referenceLap.game = game;
     fixture.vision.telemetry!.currentTelemetry = { ...fixture.live.currentTelemetry,
-        ...tyreSample(wheels.map((_, i) => [7, i < 2 ? 2 : -2])), Graphics_player_track_surface: 0 };
-    fixture.live.currentTelemetry = { ...fixture.live.currentTelemetry, ...tyreSample(), Graphics_player_track_surface: 3 };
-    const result = readDrivingObservation(fixture.live, fixture.vision, fixture.referenceLap, 50, 1000, undefined, { ...mapFixture(), game });
+        ...tyreSample(wheels.map((_, i) => [7, i < 2 ? 2 : -2])), Graphics_player_track_surface: 0, Physics_number_of_tyres_out: 4 };
+    fixture.live.currentTelemetry = { ...fixture.live.currentTelemetry, ...tyreSample(),
+        Graphics_player_track_surface: 3, Physics_number_of_tyres_out: 0 };
+    const result = readDrivingObservation(fixture.live, fixture.vision, { ...mapFixture(), game }, 50, 1000);
     expect(result.error).toBeUndefined();
     expect(result.observation?.offTrack).toBe(true);
     expect(result.observation?.features).toHaveLength(fixture.observation.features.length);

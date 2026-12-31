@@ -114,7 +114,7 @@ export class DrivingTrainingLoop {
         if (!this.previous) return;
         const { observation: accepted, input } = this.previous;
         if (accepted.capturedAt === observation.capturedAt && accepted.measuredAt === observation.measuredAt
-            && accepted.session === observation.session && accepted.reference === observation.reference && accepted.vision === observation.vision) {
+            && accepted.session === observation.session && accepted.centerlineKey === observation.centerlineKey && accepted.vision === observation.vision) {
             return input.history.length;
         }
     }
@@ -301,7 +301,7 @@ export class DrivingTrainingLoop {
         if ((['game', 'car', 'map'] as const).some((key) => input.observation!.context[key] !== this.boundary?.context[key])) {
             return 'Game, car or map changed during this episode. Stop and restart to continue with the same model.';
         }
-        if (input.observation.reference !== this.boundary?.reference) return 'Live Map reference changed. Waiting for the original reference.';
+        if (input.observation.centerlineKey !== this.boundary?.centerlineKey) return 'Live Map centerline changed. Waiting for the original centerline.';
         if (this.previous) {
             const elapsedSeconds = (input.observation.measuredAt - this.previous.observation.measuredAt) / 1000;
             if (elapsedSeconds > 0 && elapsedSeconds <= this.config.runtime.maxTransitionSeconds

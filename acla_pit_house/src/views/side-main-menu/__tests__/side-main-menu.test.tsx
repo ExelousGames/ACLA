@@ -33,6 +33,7 @@ jest.mock('radix-ui', () => ({
 }));
 
 jest.mock('views/circuit-maps/circuit-maps', () => () => <div>Circuit Maps Content</div>);
+jest.mock('views/segmentation-capture/SegmentationCapture', () => () => <div>Segmentation Capture Content</div>);
 jest.mock('views/live-session/LiveSessionView', () => () => <div>Live Session Content</div>);
 jest.mock('views/ai-driving-training/AiDrivingTraining', () => ({ onOpenLiveSession }: {
     onOpenLiveSession: () => void;
@@ -41,16 +42,17 @@ jest.mock('views/ai-driving-training/AiDrivingTraining', () => ({ onOpenLiveSess
 ));
 
 describe('SideMainMenu', () => {
-    it('shows the three Pit House tools with icons and tooltips', () => {
+    it('shows the Pit House tools with icons and tooltips', () => {
         render(<SideMainMenu activeTab="liveSession" onTabChange={jest.fn()} />);
         const tabs = screen.getAllByRole('tab');
-        const labels = ['Live Session', 'AI Self-Driving Training', 'Circuit Maps'];
+        const labels = ['Live Session', 'AI Self-Driving Training', 'Circuit Maps', 'Segmentation Capture'];
         expect(tabs.map(tab => tab.textContent)).toEqual(labels);
         expect(tabs.every(tab => Boolean(tab.querySelector('svg')))).toBe(true);
         expect(screen.getAllByRole('tooltip').map(tooltip => tooltip.textContent))
             .toEqual(expect.arrayContaining(labels));
         expect(screen.queryByText('AI Training Content')).not.toBeInTheDocument();
         expect(screen.queryByText('Circuit Maps Content')).not.toBeInTheDocument();
+        expect(screen.queryByText('Segmentation Capture Content')).not.toBeInTheDocument();
     });
 
     it('keeps the recorder and training state mounted while editing maps', async () => {
@@ -63,6 +65,8 @@ describe('SideMainMenu', () => {
         expect(onTabChange).toHaveBeenCalledWith('liveSession');
         view.rerender(<SideMainMenu activeTab="circuitMaps" onTabChange={onTabChange} />);
         expect(await screen.findByText('Circuit Maps Content')).toBeInTheDocument();
+        view.rerender(<SideMainMenu activeTab="segmentationCapture" onTabChange={onTabChange} />);
+        expect(await screen.findByText('Segmentation Capture Content')).toBeInTheDocument();
         expect(screen.getByText('Live Session Content')).toBe(recorder);
         expect(screen.getByText('AI Training Content')).toBe(training);
     });

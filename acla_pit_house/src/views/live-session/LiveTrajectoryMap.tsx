@@ -122,7 +122,7 @@ const LiveTrajectoryMap = forwardRef<LiveTrajectoryMapHandle, LiveTrajectoryMapP
 }, forwardedRef) => {
     const liveSession = useContext(LiveSessionContext);
     const { currentTelemetry, telemetryStatus, game: telemetryGame } = useLiveTelemetrySelector((snapshot) => snapshot);
-    const { getCircuitMapByTrack } = useCircuitMaps();
+    const { getCircuitMapByTrack, mapSummaries, cachedMaps } = useCircuitMaps();
     const mapLookupRef = useRef(getCircuitMapByTrack);
     mapLookupRef.current = getCircuitMapByTrack;
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -171,19 +171,26 @@ const LiveTrajectoryMap = forwardRef<LiveTrajectoryMapHandle, LiveTrajectoryMapP
     useRegisterOperationComponentRef(registeredHandleRef);
 
     const game = liveSession.sessionGame ?? telemetryGame;
-    // Stored ACC lines use X/Y for the track plane and Z for altitude.
-    const verticalAxis = game === 'acc' ? 'y' : 'z';
+    // AC and ACC store the track in X/Y, with Z for altitude.
+    const verticalAxis = game === 'iracing' ? 'z' : 'y';
     const track = liveSession.staticData.Static_track ?? currentTelemetry.Static_track;
     const car = liveSession.staticData.Static_car_model ?? currentTelemetry.Static_car_model;
     const grip = currentTelemetry.Graphics_track_grip_status;
     const trackKey = game === 'acc' ? getAccTelemetryTrackKey(track) || track?.trim() : track?.trim();
     const mapKey = `${game}:${trackKey}`;
+    // Circuit Maps can save a new or edited line while this panel stays mounted.
+    const cachedMap = useMemo(() => {
+        if (!game || !trackKey) return;
+        const summary = mapSummaries[game].find((item) => item.game === game && item.source_track_key === trackKey);
+        return summary && cachedMaps[summary.id];
+    }, [cachedMaps, game, mapSummaries, trackKey]);
     const circuitMap = mapResult?.key === mapKey ? mapResult.map : null;
     circuitMapRef.current = circuitMap;
     const mapStatus = mapResult?.key === mapKey ? mapResult.status : 'loading';
     const middleLine = useMemo(() => getLiveMapMiddleLine(circuitMap), [circuitMap]);
     const canLoadReference = Boolean(track && car && (game === 'acc' || game === 'iracing'));
-    const referenceLap = useMemo(() => selectLiveMapReference(referenceModel, game, track, car, grip), [referenceModel, game, track, car, grip]);
+    const referenceLap = useMemo(() => canLoadReference ? selectLiveMapReference(referenceModel, game, track, car, grip) : null,
+        [canLoadReference, referenceModel, game, track, car, grip]);
     const referenceLine = useMemo(() => getLiveMapReferenceLine(referenceLap), [referenceLap]);
     const referenceBrake = useMemo(() => getLiveMapReferencePedal(referenceLap, 'brake'), [referenceLap]);
     const referenceThrottle = useMemo(() => getLiveMapReferencePedal(referenceLap, 'throttle'), [referenceLap]);
@@ -221,8 +228,12 @@ const LiveTrajectoryMap = forwardRef<LiveTrajectoryMapHandle, LiveTrajectoryMapP
 
     useEffect(() => {
         let cancelled = false;
-        if (!trackKey || (game !== 'acc' && game !== 'iracing')) {
+        if (!trackKey || !game) {
             setMapResult(null);
+            return;
+        }
+        if (cachedMap) {
+            setMapResult({ key: mapKey, map: cachedMap, status: 'ready' });
             return;
         }
         setMapResult({ key: mapKey, map: null, status: 'loading' });
@@ -233,7 +244,7 @@ const LiveTrajectoryMap = forwardRef<LiveTrajectoryMapHandle, LiveTrajectoryMapP
             if (!cancelled) setMapResult({ key: mapKey, map: null, status: 'error' });
         });
         return () => { cancelled = true; };
-    }, [game, mapKey, trackKey]);
+    }, [cachedMap, game, mapKey, trackKey]);
 
     useEffect(() => {
         const wrapper = wrapperRef.current;
@@ -329,19 +340,6 @@ const LiveTrajectoryMap = forwardRef<LiveTrajectoryMapHandle, LiveTrajectoryMapP
         });
     }, [canvasSize, cars, middleLine, project, referenceLine, referenceBrake, referenceThrottle, showReferenceBrake, showReferenceThrottle]);
 
-    if (game === 'ac') {
-        return (
-            <Card className="map-visualization-card live-trajectory-map" style={{ width, height }} data-testid="live-trajectory-map">
-                <Box ref={wrapperRef} className="map-visualization">
-                    <div className="map-visualization__state" role="status">
-                        <Text size="2" weight="bold">Live maps are unavailable for Assetto Corsa</Text>
-                        <Text size="1">You can still record your session and view it in Live Telemetry Overview.</Text>
-                    </div>
-                </Box>
-            </Card>
-        );
-    }
-
     const stateMessage = !trackKey || !game
         ? ['Waiting for circuit', 'Start live telemetry to load the circuit map.']
         : mapStatus === 'loading'
@@ -386,15 +384,17 @@ const LiveTrajectoryMap = forwardRef<LiveTrajectoryMapHandle, LiveTrajectoryMapP
                     <Flex align="center" gap="2" wrap="wrap">
                         <Badge color={live ? 'green' : 'gray'} variant="soft">{live ? 'Live Telemetry' : 'Telemetry Standby'}</Badge>
                         <Text size="1" className="map-visualization__metric">{circuitMap?.circuit_name || track || 'Live Map'}</Text>
-                        <Text size="1" className="map-visualization__metric">{cars.filter((car) => !car.isPlayer).length} opponents</Text>
-                        <Text size="1" style={{ color: referenceLine.length > 1 ? REFERENCE_COLOR : undefined }} role="status">
-                            {!canLoadReference ? 'Reference lap: waiting for car and circuit'
-                                : referenceStatus === 'loading' ? 'Loading reference lap model…'
-                                    : referenceStatus === 'error' ? 'Reference lap unavailable'
-                                        : !referenceLap ? 'No reference lap for this car and circuit'
-                                            : referenceLine.length < 2 ? 'Reference lap has no racing line'
-                                                : `Reference lap · ${referenceLap.car} · grip ${referenceLap.avg_grip_int}`}
-                        </Text>
+                        {game !== 'ac' && <>
+                            <Text size="1" className="map-visualization__metric">{cars.filter((car) => !car.isPlayer).length} opponents</Text>
+                            <Text size="1" style={{ color: referenceLine.length > 1 ? REFERENCE_COLOR : undefined }} role="status">
+                                {!canLoadReference ? 'Reference lap: waiting for car and circuit'
+                                    : referenceStatus === 'loading' ? 'Loading reference lap model…'
+                                        : referenceStatus === 'error' ? 'Reference lap unavailable'
+                                            : !referenceLap ? 'No reference lap for this car and circuit'
+                                                : referenceLine.length < 2 ? 'Reference lap has no racing line'
+                                                    : `Reference lap · ${referenceLap.car} · grip ${referenceLap.avg_grip_int}`}
+                            </Text>
+                        </>}
                         {canLoadReference && referenceStatus === 'error' ? (
                             <Button size="1" variant="soft" onClick={() => setReferenceRequest((value) => value + 1)}>Retry reference lap</Button>
                         ) : null}
@@ -410,7 +410,7 @@ const LiveTrajectoryMap = forwardRef<LiveTrajectoryMapHandle, LiveTrajectoryMapP
                         <Button size="1" variant="soft" onClick={() => setZoom((value) => Math.max(0.35, value / 1.25))}>−</Button>
                     </Flex>
                 </div>
-                <div className="map-visualization__hud map-visualization__hud--reference-pedals" role="group" aria-label="Reference lap pedals">
+                {game !== 'ac' && <div className="map-visualization__hud map-visualization__hud--reference-pedals" role="group" aria-label="Reference lap pedals">
                     <Text as="p" size="1" mb="1" color="gray">Hover the reference line to inspect speed, brake and throttle.</Text>
                     <Flex align="center" gap="3" wrap="wrap">
                         <Text as="label" size="1" style={{ color: REFERENCE_BRAKE_COLOR }}>
@@ -434,7 +434,7 @@ const LiveTrajectoryMap = forwardRef<LiveTrajectoryMapHandle, LiveTrajectoryMapP
                                 ? ' · Brake inside, throttle outside' : ''}
                         </Text>
                     ) : null}
-                </div>
+                </div>}
                 {stateMessage ? (
                     <div className="map-visualization__state">
                         <Text size="2" weight="bold">{stateMessage[0]}</Text>

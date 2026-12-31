@@ -5,7 +5,7 @@ import { loadPreparedRecordedSamples, readPreparedRecordedInput,
     savePreparedRecordedSamples, type PreparedRecordedFrame, type PreparedRecordedSamples } from './driving-prepared-samples';
 import { archiveRecordedVisionFrame, restoreRecordedVisionFrame } from './driving-recorded-input-archive';
 import { isConsecutiveRecordedObservation } from './recorded-driving-replay';
-import { brakingReferenceFixture, trainingFixture } from './training-fixtures';
+import { trainingFixture } from './training-fixtures';
 
 afterEach(() => { delete window.preparedDrivingSamples; });
 
@@ -27,21 +27,19 @@ function mockBinaryStorage() {
     return batches;
 }
 
-it('restores scored observations across storage batches with the original reference identities and recorded speeds', async () => {
+it('restores scored observations and centerline keys across storage batches without a lap archive', async () => {
     const folder = 'C:/recordings';
-    const { lap } = brakingReferenceFixture();
     const config = cloneConfig();
     config.aggression = 20;
     config.actions.planTimesSeconds = [0];
     const key = recordedPreparationKey(config);
-    const { vision, ...observation } = trainingFixture(1000, config.aggression, lap).observation;
+    const { vision, ...observation } = trainingFixture(1000, config.aggression).observation;
     const archived = archiveRecordedVisionFrame(vision);
-    const otherReference = { ...observation.reference };
     const frames: PreparedRecordedFrame[] = Array.from({ length: 18 }, (_, index) => ({
         recordingId: 'lap', sourceId: 'lap', videoSeconds: 1 + index / 10,
         startsRange: index === 0 || index === 17, historyOnly: false, vision: archived,
         observation: { ...observation, capturedAt: 1000 + index * 100, measuredAt: 1000 + index * 100,
-            normalizedPosition: 0.1 + index / 100, reference: index < 17 ? observation.reference : otherReference },
+            normalizedPosition: 0.1 + index / 100, centerlineKey: index < 17 ? observation.centerlineKey : 'updated-map' },
     }));
     const batches = mockBinaryStorage();
     const partitions = frames.map((_, index) => index < 17 ? 'train' as const : null);
@@ -56,6 +54,9 @@ it('restores scored observations across storage batches with the original refere
     const labels = [...vision.classNames];
     await savePreparedRecordedSamples(folder, key, { labels, frames, partitions, samples });
     expect(batches).toHaveLength(3);
+    const file = (await window.preparedDrivingSamples!.open(folder))!;
+    expect(file.metadata).not.toHaveProperty('references');
+    await window.preparedDrivingSamples!.close(file.token);
     await expect(readPreparedRecordedSamplesSummary(folder, key)).resolves.toEqual({ labels, sampleCount: 1 });
     const loaded = await loadPreparedRecordedSamples(folder, key);
     if (!loaded) throw new Error('Expected saved samples');
@@ -64,9 +65,10 @@ it('restores scored observations across storage batches with the original refere
     expect(loaded.samples).toEqual(samples);
     const before = loaded.frames[15].observation!;
     const after = loaded.frames[16].observation!;
-    expect(before.reference).toBe(after.reference);
-    expect(before.referenceSpeed).toBe(observation.referenceSpeed);
-    expect(after.reference).not.toBe(loaded.frames[17].observation!.reference);
+    expect(before.centerlineKey).toBe(observation.centerlineKey);
+    expect(before).not.toHaveProperty('referenceSpeed');
+    expect(before).not.toHaveProperty('reference');
+    expect(after.centerlineKey).not.toBe(loaded.frames[17].observation!.centerlineKey);
     expect(isConsecutiveRecordedObservation(before, after, config)).toBe(true);
     expect(drivingReward(before, after, config)).toEqual(drivingReward(frames[15].observation!, frames[16].observation!, config));
 
@@ -90,15 +92,15 @@ it('restores current frames and their three preceding captures in order with sha
     const folder = 'C:/recordings';
     const key = recordedPreparationKey(cloneConfig());
     const { vision, ...observation } = trainingFixture().observation;
-    const { capturedAt, measuredAt, session, context, reference } = observation;
+    const { capturedAt, measuredAt, session, context, centerlineKey } = observation;
     const features = observation.features.map(value => value * 0.5);
     const labels = [...vision.classNames];
     const dimensions = { cornerType: 'Kink', cornerAngle: 'Constant radius corner', action: 'Traffic' };
-    const base = { recordingId: 'lap', sourceId: 'lap', clipLabels: dimensions, clipOutcome: 'failed' as const,
+    const base = { recordingId: 'lap', sourceId: 'lap', clipLabels: dimensions,
         vision: archiveRecordedVisionFrame(vision) };
     const frames: PreparedRecordedFrame[] = [
         { ...base, videoSeconds: 1, telemetryIndex: 10, startsRange: true, historyOnly: true,
-            history: { capturedAt, measuredAt, session, context, reference, features } },
+            history: { capturedAt, measuredAt, session, context, centerlineKey, features } },
         { ...base, videoSeconds: 1.02, telemetryIndex: 11, startsRange: false, historyOnly: true,
             observation: { ...observation, capturedAt: 1020, measuredAt: 1020 } },
         { ...base, videoSeconds: 1.04, telemetryIndex: 12, startsRange: false, historyOnly: true,
@@ -116,31 +118,43 @@ it('restores current frames and their three preceding captures in order with sha
     await savePreparedRecordedSamples(folder, key, { frames, labels, clipLabels, partitions, samples });
     expect(batches[0][1]).toMatchObject({ vision: 0 });
     expect(batches[0][4]).toMatchObject({ vision: 0 });
+    expect(batches[0][3]).not.toHaveProperty('clipOutcome');
+    batches[0][3] = { ...batches[0][3] as object, clipOutcome: 'failed' };
     await expect(readPreparedRecordedSamplesSummary(folder, key)).resolves.toEqual({ labels, sampleCount: 1 });
     const loaded = await loadPreparedRecordedSamples(folder, key);
     if (!loaded) throw new Error('Expected saved samples');
     expect(loaded.clipLabels).toEqual(clipLabels);
     expect(loaded.partitions).toEqual(partitions);
     expect(loaded.frames[3].videoSampleTime).toBe(1.065);
-    expect(loaded.frames[3].clipOutcome).toBe('failed');
+    expect(loaded.frames[3]).not.toHaveProperty('clipOutcome');
     expect(loaded.frames[3].clipLabels).toEqual(dimensions);
     expect(loaded.frames[3].trajectoryLocalVelocity).toBeUndefined();
     expect(loaded.frames[4]).toMatchObject({ recordingName: 'Test lap', trajectoryLocalVelocity: [0.1, 25, -0.01] });
     expect(loaded.frames[4].observation).not.toHaveProperty('trajectoryLocalVelocity');
     expect(loaded.frames.map(({ telemetryIndex, startsRange, historyOnly }) => [telemetryIndex, startsRange, historyOnly]))
         .toEqual([[10, true, true], [11, false, true], [12, false, true], [13, false, false], [18, false, false]]);
-    expect(loaded.frames[0].history?.reference).toBe(loaded.frames[3].observation?.reference);
+    expect(loaded.frames[0].history?.centerlineKey).toBe(centerlineKey);
     expect(loaded.frames[0].vision).toBe(loaded.frames[3].vision);
     expect(await restoreRecordedVisionFrame(loaded.frames[3].vision!)).toEqual(vision);
     const input = await readPreparedRecordedInput(loaded.frames, loaded.samples[0].input);
     expect(input.features).toEqual(observation.features);
+    expect(input.recurrent?.episode).toBe(session);
     expect(input).not.toHaveProperty('clipOutcome');
     expect(input).not.toHaveProperty('clipLabels');
     expect(input.history.map(frame => frame.capturedAt)).toEqual([capturedAt, 1020, 1040]);
     expect(input.history.map(frame => frame.features)).toEqual([features, observation.features, observation.features]);
     expect(input.history[0].features).not.toBe(loaded.frames[0].history!.features);
     expect(input.history.every(frame => frame.vision === input.vision)).toBe(true);
-    const stored = batches[0][0] as { history: { features?: number[] } };
+    const stored = batches[0][0] as { history: { features?: number[]; centerlineKey?: string } };
+    for (const invalid of [undefined, '', 'different-map']) {
+        stored.history.centerlineKey = invalid;
+        await expect(loadPreparedRecordedSamples(folder, key)).rejects.toThrow(/incomplete or unsupported/);
+    }
+    stored.history.centerlineKey = centerlineKey;
+    const target = (batches[0][4] as PreparedRecordedFrame).observation!;
+    target.centerlineKey = 'different-map';
+    await expect(loadPreparedRecordedSamples(folder, key)).rejects.toThrow(/incomplete or unsupported/);
+    target.centerlineKey = centerlineKey;
     for (const invalid of [undefined, [], [...features, 0], features.map(() => NaN)]) {
         stored.history.features = invalid;
         await expect(loadPreparedRecordedSamples(folder, key)).rejects.toThrow(/incomplete or unsupported/);
@@ -150,8 +164,6 @@ it('restores current frames and their three preceding captures in order with sha
         partitions: ['validation', 'validation', 'validation', 'validation', 'train'] })).rejects.toThrow(/incomplete or unsupported/);
     const savedFrame = batches[0][1] as object;
     batches[0][1] = { ...savedFrame, clipLabels: { cornerAngle: 'Traffic' } };
-    await expect(loadPreparedRecordedSamples(folder, key)).rejects.toThrow(/incomplete or unsupported/);
-    batches[0][1] = { ...savedFrame, clipOutcome: 'invalid' };
     await expect(loadPreparedRecordedSamples(folder, key)).rejects.toThrow(/incomplete or unsupported/);
     batches[0][1] = { ...savedFrame, vision: 2 };
     await expect(loadPreparedRecordedSamples(folder, key)).rejects.toThrow(/incomplete or unsupported/);
@@ -234,13 +246,13 @@ it.each([
     const key = recordedPreparationKey(cloneConfig());
     api.open = async () => ({
         token: 'read', batchCount: 2,
-        metadata: { version: 7, key, sampleCount: 1, frameCount: 1, labels: [], references: [], partitions },
+        metadata: { version: 8, key, sampleCount: 1, frameCount: 1, labels: [], partitions },
     });
     await expect(loadPreparedRecordedSamples('C:/recordings', key)).rejects.toThrow(/incomplete or unsupported/);
     expect(api.close).toHaveBeenCalledWith('read');
 });
 
-it.each([4, 5, 6])('rejects version %i prepared data and closes the file', async (version) => {
+it.each([4, 5, 6, 7])('rejects version %i prepared data and closes the file', async (version) => {
     mockBinaryStorage();
     const api = window.preparedDrivingSamples!;
     const key = recordedPreparationKey(cloneConfig());

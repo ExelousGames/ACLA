@@ -47,13 +47,13 @@ it('assembles three earlier captures and the current observation into four chron
     expect(input.visionFrames.map(({ offset }) => offset)).toEqual([65, width + 65, 2 * width + 65, 3 * width + 65]);
 });
 
-it('passes each capture’s lap progress, aggression, reference speed and centerline through custom feature layouts', () => {
+it('passes each capture’s lap progress, aggression and centerline through custom feature layouts', () => {
     const config = withFixtureVision(), { observation } = trainingFixture();
-    config.observation.features = ['position', 'speed', 'vision', 'centerline', 'aggression', 'gear', 'referenceSpeed'];
+    config.observation.features = ['position', 'speed', 'vision', 'centerline', 'aggression', 'gear'];
     const memory = new DrivingMemory(config);
     const cameraInputs = drivingCameraInputs(config), centerlineWidth = drivingFeatureSizes(config).centerline;
     const makeFrame = (capturedAt: number, speed: number, route: number) => ({
-        ...observation, capturedAt, features: [route, -route, speed, ...new Array(centerlineWidth).fill(route), 0.6, 0.2, 0.4],
+        ...observation, capturedAt, features: [route, -route, speed, ...new Array(centerlineWidth).fill(route), 0.6, 0.2],
     });
     memory.encode(makeFrame(1000, 0.3, 0.8));
     const input = memory.encode(makeFrame(1200, 0.5, -0.9));
@@ -61,8 +61,8 @@ it('passes each capture’s lap progress, aggression, reference speed and center
     const width = drivingPolicyInputs(config);
     expect(assembled.steps).toBe(2);
     expect(assembled.features).toEqual([
-        1, 0, 0.8, -0.8, 0.3, ...new Array(cameraInputs).fill(0), ...new Array(centerlineWidth).fill(0.8), 0.6, 0.2, 0.4,
-        1, 0, -0.9, 0.9, 0.5, ...new Array(cameraInputs).fill(0), ...new Array(centerlineWidth).fill(-0.9), 0.6, 0.2, 0.4]);
+        1, 0, 0.8, -0.8, 0.3, ...new Array(cameraInputs).fill(0), ...new Array(centerlineWidth).fill(0.8), 0.6, 0.2,
+        1, 0, -0.9, 0.9, 0.5, ...new Array(cameraInputs).fill(0), ...new Array(centerlineWidth).fill(-0.9), 0.6, 0.2]);
     expect(assembled.visionFrames.map(({ offset }) => offset)).toEqual([5, width + 5]);
 });
 

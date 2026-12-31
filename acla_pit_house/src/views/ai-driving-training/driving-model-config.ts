@@ -47,10 +47,6 @@ export const DEFAULT_DRIVING_CONFIG: DrivingModelConfig = {
 };
 export const cloneConfig = (config = DEFAULT_DRIVING_CONFIG): DrivingModelConfig => JSON.parse(JSON.stringify(config));
 
-export function validRecordedSuccessPercent(value: unknown): value is number {
-    return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 100;
-}
-
 export function validRecordedBatchSize(value: unknown): value is number {
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= MAX_RECORDED_BATCH_SIZE;
 }
@@ -61,6 +57,12 @@ export function validRecordedEpochCount(value: unknown): value is number {
 
 function validSamplingWeight(value: unknown): value is number {
     return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
+}
+
+export function validRecordedRankWeights(value: unknown): value is number[] {
+    return Array.isArray(value) && value.length === defaults.recordedRankWeights.length
+        && defaults.recordedRankWeights.every((_, index) => validSamplingWeight(value[index]))
+        && value.some(weight => weight > 0);
 }
 
 function validSamplingPercentages(values: unknown[]): values is number[] {
@@ -185,12 +187,19 @@ export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } =
         value = { ...value as object, observation: { ...(value as DrivingModelConfig).observation,
             centerlineEncoding: defaults.observation.centerlineEncoding, centerlineStepMeters: defaults.observation.centerlineStepMeters } };
     }
+    const observationFeatures = saved?.observation?.features;
+    if (Array.isArray(observationFeatures) && observationFeatures.includes('referenceSpeed')) {
+        if (!allowLegacyBlank) {
+            throw new Error('This checkpoint uses reference speed. Choose New model to train with the circuit centerline alone.');
+        }
+        value = { ...value as object, observation: { ...(value as DrivingModelConfig).observation,
+            features: observationFeatures.filter(name => name !== 'referenceSpeed') } };
+    }
     const memory = saved?.memory;
     if (memory?.encoding === 'newest-per-bin-presence-age') {
         const { intervalMs, windowMs, features } = memory;
         const validTiming = (ms: unknown): ms is number =>
             typeof ms === 'number' && Number.isInteger(ms) && ms >= 1 && ms <= 30000;
-        const observationFeatures = saved?.observation?.features;
         if (Object.keys(memory).length !== 4 || !validTiming(intervalMs) || !validTiming(windowMs)
             || intervalMs > windowMs || windowMs > intervalMs * DRIVING_HISTORY_FRAMES
             || !Array.isArray(observationFeatures) || !Array.isArray(features) || !features.length
@@ -218,10 +227,11 @@ export function readDrivingConfig(value: unknown, { allowLegacyBlank = false } =
             const configuration: Record<string, unknown> = {
                 ...value,
                 recordedSamplingWeights: { ...weights },
-                recordedSuccessPercent: 'recordedSuccessPercent' in value ? value.recordedSuccessPercent : defaults.recordedSuccessPercent,
+                recordedRankWeights: 'recordedRankWeights' in value ? value.recordedRankWeights : defaults.recordedRankWeights.slice(),
                 recordedBatchSize: 'recordedBatchSize' in value ? value.recordedBatchSize : defaults.recordedBatchSize,
                 recordedGpuBatchSize: 'recordedGpuBatchSize' in value ? value.recordedGpuBatchSize : defaults.recordedGpuBatchSize,
             };
+            delete configuration.recordedSuccessPercent;
             delete configuration.recordedBatchesPerEpoch;
             value = configuration;
         }
@@ -268,7 +278,7 @@ export function drivingFeatureSizes(config = DEFAULT_DRIVING_CONFIG): Record<str
     const o = config.observation;
     return { localVelocity: 3, speed: 1, game: o.categoryBits, car: o.categoryBits, map: o.categoryBits,
         position: 2, controls: 3, gear: 1, rpm: 1, yawRate: 1, gForce: 3,
-        vision: 0, centerline: o.centerlineStepsPerSide * 2 * 3, aggression: 1, referenceSpeed: 1 };
+        vision: 0, centerline: o.centerlineStepsPerSide * 2 * 3, aggression: 1 };
 }
 
 export function drivingCameraInputs(config = DEFAULT_DRIVING_CONFIG): number {
@@ -296,7 +306,9 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
         }
         if (Array.isArray(expected)) {
             if (!Array.isArray(actual) || !actual.length) return invalid();
-            if (path === 'observation.features') {
+            if (path === 'recordedRankWeights') {
+                if (!validRecordedRankWeights(actual)) invalid();
+            } else if (path === 'observation.features') {
                 if (actual.some((name) => !defaults.observation.features.includes(name)) || new Set(actual).size !== actual.length) invalid();
             } else if (path === 'actions.planTimesSeconds') {
                 if (actual.length > MAX_DRIVING_PLAN_STEPS || actual[0] !== 0 || actual.some((n, i) => typeof n !== 'number'
@@ -322,7 +334,7 @@ export function validateDrivingConfig(value: unknown): asserts value is DrivingM
     if (!integer(c.network.cameraProjectionUnits, 1, 256)
         || c.network.layerNormEpsilon < 1e-9 || c.network.layerNormEpsilon > 0.01) return invalid();
     if (!validRecordedBatchSize(c.recordedBatchSize) || !validRecordedBatchSize(c.recordedGpuBatchSize)
-        || !validRecordedEpochCount(c.recordedEpochCount) || !validRecordedSuccessPercent(c.recordedSuccessPercent)
+        || !validRecordedEpochCount(c.recordedEpochCount)
         || !validRecordedSamplingWeights(c.recordedSamplingWeights)
         || !integer(c.network.hiddenUnits, 1, 256) || !integer(o.categoryBits, 1, 32)
         || DRIVING_GRU_GATES * c.network.hiddenUnits * (drivingPolicyInputs(c) + c.network.hiddenUnits + 1) > 2000000

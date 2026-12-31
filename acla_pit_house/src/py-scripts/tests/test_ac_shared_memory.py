@@ -31,6 +31,7 @@ class AcSharedMemoryTests(unittest.TestCase):
         struct.pack_into('<i', self.physics, 16, 4)
         struct.pack_into('<f', self.physics, 28, 126.5)
         struct.pack_into('<4f', self.physics, 88, 26, 27, 28, 29)
+        struct.pack_into('<i', self.physics, 244, 4)
         struct.pack_into('<f', self.physics, 288, float('nan'))
         struct.pack_into('<f3f', self.physics, 564, 0.625, -1, 2, 35)
         self.graphics = page('graphics', 304)
@@ -58,6 +59,7 @@ class AcSharedMemoryTests(unittest.TestCase):
         expected = {
             'Physics': {
                 'packetId': 410, 'gas': 0.75, 'gear': 4, 'speedKmh': 126.5,
+                'numberOfTyresOut': 4,
                 'wheelsPressure': [26, 27, 28, 29], 'brakeBias': 0.625, 'localVelocity': [-1, 2, 35],
             },
             'Graphics': {

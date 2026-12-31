@@ -49,8 +49,8 @@ it('ignores repeated capture timestamps when recording later history', () => {
 it('uses the supplied live captures and stops at a missing or disconnected frame', () => {
     const { observation } = trainingFixture();
     const memory = new DrivingMemory();
-    const { session, reference, context, vision } = observation;
-    const frame = (capturedAt: number) => ({ session, reference, context, vision, capturedAt, measuredAt: capturedAt,
+    const { session, centerlineKey, context, vision } = observation;
+    const frame = (capturedAt: number) => ({ session, centerlineKey, context, vision, capturedAt, measuredAt: capturedAt,
         features: observation.features.map(() => capturedAt / 2000) });
     memory.encode({ ...observation, ...frame(1000) });
     const current = { ...observation, ...frame(1140) };
@@ -112,7 +112,7 @@ it('retains segmentation and depth history and owns the feature vectors', () => 
     expect(memory.encode({ ...observation, capturedAt: 1400 }).history).toEqual([]);
 });
 
-it.each(['session', 'reference', 'context', 'gap', 'clock', 'telemetry gap', 'telemetry clock', 'explicit reset'] as const)(
+it.each(['session', 'centerline', 'context', 'gap', 'clock', 'telemetry gap', 'telemetry clock', 'explicit reset'] as const)(
     'clears history and starts a new recurrent episode at a %s boundary', (boundary) => {
         const { observation } = trainingFixture();
         const memory = new DrivingMemory();
@@ -120,7 +120,7 @@ it.each(['session', 'reference', 'context', 'gap', 'clock', 'telemetry gap', 'te
         const previous = memory.encode({ ...observation, capturedAt: 1200, measuredAt: 1100 });
         const next = { ...observation, capturedAt: 1400, measuredAt: 1400 };
         if (boundary === 'session') next.session = 'new-session';
-        if (boundary === 'reference') next.reference = { ...observation.reference };
+        if (boundary === 'centerline') next.centerlineKey = 'updated';
         if (boundary === 'context') next.context = { ...observation.context, car: 'different' };
         if (boundary === 'gap') next.capturedAt = 2701;
         if (boundary === 'clock') next.capturedAt = 1100;

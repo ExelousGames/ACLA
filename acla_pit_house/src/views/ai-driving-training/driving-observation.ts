@@ -1,10 +1,7 @@
 import { ACC_STATUS } from 'data/live-analysis/live-map-data';
 import type { LiveTelemetrySnapshot } from 'views/live-session/live-telemetry-store';
-import { DEFAULT_DRIVING_CONFIG, drivingFeatureEncoding, drivingFeatureSizes } from './driving-model-config';
+import { DEFAULT_DRIVING_CONFIG, drivingFeatureEncoding } from './driving-model-config';
 import { DRIVING_REWARD, steeringPedalRate } from './driving-reward-settings';
-import type { TopLapReferenceEntry } from 'services/topLapReferenceService';
-import { selectLiveMapReference } from 'views/live-session/live-map-reference';
-import { DrivingReference, inspectDrivingReference, normalizedAggression, referenceSpeedAt } from './driving-reference';
 import { isDrivingVisionFrame, sameDrivingVisionLabels, type DrivingVisionFrame } from './driving-vision-frame';
 import { detectDrivingImpact, DrivingImpact, ImpactSample, IMPACT_PENALTY_WEIGHT } from './driving-impact';
 import type { CircuitMapDto } from 'views/circuit-maps/circuit-map-types';
@@ -43,15 +40,16 @@ export interface DrivingObservation {
     featureEncoding: string;
     features: number[];
     vision: DrivingVisionFrame;
-    centerlineAvailable?: boolean;
+    /** Map revision for episode boundaries, separate from the model features. */
+    centerlineKey: string;
     /** Lap progress for reward and replay bookkeeping when supplied. */
     normalizedPosition: number | null;
     speed: number;
-    /** Adapter-local X/Y/Z velocity in m/s: ACC right/forward/up; iRacing right/up/forward. */
+    /** Adapter-local X/Y/Z velocity in m/s. AC and ACC use right/forward/up, iRacing uses right/up/forward. */
     localVelocity: [number, number, number];
     /** Adapter XYZ acceleration in g, preserving source signs and gravity contribution. */
     gForce: [number, number, number];
-    /** Signed yaw rate in rad/s: ACC adapter-local Z; iRacing adapter-local Y. */
+    /** Signed yaw rate in rad/s. AC and ACC use adapter-local Z, iRacing uses adapter-local Y. */
     yawRate: number;
     /** Forward gears start at 1; neutral is 0 and reverse is -1. */
     gear: number;
@@ -59,10 +57,8 @@ export interface DrivingObservation {
     gearAvailable?: boolean;
     rpm: number;
     controls: ControllerAction;
-    reference: DrivingReference;
     /** Driving caution, stored as the percentage of the full steering and pedal penalty. */
     aggression: number;
-    referenceSpeed: number | null;
     offTrack: boolean | null;
 }
 export type DrivingTelemetrySample = Pick<DrivingObservation, 'measuredAt' | 'session' | 'context' | 'normalizedPosition'
@@ -90,7 +86,7 @@ export type ObservationResult = ObservationReading<DrivingObservation> & {
 export type LiveDrivingHistoryCapture = DrivingHistoryCapture & Pick<DrivingObservation, 'normalizedPosition'>;
 export type ObservationMetadataResult = ObservationReading<DrivingObservationMetadata>;
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
-const lapProgress = (value: unknown): number | null => finite(value) && value >= 0 && value <= 1 ? value : null;
+export const lapProgress = (value: unknown): number | null => finite(value) && value >= 0 && value <= 1 ? value : null;
 const gearAvailable = (gear: number | undefined): boolean => gear !== undefined && Number.isInteger(gear) && gear >= 0;
 
 // A deterministic encoding preserves categorical inputs across saved policies.
@@ -101,9 +97,8 @@ function category(value: string, bits: number): number[] {
 }
 
 export function readDrivingObservation(live: LiveTelemetrySnapshot, frame: DrivingVisionObservationFrame | null,
-    referenceLap: TopLapReferenceEntry | null, aggression = DEFAULT_DRIVING_CONFIG.aggression, now = Date.now(), config = DEFAULT_DRIVING_CONFIG,
-    circuitMap: CircuitMapDto | null = null): ObservationResult {
-    const result = readDrivingObservationMetadata(live, frame, referenceLap, aggression, now, config, circuitMap);
+    circuitMap: CircuitMapDto | null, aggression = DEFAULT_DRIVING_CONFIG.aggression, now = Date.now(), config = DEFAULT_DRIVING_CONFIG): ObservationResult {
+    const result = readDrivingObservationMetadata(live, frame, circuitMap, aggression, now, config);
     if (!result.observation) return result;
     if (frame?.visionError) return { error: frame.visionError, telemetry: result.telemetry };
     if (!frame?.vision) return { error: 'Waiting for segmentation and relative depth from the same capture.',
@@ -117,10 +112,9 @@ export function readDrivingObservation(live: LiveTelemetrySnapshot, frame: Drivi
 
 /** Read paired observation metadata independently of the vision features. */
 export function readDrivingObservationMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisionObservationFrame, 'capturedAt' | 'telemetry'> | null,
-    referenceLap: TopLapReferenceEntry | null, aggression = DEFAULT_DRIVING_CONFIG.aggression, now = Date.now(), config = DEFAULT_DRIVING_CONFIG,
-    circuitMap: CircuitMapDto | null = null): ObservationMetadataResult {
+    circuitMap: CircuitMapDto | null, aggression = DEFAULT_DRIVING_CONFIG.aggression, now = Date.now(), config = DEFAULT_DRIVING_CONFIG): ObservationMetadataResult {
     const telemetry = readDrivingTelemetry(live, now);
-    return { ...readPairedMetadata(live, frame, referenceLap, aggression, now, config, circuitMap),
+    return { ...readPairedMetadata(live, frame, circuitMap, aggression, now, config),
         ...(telemetry && { telemetry }) };
 }
 
@@ -146,8 +140,7 @@ export function readDrivingTelemetry(live: LiveTelemetrySnapshot, now = Date.now
 }
 
 function readPairedMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisionObservationFrame, 'capturedAt' | 'telemetry'> | null,
-    referenceLap: TopLapReferenceEntry | null, aggression: number, now: number, config: typeof DEFAULT_DRIVING_CONFIG,
-    circuitMap: CircuitMapDto | null): ObservationMetadataResult {
+    circuitMap: CircuitMapDto | null, aggression: number, now: number, config: typeof DEFAULT_DRIVING_CONFIG): ObservationMetadataResult {
     const o = config.observation;
     if (live.telemetryStatus !== ACC_STATUS.ACC_LIVE) return { error: 'Waiting for fresh, running live telemetry.' };
     if (!finite(live.receivedAt) || now < live.receivedAt) {
@@ -169,7 +162,7 @@ function readPairedMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisi
     const sample = paired.currentTelemetry;
     const game = paired.game, car = sample.Static_car_model, map = sample.Static_track;
     if (!game || !car || !map) return { error: 'Game, car and map are required.' };
-    // Preserve adapter XYZ order and signs. ACC has already swapped Y/Z at capture.
+    // Preserve adapter XYZ order and signs. AC and ACC have already swapped Y/Z at capture.
     const velocity = [sample.Physics_local_velocity_x, sample.Physics_local_velocity_y, sample.Physics_local_velocity_z];
     const gForce = [sample.Physics_g_force_x, sample.Physics_g_force_y, sample.Physics_g_force_z];
     const yawRate = game === 'iracing' ? sample.Physics_local_angular_vel_y : sample.Physics_local_angular_vel_z;
@@ -184,31 +177,23 @@ function readPairedMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisi
     }
     if (speed! < 0 || controls[0]! < 0 || controls[0]! > 1
         || controls[1]! < 0 || controls[1]! > 1 || Math.abs(controls[2]!) > 1) return { error: 'Telemetry inputs are outside their valid ranges.' };
-    if (referenceLap && !selectLiveMapReference([referenceLap], game, map, car, sample.Graphics_track_grip_status)) {
-        return { error: 'Live Map reference lap does not match the current game, car or circuit. Load a matching reference lap in Live Session.' };
-    }
-    const prepared = inspectDrivingReference(referenceLap, circuitMap);
-    if (!prepared.reference) return { error: prepared.error };
-    const reference = prepared.reference;
     if (!finite(aggression) || aggression < 0 || aggression > 100) return { error: 'Driving caution must be between 0 and 100.' };
-    const referenceSpeed = position === null ? null : referenceSpeedAt(reference, position);
-    // A cyclic encoding keeps the lap boundary continuous. A zero pair means progress is unavailable.
-    const lapAngle = position === null ? null : (position % 1) * 2 * Math.PI;
+    if (position === null) return { error: 'Lap position is required to sample the circuit centerline.' };
+    const centerline = drivingCenterlineInput(circuitMap, game, map, position, config);
+    if (!circuitMap || !centerline) return { error: 'A matching circuit map with a usable centerline is required.' };
+    // A cyclic encoding keeps the lap boundary continuous.
+    const lapAngle = (position % 1) * 2 * Math.PI;
     const action = { throttle: controls[0]!, brake: controls[1]!, steering: controls[2]! };
-    const sizes = drivingFeatureSizes(config);
-    const centerline = position === null || !o.features.includes('centerline') ? null
-        : drivingCenterlineInput(circuitMap, game, map, position, config);
     const groups: Record<string, number[]> = {
         localVelocity: (velocity as number[]).map((v) => clamp(v / o.velocityScale)), speed: [clamp(speed! / o.speedScale, 0, 1)],
         game: category(game, o.categoryBits), car: category(car, o.categoryBits), map: category(map, o.categoryBits),
-        position: lapAngle === null ? [0, 0] : [Math.sin(lapAngle), Math.cos(lapAngle)],
+        position: [Math.sin(lapAngle), Math.cos(lapAngle)],
         controls: controls as number[],
         gear: [clamp((gear - 1) / o.gearScale)], rpm: [clamp(rpm / o.rpmScale, 0, 1)], yawRate: [clamp(yawRate! / o.yawRateScale)],
         gForce: (gForce as number[]).map((v) => clamp(v / o.gForceScale)),
         vision: [],
-        centerline: centerline ?? new Array<number>(sizes.centerline).fill(0),
-        aggression: [normalizedAggression(aggression)],
-        referenceSpeed: [referenceSpeed === null ? 0 : clamp(referenceSpeed / o.speedScale, 0, 1)],
+        centerline,
+        aggression: [(aggression - 50) / 50],
     };
     return { observation: {
         capturedAt: frame.capturedAt,
@@ -217,12 +202,12 @@ function readPairedMetadata(live: LiveTelemetrySnapshot, frame: Pick<DrivingVisi
         context: { game, car, map },
         featureEncoding: drivingFeatureEncoding(config),
         features: o.features.flatMap((name) => groups[name]),
-        centerlineAvailable: centerline !== null,
+        centerlineKey: JSON.stringify([circuitMap.id, circuitMap.updated_at]),
         normalizedPosition: position,
         speed: speed!, gear: gear - 1, gearAvailable: gearAvailable(sample.Physics_gear), rpm, controls: action,
         localVelocity: velocity as [number, number, number], yawRate: yawRate!,
         gForce: gForce as [number, number, number],
-        reference, aggression, referenceSpeed,
+        aggression,
         offTrack: detectDrivingOffTrack(game, sample, circuitMap),
     } };
 }
@@ -259,7 +244,7 @@ export function drivingReward(previous: DrivingObservationMetadata, current: Dri
     if (positionChange < -0.5) positionChange += 1;
     if (positionChange > 0.5) positionChange -= 1;
     if (Math.abs(positionChange) > config.runtime.maxPositionJump) throw new Error('Lap position jumped. Reposition the car and start a new episode.');
-    if (previous.reference !== current.reference) throw new Error('Live Map reference changed. Start a new episode.');
+    if (previous.centerlineKey !== current.centerlineKey) throw new Error('Circuit centerline changed. Start a new episode.');
     const currentSpeed = signedSpeed(current);
     const movingForward = currentSpeed > 0 && positionChange > 0;
     const forwardProgress = movingForward ? Math.min(positionChange, r.progressLimit) : 0;

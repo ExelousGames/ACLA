@@ -12,7 +12,7 @@
     "initialOutputWeightScale": 0.01
   },
   "observation": {
-    "features": ["localVelocity", "speed", "game", "car", "map", "position", "controls", "gear", "rpm", "yawRate", "gForce", "vision", "centerline", "aggression", "referenceSpeed"],
+    "features": ["localVelocity", "speed", "game", "car", "map", "position", "controls", "gear", "rpm", "yawRate", "gForce", "vision", "centerline", "aggression"],
     "velocityFrame": "adapter-local-xyz",
     "rotation": "signed-game-yaw-radians-per-second",
     "categoryEncoding": "fnv1a-bits",
@@ -64,7 +64,7 @@
     "gradientNormLimit": 1,
     "weightLimit": 5
   },
-  "recordedSuccessPercent": 50,
+  "recordedRankWeights": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
   "recordedBatchSize": 8,
   "recordedGpuBatchSize": 1,
   "recordedEpochCount": 10,

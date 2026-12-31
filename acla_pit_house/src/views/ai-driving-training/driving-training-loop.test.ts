@@ -429,8 +429,8 @@ it('reuses saved weights in a new game, car and map after stopping', async () =>
     const fixture = trainingFixture(2000);
     const live = { ...fixture.live, game: 'iracing' as const, currentTelemetry: { ...fixture.live.currentTelemetry,
         Static_car_model: 'MX5', Static_track: 'spa' } };
-    const lap = { ...fixture.referenceLap, game: 'iracing', car: 'MX5', track: 'spa' };
-    const input = readDrivingObservation(live, { ...fixture.vision, telemetry: live }, lap, 50, 2000, run.policy.configuration, circuitMapFixture(lap));
+    const circuitMap = { ...fixture.circuitMap, game: 'iracing' as const, source_track_key: 'spa' };
+    const input = readDrivingObservation(live, { ...fixture.vision, telemetry: live }, circuitMap, 50, 2000, run.policy.configuration);
     expect(input.error).toBeUndefined();
     run.input(input, 2000);
     await run.loop.start(run.policy); await flush();
@@ -499,7 +499,7 @@ it.each([
 
 it('keeps the full plan through delayed pairs and joins its replacement at the due step', async () => {
     const run = setup();
-    const { observation, live, vision, referenceLap, circuitMap } = run.fixture;
+    const { observation, live, vision, circuitMap } = run.fixture;
     const first = await plannedDecision(run), replacement = await plannedDecision(run, -1);
     replacement.forecastLeadMs = 100;
     let finish!: (decision: PolicyDecision) => void;
@@ -517,7 +517,7 @@ it('keeps the full plan through delayed pairs and joins its replacement at the d
     const tick = async (capturedAt: number, now: number) => {
         const telemetry = { ...live, receivedAt: capturedAt };
         const input = readDrivingObservation(telemetry, { ...vision, capturedAt, telemetry },
-            referenceLap, 50, now, run.policy.configuration, circuitMap);
+            circuitMap, 50, now, run.policy.configuration);
         expect(input.error).toBeUndefined();
         if (capturedAt > last.capturedAt) {
             history.shift();
@@ -769,10 +769,10 @@ it('plans drive direction and keeps measured gear for MPC', async () => {
 
 it('uses capture-time telemetry for MPC and the latest gear for controller output', async () => {
     const run = setup();
-    const { live, vision, referenceLap, circuitMap, observation } = run.fixture;
+    const { live, vision, circuitMap, observation } = run.fixture;
     const latest = { ...live, receivedAt: 3000, currentTelemetry: { ...live.currentTelemetry,
         Physics_speed_kmh: 150, Physics_gear: 2 } };
-    const input = readDrivingObservation(latest, vision, referenceLap, 50, 3000, run.policy.configuration, circuitMap);
+    const input = readDrivingObservation(latest, vision, circuitMap, 50, 3000, run.policy.configuration);
     const decision = await plannedDecision(run);
     decision.mpcPlan = true;
     decision.plan = decision.plan.map(point => ({ ...point, means: [Math.atanh(0.1), 0],
@@ -2076,7 +2076,7 @@ it('collects delayed AI observations across repeated handoffs', async () => {
         const paired = { ...run.fixture.live, receivedAt: capturedAt, sampleIndex: capturedAt,
             currentTelemetry: { ...run.fixture.live.currentTelemetry, Physics_speed_kmh: 100 + capturedAt / 1000 } };
         const input = readDrivingObservation({ ...paired, receivedAt: time },
-            { ...run.fixture.vision, capturedAt, telemetry: paired }, run.fixture.referenceLap, 50, time, undefined, circuitMapFixture(run.fixture.referenceLap));
+            { ...run.fixture.vision, capturedAt, telemetry: paired }, run.fixture.circuitMap, 50, time);
         expect(input.error).toBeUndefined();
         run.input(input, time);
         jest.advanceTimersByTime(50); await flush();
@@ -2134,7 +2134,7 @@ it.each([1500, 1501])('only skips a fresh transition beyond the 1.5-second limit
 });
 
 it.each((['ai', 'manual'] as const).flatMap((source) =>
-    ['session', 'reference', 'telemetry', 'capture', 'range', 'camera', 'context', 'features'].map((fault) => ({ source, fault }))))(
+    ['session', 'centerline', 'telemetry', 'capture', 'range', 'camera', 'context', 'features'].map((fault) => ({ source, fault }))))(
     'preserves $fault validation across a long gap under $source control', async ({ source, fault }) => {
     const run = setup(true);
     run.policy = new DrivingPolicy(run.fixture.observation.context, run.fixture.observation.features.length, () => 0.1);
@@ -2144,7 +2144,7 @@ it.each((['ai', 'manual'] as const).flatMap((source) =>
     run.input({ observation: { ...run.fixture.observation, capturedAt: 1100 } }, 1100);
     jest.advanceTimersByTime(50); await flush();
     const before = (await run.policy.checkpointAsync());
-    const next = trainingFixture(2800, 50, fault === 'reference' ? undefined : run.fixture.referenceLap);
+    const next = trainingFixture(2800, 50, fault === 'centerline' ? { ...circuitMapFixture(), id: 'different' } : run.fixture.circuitMap);
     if (fault === 'session') {
         next.live.sessionGeneration++;
         next.vision.telemetry!.sessionGeneration++;
@@ -2154,7 +2154,7 @@ it.each((['ai', 'manual'] as const).flatMap((source) =>
     if (fault === 'range') next.vision.telemetry = { ...next.vision.telemetry!,
         currentTelemetry: { ...next.vision.telemetry!.currentTelemetry, Physics_gas: 2 } };
     if (fault === 'camera') delete next.vision.vision;
-    const input = readDrivingObservation(next.live, next.vision, next.referenceLap, 50, 2800, undefined, circuitMapFixture(next.referenceLap));
+    const input = readDrivingObservation(next.live, next.vision, next.circuitMap, 50, 2800);
     if (fault === 'context') input.observation!.context = { ...input.observation!.context, car: 'different' };
     if (fault === 'features') input.observation!.features[0] = NaN;
     run.input(input, 2800);
@@ -2165,7 +2165,7 @@ it.each((['ai', 'manual'] as const).flatMap((source) =>
     expect(run.loop.state.status).toContain(source === 'ai' ? 'retrying' : 'learning off');
     expect(run.controller.apply).toHaveBeenLastCalledWith(expectedAction);
     expect(() => run.loop.setControlSource('ai')).toThrow();
-    expect(run.loop.state.status).toMatch(/session changed|reference changed|changed during this episode|fresh, running live telemetry|fresh Track Vision|valid ranges|segmentation and (relative )?depth|vision observation|matching model inputs|Invalid policy observation/);
+    expect(run.loop.state.status).toMatch(/session changed|centerline changed|changed during this episode|fresh, running live telemetry|fresh Track Vision|valid ranges|segmentation and (relative )?depth|vision observation|matching model inputs|Invalid policy observation/);
     run.input({ observation: { ...run.fixture.observation, capturedAt: 3000 } }, 3000);
     jest.advanceTimersByTime(50); await flush();
     expect(run.loop.state).toMatchObject({ mode: 'evaluation', source });
@@ -2495,12 +2495,12 @@ it('does not resume after Stop races with an in-flight controller acknowledgemen
 
 it('starts and continues without position-model output', async () => {
     const run = setup();
-    const { referenceLap } = run.fixture;
+    const { circuitMap } = run.fixture;
     const observationAt = (capturedAt: number) => {
-        const { live, vision } = trainingFixture(capturedAt, 50, referenceLap);
+        const { live, vision } = trainingFixture(capturedAt, 50, circuitMap);
         live.currentTelemetry.Graphics_normalized_car_position = 0.25 + (capturedAt - 1000) / 100000;
         delete vision.position;
-        return readDrivingObservation(live, vision, referenceLap, 50, capturedAt, undefined, circuitMapFixture(referenceLap));
+        return readDrivingObservation(live, vision, circuitMap, 50, capturedAt);
     };
     run.input(observationAt(1000), 1000);
     await run.loop.start(run.policy); await flush();
@@ -2661,12 +2661,12 @@ it('does not send another action when Stop races with a paddle release', async (
 
 it('uses the action’s original penalty percentage when moving from aggressive to cautious', async () => {
     const run = setup();
-    const { observation, referenceLap, circuitMap } = run.fixture;
+    const { observation, circuitMap } = run.fixture;
     const withAggression = (aggression: number, capturedAt: number, position: number) => {
-        const { live, vision } = trainingFixture(capturedAt, aggression, referenceLap);
+        const { live, vision } = trainingFixture(capturedAt, aggression, circuitMap);
         Object.assign(live.currentTelemetry, { Graphics_normalized_car_position: position,
             Physics_gas: 0, Physics_brake: 1, Physics_steer_angle: -0.5 });
-        return readDrivingObservation(live, vision, referenceLap, aggression, capturedAt, undefined, circuitMap).observation!;
+        return readDrivingObservation(live, vision, circuitMap, aggression, capturedAt).observation!;
     };
     run.policy = new DrivingPolicy(observation.context, observation.features.length, () => 0.1);
     const before = (await run.policy.checkpointAsync());
@@ -2688,7 +2688,7 @@ it('uses the action’s original penalty percentage when moving from aggressive 
     run.input({ observation: next }, 1200);
     jest.advanceTimersByTime(100); await flush();
     expect(run.loop.state.reward!.steeringPedal).toBe(0);
-    expect(next.features.slice(-2)).toEqual([1, next.referenceSpeed! / 360]);
+    expect(next.features.slice(-1)).toEqual([1]);
     expect(decide).toHaveBeenLastCalledWith(new DrivingMemory().encode(next, recentHistory(next)), false,
         expect.anything(), { throttleLimited: false, currentGear: observation.gear });
     expect(learn).not.toHaveBeenCalled();
@@ -2703,18 +2703,20 @@ it('uses the action’s original penalty percentage when moving from aggressive 
     expect(run.controller.apply).toHaveBeenLastCalledWith(NEUTRAL);
 });
 
-it('continues AI inference across a missing lap position and the following valid sample', async () => {
+it('holds neutral without lap progress and resumes inference once the centerline can be sampled', async () => {
     const run = setup();
     const decide = jest.spyOn(run.policy, 'decideAsync');
     await run.loop.start(run.policy); await flush();
-    const observation = { ...run.fixture.observation, controls: { steering: 0.5, throttle: 0.8, brake: 0 } };
-    run.input({ observation: { ...observation, capturedAt: 1200, normalizedPosition: null, referenceSpeed: null } }, 1200);
+    const { live, vision, circuitMap } = trainingFixture(1200);
+    vision.telemetry = { ...live, currentTelemetry: { ...live.currentTelemetry, Graphics_normalized_car_position: undefined } };
+    run.input(readDrivingObservation(live, vision, circuitMap, 50, 1200), 1200);
     jest.advanceTimersByTime(100); await flush();
-    expect(run.loop.state).toMatchObject({ source: 'ai', reward: { progress: 0, steeringPedal: expect.closeTo(-0.04) } });
-    run.input({ observation: { ...observation, capturedAt: 1400, normalizedPosition: 0.75 } }, 1400);
+    expect(run.loop.state).toMatchObject({ source: 'ai', reward: null, action: NEUTRAL });
+    expect(decide).toHaveBeenCalledTimes(1);
+    run.input({ observation: trainingFixture(1400, 50, circuitMap).observation }, 1400);
     jest.advanceTimersByTime(100); await flush();
-    expect(run.loop.state).toMatchObject({ source: 'ai', reward: { progress: 0, steeringPedal: expect.closeTo(-0.04) } });
-    expect(decide).toHaveBeenCalledTimes(3);
+    expect(run.loop.state).toMatchObject({ source: 'ai', reward: null });
+    expect(decide).toHaveBeenCalledTimes(2);
     await run.loop.stop();
 });
 
@@ -2734,26 +2736,28 @@ it('waits for both the image and measured pedals to follow acknowledgement', asy
     await run.loop.stop();
 });
 
-it('waits with neutral controls on a reference change before reusing an image', async () => {
+it('waits with neutral controls on a centerline change before reusing an image', async () => {
     const run = setup();
     run.loop.start(run.policy); await flush();
-    run.input({ observation: { ...run.fixture.observation, reference: trainingFixture().observation.reference } }, 1000);
+    const changed = trainingFixture(1000, 50, { ...run.fixture.circuitMap, id: 'different' });
+    run.input({ observation: { ...run.fixture.observation, centerlineKey: changed.observation.centerlineKey } }, 1000);
     jest.advanceTimersByTime(100); await flush();
     expect(run.loop.state).toMatchObject({ mode: 'evaluation', action: NEUTRAL });
-    expect(run.loop.state.status).toMatch(/reference changed/);
+    expect(run.loop.state.status).toMatch(/centerline changed/);
     expect(run.controller.apply).toHaveBeenLastCalledWith(NEUTRAL);
     expect(run.policy.steps).toBe(0);
     await run.loop.stop();
 });
 
-it('blocks starting but waits during an active episode when reference data is unavailable', async () => {
+it('blocks starting but waits during an active episode when the centerline is unavailable', async () => {
     const run = setup();
-    run.input({ error: 'Live Map needs a reference lap with usable raw XYZ coordinates, normalized positions, throttle and brake.' }, 1000);
-    await expect(run.loop.start(run.policy)).rejects.toThrow(/reference lap/);
+    const missing = readDrivingObservation(run.fixture.live, run.fixture.vision, null, 50, 1000);
+    run.input(missing, 1000);
+    await expect(run.loop.start(run.policy)).rejects.toThrow(/centerline/i);
     expect(run.controller.apply).not.toHaveBeenCalled();
     run.input({ observation: run.fixture.observation }, 1000);
     run.loop.start(run.policy); await flush();
-    run.input({ error: 'Live Map has no reference lap selected.' }, 1200);
+    run.input(missing, 1200);
     jest.advanceTimersByTime(100); await flush();
     expect(run.loop.state.mode).toBe('evaluation');
     expect(run.loop.state.status).toContain('retrying');

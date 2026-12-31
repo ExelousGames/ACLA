@@ -46,6 +46,10 @@ function copyPhysics(sample, physics) {
   copyFields(sample, 'Physics', physics, physicsFields, {
     pitLimiterOn: 'pit_limiter_on', autoShifterOn: 'autoshifter_on', isAIControlled: 'is_ai_controlled',
   });
+  const tyresOut = physics.numberOfTyresOut;
+  if (Number.isInteger(tyresOut) && tyresOut >= 0 && tyresOut <= 4) {
+    sample.Physics_number_of_tyres_out = tyresOut;
+  }
   const components = (values, fields) => {
     if (values == null) return;
     if (!Array.isArray(values) || values.length !== fields.length) {

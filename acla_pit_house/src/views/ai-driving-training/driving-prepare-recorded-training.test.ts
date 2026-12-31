@@ -1,7 +1,6 @@
 import { cloneConfig } from './driving-model-config';
 import { drivingReward, type DrivingObservationMetadata } from './driving-observation';
 import { prepareRecordedTraining } from './driving-prepare-recorded-training';
-import * as observationModule from './driving-observation';
 import { readPreparedRecordedInput, type PreparedRecordedSamples } from './driving-prepared-samples';
 import type { RecordedEpochPartition } from './driving-recorded-epochs';
 import { archiveRecordedVisionFrame } from './driving-recorded-input-archive';
@@ -25,10 +24,10 @@ function nativeCaptures() {
     for (let index = 0; index < 16; index++) {
         const at = index * 25;
         const historyOnly = index % 4 !== 3;
-        const { session, context, reference } = observation;
+        const { session, context, centerlineKey } = observation;
         const features = observation.features.slice();
         features[3] = index / 16;
-        const history = { capturedAt: at, measuredAt: at, session, context, reference, features };
+        const history = { capturedAt: at, measuredAt: at, session, context, centerlineKey, features };
         prepared.frames.push({ recordingId: 'recording', sourceId: 'source', clipId: 'corner', telemetryIndex: 100 + index,
             videoSeconds: at / 1000, startsRange: index === 0, historyOnly, vision: archived,
             ...(historyOnly ? { history } : { observation: { ...observation, ...history,
@@ -48,7 +47,7 @@ it('scores only recorded driving regardless of outcome', () => {
     expect(neutral.reward).toBeCloseTo(first + 0.8 * second.total);
     expect(neutral.discount).toBe(0);
     for (const outcome of ['success', 'failed'] as const) {
-        frames.forEach(frame => { frame.clipOutcome = outcome; });
+        frames.forEach(frame => Object.assign(frame, { clipOutcome: outcome }));
         expect(train()).toStrictEqual(neutral);
     }
 });
@@ -188,29 +187,73 @@ function controls(index: number, release: number): Pick<DrivingObservationMetada
     return { controls: { brake, throttle: index > release ? 0.5 : 0, steering: index <= 20 ? index / 40 : (HORIZON - index) / 62 } };
 }
 
-it('aligns all measured imitation steps without scoring rewards', () => {
+it('ranks the same measured full plans and prefixes for imitation and reinforcement learning, excluding validation', () => {
     const { add, prepared, config, consecutive, train } = fixture();
     add('complete', index => controls(index, 21));
     const gap = add('gap', index => controls(index, 32));
     consecutive.delete(gap.input.frame + HORIZON - 1);
     add('held-out', index => controls(index, 21), { partition: 'validation' });
-    prepared.frames.forEach(frame => { frame.clipOutcome = 'success'; });
-    const expected = train().map(({ input, plan }) => ({ input, plan }));
-    const reward = jest.spyOn(observationModule, 'drivingReward');
-    try {
-        const demonstrations = prepareRecordedTraining(prepared, config, consecutive, 'direct-imitation');
-        expect(demonstrations.map(sample => sample.plan.length)).toEqual([51, 49]);
-        expect(demonstrations).toEqual(expected);
-        expect(reward).not.toHaveBeenCalled();
-    } finally { reward.mockRestore(); }
+    const expected = train().map(({ reward, discount, stepRewards, stepDiscounts, ...sample }) => sample);
+    const demonstrations = prepareRecordedTraining(prepared, config, consecutive, 'direct-imitation');
+    expect(demonstrations.map(sample => sample.plan.length)).toEqual([51, 49]);
+    expect(demonstrations).toEqual(expected);
+    expect(demonstrations.map(sample => sample.rank).sort((a, b) => a - b)).toEqual([1, 10]);
 });
 
-it.each(['qr-sac', 'iql'] as const)('ignores speed gaps through the final %s plan step', method => {
+it('ranks equal totals by rising rewards and falling penalties over the full telemetry clock', () => {
+    const { add, train } = fixture();
+    for (const late of [true, false]) {
+        add('reward ' + late, i => ({ normalizedPosition: (late ? Math.max(0, i - 26) : Math.min(i, 25)) / 1000 }),
+            { clipLabel: 'Straight' });
+        add('penalty ' + late, i => ({ normalizedPosition: null, offTrack: late ? i > 26 : i <= 25 }),
+            { clipLabel: 'Hairpin' });
+    }
+    const [rising, deteriorating, falling, recovering] = train();
+    const sum = (values: readonly number[]) => values.reduce((a, b) => a + b, 0);
+    expect(sum(rising.stepRewards)).toBeCloseTo(sum(falling.stepRewards));
+    expect(sum(deteriorating.stepRewards)).toBeCloseTo(sum(recovering.stepRewards));
+    expect([rising.rank, falling.rank, deteriorating.rank, recovering.rank]).toEqual([10, 1, 1, 10]);
+});
+
+it('uses intermediate measurements and the last step for ranking before applying any weights', () => {
+    const { add, train, config } = fixture();
+    config.recordedSamplingWeights.Warmup = 0;
+    for (const hit of [20, HORIZON, -1]) {
+        const sample = add('penalty at ' + hit, i => ({ offTrack: i === hit }), { clipLabel: 'Warmup' });
+        sample.targets = [{ step: 0, frame: sample.input.frame + 1 }, { step: 1, frame: sample.input.frame + HORIZON }];
+    }
+    expect(train().map(sample => sample.rank)).toEqual([5, 1, 10]);
+});
+
+it('uses telemetry seconds for rate and gives the same score when a constant rate is sampled unevenly', () => {
+    const { add, config, train } = fixture();
+    config.learning.discount = 1;
+    for (const [name, times] of [['even', [0, 100, 200]], ['uneven', [0, 25, 200]], ['faster', [0, 50, 100]]] as const) {
+        const sample = add(name, i => ({ measuredAt: times[i] ?? i * 100, normalizedPosition: null, offTrack: i > 0 }));
+        sample.targets.length = 2;
+    }
+    const [even, uneven, faster] = train();
+    expect(even.score).toBeCloseTo(even.reward + even.reward / 0.2);
+    expect(uneven.score).toBe(even.score);
+    expect(faster.score).toBeCloseTo(faster.reward + faster.reward / 0.1);
+});
+
+it('scores control penalties separately from discounted critic targets', () => {
+    const { add, train, config } = fixture();
+    for (const steer of [0.9, 0]) add('steer ' + steer, () => ({ controls: { steering: steer, brake: 0, throttle: 1 } }));
+    const [costly, smooth] = train();
+    expect(costly.reward).toBe(smooth.reward);
+    expect([costly.rank, smooth.rank]).toEqual([1, 10]);
+    config.learning.discount = 0.5;
+    expect(train().map(sample => sample.score)).toEqual([costly.score, smooth.score]);
+});
+
+it.each(['qr-sac', 'iql'] as const)('scores steady progress through the final %s plan step despite speed changes', method => {
     const { add, prepared, config, consecutive } = fixture();
     config.learning.discount = 1;
     // Each interval advances 0.001 lap at 0.01 lap/s, earning half of the distance bonus.
     const progress = 0.25 * 100 * 0.001 * 0.5;
-    // The reference stays at 80 km/h. After 3 seconds the speed rises by 1 km/h every 100 ms.
+    // After 3 seconds the speed rises by 1 km/h every 100 ms.
     add('late acceleration', index => {
         const speed = 80 + Math.max(0, index - 30);
         return { normalizedPosition: 0.4 + index / 1000, speed, localVelocity: [0, speed / 3.6, 0], offTrack: null };
@@ -221,7 +264,7 @@ it.each(['qr-sac', 'iql'] as const)('ignores speed gaps through the final %s pla
     expect(sample.reward).toBeCloseTo(HORIZON * progress, 8);
 });
 
-it.each(['qr-sac', 'iql'] as const)('rewards on-track progress below reference speed throughout a %s plan', method => {
+it.each(['qr-sac', 'iql'] as const)('rewards on-track progress at 60 km/h throughout a %s plan', method => {
     const { add, prepared, config, consecutive } = fixture();
     config.learning.discount = 1;
     add('on track', index => ({
@@ -279,15 +322,16 @@ it('keeps measured prefixes and stops at telemetry gaps, missing directions or t
     consecutive.delete(gap.input.frame + HORIZON - 1);
     add('validation', index => controls(index, 21), { partition: 'validation' });
     add('missing gear', index => ({ ...controls(index, 21), gearAvailable: index !== HORIZON }));
+    add('centerline update', index => ({ ...controls(index, 21), centerlineKey: index < HORIZON ? 'old-map' : 'new-map' }));
     const learned = train();
-    expect(learned.map(({ plan }) => plan.length)).toEqual([51, 50, 49, 50]);
+    expect(learned.map(({ plan }) => plan.length)).toEqual([51, 50, 49, 50, 50]);
     const [maneuver] = learned;
     expect(maneuver.input).toEqual(kept.input);
     expect(maneuver.plan.slice(4, 8).map(({ action }) => action.gear)).toEqual([1, 1, 1, 1]);
 });
 
 it('keeps training features and complete plan targets identical when only car XYZ changes', () => {
-    const { live, circuitMap, referenceLap, observation } = trainingFixture();
+    const { live, circuitMap, observation } = trainingFixture();
     function collect(x: number, y: number, z: number) {
         const { add, config, prepared, train } = fixture();
         const offsets = [21, 32];
@@ -301,10 +345,10 @@ it('keeps training features and complete plan targets identical when only car XY
                     Physics_local_velocity_y: speed, Physics_speed_kmh: speed * 3.6, Physics_gas: command.throttle,
                     Physics_brake: command.brake, Physics_steer_angle: command.steering });
             }).join('\n'), 'acc');
-            add(session.id, index => readRecordedDrivingObservation(session, session.rows[index], observation.vision, referenceLap,
-                config.aggression, config, circuitMap, { requireVision: false }).observation!);
+            add(session.id, index => readRecordedDrivingObservation(session, session.rows[index], observation.vision, circuitMap,
+                config.aggression, config, { requireVision: false }).observation!);
         }
-        return train().map(({ input, ...maneuver }) => ({ ...maneuver, features: prepared.frames[input.frame].observation!.features }));
+        return train().map(({ input, clipId, ...maneuver }) => ({ ...maneuver, features: prepared.frames[input.frame].observation!.features }));
     }
     const original = collect(1, 2, 3);
     expect(original).toHaveLength(2);

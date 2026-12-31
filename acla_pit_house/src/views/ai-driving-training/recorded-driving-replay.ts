@@ -28,7 +28,7 @@ interface RecordedEpochOptions {
 
 export function isConsecutiveRecordedObservation(previous: DrivingObservationMetadata, current: DrivingObservationMetadata,
     config: DrivingModelConfig): boolean {
-    return current.session === previous.session && current.reference === previous.reference
+    return current.session === previous.session && current.centerlineKey === previous.centerlineKey
         && isConsecutiveRecordedTiming(previous, current, config);
 }
 
@@ -81,7 +81,7 @@ export function interpolateRecordedTrainingTargets(from: TrainingTarget, to: Tra
     const start = from.sampleSeconds, end = to.sampleSeconds;
     if (start === undefined || end === undefined || end - start <= RECORDED_SAMPLE_STRIDE_SECONDS + SAMPLE_TIME_TOLERANCE_SECONDS) return [];
     const a = from.observation, b = to.observation;
-    if (a.session !== b.session || a.reference !== b.reference || !validRecordedTransition(a, b, config)
+    if (a.session !== b.session || a.centerlineKey !== b.centerlineKey || !validRecordedTransition(a, b, config)
         || a.gearAvailable === false || b.gearAvailable === false) return null;
 
     const targets: TrainingTarget[] = [];
@@ -108,8 +108,8 @@ export function interpolateRecordedTrainingTargets(from: TrainingTarget, to: Tra
             if (normalizedPosition >= 1) normalizedPosition--;
         }
         targets.push({ sampleSeconds, observation: {
-            session: a.session, context: a.context, reference: a.reference, aggression: a.aggression,
-            featureEncoding: a.featureEncoding, features: [], referenceSpeed: null,
+            session: a.session, context: a.context, centerlineKey: a.centerlineKey, aggression: a.aggression,
+            featureEncoding: a.featureEncoding, features: [],
             capturedAt: at, measuredAt: at, normalizedPosition,
             // Keep the last measured gear until an actual change is observed.
             gear: a.gear, gearAvailable: a.gearAvailable,

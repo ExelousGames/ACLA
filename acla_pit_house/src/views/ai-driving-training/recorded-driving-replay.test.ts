@@ -133,6 +133,7 @@ it('smooths only missing training ticks using the measured clock and wraps lap p
         expect(sampleSeconds).toBeCloseTo(at / 1000);
         expect(observation.measuredAt).toBeCloseTo(at);
         expect(observation.capturedAt).toBeCloseTo(at);
+        expect(observation.centerlineKey).toBe(from.centerlineKey);
         expect(observation.normalizedPosition).toBeCloseTo((0.98 + 0.04 * t) % 1);
         expect(observation.gear).toBe(3);
         expect(observation.controls.steering).toBeCloseTo(2 * weight - 1);
@@ -155,7 +156,7 @@ it('requires a bounded, continuous pair and never extrapolates a training target
     expect(fill(frame(1401))).toBeNull();
     expect(fill(frame(1400, { normalizedPosition: 0.6 }))).toBeNull();
     expect(fill(frame(1400, { session: 'new session' }))).toBeNull();
-    expect(fill(frame(1400, { reference: { ...from.observation.reference } }))).toBeNull();
+    expect(fill(frame(1400, { centerlineKey: 'different-map' }))).toBeNull();
     expect(fill(frame(1400, { gearAvailable: false }))).toBeNull();
     expect(fill(frame(1000))).toBeNull();
     expect(fill(frame(1290))).toBeNull();
@@ -247,19 +248,19 @@ it.each([
     expect(isConsecutiveRecordedObservation(frame(1100, before), frame(1200, after), cloneConfig())).toBe(false);
 });
 
-it('requires the same reference and accepts lap wrap and missing lap progress', () => {
+it('requires the same centerline and accepts lap wrap and missing lap progress', () => {
     const frame = timedObservations();
     const configuration = cloneConfig();
     const before = frame(1100, { normalizedPosition: 0.99 });
     const next = frame(1300, { normalizedPosition: 0.01 });
     expect(isConsecutiveRecordedObservation(before, next, configuration)).toBe(true);
     expect(isConsecutiveRecordedObservation(before, { ...next, normalizedPosition: null }, configuration)).toBe(true);
-    expect(isConsecutiveRecordedObservation(before, { ...next, reference: { ...next.reference } }, configuration)).toBe(false);
+    expect(isConsecutiveRecordedObservation(before, { ...next, centerlineKey: 'different-map' }, configuration)).toBe(false);
 });
 
 it('builds identical recorded model inputs when only the car’s XYZ coordinates change', () => {
     const config = cloneConfig();
-    const { live, observation, referenceLap, circuitMap } = trainingFixture();
+    const { live, observation, circuitMap } = trainingFixture();
     config.segmentationLabels = [...observation.vision.classNames];
     const featuresAt = (x: number, y: number, z: number) => {
         const session = parseRecordedDrivingSession([0, 0.1].map(time => JSON.stringify({ ...live.currentTelemetry,
@@ -267,7 +268,7 @@ it('builds identical recorded model inputs when only the car’s XYZ coordinates
         })).join('\n'), 'acc');
         const memory = new DrivingMemory(config);
         const inputs = session.rows.map(row => memory.encode(readRecordedDrivingObservation(session, row,
-            observation.vision, referenceLap, 50, config, circuitMap).observation!));
+            observation.vision, circuitMap, 50, config).observation!));
         return assembleDrivingInput(inputs[1], config).features;
     };
     expect(featuresAt(500000, -375, 17)).toEqual(featuresAt(-123, 4, 98700));

@@ -9,6 +9,7 @@ import { DASHBOARD_MENU, DASHBOARD_TABS } from "views/dashboard/dashboard-naviga
 import { OPERATION_COMPONENT_NAMES } from "contexts/OperationComponentRefContext";
 
 const CircuitMaps = React.lazy(() => import('views/circuit-maps/circuit-maps'));
+const SegmentationCapture = React.lazy(() => import('views/segmentation-capture/SegmentationCapture'));
 
 type SideMainMenuProps = {
     activeTab: string;
@@ -109,6 +110,12 @@ const SideMainMenu = ({ activeTab, onTabChange }: SideMainMenuProps) => {
                 {isOpened(DASHBOARD_TABS.CIRCUIT_MAPS) && (
                     <Tabs.Content className="TabsContent" value={DASHBOARD_TABS.CIRCUIT_MAPS} forceMount>
                         <React.Suspense fallback="Loading circuit maps…"><CircuitMaps /></React.Suspense>
+                    </Tabs.Content>
+                )}
+
+                {isOpened(DASHBOARD_TABS.SEGMENTATION_CAPTURE) && (
+                    <Tabs.Content className="TabsContent" value={DASHBOARD_TABS.SEGMENTATION_CAPTURE} forceMount>
+                        <React.Suspense fallback="Loading segmentation capture…"><SegmentationCapture /></React.Suspense>
                     </Tabs.Content>
                 )}
             </Box>

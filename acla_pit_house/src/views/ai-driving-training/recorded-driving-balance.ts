@@ -1,94 +1,100 @@
-import { DEFAULT_DRIVING_CONFIG, RECORDED_SAMPLING_CATEGORIES, RECORDED_SAMPLING_GROUPS, validRecordedSuccessPercent,
-    type RecordedSamplingCategory, type RecordedSamplingWeights } from './driving-model-config';
-import type { RecordedClipOutcome } from './recorded-driving-session';
+import { DEFAULT_DRIVING_CONFIG, RECORDED_SAMPLING_CATEGORIES, RECORDED_SAMPLING_GROUPS,
+    type DrivingModelConfig, type RecordedSamplingCategory } from './driving-model-config';
 import { recordedClipLabels, type RecordedClipLabels } from './recorded-clip-labels';
 
-type RecordedTrainingSample = { categories: readonly RecordedSamplingCategory[]; clipId?: string; clipOutcome?: RecordedClipOutcome };
+type SamplingConfig = Pick<DrivingModelConfig, 'recordedSamplingWeights' | 'recordedRankWeights'>;
+type RecordedTrainingSample = { categories: readonly RecordedSamplingCategory[]; rank: number; clipId: string };
 
 export function recordedSamplingCategories(labels?: RecordedClipLabels, legacy?: string | null): RecordedSamplingCategory[] {
     const values = recordedClipLabels(labels, legacy);
     return RECORDED_SAMPLING_GROUPS.map(({ dimension, unspecified }) => values[dimension] ?? unspecified);
 }
 
-export const recordedSampleWeight = ({ categories }: RecordedTrainingSample, weights: RecordedSamplingWeights) =>
-    categories.reduce((weight, label) => weight * weights[label], 1);
+const rankCount = DEFAULT_DRIVING_CONFIG.recordedRankWeights.length;
 
-type LabelSample = RecordedTrainingSample & { clipId: string };
-type PlanCounts = {
-    clips: number;
-    samples: number;
-    eligible: number | null;
-};
+/** Rank all training plans before filtering. Blank fields must not outweigh an actual maneuver label. */
+export function rankRecordedSamples<T extends { score: number; categories: readonly string[] }>(samples: readonly T[]) {
+    const groups = new Map<string, number[]>();
+    const sums = samples.map(() => 0);
+    const counts = samples.map(() => 0);
+    samples.forEach(({ categories }, index) => {
+        const labels = categories.filter((label, i) => label !== RECORDED_SAMPLING_GROUPS[i].unspecified);
+        if (!labels.length) labels.push('Unlabeled');
+        for (const label of labels) {
+            const indices = groups.get(label) ?? [];
+            indices.push(index);
+            groups.set(label, indices);
+        }
+        counts[index] = labels.length;
+    });
+    groups.forEach(indices => {
+        indices.sort((a, b) => samples[a].score - samples[b].score);
+        for (let start = 0; start < indices.length;) {
+            let end = start + 1;
+            while (end < indices.length && samples[indices[end]].score === samples[indices[start]].score) end++;
+            // Midpoint percentile keeps ties together. A singleton has no peers and gets the middle rank.
+            const percentile = indices.length === 1 ? 0.5 : (start + end - 1) / (2 * (indices.length - 1));
+            const rank = Math.max(1, Math.ceil(rankCount * percentile));
+            for (let i = start; i < end; i++) sums[indices[i]] += rank;
+            start = end;
+        }
+    });
+    return samples.map((sample, i) => ({ ...sample, rank: Math.round(sums[i] / counts[i]) }));
+}
+
+export const recordedSampleWeight = ({ categories, rank }: Pick<RecordedTrainingSample, 'categories' | 'rank'>,
+    { recordedSamplingWeights, recordedRankWeights }: SamplingConfig) =>
+    categories.reduce((weight, label) => weight * recordedSamplingWeights[label], recordedRankWeights[rank - 1]);
+
+type PlanCounts = { clips: number; samples: number; eligible: number };
 type LabelCount = PlanCounts & {
     category: string;
-    status: 'excluded' | 'unused' | 'missing' | 'filtered' | 'low' | 'ok' | 'unavailable';
+    status: 'excluded' | 'unused' | 'missing' | 'filtered' | 'low' | 'ok';
 };
 export type RecordedLabelBalance = PlanCounts & {
     groups: { title: string; rows: LabelCount[] }[];
 };
 
 function countGroup(title: string, rows: LabelCount[]) {
-    const largest = Math.max(...rows.map(row => row.eligible ?? 0));
+    const largest = Math.max(...rows.map(row => row.eligible));
     for (const row of rows) {
-        if (row.status === 'ok' && row.eligible !== null && row.eligible * 2 < largest) row.status = 'low';
+        if (row.status === 'ok' && row.eligible * 2 < largest) row.status = 'low';
     }
-    rows.sort((a, b) => (b.eligible ?? 0) - (a.eligible ?? 0) || b.samples - a.samples
+    rows.sort((a, b) => b.eligible - a.eligible || b.samples - a.samples
         || Number(a.status === 'excluded') - Number(b.status === 'excluded'));
     return { title, rows };
 }
 
-/** Count each plan once per category, before any repeated draws or epochs. */
-export function recordedLabelBalance(candidates: readonly LabelSample[], selected: readonly LabelSample[] | undefined,
-    weights: RecordedSamplingWeights, successPercent: number): RecordedLabelBalance {
+/** Count each plan once per category and once by its final rank, before any repeated draws or epochs. */
+export function recordedLabelBalance(candidates: readonly RecordedTrainingSample[], selected: readonly RecordedTrainingSample[],
+    { recordedSamplingWeights, recordedRankWeights }: SamplingConfig): RecordedLabelBalance {
     const emptyCount = () => ({ clips: new Set<string>(), samples: 0, eligible: 0 });
     const counts = new Map(RECORDED_SAMPLING_CATEGORIES.map(category => [category, emptyCount()]));
-    const outcomes = { success: emptyCount(), failed: emptyCount(), unspecified: emptyCount() };
+    const ranks = recordedRankWeights.map(emptyCount);
     const clips = new Set<string>();
-    for (const { categories, clipId, clipOutcome } of candidates) {
+    for (const { categories, clipId, rank } of candidates) {
         clips.add(clipId);
-        const outcome = outcomes[clipOutcome ?? 'unspecified'];
-        outcome.clips.add(clipId);
-        outcome.samples++;
+        ranks[rank - 1].clips.add(clipId);
+        ranks[rank - 1].samples++;
         for (const category of categories) {
             const count = counts.get(category)!;
             count.clips.add(clipId);
             count.samples++;
         }
     }
-    for (const { categories, clipOutcome } of selected ?? []) {
-        outcomes[clipOutcome ?? 'unspecified'].eligible++;
+    for (const { categories, rank } of selected) {
+        ranks[rank - 1].eligible++;
         for (const category of categories) counts.get(category)!.eligible++;
     }
-    function row(category: string, count: ReturnType<typeof emptyCount>, status?: LabelCount['status']): LabelCount {
+    function row(category: string, count: ReturnType<typeof emptyCount>, weight: number, rank = false): LabelCount {
         const { clips, samples, eligible } = count;
-        return { category, clips: clips.size, samples, eligible: selected ? eligible : null,
-            status: status ?? (!selected ? 'unavailable' : !samples ? 'missing' : !eligible ? 'filtered' : 'ok') };
+        return { category, clips: clips.size, samples, eligible,
+            status: !weight ? 'excluded' : !samples ? (rank ? 'unused' : 'missing') : !eligible ? 'filtered' : 'ok' };
     }
     const groups = RECORDED_SAMPLING_GROUPS.map(({ title, labels }) => countGroup(title,
-        labels.map(label => row(label, counts.get(label)!, weights[label] ? undefined : 'excluded'))));
-
-    // A legacy archive can train without any outcome annotations at the default mix.
-    const unmarked = outcomes.unspecified.samples === candidates.length;
-    const legacy = unmarked && successPercent === DEFAULT_DRIVING_CONFIG.recordedSuccessPercent;
-    const outcomeRows = (['success', 'failed'] as const).map(outcome => {
-        const count = outcomes[outcome];
-        const percent = outcome === 'success' ? successPercent : 100 - successPercent;
-        const label = outcome === 'success' ? 'Success' : 'Failed';
-        if (legacy) return row(label, count, 'unused');
-        if (!percent) return row(label, count, 'excluded');
-        // Selection can fail precisely because a requested outcome has no usable plans.
-        if (!count.samples) return row(label, count, 'missing');
-        if (!selected && !candidates.some(sample => sample.clipOutcome === outcome && recordedSampleWeight(sample, weights) > 0)) {
-            return row(label, count, 'filtered');
-        }
-        return row(label, count);
-    });
-    if (outcomes.unspecified.samples) {
-        outcomeRows.push(row('Unspecified', outcomes.unspecified, legacy ? undefined : 'excluded'));
-    }
-    groups.push(countGroup('Clip outcome', outcomeRows));
-
-    return { clips: clips.size, samples: candidates.length, eligible: selected?.length ?? null, groups };
+        labels.map(label => row(label, counts.get(label)!, recordedSamplingWeights[label]))));
+    groups.push({ title: 'Sample rank', rows: ranks.map((count, i) => row(`Rank ${i + 1}`, count, recordedRankWeights[i], true)) });
+    return { clips: clips.size, samples: candidates.length, eligible: selected.length, groups };
 }
 
 export function shuffleRecordedSamples<T>(items: readonly T[], random: () => number): T[] {
@@ -112,42 +118,23 @@ function* shuffledClipSamples<T>(clips: T[][], random: () => number) {
     }
 }
 
-/** An epoch has one draw per eligible plan. Labels with zero weight never contribute. */
-export function eligibleRecordedSamples<T extends RecordedTrainingSample>(samples: readonly T[],
-    weights: RecordedSamplingWeights, successPercent: number): T[] {
-    if (!validRecordedSuccessPercent(successPercent)) {
-        throw new Error('Set the success percentage to a whole number from 0 to 100.');
-    }
-    if (!samples.length) return [];
-    const weighted = samples.filter(sample => recordedSampleWeight(sample, weights) > 0);
-    if (!samples.some(({ clipOutcome }) => clipOutcome !== undefined)) {
-        // Archives prepared before outcomes were available carry no success/failure signal.
-        if (successPercent !== DEFAULT_DRIVING_CONFIG.recordedSuccessPercent) {
-            throw new Error('Label the clips as success or failed and prepare them again before changing the outcome percentages.');
-        }
-        return weighted;
-    }
-    const selected = weighted.filter(({ clipOutcome }) =>
-        (clipOutcome === 'success' && successPercent > 0) || (clipOutcome === 'failed' && successPercent < 100));
-    for (const outcome of ['success', 'failed'] as const) {
-        const percent = outcome === 'success' ? successPercent : 100 - successPercent;
-        if (percent && !selected.some(({ clipOutcome }) => clipOutcome === outcome)) {
-            throw new Error(`No eligible ${outcome} clips for training. Set this outcome to 0%, adjust the label weights, or label more clips and prepare them again.`);
-        }
-    }
-    return selected;
+export function eligibleRecordedSamples<T extends RecordedTrainingSample>(samples: readonly T[], config: SamplingConfig): T[] {
+    return samples.filter(sample => recordedSampleWeight(sample, config) > 0);
 }
 
-/** Allocate one pool per combination. A plan with three labels still gets one draw at neutral weights. */
-function drawFromClips<T extends RecordedTrainingSample>(
-    samples: readonly T[], weights: RecordedSamplingWeights, random: () => number, draws: number,
-) {
-    const pools = new Map<string, { clips: Map<string | undefined, T[]>; size: number; weight: number }>();
+/** One draw per eligible plan. Equal rank weights share a pool to preserve clip interleaving. */
+export function* interleaveRecordedSamples<T extends RecordedTrainingSample>(samples: readonly T[], config: SamplingConfig,
+    random: () => number) {
+    let draws = 0;
+    const pools = new Map<string, { clips: Map<string, T[]>; size: number; weight: number }>();
     for (const sample of samples) {
-        const key = sample.categories.join('\0');
+        const weight = recordedSampleWeight(sample, config);
+        if (!weight) continue;
+        draws++;
+        const key = sample.categories.join('\0') + '\0' + weight;
         let pool = pools.get(key);
         if (!pool) {
-            pool = { clips: new Map(), size: 0, weight: recordedSampleWeight(sample, weights) };
+            pool = { clips: new Map(), size: 0, weight };
             pools.set(key, pool);
         }
         pool.size++;
@@ -155,8 +142,9 @@ function drawFromClips<T extends RecordedTrainingSample>(
         if (!clip) pool.clips.set(sample.clipId, clip = []);
         clip.push(sample);
     }
+    if (!draws) return;
     // Round cumulative quotas with a seeded offset so small nonzero weights have
-    // a chance in short epochs and the quotas always sum to the outcome budget.
+    // a chance in short epochs and the quotas always sum to the epoch size.
     const ordered = shuffleRecordedSamples(Array.from(pools.values()), random);
     const total = ordered.reduce((sum, pool) => sum + pool.size * pool.weight, 0);
     const offset = random();
@@ -170,37 +158,18 @@ function drawFromClips<T extends RecordedTrainingSample>(
         const items = Array.from(clips.values());
         return [{ items, queue: shuffledClipSamples(items, random), quota, credit: 0 }];
     });
-    return () => {
-        let selected = groups[0];
-        for (const group of groups) {
-            group.credit += group.quota;
-            if (group.credit > selected.credit) selected = group;
+    for (let i = 0; i < draws; i++) {
+        let group = groups[0];
+        for (const candidate of groups) {
+            candidate.credit += candidate.quota;
+            if (candidate.credit > group.credit) group = candidate;
         }
-        selected.credit -= draws;
-        const next = selected.queue.next();
-        if (!next.done) return next.value;
-        selected.queue = shuffledClipSamples(selected.items, random);
-        return selected.queue.next().value!;
-    };
-}
-
-/** Apply the requested mix to draws from clips, independent of their durations. */
-export function* interleaveRecordedSamples<T extends RecordedTrainingSample>(samples: readonly T[], weights: RecordedSamplingWeights,
-    random: () => number, successPercent = DEFAULT_DRIVING_CONFIG.recordedSuccessPercent, epochIndex = 0) {
-    const selected = eligibleRecordedSamples(samples, weights, successPercent);
-    if (!selected.length) return;
-    if (!selected[0].clipOutcome || successPercent === 0 || successPercent === 100) {
-        const draw = drawFromClips(selected, weights, random, selected.length);
-        for (let i = 0; i < selected.length; i++) yield draw();
-        return;
-    }
-    // Carry fractional draws across batches and epochs, including runs with only a few clips.
-    const start = epochIndex * selected.length;
-    const successes = (draws: number) => Math.round(draws * successPercent / 100);
-    const successDraws = successes(start + selected.length) - successes(start);
-    const success = drawFromClips(selected.filter(sample => sample.clipOutcome === 'success'), weights, random, successDraws);
-    const failed = drawFromClips(selected.filter(sample => sample.clipOutcome === 'failed'), weights, random, selected.length - successDraws);
-    for (let i = start; i < start + selected.length; i++) {
-        yield successes(i + 1) > successes(i) ? success() : failed();
+        group.credit -= draws;
+        let next = group.queue.next();
+        if (next.done) {
+            group.queue = shuffledClipSamples(group.items, random);
+            next = group.queue.next();
+        }
+        yield next.value!;
     }
 }

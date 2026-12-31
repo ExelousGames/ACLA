@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import AiDrivingTraining from './AiDrivingTraining';
 import { DrivingPlanScorePanel } from './DrivingPlanScorePanel';
 import { readDrivingTelemetry, type ObservationResult } from './driving-observation';
-import { circuitMapFixture, referenceLapFixture, trainingFixture, withFixtureVision } from './training-fixtures';
+import { circuitMapFixture, trainingFixture, withFixtureVision } from './training-fixtures';
 import { DrivingPolicy, emptyTrainingDocument, type PolicyCheckpoint } from './driving-policy';
 import { DrivingTrainingLoop } from './driving-training-loop';
 import { cloneConfig, DRIVING_ANALOG_AXES, DRIVING_GEAR_COUNT, drivingGearIndex } from './driving-model-config';
@@ -128,24 +128,33 @@ it('forwards every fresh telemetry event between controller ticks without a came
     expect(mockInput.observation).toBeUndefined();
 });
 
-it('shows measured controls and paired history for a current frame without lap position', async () => {
+it.each([['ac', 'X/Y'], ['iracing', 'X/Z']])('shows the %s centerline, measured controls and paired history', async (game, axes) => {
     const { observation } = trainingFixture(Date.now());
-    mockInput = { observation: { ...observation, normalizedPosition: null, referenceSpeed: null, centerlineAvailable: false,
+    mockInput = { observation: { ...observation, context: { ...observation.context, game },
         controls: { throttle: 0.3, brake: 0.125, steering: -0.4 } } };
     await renderTraining();
     expect(screen.getByText('Current frame ready')).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: `Centerline input map (${axes})` })).toBeInTheDocument();
     expect(getDefinition('Measured throttle')).toHaveTextContent('30.0%');
     expect(getDefinition('Measured brake')).toHaveTextContent('12.5%');
     expect(getDefinition('Measured steering')).toHaveTextContent('-40.0%');
     expect(getDefinition('Vision and telemetry history')).toHaveTextContent('3 consecutive previous frames required');
     expect(screen.getByText(/Each frame pairs layered segmentation and relative depth with the telemetry/)).toBeInTheDocument();
-    expect(getDefinition('Centerline')).toHaveTextContent('Unavailable');
-    expect(screen.getByText('The model receives zero centerline offsets while the map centerline is unavailable.')).toBeInTheDocument();
-    expect(screen.queryByRole('img', { name: 'Centerline input map (X/Y)' })).not.toBeInTheDocument();
-    for (const label of ['Reference speed', 'Normalized position progress', 'Lap position']) {
-        expect(getDefinition(label)).toHaveTextContent('—');
-    }
+    expect(getDefinition('Lap position')).toHaveTextContent('25.0%');
     expect(getDefinition('Speed')).toHaveTextContent('108.0 km/h');
+});
+
+it('waits for the map centerline instead of running on zero offsets', async () => {
+    const fixture = trainingFixture(Date.now());
+    jest.spyOn(LiveDrivingVisionReader.prototype, 'read').mockImplementation(() => screenFrame(fixture));
+    jest.spyOn(liveTelemetryStore, 'getSnapshot').mockImplementation(() => fixture.live);
+    mockRead.mockImplementation((...args) => jest.requireActual('./driving-observation').readDrivingObservation(...args));
+    await renderTraining();
+    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
+    expect(screen.getByLabelText('AI start status')).toHaveTextContent(/centerline/i);
+    expect(screen.getByRole('button', { name: 'Run trained model' })).toBeDisabled();
+    expect(getDefinition('Centerline')).toHaveTextContent('Waiting');
+    expect(screen.queryByRole('img', { name: 'Centerline input map (X/Y)' })).not.toBeInTheDocument();
 });
 
 it('passes the Live Map and boundaries to observations and displays centerline and track rewards', async () => {
@@ -153,15 +162,15 @@ it('passes the Live Map and boundaries to observations and displays centerline a
         samples: { ...circuitMapFixture().samples, ...Object.fromEntries(([['left_boundary', -5], ['right_boundary', 5]] as const).map(([side, x]) => [side,
             [-10, 0, 10].map((y, i) => ({ x, y, z: 0, normalized_position: 0.24 + i * 0.01, bin: 240 + i * 10,
                 sample_count: 1, updated_at: '' }))])) } };
-    const referenceLap = referenceLapFixture();
-    let fixture = trainingFixture(Date.now(), 50, referenceLap);
-    const map = { getReferenceLap: () => referenceLap, getCircuitMap: () => circuitMap };
+    let fixture = trainingFixture(Date.now(), 50, circuitMap);
+    const map = { getCircuitMap: () => circuitMap };
     jest.spyOn(LiveDrivingVisionReader.prototype, 'read').mockImplementation(() => screenFrame(fixture));
     mockFindComponentRef.mockImplementation((name) => name === 'visualization:live-trajectory-map' ? { current: map } : null);
     jest.spyOn(liveTelemetryStore, 'getSnapshot').mockImplementation(() => fixture.live);
     mockRead.mockImplementation((...args) => jest.requireActual('./driving-observation').readDrivingObservation(...args));
     await renderTraining();
-    expect(mockRead).toHaveBeenLastCalledWith(fixture.live, screenFrame(fixture), referenceLap, 50, expect.any(Number), expect.anything(), circuitMap);
+    expect(mockRead).toHaveBeenLastCalledWith(fixture.live, screenFrame(fixture), circuitMap, 50, expect.any(Number), expect.anything());
+    expect(screen.getByLabelText('AI observation inputs')).not.toHaveTextContent(/reference lap|reference speed/i);
     expect(getDefinition('Centerline')).toHaveTextContent(/^50 samples behind · 50 samples ahead$/);
     const centerlineMap = screen.getByRole('img', { name: 'Centerline input map (X/Y)' });
     const lines = centerlineMap.querySelectorAll('polyline');
@@ -174,7 +183,7 @@ it('passes the Live Map and boundaries to observations and displays centerline a
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     fireEvent.click(screen.getByRole('button', { name: 'Run trained model' })); await flush();
     act(() => { jest.advanceTimersByTime(200); }); await flush();
-    fixture = trainingFixture(Date.now(), 50, referenceLap);
+    fixture = trainingFixture(Date.now(), 50, circuitMap);
     ['front_left', 'front_right', 'rear_left', 'rear_right'].forEach((wheel, i) => {
         Object.assign(fixture.live.currentTelemetry, { [`Physics_tyre_contact_point_${wheel}_x`]: 7 + i % 2,
             [`Physics_tyre_contact_point_${wheel}_y`]: i < 2 ? 2 : -2 });
@@ -184,7 +193,7 @@ it('passes the Live Map and boundaries to observations and displays centerline a
     expect(getDefinition('On-track reward').textContent).toBe('0');
     expect(screen.getByLabelText('Off-track detection')).toHaveTextContent('Off track');
     act(() => { jest.advanceTimersByTime(200); }); await flush();
-    fixture = trainingFixture(Date.now(), 50, referenceLap);
+    fixture = trainingFixture(Date.now(), 50, circuitMap);
     Object.assign(fixture.live.currentTelemetry, { Graphics_normalized_car_position: 0.252 });
     ['front_left', 'front_right', 'rear_left', 'rear_right'].forEach((wheel, i) => {
         Object.assign(fixture.live.currentTelemetry, { [`Physics_tyre_contact_point_${wheel}_x`]: i % 2 ? 1 : -1,
@@ -195,7 +204,7 @@ it('passes the Live Map and boundaries to observations and displays centerline a
     expect(getDefinition('Off-track penalty').textContent).toBe('0');
     expect(screen.getByLabelText('Off-track detection')).toHaveTextContent('On track');
     act(() => { jest.advanceTimersByTime(200); }); await flush();
-    fixture = trainingFixture(Date.now(), 50, referenceLap);
+    fixture = trainingFixture(Date.now(), 50, circuitMap);
     act(() => { jest.advanceTimersByTime(100); }); await flush();
     expect(getDefinition('Off-track penalty').textContent).toBe('0');
     expect(screen.getByLabelText('Off-track detection')).toHaveTextContent('Off-track detection unavailable');
@@ -606,7 +615,7 @@ it('uses the paired capture after a slow model load for inference', async () => 
     const checkpoint = new DrivingPolicy(fixture.observation.context, fixture.observation.features.length, Math.random, withFixtureVision(config)).checkpoint();
     checkpoint.model.steps = 10;
     files.set(MODEL_PATH, JSON.stringify(checkpoint));
-    const map = { getReferenceLap: () => fixture.referenceLap, getCircuitMap: () => fixture.circuitMap };
+    const map = { getCircuitMap: () => fixture.circuitMap };
     jest.spyOn(LiveDrivingVisionReader.prototype, 'read').mockImplementation(() => screenFrame(fixture));
     mockFindComponentRef.mockImplementation((name) => name === 'visualization:live-trajectory-map' ? { current: map } : null);
     jest.spyOn(liveTelemetryStore, 'getSnapshot').mockImplementation(() => fixture.live);
@@ -754,7 +763,7 @@ it('waits for same-frame live segmentation and depth and drops the observation w
     delete depth.values;
     const getLatestDetection = jest.fn((): TrackVisionDetection | null => fixture.vision);
     const requestDepthValues = jest.fn(async () => undefined);
-    const map = { getReferenceLap: () => fixture.referenceLap, getCircuitMap: () => fixture.circuitMap };
+    const map = { getCircuitMap: () => fixture.circuitMap };
     mockFindComponentRef.mockImplementation((name) => name === 'visualization:track-vision' ? { current: { getLatestDetection, requestDepthValues } }
         : name === 'visualization:live-trajectory-map' ? { current: map } : null);
     const telemetry = jest.spyOn(liveTelemetryStore, 'getSnapshot').mockReturnValue(fixture.live);
@@ -801,7 +810,7 @@ it('runs live inference with the three immediately preceding publications even b
             onDetection = listener;
             return () => { onDetection = undefined; };
         } };
-    const map = { getReferenceLap: () => fixture.referenceLap, getCircuitMap: () => fixture.circuitMap };
+    const map = { getCircuitMap: () => fixture.circuitMap };
     mockFindComponentRef.mockImplementation((name) => name === 'visualization:track-vision' ? { current: source }
         : name === 'visualization:live-trajectory-map' ? { current: map } : null);
     jest.spyOn(liveTelemetryStore, 'getSnapshot').mockImplementation(() => capture.telemetry!);
@@ -915,7 +924,7 @@ it('reports input ages without expiring a paired frame at legacy model limits', 
     files.set(MODEL_PATH, JSON.stringify(document));
     let fixture = trainingFixture(Date.now() - 900);
     jest.spyOn(liveTelemetryStore, 'getSnapshot').mockImplementation(() => fixture.live);
-    const map = { getReferenceLap: () => fixture.referenceLap, getCircuitMap: () => fixture.circuitMap };
+    const map = { getCircuitMap: () => fixture.circuitMap };
     mockFindComponentRef.mockImplementation((name) => name === 'visualization:live-trajectory-map' ? { current: map } : null);
     mockRead.mockImplementation((...args) => jest.requireActual('./driving-observation').readDrivingObservation(...args));
     const frame = screenFrame(fixture);
@@ -1769,15 +1778,15 @@ it.each(['null', '"100"', '-1', '101', 'invalid'])('uses default caution when th
     expect(screen.getByRole('slider', { name: 'Driving caution' })).toHaveValue('50');
 });
 
-it('applies caution to overlap during evaluation and keeps the recorded reference speed', async () => {
-    const referenceLap = referenceLapFixture();
-    let fixture = trainingFixture(Date.now(), 50, referenceLap);
+it('applies caution to overlap during evaluation with only the map centerline', async () => {
+    const circuitMap = circuitMapFixture();
+    let fixture = trainingFixture(Date.now(), 50, circuitMap);
     fixture.live.currentTelemetry.Physics_steer_angle = -0.4;
-    const map = { getReferenceLap: () => referenceLap };
+    const map = { getCircuitMap: () => circuitMap };
     jest.spyOn(LiveDrivingVisionReader.prototype, 'read').mockImplementation(() => screenFrame(fixture));
     mockFindComponentRef.mockImplementation((name) => name === 'visualization:live-trajectory-map' ? { current: map } : null);
-    mockRead.mockImplementation((_live, detected, lap, aggression) =>
-        jest.requireActual('./driving-observation').readDrivingObservation(fixture.live, detected, lap, aggression, Date.now(), undefined, fixture.circuitMap));
+    jest.spyOn(liveTelemetryStore, 'getSnapshot').mockImplementation(() => fixture.live);
+    mockRead.mockImplementation((...args) => jest.requireActual('./driving-observation').readDrivingObservation(...args));
     const config = cloneConfig();
     config.network.hiddenUnits = 3;
     config.network.cameraProjectionUnits = 8;
@@ -1798,9 +1807,9 @@ it('applies caution to overlap during evaluation and keeps the recorded referenc
     // The loop samples the changed setting; the panel then displays that sample.
     act(() => { jest.advanceTimersByTime(20); }); await flush();
     act(() => { jest.advanceTimersByTime(230); }); await flush();
-    expect(mockRead).toHaveBeenLastCalledWith(expect.anything(), screenFrame(fixture), referenceLap, 0, expect.any(Number), expect.objectContaining({ aggression: 0 }), null);
+    expect(mockRead).toHaveBeenLastCalledWith(fixture.live, screenFrame(fixture), circuitMap, 0, expect.any(Number), expect.objectContaining({ aggression: 0 }));
     expect(screen.queryByRole('table', { name: 'Live pedals · current aggression' })).not.toBeInTheDocument();
-    expect(getDefinition('Reference speed')).toHaveTextContent('100.0 km/h');
+    expect(screen.queryByText('Reference speed')).not.toBeInTheDocument();
     expect(screen.queryByText('Aggression target speed')).not.toBeInTheDocument();
     expect(slider).toHaveAccessibleDescription('No penalty for braking or applying throttle while steering.');
     expect(screen.queryByText('Reference error')).not.toBeInTheDocument();
@@ -1810,7 +1819,7 @@ it('applies caution to overlap during evaluation and keeps the recorded referenc
     expect(screen.queryByText('Acceleration / deceleration')).not.toBeInTheDocument();
     expect(getDefinition('Normalized position progress').textContent).toBe('0');
     expect(screen.queryByText('Drive toward the reference line')).not.toBeInTheDocument();
-    fixture = trainingFixture(Date.now(), 50, referenceLap);
+    fixture = trainingFixture(Date.now(), 50, circuitMap);
     fixture.live.currentTelemetry.Graphics_normalized_car_position = 0.252;
     fixture.live.currentTelemetry.Physics_steer_angle = -0.4;
     act(() => { jest.advanceTimersByTime(100); }); await flush();
@@ -1820,7 +1829,7 @@ it('applies caution to overlap during evaluation and keeps the recorded referenc
     expect(screen.queryByText('Follow the reference line')).not.toBeInTheDocument();
     expect(screen.queryByText('Drive toward the reference line')).not.toBeInTheDocument();
     act(() => { jest.advanceTimersByTime(100); }); await flush();
-    fixture = trainingFixture(Date.now(), 50, referenceLap);
+    fixture = trainingFixture(Date.now(), 50, circuitMap);
     fixture.live.currentTelemetry.Graphics_normalized_car_position = 0.252;
     fixture.live.currentTelemetry.Physics_steer_angle = -0.4;
     fixture.live.currentTelemetry.Physics_speed_kmh = 0.5;
