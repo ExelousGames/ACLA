@@ -22,8 +22,6 @@ import { CornerRecorder, DriverCornerRecord, formatCornerTime } from './event-lo
 import { DriverCornerSummary, summarizeDriverCorners } from './event-log/corner-summary';
 import { LapRecorder, type DriverLapRecord } from './event-log/LapRecorder';
 import { summarizeTimes } from './event-log/timing-summary';
-import type { CircuitMapDto } from 'views/circuit-maps/circuit-map-types';
-import { getCircuitMapCenterlineSegments } from 'views/circuit-maps/centerline-segments';
 import './LiveEventLog.css';
 
 const EMPTY_EVENTS: LiveSessionEvent[] = [];
@@ -34,7 +32,6 @@ export interface LiveEventLogHandle extends NamedOperationComponentHandle {
     findEvents(params: EventSearchParams): LiveSessionEvent[];
     getAllEvents(): LiveSessionEvent[];
     getCornerRecords(): DriverCornerRecord[];
-    getCornerSummaries(): DriverCornerSummary[];
     getLapRecords(): DriverLapRecord[];
 }
 
@@ -56,7 +53,6 @@ const LiveEventLog = forwardRef<LiveEventLogHandle, LiveEventLogProps>(({
     const [search, setSearch] = useState('');
     const cornerRecorderRef = useRef(new CornerRecorder());
     const cornerRecordsRef = useRef<DriverCornerRecord[]>([]);
-    const cornerMapRef = useRef<CircuitMapDto | null>(null);
     const lapRecorderRef = useRef(new LapRecorder());
     const lapRecordsRef = useRef<DriverLapRecord[]>([]);
     const [lapRecords, setLapRecords] = useState<DriverLapRecord[]>([]);
@@ -87,8 +83,7 @@ const LiveEventLog = forwardRef<LiveEventLogHandle, LiveEventLogProps>(({
 
     useEffect(() => {
         const updateMap = () => {
-            cornerMapRef.current = liveMap?.getCircuitMap() ?? null;
-            setMappedCornerCount(cornerRecorderRef.current.setMap(cornerMapRef.current));
+            setMappedCornerCount(cornerRecorderRef.current.setMap(liveMap?.getCircuitMap() ?? null));
         };
         updateMap();
         return liveMap?.subscribeCircuitMap(updateMap);
@@ -170,13 +165,6 @@ const LiveEventLog = forwardRef<LiveEventLogHandle, LiveEventLogProps>(({
         }),
         getAllEvents: () => eventLogRef.current.all(),
         getCornerRecords: () => cornerRecordsRef.current.slice(),
-        getCornerSummaries: () => {
-            const map = cornerMapRef.current;
-            const corners = getCircuitMapCenterlineSegments(map);
-            return summarizeDriverCorners(cornerRecordsRef.current.filter((record) => record.mapId === map?.id
-                && corners.some((corner) => corner.id === record.cornerId && corner.end_position === record.exit.position
-                    && (!record.entry || corner.start_position === record.entry.position))));
-        },
         getLapRecords: () => lapRecordsRef.current.slice(),
     }), [name, onDisable, onUpdate]);
     useImperativeHandle(forwardedRef, () => handle, [handle]);

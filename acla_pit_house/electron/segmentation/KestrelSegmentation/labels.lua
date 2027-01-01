@@ -1,4 +1,4 @@
--- IDs follow the trainer's road-surface labels (one-based), then driving-use.
+-- IDs follow the trainer's road-surface labels (one-based).
 -- Unknown solids (0) still occlude the scene. Skip transparent overlays (nil).
 local labels = {}
 
@@ -27,19 +27,42 @@ function labels.gridLabel(name, material, texture, id)
   end
 end
 
+-- Match short names as words so CARPET, carpark and bush don't match.
+local vehicleWords = {
+  car = true, cars = true, van = true, vans = true, bus = true, buses = true,
+  amb = true, heli = true, jeep = true, suv = true, rv = true, taxi = true, sedan = true
+}
+
+-- Track vehicles are scenery. Active cars come from carRoot and use labels.car.
+local function vehicleProp(name, material, text)
+  -- Some tracks spell vehicle "veichle" or name TV vans "TV_Stuff".
+  if contains(text, 'vehicle', 'veichle', 'excavator', 'escavatore', 'digger', 'backhoe',
+      'bulldozer', 'tractor', 'crane', 'forklift', 'ambulance', 'ambulanza', 'mbsprinter',
+      'fireengine', 'rescue', 'truck', 'lorry', 'wrecker', 'carratt', 'trailer', 'transporter',
+      'camper', 'caravan', 'motorhome', 'motorcycle', 'motorbike', 'pickup', 'helicopter',
+      'minivan', 'minibus', 'servicecar', 'pacecar', 'servicevan',
+      'carpack', 'parkedcar', 'staticcar', 'propcar', 'carprop', 'safetycar', 'medicalcar',
+      'policecar', 'racecar', 'rustcar', 'skodaoctavia', 'tvstuff', 'subaruimpreza',
+      'fordfalcon', 'fordxccobra', 'fordxwgtho') then return true end
+  local words = ((name or '') .. ' ' .. (material or '')):lower():gsub('car%W+park%f[%A]', 'carpark')
+  for word in words:gmatch('%a+') do
+    if vehicleWords[word] then return true end
+  end
+end
+
 function labels.track(name, material, shader)
   local n, m, s = key(name), key(material), key(shader)
   local text = n .. ' ' .. m
   if m == 'physics' or m == 'phy' or contains(text, 'shadow', 'groove', 'glass', 'vetro') then return nil end
   if contains(text, 'wrongway') then return 18 end
-  if contains(text, 'carpack') then return 7 end
   if contains(text, 'billboard', 'advert', 'banner') then return 5 end
   if contains(text, 'cone', 'destroyable', 'destoryable') then return 17 end
   if contains(text, 'skybox', 'skydome') or m == 'sky' or n == 'sky' then return 9 end
   if contains(text, 'truss', 'gantry', 'bridge') then return 15 end
   if contains(text, 'fence', 'armco', 'guardrail', 'grail', 'barrier') or m:find('^walls?%d*$')
       or (m == 'metals' and (n:find('^boxpar') or n:find('^boxmtlprtc') or n:find('^boxdet'))) then return 6 end
-  if contains(text, 'building', 'house', 'grandstand', 'gstand', 'garage', 'pitbox')
+  if vehicleProp(name, material, text)
+      or contains(text, 'building', 'house', 'grandstand', 'gstand', 'garage', 'pitbox')
       or m:find('^bld') or m:find('^box%d*$') or m == 'boxm' then return 14 end
   if s == 'kstree' or contains(text, 'tree', 'forest', 'bush', 'hedge', 'pines', 'leaves', 'branch', 'bark') then return 13 end
   if contains(text, 'dashline', 'dashedline', 'linedash', 'dotted') then return 12 end
@@ -48,16 +71,15 @@ function labels.track(name, material, shader)
   if contains(text, 'sand', 'gravel') then return 8 end
   -- Material wins over generic mesh names such as Imola's 08ROAD007 (Grass).
   if s == 'ksgrass' or contains(text, 'grass') or n:find('^%d*grs') then return 3 end
-  if m == 'vehicles' or n:find('^car%d+$') then return 4 end
 
+  -- Pit lanes, runoff and the main track are all asphalt. The exporter
+  -- assigns driving use from the camera view and projected white lines.
   -- A pit building, crew member or pump can also have "pitlane" in its name.
   if n:find('^%d+pits') or n:find('^%d+pitlane') or n:find('^pitlane%d*$') or m == 'pitlane'
-      or contains(m, 'asphpitlane', 'asphaltpitlane') then return 19 end
-  if contains(text, 'runoff', 'asphext', 'roadext', 'roadsext') then return 1 end
+      or contains(text, 'runoff', 'roadext', 'roadsext') then return 1 end
   -- Monza's rendered main surface uses the spelling "apsh", not "asph".
-  if n:find('^%d+road') or n:find('^aspgrp') or contains(text, 'mainroad', 'maintrack', 'asphaltmain')
-      or m == 'apshshadernorm' or m == 'road' then return 20 end
-  if contains(text, 'asph', 'apsh', 'tarmac', 'asfalt') or m == 'roadlt' or m == 'drkrd' then return 1 end
+  if n:find('^%d+road') or n:find('^aspgrp') or contains(text, 'mainroad', 'maintrack', 'asph', 'apsh', 'tarmac', 'asfalt')
+      or m == 'road' or m == 'roadlt' or m == 'drkrd' then return 1 end
   return 0
 end
 

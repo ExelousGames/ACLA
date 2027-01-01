@@ -75,6 +75,7 @@ export class DrivingTrainingLoop {
     private physicalBusy = false;
     private modelBusy = false;
     private modelRevision = 0;
+    private placingCar = false;
     private starting = false;
     private timer?: ReturnType<typeof setInterval>;
     private shiftReleaseAt = 0;
@@ -127,7 +128,7 @@ export class DrivingTrainingLoop {
 
     /** The telemetry subscription runs independently of controller and GPU work. */
     recordTelemetry(sample: DrivingTelemetrySample) {
-        if (this.state.source !== 'ai' || sample.session !== this.boundary?.session
+        if (this.placingCar || this.state.source !== 'ai' || sample.session !== this.boundary?.session
             || sample.measuredAt <= this.controlChangedAt) return;
         this.blockedMotion.observe(sample);
         this.reverseRequests.observe(sample);
@@ -170,6 +171,32 @@ export class DrivingTrainingLoop {
 
     startManual() { this.begin(); }
 
+    get drivingAC() {
+        return this.boundary?.context.game === 'ac' && this.aiOutputEnabled && !!this.lastCommand && !!this.state.plan;
+    }
+
+    /** Revoke outstanding GPU work and vJoy writes before CSP moves the car. */
+    async suspendForPlacement() {
+        if (this.state.source !== 'ai' || this.boundary?.context.game !== 'ac') return false;
+        this.placingCar = true;
+        this.generation++;
+        this.modelTiming?.finish(false);
+        this.discardPrevious();
+        this.memory.reset();
+        const lease = this.lease = this.output.acquire('ai');
+        if (!await lease.apply(NEUTRAL) || lease !== this.lease) return false;
+        this.state = { ...this.state, action: NEUTRAL, reward: null, episodeReward: 0, status: 'Waiting for CSP to reposition the car.' };
+        this.publish(this.state);
+        return true;
+    }
+
+    resumeAfterPlacement() {
+        if (!this.placingCar) return;
+        this.placingCar = false;
+        // Also reject cached camera frames and telemetry from before placement.
+        this.inputsValidAfter = this.controlChangedAt = this.now();
+    }
+
     private begin(policy?: DrivingPolicy, boundary?: DrivingObservation, mode: false | 'random' = false) {
         const humanDriving = this.state.mode === 'manual';
         if ((!humanDriving && (this.state.mode !== 'idle' || this.controlBusy || this.physicalBusy || this.modelBusy))
@@ -202,6 +229,7 @@ export class DrivingTrainingLoop {
     }
 
     async stop(status = 'Stopped. Controller released.'): Promise<void> {
+        this.placingCar = false;
         this.generation++;
         this.modelRevision++;
         clearInterval(this.timer);
@@ -260,6 +288,7 @@ export class DrivingTrainingLoop {
 
     private changeSource(source: ControlSource, firstAction?: ControllerAction) {
         if (source === this.state.source) return;
+        this.resumeAfterPlacement();
         const lease = this.output.acquire(source);
         const firstWrite = firstAction && lease.apply(firstAction);
         this.selector.source = source;
@@ -378,13 +407,14 @@ export class DrivingTrainingLoop {
         let lease = this.lease;
         try {
             // Keep the shift pulse on the output clock even if the next physical read stalls.
-            if (!this.installingPlan && (this.state.action.shiftUp || this.state.action.shiftDown) && this.now() >= this.shiftReleaseAt) {
+            if (!this.placingCar && !this.installingPlan && (this.state.action.shiftUp || this.state.action.shiftDown)
+                && this.now() >= this.shiftReleaseAt) {
                 this.planWrite = this.releasePaddles(lease);
                 if (!await this.planWrite) return;
             }
             if ((this.readManual || this.state.source === 'manual') && !await this.pollPhysical(policy, () => readInputs().error)) return;
             lease = this.lease;
-            if (generation !== this.generation || !lease || !policy || this.installingPlan) return;
+            if (generation !== this.generation || !lease || !policy || this.installingPlan || this.placingCar) return;
             const { input, error: inputError } = readInputs();
             if (inputError || !input.observation) {
                 // Keep polling with the same policy, but discard the interrupted transition.

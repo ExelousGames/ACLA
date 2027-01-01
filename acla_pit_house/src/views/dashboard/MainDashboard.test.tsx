@@ -1,5 +1,6 @@
 import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
+import MainDashboard from './MainDashboard';
 
 jest.mock('views/header-menu/header-menu', () => () => <header>Header</header>);
 jest.mock('views/side-main-menu/side-main-menu', () => ({
@@ -16,35 +17,29 @@ jest.mock('views/side-main-menu/side-main-menu', () => ({
         <button type="button" onClick={() => onTabChange('liveSession')}>Live Session</button>
     </main>
 ));
-jest.mock('./DashboardAssistant', () => ({ activeDashboardTab }: { activeDashboardTab: string }) => (
-        <aside aria-label="AI Assistant" data-active-tab={activeDashboardTab}>Assistant</aside>
-));
-
-import MainDashboard from './MainDashboard';
 
 describe('MainDashboard desktop composition', () => {
-    it('selects Live Session by default and keeps one dashboard-level assistant', () => {
+    it('opens Live Session without the assistant or live phrases sidebar', () => {
         render(<MainDashboard />);
 
         expect(screen.getByTestId('active-dashboard-tab')).toHaveTextContent('liveSession');
-        expect(screen.getAllByLabelText('AI Assistant')).toHaveLength(1);
-        expect(screen.getByLabelText('AI Assistant')).toHaveAttribute('data-active-tab', 'liveSession');
+        expect(screen.queryByLabelText('AI Assistant')).not.toBeInTheDocument();
+        expect(screen.queryByLabelText('Live phrases')).not.toBeInTheDocument();
     });
 
-    it('tracks the active named owner without remounting the dashboard assistant', () => {
+    it('switches tools and returns to the recorder without opening a sidebar', () => {
         render(<MainDashboard />);
-        const assistant = screen.getByLabelText('AI Assistant');
+        const activeTab = screen.getByTestId('active-dashboard-tab');
 
         fireEvent.click(screen.getByRole('button', { name: 'AI Self-Driving Training' }));
-        expect(screen.getByLabelText('AI Assistant')).toBe(assistant);
-        expect(assistant).toHaveAttribute('data-active-tab', 'aiDrivingTraining');
+        expect(activeTab).toHaveTextContent('aiDrivingTraining');
+        expect(screen.queryByLabelText('AI Assistant')).not.toBeInTheDocument();
 
         fireEvent.click(screen.getByRole('button', { name: 'Circuit Maps' }));
-        expect(screen.getByLabelText('AI Assistant')).toBe(assistant);
-        expect(assistant).toHaveAttribute('data-active-tab', 'circuitMaps');
+        expect(activeTab).toHaveTextContent('circuitMaps');
 
         fireEvent.click(screen.getByRole('button', { name: 'Live Session' }));
-        expect(screen.getByLabelText('AI Assistant')).toBe(assistant);
-        expect(assistant).toHaveAttribute('data-active-tab', 'liveSession');
+        expect(activeTab).toHaveTextContent('liveSession');
+        expect(screen.queryByLabelText('Live phrases')).not.toBeInTheDocument();
     });
 });

@@ -288,7 +288,7 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     await writeTrainingSelection(source.filePath, updated);
     return describeAnnotation(event, source.filePath, updated, video, telemetry);
   });
-  ipcMain.handle('session-video-training-write', async (event, filePath, telemetryPath, draft) => {
+  const writeTrainingAnnotation = async (event, filePath, telemetryPath, draft) => {
     owner(event);
     const video = await trainingVideo(filePath);
     const telemetry = await regularFile(telemetryPath);
@@ -308,7 +308,8 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     const selection = trainingSelection({ version: 2, videoFileName, telemetryFileName, ranges, game: game ?? undefined });
     await writeTrainingSelection(sidecar, selection);
     return describeAnnotation(event, sidecar, selection, video, telemetry);
-  });
+  };
+  ipcMain.handle('session-video-training-write', writeTrainingAnnotation);
   ipcMain.handle('session-video-create', async (event, telemetryPath) => {
     owner(event);
     watchOwner(event.sender);
@@ -430,12 +431,13 @@ function registerSessionVideo({ ipcMain, getMainWindow, getRecordingDirectory, s
     owner(event);
     shell.showItemInFolder(await videoPath(filePath));
   });
-  return (request) => {
+  const serveTrainingMedia = (request) => {
     const key = new URL(request.url).pathname.slice(1);
     const source = media.get(key);
     if (!source || getMainWindow()?.webContents !== source.sender) return new Response(null, { status: 404 });
     return streamTrainingMedia(request, source.filePath, source.type);
   };
+  return { serveTrainingMedia, writeTrainingAnnotation };
 }
 
 module.exports = { registerSessionVideo, TRAINING_MEDIA_SCHEME };

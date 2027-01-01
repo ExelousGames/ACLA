@@ -331,6 +331,7 @@ async function readDataset(folder: string) {
 export interface PreparedClipSelection {
     sessions: string[];
     excluded: string[];
+    onlySelected?: boolean;
     annotations?: ReadonlyMap<string, readonly TrainingRange[]>;
 }
 
@@ -354,7 +355,8 @@ export async function prepareRecordedClips(folder: string, selection: PreparedCl
     const selected = new Set(selection.sessions);
     const excluded = new Set(selection.excluded);
     const saved = new Map<string, SessionManifest>();
-    for (const key of await api.listSessions(folder)) {
+    // Automatic AC cycles train on the new drive without folding the entire archive into each cycle.
+    for (const key of selection.onlySelected ? selection.sessions : await api.listSessions(folder)) {
         if (!active()) return null;
         if (excluded.has(key)) continue;
         const file = await api.open(folder, key);

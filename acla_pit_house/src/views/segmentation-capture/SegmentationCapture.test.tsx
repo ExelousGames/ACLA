@@ -9,7 +9,7 @@ const game = jest.mocked(useDesktopGame);
 const api = { chooseFolder: jest.fn(), install: jest.fn(), frame: jest.fn(), stop: jest.fn() };
 const sample = {
     stem: 'ac_123', width: 1280, height: 720, preview: 'abc',
-    shapes: ['car', 'asphalt road', 'car'].map(label => ({ label, points: [[1, 0], [256, 635], [400, 20]] })),
+    shapes: ['car', 'asphalt road', 'car'].map(label => ({ label, rings: [[[1, 0], [256, 635], [400, 20]]] })),
 };
 const button = (name: string) => screen.getByRole('button', { name });
 const advance = async (ms: number) => act(async () => { jest.advanceTimersByTime(ms); });
@@ -36,6 +36,7 @@ afterEach(() => {
 it('requires the selected folder and original Assetto Corsa, with one-time installation available', async () => {
     game.mockReturnValue({ detectedGame: 'acc', detectionStatus: 'detected', error: null });
     render(<SegmentationCapture />);
+    expect(screen.getByText(/JPG \+ Labelme JSON/)).toBeVisible();
     await click('Install companion');
     expect(api.install).toHaveBeenCalledTimes(1);
     expect(screen.getByText(/Restart your driving session/)).toBeVisible();
@@ -62,7 +63,7 @@ it('captures at most once per second, skips paused frames and lets the user insp
     const image = screen.getByRole('img');
     expect(image).toHaveAttribute('viewBox', '0 0 1280 720');
     expect(image.innerHTML).toContain('href="data:image/jpeg;base64,abc"');
-    expect(image.innerHTML).toContain('points="1,0 256,635 400,20"');
+    expect(image.innerHTML).toContain('d="M1,0 256,635 400,20Z"');
     expect(within(image).getByText('asphalt road')).toBeInTheDocument();
     await click('car');
     expect(within(image).getAllByText('car')).toHaveLength(2);
@@ -73,6 +74,23 @@ it('captures at most once per second, skips paused frames and lets the user insp
     await advance(3000);
     expect(api.frame).toHaveBeenCalledTimes(2);
     expect(api.stop).toHaveBeenCalledTimes(1);
+});
+
+it('outlines the alternative road and its openings without drawing lines between them', async () => {
+    api.frame.mockResolvedValueOnce({ ...sample, shapes: [...sample.shapes, {
+        label: 'alternative road',
+        rings: [
+            [[0, 0], [120, 0], [120, 16], [0, 16]],
+            [[72, 2], [73, 2], [73, 1], [72, 1]],
+            [[76, 4], [77, 4], [77, 3], [76, 3]],
+        ],
+    }] });
+    render(<SegmentationCapture />);
+    await click('Choose folder');
+    await click('Start capture');
+    await click('alternative road');
+    const lane = within(screen.getByRole('img')).getByText('alternative road').parentElement;
+    expect(lane).toHaveAttribute('d', 'M0,0 120,0 120,16 0,16Z M72,2 73,2 73,1 72,1Z M76,4 77,4 77,3 76,3Z');
 });
 
 it('waits for canceled requests before restarting and ignores late completions', async () => {

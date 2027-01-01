@@ -2,9 +2,13 @@ import trainingLabels from 'data/recorded-training-labels.json';
 import { mockDrivingGpu } from './driving-gpu-test-model';
 import React from 'react';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { liveTelemetryStore } from 'views/live-session/live-telemetry-store';
 import AiDrivingTraining from './AiDrivingTraining';
+import type { AcTrainingProgress } from './ac-training';
+import type { TrainingAnnotation } from './RecordedTrainingRanges';
 import { DrivingPolicy, emptyTrainingDocument } from './driving-policy';
 import { DrivingDynamicsModel } from './driving-mpc';
+import { DrivingTrainingLoop } from './driving-training-loop';
 import { LiveDrivingVisionReader } from './live-driving-vision';
 import { cloneConfig, DEFAULT_DRIVING_CONFIG, emptyRecordedSamplingWeights } from './driving-model-config';
 import { DRIVING_PLAN_STATE_OUTPUTS, drivingPlanStepOutputCount } from './driving-plan-state';
@@ -76,7 +80,10 @@ function mockClipRange(frames: RecordedDrivingFrame[]) {
     return { start, end, labels: first.clipLabels, label: first.clipLabel };
 }
 
-jest.mock('contexts/OperationComponentRefContext', () => ({ useOptionalOperationComponentRefDirectory: () => null }));
+const mockFindComponentRef = jest.fn();
+jest.mock('contexts/OperationComponentRefContext', () => ({
+    useOptionalOperationComponentRefDirectory: () => ({ findComponentRef: mockFindComponentRef }),
+}));
 jest.mock('./recorded-driving-maps', () => ({
     ...jest.requireActual('./recorded-driving-maps'), loadRecordedDrivingMaps: jest.fn(),
 }));
@@ -143,7 +150,11 @@ jest.mock('./RecordedFrameViewer', () => {
         React.useImperativeHandle(ref, () => ({
             extract: mockExtract ?? extract,
             replay,
-            extractionSelection: () => {
+            extractionSelection: (annotation?: TrainingAnnotation) => {
+                if (annotation) {
+                    const key = annotation.sessionKey ?? annotation.id;
+                    return { sessions: [key], excluded: [], onlySelected: true, annotations: new Map([[key, annotation.selection.ranges]]) };
+                }
                 const jobs = loaded.current && mockSelectedTrainingClips ? mockRecordingJobs() : [];
                 return {
                     sessions: jobs.map(({ key }) => key), excluded: [],
@@ -254,6 +265,7 @@ beforeEach(() => {
     window.virtualController = { connect: jest.fn(), apply: jest.fn(), disconnect: jest.fn(async () => undefined), installAccPreset: jest.fn() };
 });
 afterEach(async () => { await flush(); delete window.drivingModelFiles; delete window.virtualController;
+    delete window.acSessionTraining;
     delete window.preparedDrivingSamples;
     delete window.drivingValidationFiles;
     localStorage.removeItem(trainingSeedKey); localStorage.removeItem(extractionWorkersKey);
@@ -261,7 +273,7 @@ afterEach(async () => { await flush(); delete window.drivingModelFiles; delete w
 
 async function openRecordedTraining() {
     const view = render(<AiDrivingTraining onOpenLiveSession={() => undefined} />); await flush();
-    expect(screen.getByLabelText('AI observation input source')).toHaveValue('recorded');
+    expect(screen.getByRole('button', { name: 'Recorded session' })).toHaveAttribute('aria-expanded', 'true');
     fireEvent.click(screen.getByRole('button', { name: 'Pick test working folder' })); await flush();
     return view;
 }
@@ -341,6 +353,113 @@ function expectConsecutiveInput(input: DrivingPolicyInput, intervalMs = 100) {
     expect(input.history.map(frame => Math.round(frame.capturedAt)))
         .toEqual([time - intervalMs * 3, time - intervalMs * 2, time - intervalMs]);
 }
+
+async function openAutomaticTraining() {
+    const document = JSON.parse(savedJson);
+    document.configuration.actions.planTimesSeconds = DEFAULT_DRIVING_CONFIG.actions.planTimesSeconds;
+    savedJson = JSON.stringify(document);
+    const fixture = trainingFixture(Date.now());
+    const map = { ...fixture.circuitMap, game: 'ac' as const };
+    const live = { ...fixture.live, game: 'ac' as const };
+    const frame = (age: number) => ({ capturedAt: Date.now() - age, telemetry: { ...live, receivedAt: Date.now() - age },
+        vision: fixture.observation.vision, timing: undefined });
+    jest.spyOn(liveTelemetryStore, 'getSnapshot').mockReturnValue(live);
+    jest.spyOn(LiveDrivingVisionReader.prototype, 'read').mockImplementation(() => frame(0));
+    jest.spyOn(LiveDrivingVisionReader.prototype, 'getHistory').mockImplementation(() => [60, 40, 20].map(frame));
+    mockFindComponentRef.mockImplementation(name => name === 'visualization:live-trajectory-map' ? { current: { getCircuitMap: () => map } } : null);
+    jest.mocked(loadRecordedDrivingMaps).mockResolvedValue(new Map([['monza', map]]));
+    let progress!: (data: AcTrainingProgress) => void;
+    let complete!: (item: TrainingAnnotation) => void;
+    let cancel!: (reason: Error) => void;
+    const api = window.acSessionTraining = {
+        chooseFolder: jest.fn(), install: jest.fn(), acknowledge: jest.fn(), finish: jest.fn(),
+        start: jest.fn(() => new Promise<TrainingAnnotation>((resolve, reject) => { complete = resolve; cancel = reject; })),
+        cancel: jest.fn(async () => cancel(new Error('Cancelled'))),
+        onProgress: (listener: typeof progress) => { progress = listener; return jest.fn(); },
+    };
+    const drive = jest.spyOn(DrivingTrainingLoop.prototype, 'start');
+    const button = (name: string) => screen.getByRole('button', { name });
+    await openRecordedTraining();
+    fireEvent.click(button('AC training'));
+    fireEvent.click(button('AI control'));
+    fireEvent.click(button('Connect wheel')); await flush();
+    return { button, api, drive, progress, complete: (item: TrainingAnnotation) => complete(item) };
+}
+
+it('cancels automatic AC training on Escape while waiting for the first live plan', async () => {
+    const { button, api, drive } = await openAutomaticTraining();
+    jest.mocked(LiveDrivingVisionReader.prototype.getHistory).mockReturnValue([]);
+    fireEvent.click(button('Start automatic training')); await flush();
+    expect(screen.getByLabelText('Current control owner')).toHaveTextContent('AI');
+    fireEvent.keyDown(window, { key: 'Escape' }); await flush();
+    expect(screen.getByLabelText('Current control owner')).toHaveTextContent('No driver');
+    expect(button('Start automatic training')).toBeEnabled();
+    expect(drive).toHaveBeenCalledTimes(1);
+    expect(api.start).not.toHaveBeenCalled();
+    expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
+});
+
+async function startAutomaticCheckpoint() {
+    const { button, api, drive, progress, complete } = await openAutomaticTraining();
+    mockFrames = recordedManeuverClip('Straight', 112, 0.15);
+    mockFrames[0].session.game = 'ac';
+    const annotation: TrainingAnnotation = {
+        id: 'capture', sessionKey: mockFrames[0].session.id, name: 'drive.mp4.training-ranges.json',
+        videoUrl: 'acla-training-media://recording/drive.mp4', telemetryUrl: 'acla-training-media://recording/drive.jsonl',
+        selection: { version: 2, game: 'ac', videoFileName: 'drive.mp4', telemetryFileName: 'drive.jsonl',
+            ranges: [{ start: 0, end: 11.4, labels: { cornerType: 'Straight' } }] },
+    };
+    const train = jest.spyOn(DrivingPolicy.prototype, 'trainRecordedQrSacAsync');
+    let release!: () => void, fail!: (reason: Error) => void;
+    const pending = new Promise<void>((resolve, reject) => { release = resolve; fail = reject; });
+    const write = jest.mocked(window.drivingModelFiles!.write).mockImplementationOnce(async (_, json) => {
+        await pending;
+        savedJson = json;
+    });
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Exploration duration (seconds)' }), { target: { value: '12' } });
+    fireEvent.click(button('Start automatic training')); await flush();
+    expect(api.start).toHaveBeenCalledWith(workingFolder, 12);
+    expect(drive).toHaveBeenCalledWith(expect.objectContaining({ steps: 0 }), 'random');
+    act(() => progress({ phase: 'exporting', frames: 115, message: 'Encoding' })); await flush();
+    expect(window.virtualController!.apply).toHaveBeenLastCalledWith({ throttle: 0, brake: 0, steering: 0 });
+    act(() => complete(annotation));
+    for (let turn = 0; turn < 40 && !write.mock.calls.length; turn++) await advanceRecordedTurn(400);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(train.mock.calls.flatMap(([batch]) => batch.map(({ plan }) => plan.length))).toContain(51);
+    expect(drive).toHaveBeenCalledTimes(1);
+    expect(button('Recorded session')).toBeDisabled();
+    return { button, api, drive, write, release, fail };
+}
+
+it('reloads the saved AC checkpoint and explores again with the updated model', async () => {
+    const { button, api, drive, write, release } = await startAutomaticCheckpoint();
+    release();
+    for (let turn = 0; turn < 40 && api.start.mock.calls.length < 2; turn++) await advanceRecordedTurn(400);
+    const { steps } = JSON.parse(savedJson).model;
+    expect(steps).toBeGreaterThan(0);
+    expect(drive).toHaveBeenNthCalledWith(2, expect.objectContaining({ steps }), 'random');
+    const lastRead = jest.mocked(window.drivingModelFiles!.read).mock.invocationCallOrder.at(-1)!;
+    expect(lastRead).toBeGreaterThan(write.mock.invocationCallOrder[0]);
+    expect(lastRead).toBeGreaterThan(jest.mocked(window.drivingValidationFiles!.finish).mock.invocationCallOrder[0]);
+    expect(lastRead).toBeLessThan(drive.mock.invocationCallOrder[1]);
+    expect(api.start).toHaveBeenNthCalledWith(2, workingFolder, 12);
+    fireEvent.click(button('Stop automatic training')); await flush();
+    expect(api.cancel).toHaveBeenCalledTimes(1);
+    expect(button('Recorded session')).toBeEnabled();
+});
+
+it.each(['stop', 'save failure'])('never resumes automatic AC driving after %s during a checkpoint write', async outcome => {
+    const { button, api, drive, release, fail } = await startAutomaticCheckpoint();
+    if (outcome === 'stop') {
+        fireEvent.click(button('Stop automatic training'));
+        release();
+    } else fail(new Error('Disk full.'));
+    await advanceRecordedTurn(400);
+    expect(drive).toHaveBeenCalledTimes(1);
+    expect(api.start).toHaveBeenCalledTimes(1);
+    expect(screen.queryAllByText(/Disk full/)).toHaveLength(outcome === 'stop' ? 0 : 1);
+    expect(button('Recorded session')).toBeEnabled();
+});
 
 it('counts selected training clips without a model or frame replay', async () => {
     window.drivingModelFiles!.current = jest.fn(async () => null);
@@ -1398,7 +1517,7 @@ it('shows shared sample preparation progress and can stop collecting frames with
     expect(trainingSection.queryByRole('progressbar', { name: 'Recorded plan training progress' })).not.toBeInTheDocument();
     expect(train).toBeDisabled();
     expect(extractionWorkers()).toBeDisabled();
-    expect(screen.getByLabelText('AI observation input source')).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Live Session' })).toBeDisabled();
     fireEvent.click(trainingSection.getByRole('button', { name: 'Stop replay' })); await flush();
 
     expect(trainingSection.queryByRole('progressbar', { name: 'Training sample preparation progress' })).not.toBeInTheDocument();
@@ -1423,7 +1542,7 @@ it('locks source and model changes during automatic preparation and cancels befo
     expect(extractionWorkers()).toBeDisabled();
     expect(trainingStages()[0]).toHaveAttribute('aria-current', 'step');
     expect(progress).toHaveAttribute('value', '1');
-    expect(screen.getByLabelText('AI observation input source')).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'AC training' })).toBeDisabled();
     expect(trainingSection.getByRole('spinbutton', { name: 'Warmup (×)' })).toBeDisabled();
     expect(trainingSection.getByRole('spinbutton', { name: 'Recorded batch size' })).toBeDisabled();
     expect(trainingSection.getByRole('spinbutton', { name: 'GPU batch size' })).toBeDisabled();
@@ -1438,7 +1557,7 @@ it('locks source and model changes during automatic preparation and cancels befo
     expect(fit).not.toHaveBeenCalled();
     expect(savedJson).toBe(originalJson);
     expect(window.drivingModelFiles!.write).not.toHaveBeenCalled();
-    expect(screen.getByLabelText('AI observation input source')).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'AC training' })).toBeEnabled();
     expect(window.virtualController!.apply).not.toHaveBeenCalled();
 });
 

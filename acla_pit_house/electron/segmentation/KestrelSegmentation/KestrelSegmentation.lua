@@ -1,9 +1,14 @@
 local labels = require('labels')
+local training = require('training')
 local folder = ac.getFolder(ac.FolderID.ExtCfgState) .. '/KestrelSegmentation/'
 local sim = ac.getSim()
 local track, cars, surface, scene, grids
 local lastRequest, lastCapture, nextPoll = nil, 0, 0
 local status = 'Start capture in Pit House.'
+
+function script.update()
+  training()
+end
 
 function script.windowMain()
   ui.text(status)
@@ -18,8 +23,17 @@ local function groupMeshes(groups, root, carIndex)
   local nodes = ac.findNodes(root)
   local meshes = nodes:findMeshes(carIndex and 'lod:A' or '?')
   local interior = carIndex and ac.getCar(carIndex).isCameraOnBoard
-  if interior then meshes:subtract(nodes:findNodes('COCKPIT_LR'):findMeshes('?')) end
   local ref = ac.emptySceneReference()
+  if interior then
+    -- Inactive branches (such as alternate wheel rims) can still contain
+    -- visible meshes with stale transforms. render.mesh draws them directly.
+    local parts = nodes:findNodes('?')
+    for i = 1, parts:size() do
+      if not parts:isActive(i) or parts:name(i) == 'COCKPIT_LR' then
+        meshes:subtract(parts:at(i, ref):findMeshes('?'))
+      end
+    end
+  end
   for i = 1, meshes:size() do
     if meshes:isVisible(i) and not meshes:isPhysicsOnlyMesh(i) then
       local name, material, shader = meshes:name(i), meshes:materialName(i), meshes:shaderName(i)
@@ -63,9 +77,10 @@ local function groupMeshes(groups, root, carIndex)
   end
 end
 
-local function draw(groups, markings, gridPass)
+local function draw(groups, markings, gridPass, includeDashes)
   for _, group in pairs(groups) do
-    if (not group.grid or gridPass) and (group.id == 11 or group.id == 12) == markings then
+    if (not group.grid or gridPass) and (group.id == 11 or group.id == 12) == markings
+        and (group.id ~= 12 or includeDashes) then
       -- Solids write depth in the grid pass so nearer objects still occlude it.
       group.values.gLabel = colour(gridPass and not group.grid and 0 or group.id)
       render.mesh(group)
@@ -78,11 +93,10 @@ local function mask(size, foreground, gridPass)
     render.setDepthMode(render.DepthMode.Normal)
     render.setBlendMode(render.BlendMode.Opaque)
     draw(track, false, gridPass)
-    if foreground then
-      render.setDepthMode(render.DepthMode.LessEqual)
-      draw(track, true, gridPass)
-      draw(cars, false, gridPass)
-    end
+    -- Keep white dividers on the surface even where traffic hides them.
+    render.setDepthMode(render.DepthMode.LessEqual)
+    draw(track, true, gridPass, foreground)
+    if foreground then draw(cars, false, gridPass) end
   end
   return ac.GeometryShot({ opaque = project }, size, 1, true, render.AntialiasingMode.None, render.TextureFormat.R8.UNorm)
     :setClearColor(colour(gridPass and 0 or 9)):setMaxLayer(5):setParticles(false)
@@ -121,14 +135,14 @@ local function capture(request, prefix)
   scene:update(pos, look, up, fov)
   grids:update(pos, look, up, fov)
   local base, visible, overlay = encodeMask(surface), encodeMask(scene), encodeMask(grids)
-  ac.makeSimpleScreenshot(ac.ScreenshotFormat.PNG, function(err, data)
+  ac.makeSimpleScreenshot(ac.ScreenshotFormat.JPG, function(err, data)
     if io.load(folder .. 'request.txt') ~= request then return end
-    if err or not data or not io.save(prefix .. '.png', data)
+    if err or not data or not io.save(prefix .. '.jpg', data)
         or not io.save(prefix .. '-surface.z', base) or not io.save(prefix .. '-scene.z', visible)
         or not io.save(prefix .. '-grid.z', overlay) then
       io.save(prefix .. '.txt', err or 'Unable to save the camera and masks.', true)
     else
-      io.save(prefix .. '.txt', 'ready-grid', true)
+      io.save(prefix .. '.txt', 'ready-grid-jpg', true)
     end
   end)
 end

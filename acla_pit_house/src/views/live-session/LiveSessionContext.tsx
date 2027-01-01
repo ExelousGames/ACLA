@@ -1,11 +1,6 @@
 import React, { createContext, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DesktopGame } from 'contexts/DesktopGameContext';
 import { ACC_STATUS } from 'data/live-analysis/live-map-data';
-import {
-    OPERATION_COMPONENT_NAMES,
-    useOptionalOperationComponentRefDirectory,
-} from 'contexts/OperationComponentRefContext';
-import type { AiChatHandle } from 'views/ai-chat/ai-chat';
 import { getNextRecordingState, RecordingEvent, RecordingState, StopReason } from 'views/live-session/recording-state';
 import {
     detectLiveSessionType,
@@ -124,7 +119,6 @@ export const LiveSessionProvider = ({
     children: React.ReactNode;
     ownerEmail?: string | null;
 }) => {
-    const componentRefs = useOptionalOperationComponentRefDirectory();
     const normalizedOwnerEmail = normalizeLiveSessionOwnerEmail(ownerEmail);
     const [sessionGame, setSessionGame] = useState<DesktopGame | null>(null);
     const [staticData, setStaticDataState] = useState<LiveSessionStaticData>({});
@@ -561,9 +555,6 @@ export const LiveSessionProvider = ({
             draftPersistenceSuppressedRef.current = false;
             resetLiveSession(game);
             commitAnalysisResults({ pages: [], activePageId: null });
-            componentRefs?.findComponentRef<AiChatHandle>(
-                OPERATION_COMPONENT_NAMES.DASHBOARD_ASSISTANT,
-            )?.current?.resetSession();
             setRestorationStatus('not-found');
         };
         if (recordingActiveRef.current || recordingStopPromiseRef.current) {
@@ -571,7 +562,7 @@ export const LiveSessionProvider = ({
         } else {
             beginSession();
         }
-    }, [commitAnalysisResults, componentRefs, resetLiveSession, stopRecordingSession]);
+    }, [commitAnalysisResults, resetLiveSession, stopRecordingSession]);
 
     const endLiveSession = useCallback(() => {
         const finishSession = () => {

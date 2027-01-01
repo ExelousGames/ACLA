@@ -10,12 +10,9 @@ import UserProfile from 'views/user-profile/user-profile'
 import EnvironmentProvider from 'contexts/EnvironmentContext'
 import DesktopGameProvider from 'contexts/DesktopGameContext'
 import AiLabelsProvider from 'contexts/AiLabelsContext'
-import UserSummaryProvider from 'contexts/UserSummaryContext'
 import CircuitMapsProvider from 'contexts/CircuitMapsContext'
 import { useAuth } from 'hooks/AuthProvider'
 import WindowFrame from 'components/window-frame/WindowFrame'
-
-const FloatingChat = React.lazy(() => import('views/floating-chat/FloatingChat'));
 
 /* Redirects authenticated users away from public pages to dashboard */
 const PublicRoute = ({ children }) => {
@@ -27,33 +24,12 @@ const PublicRoute = ({ children }) => {
 const PostLoginProviders = () => (
   <AiLabelsProvider>
     <CircuitMapsProvider>
-      <UserSummaryProvider>
-        <Outlet />
-      </UserSummaryProvider>
+      <Outlet />
     </CircuitMapsProvider>
   </AiLabelsProvider>
 );
 
 function App() {
-  // Short-circuit for the always-on-top Electron overlay window. It loads the
-  // same React bundle under hash route #/floating-chat. We render it BEFORE
-  // AuthProvider so its mount-time auth check (which navigates to "/" when
-  // localStorage is incomplete) can't redirect the overlay away. The floating
-  // chat reads the JWT directly from localStorage via apiService.
-  if (typeof window !== 'undefined' && window.location.hash.startsWith('#/floating-chat')) {
-    // Render bare — no .App wrapper, since .App paints a full-viewport
-    // background that would defeat the Electron window's transparency.
-    return (
-      <EnvironmentProvider>
-        <DesktopGameProvider>
-          <React.Suspense fallback={null}>
-            <FloatingChat />
-          </React.Suspense>
-        </DesktopGameProvider>
-      </EnvironmentProvider>
-    );
-  }
-
   const hasCustomWindowFrame = typeof window !== 'undefined'
     && Boolean(window.electronAPI?.windowControls);
 

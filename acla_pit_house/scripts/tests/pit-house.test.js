@@ -6,6 +6,7 @@ const vm = require('node:vm');
 const { registerDrivingModelFiles } = require('../../electron/driving-model-files');
 const { registerSessionVideo } = require('../../electron/session-video');
 const { registerPreparedDrivingSamples } = require('../../electron/prepared-driving-samples');
+const { registerAcTraining } = require('../../electron/ac-training/session');
 const { registerSegmentationCapture } = require('../../electron/segmentation/capture');
 
 test('Pit House connects the recording and training preloads to local IPC handlers', async () => {
@@ -14,6 +15,7 @@ test('Pit House connects the recording and training preloads to local IPC handle
     registerSessionVideo({ ipcMain });
     registerDrivingModelFiles({ ipcMain });
     registerPreparedDrivingSamples({ ipcMain });
+    registerAcTraining({ ipcMain });
     registerSegmentationCapture({ ipcMain });
 
     const api = {};
@@ -40,6 +42,8 @@ test('Pit House connects the recording and training preloads to local IPC handle
         api.segmentationCapture.chooseFolder(), api.segmentationCapture.install(),
         api.segmentationCapture.frame(), api.segmentationCapture.stop(),
         api.drivingValidationFiles.read(), api.preparedDrivingSamples.read(),
+        api.acSessionTraining.install(), api.acSessionTraining.chooseFolder(),
+        api.acSessionTraining.start(), api.acSessionTraining.finish(), api.acSessionTraining.cancel(),
         await api.recordedTrainingRanges.read({ name: 'recording.mp4' }),
     ]) {
         assert.ok(channels.has(channel), channel);

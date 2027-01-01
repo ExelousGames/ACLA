@@ -22,7 +22,7 @@ The numbered tabs follow one captured frame through seven views:
 4. **Filtering** — masks after confidence filtering, depth ordering and supported hidden-mask completion. Accepted car interior masks remain an independent downstream input. The panel explains the applied rules and shows retained counts.
 5. **Depth map** — the entire frame's depth as an opaque red-to-blue heatmap, including unlabeled areas and the car interior. The legend uses the full frame's finite positive relative depths, excluding model padding. Hover over the image to read unitless relative depth at the mouse; the reading follows new frames and accounts for resized or expanded previews. Values are comparable only within a frame, not distances in meters. Invalid pixels remain dark and report no valid depth.
 6. **Reconstructed scene** — the captured window with track ribbons fitted to segmentation edges and labeled car/car-pack boxes overlaid in 2D. Each visible ribbon section has 50 left/right point pairs, with crossbars and a translucent surface. Missing or cockpit-adjacent edges split the ribbon.
-7. **Bird's-eye view** — projects the previous reconstructed scene onto a flat road using the applied camera calibration. Left/right boundaries and the middle line retain their gaps. Your car stays at the origin with forward pointing up; detected cars and car packs are placed using their box-bottom centers. The grid and positions are approximate, and traffic marker sizes are schematic. Apply calibration in **Settings → Camera position** first. This projection works with relative depth and is shared with Live Phrases for traffic and corner-relative position inputs.
+7. **Bird's-eye view** — projects the previous reconstructed scene onto a flat road using the applied camera calibration. Left/right boundaries and the middle line retain their gaps. Your car stays at the origin with forward pointing up; detected cars and car packs are placed using their box-bottom centers. The grid and positions are approximate, and traffic marker sizes are schematic. Apply calibration in **Settings → Camera position** first. This projection works with relative depth.
 
 The bird's-eye view updates with completed frames, retains the latest frame with a stale label after 2 seconds, and clears when calibration or capture is cleared. Rays above the horizon or beyond 200 m are omitted. Traffic whose ground contact cannot be projected (including boxes clipped at the bottom of the capture) is counted as unplaced. Traffic markers describe the current frame, without assuming opponent headings or tracking identities across frames.
 
@@ -203,18 +203,15 @@ depth support, with smaller silhouettes and confidence breaking ties. Across lay
 overlap is preserved. Car interior masks are retained independently without cutting
 other labels. Raw masks and published depth stay unchanged.
 
-## Scene data and Live Phrases
+## Scene data
 
 Each published `TrackVisionDetection` includes `calibration`, `reconstructedScene`,
 `birdsEyeScene`, `reconstruction`, and `geometry` alongside the raw detector results.
 Track Vision does not calculate or publish a separate driver/opponent position summary.
 
-Live Phrases reads `birdsEyeScene`, the same projection rendered in the BEV tab, so
-unavailable metric depth does not withhold its inputs. It interprets BEV boundaries and
-traffic to determine corner-relative positions and select sentences. The BEV is published
-on every completed frame regardless of the selected tab; clearing calibration or capture
-clears it, and Live Phrases expires it after 2 s. Remembered BEV points carry their original
-`observedAt` timestamp.
+Track Vision publishes `birdsEyeScene` on every completed frame regardless of the
+selected tab. Clearing calibration or capture clears the projection. Remembered BEV
+points carry their original `observedAt` timestamp.
 
 Track Vision must run with a **fixed, forward-facing driving view**. Label matching
 ignores case and normalizes whitespace.
@@ -244,7 +241,7 @@ Enter camera height above the road in meters, pitch (positive down), yaw (positi
 right), horizontal field of view, and lateral/forward offsets relative to the car
 origin. A left-seat camera has a negative lateral offset. The centered pinhole
 camera assumes square pixels and zero roll. Initial values are a draft; select
-**Apply camera calibration** to publish the BEV used by Live Phrases. Metric geometry additionally requires metric depth. The 2D scene is independent of camera settings.
+**Apply camera calibration** to publish the BEV. Metric geometry additionally requires metric depth. The 2D scene is independent of camera settings.
 
 **Enable on capture** shows a reference ground grid on the source image for
 checking camera placement. The grid is a calibration aid and supplies no reconstructed geometry.

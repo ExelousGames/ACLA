@@ -4,12 +4,16 @@
 .driving-eyebrow { color: var(--lp-green, #00e676); font-size: 11px; letter-spacing: .16em; }
 .driving-training h1 { font-size: 26px; line-height: 1.25; margin: 8px 0; }
 .driving-training h2 { font-size: 17px; margin: 0; }
-.driving-source-picker { margin-bottom: 20px; }
-.driving-source-picker label { display: block; font-size: 14px; margin-bottom: 10px; }
+.driving-session { margin-bottom: 12px; }
+.driving-session > [role="region"] { padding: 16px 0 8px; }
+.driving-training button.driving-session-toggle { width: 100%; display: grid; grid-template-columns: 160px 1fr auto; gap: 16px; text-align: left; padding: 15px 18px; border-radius: 10px; background: #12161f; }
+.driving-session-toggle span:first-child { font-size: 16px; font-weight: 600; }
+.driving-session-toggle span + span { font-size: 13px; color: var(--lp-muted, #a3adb7); }
+.driving-training .driving-session-toggle[aria-expanded="true"] { border-color: #00e67688; background: #00e6760c; opacity: 1; }
+.driving-session-toggle[aria-expanded="true"] svg { color: #00e676; transform: rotate(180deg); }
 .driving-training-method { display: grid; gap: 6px; font-size: 13px; }
-.driving-source-picker select, .driving-training-method select { width: min(100%, 400px); padding: 10px; border: 1px solid #3a414d; border-radius: 6px; background: #232934; color: #edf3f2; }
-.driving-source-picker select:focus-visible, .driving-training-method select:focus-visible { outline: 2px solid #00e676; outline-offset: 3px; }
-.driving-source-picker p { margin-bottom: 0; }
+.driving-training-method select { width: min(100%, 400px); padding: 10px; border: 1px solid #3a414d; border-radius: 6px; background: #232934; color: #edf3f2; }
+.driving-training-method select:focus-visible { outline: 2px solid #00e676; outline-offset: 3px; }
 .driving-training p { color: var(--lp-muted, #a3adb7); font-size: 13px; line-height: 1.65; margin: 10px 0 18px; }
 .driving-status { display: flex; align-items: center; gap: 10px; padding: 14px 18px; background: rgba(0, 230, 118, .06); border: 1px solid var(--lp-border, #303441); border-radius: 10px; margin-bottom: 20px; font-size: 13px; }
 .driving-status > span { width: 8px; height: 8px; border-radius: 50%; background: #737c8a; flex-shrink: 0; }
@@ -25,7 +29,7 @@
 .driving-route-arrow { color: #83998c; font-size: 24px; }
 .driving-routing > p { grid-column: 1 / -1; text-align: center; margin: 0; }
 .driving-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
-.driving-shared-output { grid-column: 1 / -1; }
+.driving-shared-output, .driving-open-live { margin-bottom: 20px; }
 .driving-card { background: rgba(18, 22, 31, .75); border: 1px solid var(--lp-border, #303441); border-radius: 12px; padding: 22px; min-width: 0; }
 .driving-card-title { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .driving-card-title > span { font-size: 12px; color: #a3adb7; }
@@ -147,6 +151,8 @@
 .driving-controls output { font-variant-numeric: tabular-nums; }
 .driving-controls meter { display: block; width: 100%; height: 12px; margin-top: 5px; accent-color: #00e676; }
 .driving-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.ac-training-folder { align-items: center; font-size: 13px; }
+.ac-training-folder span { overflow-wrap: anywhere; }
 .driving-stages { margin-top: 18px; padding: 16px; border: 1px solid #3a414d; border-radius: 8px; font-variant-numeric: tabular-nums; }
 .driving-stages h3 { margin: 0 0 16px; font-size: 15px; }
 .driving-stages ol { list-style: none; margin: 0; padding: 0; }
@@ -242,6 +248,9 @@
 @media (max-width: 600px) {
     .driving-training { padding: 16px; }
     .driving-training-header { align-items: flex-start; flex-direction: column; }
+    .driving-training button.driving-session-toggle { grid-template-columns: 1fr auto; gap: 4px 12px; }
+    .driving-session-toggle span + span { grid-row: 2; }
+    .driving-session-toggle svg { grid-column: 2; grid-row: 1 / 3; }
     .driving-card { padding: 16px; }
     .driving-label-balance { padding: 12px 8px; }
     .driving-label-scroll th, .driving-label-scroll td { padding: 7px 3px; }

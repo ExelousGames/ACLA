@@ -87,6 +87,18 @@ class ControllerTests(unittest.TestCase):
             call.apply({"throttle": 0.4, "brake": 0.1, "steering": -0.5}), call.reset(), call.close()])
         self.assertEqual(messages[-1], {"type": "applied", "id": 1})
 
+    def test_refreshes_neutral_for_late_readers_without_interrupting_held_controls(self):
+        controller, commands = Mock(), Mock()
+        held = {"steering": 0, "throttle": 0, "brake": 0, "shiftUp": True}
+        neutral = {"steering": 0, "throttle": 0, "brake": 0, "shiftUp": False}
+        commands.get.side_effect = [queue.Empty, {"action": held}, queue.Empty,
+                                    {"action": neutral}, queue.Empty, None]
+        serve(controller, commands, lambda _: None)
+        self.assertEqual(controller.mock_calls, [
+            call.reset(), call.reset(), call.apply(held), call.apply(neutral),
+            call.reset(), call.reset(), call.close(),
+        ])
+
     def test_training_pause_keeps_controller_connected_until_next_action(self):
         controller = Mock()
         first = {"throttle": 0.8, "brake": 0, "steering": 0.2}
