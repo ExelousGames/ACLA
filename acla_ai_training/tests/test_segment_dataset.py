@@ -1,5 +1,7 @@
 import numpy as np
+import pandas as pd
 
+from app.ml.segment_classifier.service import SegmentClassifierService
 from training.storage.datasets.segment_dataset import build_temporal_sequences
 
 
@@ -8,6 +10,29 @@ def _rows(start, end):
         {"speed": float(index), "brake": float(index % 2)}
         for index in range(start, end)
     ]
+
+
+def test_enriched_training_rows_match_raw_classifier_inputs(tmp_path):
+    classifier = SegmentClassifierService(str(tmp_path))
+    rows = [
+        {name: float(i + step) for i, name in enumerate(classifier.feature_names)}
+        for step in range(2)
+    ]
+    annotated = {
+        "labels": ["MSP"],
+        "start_index": 0,
+        "end_index": 2,
+        "telemetry_data": [
+            {**row, "expert_optimal_speed": 150.0, "Graphics_track_grip_status": 2}
+            for row in rows
+        ],
+    }
+
+    sequence, = build_temporal_sequences(
+        annotated, expected_features=classifier.feature_names, label_ids=["MSP"],
+    )
+    inference = classifier._prepare_numeric_features(pd.DataFrame(rows))
+    np.testing.assert_array_equal(sequence.features, inference.to_numpy())
 
 
 def test_temporal_targets_include_training_labels_on_parent_and_child_ranges():

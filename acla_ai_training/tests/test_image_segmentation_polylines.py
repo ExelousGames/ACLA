@@ -46,9 +46,9 @@ def boundary_labels(tmp_path):
 
 def test_default_labels_contain_only_regions():
     assert read_labels() == [
-        "asphalt road", "curb", "grass", "car", "other", "fence", "car pack", "sand",
-        "sky", "car interior", "white line", "dash line", "forest", "buildings",
-        "overhead truss structure", "back mirror", "destoryable", "wrong way sign",
+        "asphalt road", "curb", "runoff", "grass", "car", "other", "fence", "car pack",
+        "dust", "sand", "sky", "car interior", "white line", "forest", "buildings",
+        "overhead truss structure", "back mirror", "wrong way sign",
         "alternative road", "directly drivable",
     ]
 

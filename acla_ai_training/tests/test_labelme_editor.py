@@ -166,6 +166,166 @@ def finish_polyline(window, points):
     return canvas
 
 
+def region(points, shape_type="polygon"):
+    from labelme._shape import Shape
+    from PyQt5.QtCore import QPointF
+
+    shape = Shape(label="track", shape_type=shape_type)
+    for point in points:
+        shape.add_point(QPointF(*point))
+    shape.close()
+    return shape
+
+
+def brush_stroke(canvas, *positions):
+    from PyQt5 import QtCore, QtGui, QtWidgets
+
+    def send(kind, position, button, buttons):
+        local = (QtCore.QPointF(*position) + canvas._compute_image_origin_offset()) * canvas.scale
+        event = QtGui.QMouseEvent(kind, local, button, buttons, QtCore.Qt.NoModifier)
+        QtWidgets.QApplication.sendEvent(canvas, event)
+
+    left, none = QtCore.Qt.LeftButton, QtCore.Qt.NoButton
+    send(QtCore.QEvent.MouseButtonPress, positions[0], left, left)
+    for position in positions[1:]:
+        send(QtCore.QEvent.MouseMove, position, none, left)
+    send(QtCore.QEvent.MouseButtonRelease, positions[-1], left, none)
+
+
+def test_overlap_tool_follows_single_visible_selection_and_edit_mode(editor):
+    from PyQt5 import QtCore, QtWidgets
+
+    window, _ = editor
+    brush = window._overlap_brush
+    canvas = window._canvas_widgets.canvas
+    left = window.findChild(QtWidgets.QToolBar, "CreateShapeToolsToolBar")
+    assert brush.action in left.actions()
+    assert window.toolBarArea(brush.radius.parentWidget()) == QtCore.Qt.TopToolBarArea
+    assert not brush.action.isEnabled()
+    window._insert_shapes([region([(5, 5), (30, 5), (30, 30)]), region([(15, 5), (50, 5), (50, 30)])])
+    assert not brush.action.isEnabled()
+    labels = window._docks.label_list
+    labels.clearSelection()
+    labels.select_item(labels[0])
+    assert brush.action.isEnabled()
+    brush.action.trigger()
+    assert brush.action.isChecked()
+    labels[0].setCheckState(QtCore.Qt.Unchecked)
+    assert not brush.action.isEnabled() and not brush.action.isChecked()
+    labels[0].setCheckState(QtCore.Qt.Checked)
+    brush.action.trigger()
+    window._actions.edit_mode.trigger()
+    assert not brush.action.isChecked() and brush.action.isEnabled()
+    brush.action.trigger()
+    window._actions.create_mode.trigger()
+    assert not brush.action.isChecked() and not brush.action.isEnabled()
+    assert not canvas.selected_shapes
+
+
+def test_overlap_brush_only_moves_in_range_points_inside_checked_areas(editor):
+    from PyQt5.QtCore import QPointF, Qt
+
+    window, annotation = editor
+    canvas = window._canvas_widgets.canvas
+    target = region([(5, 5), (45, 30), (40, 35), (45, 40), (35, 45), (5, 80)])
+    obstacle = region([(40, 10), (90, 10), (90, 80), (40, 80)])
+    hidden = region([(10, 10), (39, 75)], "rectangle")
+    window._insert_shapes([target, obstacle, hidden])
+    canvas.select_shapes([target])
+    window._docks.label_list[2].setCheckState(Qt.Unchecked)
+    canvas.scale = 2.5
+    brush = window._overlap_brush
+    brush.radius.setValue(6)
+    brush.action.trigger()
+    original = json.loads(annotation.read_text())["shapes"]
+    backups = len(canvas.shape_backups)
+    brush_stroke(canvas, (35, 45))  # Hidden area only.
+    brush_stroke(canvas, (40, 35))  # Touching the edge, both interior points outside the circle.
+    assert len(canvas.shape_backups) == backups
+    assert json.loads(annotation.read_text())["shapes"] == original
+
+    brush_stroke(canvas, (45, 30))
+    assert 39 <= target.points[1].x() < 40
+    assert target.points[1].y() == pytest.approx(30)
+    assert target.points[2:] == [QPointF(*point) for point in original[0]["points"][2:]]
+    assert canvas.selected_shapes == [target]
+    brush.radius.setValue(16)
+    brush_stroke(canvas, (45, 30))
+    assert 39 <= target.points[3].x() < 40
+    saved = json.loads(annotation.read_text())["shapes"]
+    assert saved[1:] == original[1:]
+    assert saved[0]["points"][4:] == original[0]["points"][4:]
+    assert len(canvas.shape_backups) == backups + 2
+    window.undo_shape_edit()
+    window.undo_shape_edit()
+    assert json.loads(annotation.read_text())["shapes"] == original
+
+
+def test_overlap_drag_sweeps_between_events_and_undoes_as_one_edit(editor):
+    window, annotation = editor
+    canvas = window._canvas_widgets.canvas
+    target = region([(10, 10), (55, 20), (55, 50), (55, 80), (10, 90)])
+    window._insert_shapes([
+        target, region([(40, 0), (56, 100)], "rectangle"), region([(54, 0), (90, 100)], "rectangle"),
+    ])
+    canvas.select_shapes([target])
+    window._overlap_brush.radius.setValue(2)
+    window._overlap_brush.action.trigger()
+    original = json.loads(annotation.read_text())["shapes"]
+    backups = len(canvas.shape_backups)
+    brush_stroke(canvas, (55, 20), (55, 80))
+    assert all(39 <= p.x() < 40 for p in target.points[1:4])
+    assert len(canvas.shape_backups) == backups + 1
+    assert window._actions.undo.isEnabled()
+    assert json.loads(annotation.read_text())["shapes"][0]["points"] == [[p.x(), p.y()] for p in target.points]
+    window.undo_shape_edit()
+    assert not window._overlap_brush.action.isEnabled()
+    assert json.loads(annotation.read_text())["shapes"] == original
+
+
+def test_overlap_brush_respects_image_edges_and_rechecks_visibility(editor):
+    from PyQt5.QtCore import QPointF, Qt
+
+    window, annotation = editor
+    canvas = window._canvas_widgets.canvas
+    target = region([(2, 50), (80, 20), (80, 80)])
+    window._insert_shapes([
+        target, region([(0, 0), (40, 100)], "rectangle"), region([(40, 0), (100, 100)], "rectangle"),
+    ])
+    canvas.select_shapes([target])
+    window._overlap_brush.action.trigger()
+    original = annotation.read_bytes()
+    brush_stroke(canvas, (2, 50))
+    assert annotation.read_bytes() == original  # No free space in the image.
+    window._docks.label_list[2].setCheckState(Qt.Unchecked)
+    brush_stroke(canvas, (2, 50))
+    assert 40 < target.points[0].x() <= 41
+    assert target.points[0].y() == pytest.approx(50)
+    assert target.points[1:] == [QPointF(80, 20), QPointF(80, 80)]
+
+
+def test_escape_cancels_unfinished_overlap_stroke(editor):
+    from PyQt5 import QtCore, QtTest
+
+    window, annotation = editor
+    canvas = window._canvas_widgets.canvas
+    target = region([(5, 5), (45, 50), (5, 95)])
+    window._insert_shapes([target, region([(40, 10), (90, 90)], "rectangle")])
+    canvas.select_shapes([target])
+    window._overlap_brush.action.trigger()
+    original = annotation.read_bytes()
+    backups = len(canvas.shape_backups)
+    pos = ((target.points[1] + canvas._compute_image_origin_offset()) * canvas.scale).toPoint()
+    QtTest.QTest.mousePress(canvas, QtCore.Qt.LeftButton, pos=pos)
+    assert target.points[1].x() < 40
+    QtTest.QTest.keyClick(canvas, QtCore.Qt.Key_Escape)
+    QtTest.QTest.mouseRelease(canvas, QtCore.Qt.LeftButton, pos=pos)
+    assert not window._overlap_brush.action.isChecked()
+    assert target.points[1] == QtCore.QPointF(45, 50)
+    assert annotation.read_bytes() == original
+    assert len(canvas.shape_backups) == backups
+
+
 def test_annotated_filter_controls_nested_file_list_navigation_and_search(editor):
     window, annotation = editor
     window._switch_canvas_mode(edit=False, create_mode="polyline_polygon")

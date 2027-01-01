@@ -84,12 +84,19 @@ class SegmentClassifierService:
     def load_model(self) -> bool:
         if not self.has_local_artifacts():
             return False
-        self.scaler = joblib.load(self.scaler_path)
+        scaler = joblib.load(self.scaler_path)
+        input_dim = 2 * len(self.feature_names)  # Raw telemetry and first differences.
+        if scaler.n_features_in_ != input_dim:
+            raise ValueError(
+                f"Segment classifier scaler expects {scaler.n_features_in_} inputs, "
+                f"but current telemetry provides {input_dim}. Retrain the segment classifier."
+            )
+        self.scaler = scaler
         checkpoint = torch.load(self.model_path, map_location=self.device)
         self.label_weights = checkpoint["label_weights"]
         self.configure_labels(self.label_weights)
         self.model = TemporalDetectionModel(
-            input_dim=int(self.scaler.mean_.shape[0]),
+            input_dim=input_dim,
             output_dim=len(self.label_ids),
             hidden_dim=self.hidden_dim,
             dilations=self.dilations,

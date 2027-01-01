@@ -13,12 +13,21 @@ from app.shared.inference_preprocessing import InferenceTelemetryBatch
 from app.top_laps.runtime import TopLapReferenceModelError
 from training.pipelines.training.pipeline.enrich import enrich_sessions_with_context
 from app.services import user_session_analysis
-from app.shared.expert_features import ExpertFeatureCatalog
+from app.shared import circuit_sections
 from app.shared.segment_classifier_features import SEGMENT_CLASSIFIER_FEATURES
 
 
 @pytest.fixture(autouse=True)
 def _runtime_ranges_for_enrichment_tests(monkeypatch):
+    monkeypatch.setattr(
+        circuit_sections,
+        "_cached_sections",
+        lambda track, game, cache_minute: [{
+            "id": "brands_hatch3",
+            "name": "Test corner",
+            "normalized_position_range": (0.0, 1.0),
+        }] if track == "brands_hatch" else [],
+    )
     monkeypatch.setattr(
         racing_session,
         "split_runtime_segments",
@@ -32,15 +41,10 @@ def _runtime_ranges_for_enrichment_tests(monkeypatch):
 class EnrichingRuntime:
     def __init__(self, time_differences=None, expert_optimal_times=None):
         self.calls = []
-        self.games = []
         self.time_differences = time_differences or []
         self.expert_optimal_times = expert_optimal_times or []
 
-    def is_ready(self):
-        return True
-
     def enrich(self, records, track=None, car=None, game=None):
-        self.games.append(game)
         copied = [dict(row) for row in records]
         for index, row in enumerate(copied):
             row["expert_optimal_speed"] = 150.0
@@ -69,9 +73,6 @@ class EnrichingRuntime:
 
 
 class UnavailableRuntime:
-    def is_ready(self):
-        return False
-
     def enrich(self, records, track=None, car=None, game=None):
         raise TopLapReferenceModelError("Top-lap reference model is unavailable")
 
@@ -88,9 +89,8 @@ def _preprocessed(records, raw_indices=None):
 
 
 def _classifier_row():
-    expert_features = {feature.value for feature in ExpertFeatureCatalog.ExpertFeatures}
     return {
-        **{feature: 0.0 for feature in SEGMENT_CLASSIFIER_FEATURES if feature not in expert_features},
+        **{feature: 0.0 for feature in SEGMENT_CLASSIFIER_FEATURES},
         "Graphics_normalized_car_position": 0.12,
         "Graphics_current_time": 500,
     }
@@ -194,7 +194,7 @@ async def test_top_lap_reference_guidance_route_and_handler(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_recorded_classifier_receives_enriched_copies(monkeypatch):
+async def test_recorded_classifier_uses_cleaned_rows_and_response_uses_reference(monkeypatch):
     runtime = EnrichingRuntime()
     source = [
         {"Graphics_normalized_car_position": 0.4, "source": "raw"},
@@ -250,10 +250,8 @@ async def test_recorded_classifier_receives_enriched_copies(monkeypatch):
 
     assert result["status"] == "success"
     assert runtime.calls[0][0] == cleaned
-    assert classified[0][0]["expert_optimal_speed"] == 150.0
-    assert "driver_push_to_limit" not in classified[0][0]
-    assert classified[0][0]["Static_track"] == "spa"
-    assert classified[0][0]["Static_car_model"] == "car-a"
+    assert classified == [cleaned]
+    assert runtime.calls[0][1:3] == ("spa", "car-a")
     assert result["samples_analyzed"] == 3
     assert result["segments"][0]["start_index"] == 2
     assert result["segments"][0]["end_index"] == 3
@@ -269,8 +267,7 @@ async def test_recorded_classifier_receives_enriched_copies(monkeypatch):
         "expert_optimal_brake": 0.1,
         "expert_optimal_gear": 4.0,
     }]
-    assert classified[0] is runtime.calls[0][3]
-    assert projected[0] == classified[0]
+    assert projected[0] == runtime.calls[0][3]
     assert len(runtime.calls) == 1
     assert source == [
         {"Graphics_normalized_car_position": 0.4, "source": "raw"},
@@ -280,7 +277,7 @@ async def test_recorded_classifier_receives_enriched_copies(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_live_gap_uses_the_same_enriched_rows_as_classifier(monkeypatch):
+async def test_live_classifier_uses_cleaned_rows_and_gap_uses_reference(monkeypatch):
     runtime = EnrichingRuntime(
         time_differences=[10.0, 25.0],
         expert_optimal_times=[91_234.0, 93_456.0],
@@ -377,9 +374,8 @@ async def test_live_gap_uses_the_same_enriched_rows_as_classifier(monkeypatch):
         },
     ]
     assert runtime.calls[0][0] == cleaned
-    assert "driver_push_to_limit" not in classified[0][0]
-    assert classified[0] is runtime.calls[0][3]
-    assert projected[0] == classified[0]
+    assert classified == [cleaned]
+    assert projected[0] == runtime.calls[0][3]
     assert len(runtime.calls) == 1
     assert source == [
         {"Graphics_normalized_car_position": 0.0},
@@ -538,7 +534,7 @@ async def test_classifier_endpoints_accept_only_classifier_telemetry(
 
     assert result["status"] == "success"
     assert len(classified) == 1
-    assert classified[0][0]["expert_optimal_speed"] == 150.0
+    assert "expert_optimal_speed" not in classified[0][0]
     assert classified[0][0]["Graphics_current_time"] == 500
     assert "driver_push_to_limit" not in classified[0][0]
     assert source == [_classifier_row()]
@@ -581,80 +577,8 @@ async def test_classifier_errors_are_caught_by_endpoints(endpoint, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_user_summary_session_classifier_receives_enriched_copies(monkeypatch):
-    runtime = EnrichingRuntime()
-    source = [{"Graphics_normalized_car_position": 0.5}]
-    classifier_frames = []
-    monkeypatch.setattr(
-        user_session_analysis,
-        "get_top_lap_reference_model",
-        lambda: runtime,
-    )
-    monkeypatch.setattr(
-        user_session_analysis,
-        "get_segment_classifier",
-        lambda: SimpleNamespace(
-            classify_ranges=lambda dataframe, ranges: (
-                classifier_frames.append(dataframe) or []
-            ),
-        ),
-    )
-
-    await user_session_analysis._scan_session(
-        {"tracks": {}},
-        {
-            "sessionId": "session-1",
-            "map": "brands_hatch",
-            "car_name": "car-a",
-            "game_recorded_from": "iracing_recorded",
-        },
-        source,
-    )
-
-    assert classifier_frames[0].iloc[0]["expert_optimal_speed"] == 150.0
-    assert runtime.games == ["iracing_recorded"]
-    assert "driver_push_to_limit" not in classifier_frames[0].columns
-    assert classifier_frames[0].iloc[0]["Static_track"] == "brands_hatch"
-    assert classifier_frames[0].iloc[0]["Static_car_model"] == "car-a"
-    assert source == [{"Graphics_normalized_car_position": 0.5}]
-
-
-@pytest.mark.asyncio
-async def test_user_summary_runtime_errors_propagate(monkeypatch):
-    class Backend:
-        async def get_user_analysis_sessions(self, user_id, session_limit):
-            return {
-                "sessions": [{
-                    "sessionId": "session-1",
-                    "map": "brands_hatch",
-                    "car_name": "car-a",
-                }]
-            }
-
-        async def iter_user_analysis_chunks(self, user_id, session_meta):
-            yield [{"Graphics_normalized_car_position": 0.5}]
-
-    runtime = UnavailableRuntime()
-    runtime.is_ready = lambda: True
-    monkeypatch.setattr(user_session_analysis, "backend_service", Backend())
-    monkeypatch.setattr(
-        user_session_analysis,
-        "get_top_lap_reference_model",
-        lambda: runtime,
-    )
-    monkeypatch.setattr(
-        user_session_analysis,
-        "preprocess_inference_telemetry",
-        lambda records: _preprocessed(records),
-    )
-
-    with pytest.raises(TopLapReferenceModelError):
-        await user_session_analysis.analyze_user_sessions("user-1")
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("classifier_error", [None, "Temporal segment classifier model not trained or found."])
-async def test_user_summary_handles_classifier_results(monkeypatch, classifier_error):
+async def test_user_summary_handles_classifier_results_without_top_lap(monkeypatch, classifier_error):
     row = _classifier_row()
     classified = []
 
@@ -678,11 +602,7 @@ async def test_user_summary_handles_classifier_results(monkeypatch, classifier_e
             yield [row]
 
     monkeypatch.setattr(user_session_analysis, "backend_service", Backend())
-    monkeypatch.setattr(
-        user_session_analysis,
-        "get_top_lap_reference_model",
-        EnrichingRuntime,
-    )
+    monkeypatch.setattr(model_hub.get_top_lap_reference_model(), "is_ready", lambda: False)
     monkeypatch.setattr(
         user_session_analysis,
         "get_segment_classifier",
@@ -692,6 +612,7 @@ async def test_user_summary_handles_classifier_results(monkeypatch, classifier_e
     result = await user_session_analysis.analyze_user_sessions("user-1")
 
     assert len(classified) == 1
+    assert classified[0].to_dict("records") == [row]
     if classifier_error:
         assert result["sessionsAnalyzed"] == 0
         assert result["sessionsFailed"] == 1
@@ -737,18 +658,12 @@ async def test_user_sessions_preprocess_each_assembled_session_once(monkeypatch)
         preprocessing_calls.append(records)
         return _preprocessed(cleaned, [0, 2, 3])
 
-    runtime = EnrichingRuntime()
     classifier_frames = []
     monkeypatch.setattr(user_session_analysis, "backend_service", Backend())
     monkeypatch.setattr(
         user_session_analysis,
         "preprocess_inference_telemetry",
         preprocess,
-    )
-    monkeypatch.setattr(
-        user_session_analysis,
-        "get_top_lap_reference_model",
-        lambda: runtime,
     )
     monkeypatch.setattr(
         user_session_analysis,
@@ -803,11 +718,6 @@ async def test_user_sessions_use_static_track_when_session_map_is_missing(monkey
         user_session_analysis,
         "preprocess_inference_telemetry",
         lambda records: _preprocessed(records),
-    )
-    monkeypatch.setattr(
-        user_session_analysis,
-        "get_top_lap_reference_model",
-        EnrichingRuntime,
     )
     monkeypatch.setattr(
         user_session_analysis,

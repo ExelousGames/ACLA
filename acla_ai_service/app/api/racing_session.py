@@ -448,7 +448,7 @@ async def classify_session_segments(request: SegmentClassificationRequest) -> Di
             game=request.game,
         )
         segments = _classify_telemetry_segments(
-            enriched_rows,
+            preprocessed.records,
             splitter_result["circuit_id"],
             splitter_result=splitter_result,
         )
@@ -500,7 +500,7 @@ async def analyze_live_baseline(request: LiveBaselineAnalysisRequest) -> Dict[st
             game=request.game,
         )
         segments = _classify_telemetry_segments(
-            enriched_rows,
+            preprocessed.records,
             splitter_result["circuit_id"],
             include_empty_track_sections=True,
             splitter_result=splitter_result,
@@ -551,7 +551,5 @@ async def analyze_all_user_sessions(request: AnalyzeUserSessionsRequest) -> Dict
         }
     except HTTPException:
         raise
-    except TopLapReferenceModelError as e:
-        raise HTTPException(status_code=503, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"User session analysis failed: {str(e)}")

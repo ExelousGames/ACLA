@@ -129,7 +129,7 @@ def calculate_reference_features(
     *,
     game: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Calculate the classifier's reference fields for each telemetry row."""
+    """Calculate top-lap reference fields for each telemetry row."""
 
     ExpertFeatures = ExpertFeatureCatalog.ExpertFeatures
     EO = ExpertFeatureCatalog.ExpertOptimalFeature

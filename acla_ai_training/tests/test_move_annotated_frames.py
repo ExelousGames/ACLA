@@ -49,38 +49,20 @@ def test_copies_only_annotated_frames_preserving_sessions_videos_and_position_fi
     destination = downloads.parent / "session image segmentation samples"
     assert result == {
         "frames": 3, "sessions": [{"id": "a" * 24, "frames": 2}, {"id": "b" * 24, "frames": 1}],
-        "directory": str(destination), "duplicated_frames": 0,
-        "duplicated_directories": [],
+        "directory": str(destination), "overwritten_frames": 0,
     }
     for source, data in originals.items():
         target = destination / source.relative_to(downloads)
         assert target.read_bytes() == data
         assert source.read_bytes() == data
     assert {path: path.read_bytes() for path in remaining} == remaining
-    for number in (1, 2):
-        result = script.move_annotated_frames()
-        assert result["frames"] == result["duplicated_frames"] == 3
-        duplicated_directories = set()
-        for source, data in originals.items():
-            target = destination / source.relative_to(downloads)
-            duplicated = target.parent.with_name(f"{target.parent.name}_{number}")
-            duplicated_directories.add(str(duplicated))
-            assert (duplicated / source.name).read_bytes() == data
-            assert target.read_bytes() == source.read_bytes() == data
-        assert set(result["duplicated_directories"]) == duplicated_directories
-    assert len(list(destination.rglob("*.jpg"))) == 9
-    assert not (downloads.parent / "duplicated").exists()
-
-    new_files = annotated_frame(downloads / ("c" * 24) / "frames/video_000")
     result = script.move_annotated_frames()
-    assert result["frames"] == 4
-    assert result["duplicated_frames"] == 3
-    for source in new_files:
-        assert (destination / source.relative_to(downloads)).read_bytes() == source.read_bytes()
+    assert result["frames"] == result["overwritten_frames"] == 3
+    assert len(list(destination.rglob("*.jpg"))) == 3
 
 
 @pytest.mark.parametrize("suffix", [".jpg", ".json", ".position.json"])
-def test_destination_conflicts_copy_complete_frame_to_numbered_folder(downloads, suffix):
+def test_destination_conflicts_overwrite_matching_files_in_place(downloads, suffix):
     originals = {}
     for session in ("a", "b"):
         folder = downloads / (session * 24) / "frames/video_000"
@@ -93,39 +75,54 @@ def test_destination_conflicts_copy_complete_frame_to_numbered_folder(downloads,
     result = script.move_annotated_frames()
 
     assert result["frames"] == 2
-    assert result["duplicated_frames"] == 1
+    assert result["overwritten_frames"] == 1
     assert {path: path.read_bytes() for path in originals} == originals
-    assert conflict.read_bytes() == b"existing sample"
-    assert list(conflict.parent.iterdir()) == [conflict]
+    assert not conflict.parent.with_name("video_000_1").exists()
     for source, data in originals.items():
         target = destination / source.relative_to(downloads)
-        if target.parent == conflict.parent:
-            target = target.parent.with_name("video_000_1") / target.name
         assert target.read_bytes() == data
 
 
-def test_numbered_folder_keeps_frames_together_and_skips_existing_names(downloads):
+def test_rerun_updates_annotations_and_adds_new_frames_to_the_same_folder(downloads):
     folder = downloads / ("a" * 24) / "frames/video_000"
     files = annotated_frame(folder)
     script.move_annotated_frames()
+    files[1].write_text(json.dumps({"imagePath": files[0].name, "shapes": [{"label": "road"}]}))
     files += annotated_frame(folder, name="frame_000002.jpg")
     destination = downloads.parent / "session image segmentation samples"
     video = destination / folder.relative_to(downloads)
-    video.with_name("video_000_1").write_bytes(b"existing file")
-    video.with_name("video_000_2").mkdir()
-    video.with_name("video_000_3").symlink_to("missing-folder", target_is_directory=True)
-    originals = {path: path.read_bytes() for path in downloads.parent.rglob("*") if path.is_file()}
+    previous = video.with_name("video_000_1")
+    previous.mkdir()
+    (previous / files[1].name).write_bytes(b"previous annotation")
+    (video / "other.jpg").write_bytes(b"unrelated")
 
     result = script.move_annotated_frames()
 
-    duplicated = video.with_name("video_000_4")
-    assert result["frames"] == result["duplicated_frames"] == 2
-    assert result["duplicated_directories"] == [str(duplicated)]
+    assert result["frames"] == 2
+    assert result["overwritten_frames"] == 1
+    assert set(video.parent.iterdir()) == {video, previous}
     for source in files:
-        assert (duplicated / source.name).read_bytes() == source.read_bytes()
-    assert not (video / "frame_000002.jpg").exists()
-    assert {path: path.read_bytes() for path in originals} == originals
-    assert video.with_name("video_000_3").is_symlink()
+        assert (video / source.name).read_bytes() == source.read_bytes()
+    assert (previous / files[1].name).read_bytes() == b"previous annotation"
+    assert (video / "other.jpg").read_bytes() == b"unrelated"
+
+
+@pytest.mark.parametrize("subfolder", ["", "frames/video_000"])
+def test_overwrite_does_not_follow_linked_sample_folders(downloads, subfolder):
+    image, *_ = annotated_frame(downloads / ("a" * 24) / "frames/video_000")
+    destination = downloads.parent / "session image segmentation samples"
+    other = destination / ("b" * 24)
+    existing = other / "frames/video_000" / image.name
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"another session")
+    link = destination / ("a" * 24) / subfolder
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(other / subfolder, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="symlink"):
+        script.move_annotated_frames()
+
+    assert existing.read_bytes() == b"another session"
 
 
 @pytest.mark.parametrize("invalid", ["missing", "outside", "absolute", "mismatch", "shapes", "json"])
@@ -153,15 +150,13 @@ def test_invalid_annotations_leave_all_source_files_in_place(downloads, invalid)
     assert not (downloads.parent / "session image segmentation samples").exists()
 
 
-@pytest.mark.parametrize("duplicate", [False, True])
-def test_failed_copy_removes_partial_output_and_keeps_originals(downloads, monkeypatch, duplicate):
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_failed_copy_removes_partial_output_and_keeps_originals(downloads, monkeypatch, overwrite):
     files = annotated_frame(downloads / ("a" * 24) / "frames/video_000")
-    destination = downloads.parent / "session image segmentation samples"
-    if duplicate:
+    if overwrite:
         script.move_annotated_frames()
-        destination = (destination / files[0].parent.relative_to(downloads)).with_name("video_000_1")
+        files[0].write_bytes(b"updated image")
     existing = {path: path.read_bytes() for path in downloads.parent.rglob("*") if path.is_file()}
-    originals = {path: path.read_bytes() for path in files}
     copy = script.shutil.copy2
 
     def fail_position_copy(source, target):
@@ -174,9 +169,21 @@ def test_failed_copy_removes_partial_output_and_keeps_originals(downloads, monke
     with pytest.raises(OSError, match="Cannot copy position file"):
         script.move_annotated_frames()
 
-    assert {path: path.read_bytes() for path in originals} == originals
     assert {path: path.read_bytes() for path in downloads.parent.rglob("*") if path.is_file()} == existing
-    assert not any(path.is_file() for path in destination.rglob("*"))
+
+
+def test_failed_replacement_restores_existing_files_and_removes_new_files(downloads):
+    image, annotation, position = annotated_frame(downloads / ("a" * 24) / "frames/video_000")
+    video = downloads.parent / "session image segmentation samples" / image.parent.relative_to(downloads)
+    (video / position.name).mkdir(parents=True)
+    (video / image.name).write_bytes(b"previous image")
+
+    with pytest.raises(OSError):
+        script.move_annotated_frames()
+
+    assert (video / image.name).read_bytes() == b"previous image"
+    assert not (video / annotation.name).exists()
+    assert (video / position.name).is_dir()
 
 
 @pytest.mark.parametrize("choice", ["2", "Copy annotated images"])

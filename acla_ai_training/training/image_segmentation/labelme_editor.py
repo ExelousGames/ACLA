@@ -182,14 +182,37 @@ def create_main_window(base_window, *, annotated_only=False, labels=None):
 
         def _setup_toolbars(self):
             from PyQt5 import QtCore, QtWidgets
+            from training.image_segmentation.labelme_overlap import OverlapBrush
 
             super()._setup_toolbars()
-            toolbar = QtWidgets.QToolBar("Annotation", self)
+            brush = self._overlap_brush = OverlapBrush(self._canvas_widgets.canvas, self._docks.label_list)
+            brush.action.toggled.connect(self._toggle_overlap_brush)
+            left = self.findChild(QtWidgets.QToolBar, "CreateShapeToolsToolBar")
+            left.insertAction(left.actions()[2], brush.action)
+
+            toolbar = self._annotation_toolbar = QtWidgets.QToolBar("Annotation", self)
             toolbar.setObjectName("Annotation")
             toolbar.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
             toolbar.addAction(self._custom_annotate_action)
             toolbar.addAction(self._yolo26x_annotate_action)
+            toolbar.addSeparator()
+            toolbar.addWidget(QtWidgets.QLabel("Overlap radius "))
+            toolbar.addWidget(brush.radius)
+            self.addToolBarBreak()
             self.addToolBar(toolbar)
+
+        def _toggle_overlap_brush(self, enabled):
+            if enabled:
+                # A row can be selected in the annotation list while in create mode.
+                self._polygon_from_polyline = False
+                super()._switch_canvas_mode(edit=True)
+            self._actions.edit_mode.setEnabled(enabled)
+
+        def undo_shape_edit(self):
+            super().undo_shape_edit()
+            # Labelme restores the canvas without notifying auto-save.
+            if not self._overlap_brush.undo_targets.isdisjoint(self._canvas_widgets.canvas.shapes):
+                self.mark_dirty()
 
         def _on_drawing_polygon_changed(self, drawing=True):
             super()._on_drawing_polygon_changed(drawing)
@@ -287,6 +310,7 @@ def create_main_window(base_window, *, annotated_only=False, labels=None):
                 self._polygon_width = width
 
         def _switch_canvas_mode(self, edit=True, create_mode=None):
+            self._overlap_brush.action.setChecked(False)
             self._polygon_from_polyline = not edit and create_mode == "polyline_polygon"
             super()._switch_canvas_mode(
                 edit=edit,
@@ -327,6 +351,8 @@ def create_main_window(base_window, *, annotated_only=False, labels=None):
                 canvas._line.points = [centerline.points[-1], centerline.points[0]]
 
         def show(self) -> None:
+            # Older saved layouts put the radius behind the main toolbar's overflow.
+            self.insertToolBarBreak(self._annotation_toolbar)
             self.showMaximized()
 
     return PolylinePolygonMainWindow

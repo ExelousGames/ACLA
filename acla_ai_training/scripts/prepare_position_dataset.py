@@ -4,7 +4,7 @@ Run without arguments for step-by-step prompts.
 Downloads are saved under session_downloads/session_downloaded_by_prepare_position_dataset.
 The main menu also copies saved Labelme annotations, their images, and available
 .position.json files into session_downloads/session image segmentation samples.
-Existing image folders get numbered siblings, such as video_000_1 and video_000_2.
+Repeat runs overwrite matching files in the same session and video folder.
 Telemetry is used during preparation; the trainer receives only prepared inputs
 and targets in a .position.json file beside each image, discovered recursively
 during training. Heading/pitch/roll rotate reference-minus-driver offsets into
@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 from bisect import bisect_left
+from contextlib import ExitStack
 from datetime import datetime, timedelta
 import json
 import math
@@ -43,10 +44,8 @@ TIME_FIELD = "Graphics_analyst_session_time"
 
 
 def move_annotated_frames() -> dict:
-    """Copy annotated frames locally, preserving originals, paths, and position data."""
-    destination = SESSION_DOWNLOAD_DIR.parent / "session image segmentation samples"
-    output_directories = {}
-    duplicated_frames = 0
+    """Overwrite matching samples in place while preserving the downloaded originals."""
+    destination = SESSION_DOWNLOAD_DIR.parent.resolve() / "session image segmentation samples"
     copies, sessions = [], []
     for folder in sorted(SESSION_DOWNLOAD_DIR.glob("*")):
         if not re.fullmatch(r"[0-9a-fA-F]{24}", folder.name) or not folder.is_dir():
@@ -71,40 +70,36 @@ def move_annotated_frames() -> dict:
             position = image.with_suffix(".position.json")
             if position.is_file():
                 files.append(position)
-            directory = destination / image.parent.relative_to(SESSION_DOWNLOAD_DIR)
-            if directory not in output_directories:
-                target_directory = directory
-                number = 1
-                while (target_directory.exists() or target_directory.is_symlink()
-                       or target_directory in output_directories.values()):
-                    target_directory = directory.with_name(f"{directory.name}_{number}")
-                    number += 1
-                output_directories[directory] = target_directory
-            target_directory = output_directories[directory]
-            copies.append([(source, target_directory / source.name) for source in files])
+            directory = destination / annotation_path.parent.relative_to(SESSION_DOWNLOAD_DIR)
+            if directory.resolve() != directory:
+                raise ValueError(f"Cannot overwrite samples through a symlink: {directory}")
+            copies.append((directory, files))
             count += 1
-            duplicated_frames += int(target_directory != directory)
         if count:
             sessions.append({"id": folder.name, "frames": count})
 
-    for pair in copies:
-        pair[0][1].parent.mkdir(parents=True, exist_ok=True)
-        copied = []
-        try:
-            for source, target in pair:
-                copied.append(target)
-                shutil.copy2(source, target)
-        except OSError:
-            # Keep an image, annotation, and optional position file together on failure.
-            for target in reversed(copied):
-                target.unlink(missing_ok=True)
-            raise
+    overwritten_frames = 0
+    for directory, files in copies:
+        directory.mkdir(parents=True, exist_ok=True)
+        # Stage the complete frame and keep previous files until all replacements succeed.
+        with TemporaryDirectory(dir=directory) as temporary, ExitStack() as rollback:
+            staging = Path(temporary)
+            for source in files:
+                shutil.copy2(source, staging / source.name)
+            overwritten = False
+            for source in files:
+                target = directory / source.name
+                if target.is_file() or target.is_symlink():
+                    backup = target.replace(staging / f"{source.name}.bak")
+                    rollback.callback(backup.replace, target)
+                    overwritten = True
+                (staging / source.name).replace(target)
+                rollback.callback(target.unlink)
+            rollback.pop_all()
+            overwritten_frames += int(overwritten)
     return {
         "frames": len(copies), "sessions": sessions, "directory": str(destination),
-        "duplicated_frames": duplicated_frames,
-        "duplicated_directories": [
-            str(target) for directory, target in output_directories.items() if target != directory
-        ],
+        "overwritten_frames": overwritten_frames,
     }
 
 

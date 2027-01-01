@@ -201,10 +201,6 @@ async def test_user_session_summary_uses_backend_section_name(monkeypatch, backe
 
     rows = telemetry([0.15, 0.2, 0.25]).to_dict("records")
     monkeypatch.setattr(
-        user_session_analysis, "get_top_lap_reference_model",
-        lambda: SimpleNamespace(enrich=lambda records, **kwargs: records),
-    )
-    monkeypatch.setattr(
         user_session_analysis, "get_segment_classifier",
         lambda: SimpleNamespace(classify_ranges=lambda frame, ranges: [
             PredictedSegment(label="MSP1", score=0.9, start_index=0, end_index=3),

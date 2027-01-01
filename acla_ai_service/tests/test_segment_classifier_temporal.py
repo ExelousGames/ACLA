@@ -19,9 +19,10 @@ def _rows(start, end):
 def _configured_service(models_directory):
     service = SegmentClassifierService(str(models_directory))
     service.configure_labels(["MSP", "MSP1", "ST1", "ST2"])
-    service.scaler = StandardScaler().fit(np.array([[0.0, 1.0], [2.0, 3.0]]))
+    features = service._prepare_numeric_features(_classifier_frame())
+    service.scaler = StandardScaler().fit(features.to_numpy())
     service.model = TemporalDetectionModel(
-        input_dim=2,
+        input_dim=features.shape[1],
         output_dim=len(service.label_ids),
         hidden_dim=service.hidden_dim,
         dilations=service.dilations,
@@ -32,6 +33,13 @@ def _configured_service(models_directory):
         for index, label_id in enumerate(service.label_ids)
     }
     return service
+
+
+def _classifier_frame():
+    return pd.DataFrame([
+        {name: float(index + step) for index, name in enumerate(SEGMENT_CLASSIFIER_FEATURES)}
+        for step in range(3)
+    ])
 
 
 class _FixedLogitModel(torch.nn.Module):
@@ -65,7 +73,7 @@ def _fixed_logit_service(label_ids, label_weights, logits):
 
 
 @pytest.mark.parametrize("missing_feature", SEGMENT_CLASSIFIER_FEATURES)
-def test_classifier_zero_fills_missing_raw_or_expert_features(tmp_path, missing_feature):
+def test_classifier_zero_fills_missing_telemetry_features(tmp_path, missing_feature):
     service = SegmentClassifierService(str(tmp_path))
     dataframe = pd.DataFrame([{
         feature: 1.0
@@ -83,12 +91,18 @@ def test_classifier_zero_fills_missing_raw_or_expert_features(tmp_path, missing_
 def test_classifier_selects_feature_order_and_derives_changes(tmp_path):
     service = SegmentClassifierService(str(tmp_path))
     dataframe = pd.DataFrame([
-        {**{feature: 1.0 for feature in reversed(SEGMENT_CLASSIFIER_FEATURES)}, "extra": 99},
-        {**{feature: 3.0 for feature in reversed(SEGMENT_CLASSIFIER_FEATURES)}, "extra": 100},
+        {feature: value for feature in reversed(SEGMENT_CLASSIFIER_FEATURES)}
+        for value in (1.0, 3.0)
     ])
+    dataframe["expert_time_difference"] = [99, 100]
+    dataframe["Graphics_track_grip_status"] = [1, 2]
+    dataframe["Physics_tyre_core_temp_front_left"] = [80, 85]
+    dataframe["Physics_brake_temp_front_left"] = [300, 400]
+    dataframe["Physics_wheel_pressure_front_left"] = [25, 26]
 
     numeric = service._prepare_numeric_features(dataframe)
 
+    assert numeric.shape == (2, 36)
     assert list(numeric.columns) == [
         *SEGMENT_CLASSIFIER_FEATURES,
         *(f"{feature}_diff" for feature in SEGMENT_CLASSIFIER_FEATURES),
@@ -257,13 +271,27 @@ def test_detection_thresholds_corrected_parent_and_child_probabilities():
     assert detections[0].subsegments == []
 
 
+def test_classifier_rejects_artifacts_with_old_feature_count(tmp_path):
+    source = SegmentClassifierService(str(tmp_path))
+    source.label_weights = {"MSP": 1.0}
+    source.scaler = StandardScaler().fit(np.zeros((1, 86)))
+    source.model = TemporalDetectionModel(input_dim=86, output_dim=1)
+    source._save_artifacts()
+    target = SegmentClassifierService(str(tmp_path))
+
+    with pytest.raises(ValueError, match="86.*36"):
+        target.load_model()
+
+    assert target.model is None
+    assert target.scaler is None
+
+
 def test_model_round_trip_preserves_trained_label_configuration(tmp_path):
     source = _configured_service(tmp_path)
     source.model.eval()
-    inputs = torch.randn(1, 5, 2, device=source.device)
+    inputs = torch.randn(1, 5, source.scaler.n_features_in_, device=source.device)
     expected_output = source.model(inputs)
-    dataframe = pd.DataFrame(_rows(0, 3))
-    source._prepare_numeric_features = lambda frame: frame[["speed", "brake"]]
+    dataframe = _classifier_frame()
     expected_scores = source.score_sequence(dataframe)
     source._save_artifacts()
     checkpoint = torch.load(source.model_path, map_location="cpu")
@@ -284,7 +312,6 @@ def test_model_round_trip_preserves_trained_label_configuration(tmp_path):
     for name, parameter in source.model.state_dict().items():
         torch.testing.assert_close(target.model.state_dict()[name], parameter)
     torch.testing.assert_close(target.model(inputs), expected_output)
-    target._prepare_numeric_features = lambda frame: frame[["speed", "brake"]]
     np.testing.assert_allclose(target.score_sequence(dataframe), expected_scores)
     assert not (tmp_path / "segment_config.json").exists()
 
@@ -308,8 +335,7 @@ def test_backend_artifact_round_trip_preserves_model_and_label_weights(tmp_path)
     target_dir = tmp_path / "target"
     source = _configured_service(source_dir)
     source.model.eval()
-    dataframe = pd.DataFrame(_rows(0, 3))
-    source._prepare_numeric_features = lambda frame: frame[["speed", "brake"]]
+    dataframe = _classifier_frame()
     expected_scores = source.score_sequence(dataframe)
     source._save_artifacts()
 
@@ -325,6 +351,5 @@ def test_backend_artifact_round_trip_preserves_model_and_label_weights(tmp_path)
     np.testing.assert_array_equal(target.scaler.mean_, source.scaler.mean_)
     for name, parameter in source.model.state_dict().items():
         torch.testing.assert_close(target.model.state_dict()[name], parameter)
-    target._prepare_numeric_features = lambda frame: frame[["speed", "brake"]]
     np.testing.assert_allclose(target.score_sequence(dataframe), expected_scores)
     assert not (target_dir / "segment_config.json").exists()

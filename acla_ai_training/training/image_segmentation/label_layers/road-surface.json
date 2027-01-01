@@ -4,21 +4,21 @@
   "labels": [
     "asphalt road",
     "curb",
+    "runoff",  
     "grass",
     "car",
     "other",
     "fence",
     "car pack",
+    "dust",
     "sand",
     "sky",
     "car interior",
     "white line",
-    "dash line",
     "forest",
     "buildings",
     "overhead truss structure",
     "back mirror",
-    "destoryable",
     "wrong way sign"
   ]
 }

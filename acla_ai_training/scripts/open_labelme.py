@@ -12,7 +12,7 @@ Use Ctrl+Shift+L to initialize a polygon from a polyline.
 Corners are rounded with multiple editable points along both edges.
 Set its total width in pixels with Edit > Set Polyline Polygon Width.
 Use asphalt road for the track surface, pit lanes, and outfield asphalt roads.
-Use white line for racing track white lines and the former left/right variants
+Use white line for solid and dashed white markings and the former left/right variants
 of outfield asphalt road and pit lane. Use curb, grass, fence, sand, forest,
 and buildings on either side.
 The track surface, grass, fence, curb, sand, sky, and white line may continue behind

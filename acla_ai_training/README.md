@@ -233,17 +233,15 @@ preparation command's main menu. This copies saved Labelme annotations, their im
 All original files stay in the downloaded sessions.
 The copy works without backend access, preserves session/video subfolders, and
 checks for missing images before copying any files.
-If an image folder already exists in the samples directory, the command creates
-a numbered sibling: `SESSION_ID/frames/video_000_1/`, then `video_000_2/`, and so on.
-Each source folder gets one destination per run, containing all its annotated
-images, Labelme annotations, and available `.position.json` files.
-Existing files and folders are preserved; repeat runs create another numbered
-folder even when the incoming files are identical.
-The command reports `duplicated_frames` and `duplicated_directories` in its output;
-`frames` includes all copied frames.
+Repeat runs overwrite matching images, Labelme annotations, and available
+`.position.json` files in the same session and video folder. New frames go into
+that folder too. Files without a matching source stay unchanged.
+The command reports all processed frames in `frames`. The `overwritten_frames`
+count includes each frame where at least one existing file was replaced.
 To avoid including both originals and copies in training, select either the
 download folder (all prepared images) or the samples folder (annotated images).
-Training recursively from the samples folder includes its numbered folders.
+Any numbered folders from earlier runs remain untouched and are still included
+when training recursively from the samples folder.
 
 Then train `position_model_v2` from the folder containing the prepared pairs:
 

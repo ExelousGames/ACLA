@@ -53,7 +53,7 @@ class RuntimeTopLapReferenceModel:
         car: Optional[str] = None,
         game: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Return copied telemetry rows merged with all expert classifier fields."""
+        """Return copies of telemetry rows with top-lap reference fields."""
 
         if not self.is_ready():
             raise TopLapReferenceModelError(

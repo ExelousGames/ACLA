@@ -7,6 +7,7 @@ from fastapi import HTTPException
 
 from app.api import racing_session
 from app.shared.inference_preprocessing import InferenceTelemetryBatch
+from app.shared.segment import PredictedSegment
 from app.top_laps.runtime import RuntimeTopLapReferenceModel
 
 
@@ -129,32 +130,29 @@ async def test_following_only_direct_analysis_succeeds_with_zero_segments(
 @pytest.mark.parametrize("endpoint", ["segment", "live"])
 @pytest.mark.parametrize("game_source", ["request", "telemetry", "legacy"])
 async def test_direct_analysis_selects_reference_for_game(
-    endpoint, game_source, monkeypatch,
+    endpoint, game_source, monkeypatch, runtime_circuit_sections,
 ):
     _configure_analysis_dependencies(monkeypatch)
     runtime = RuntimeTopLapReferenceModel()
-    for game, speed in [("acc", 100.0), ("iracing_recorded", 200.0)]:
+    for game, time_ms in [("acc", 100.0), ("iracing_recorded", 200.0)]:
         runtime.top_lap_store.record_lap([{
             "Static_track": "brands_hatch",
             "Static_car_model": "car-a",
             "Graphics_normalized_car_position": 0.12,
-            "Physics_speed_kmh": speed,
+            "Graphics_current_time": time_ms,
         }], game=game)
     monkeypatch.setattr(racing_session, "get_top_lap_reference_model", lambda: runtime)
-    monkeypatch.setattr(
-        racing_session, "split_runtime_segments",
-        lambda dataframe, circuit_id: {
-            "circuit_id": "brands_hatch", "segments": [],
-        },
-    )
+    records = [{"Graphics_normalized_car_position": 0.12, "Graphics_current_time": 350.0}]
     classified_rows = []
+
+    def classify(dataframe, ranges):
+        classified_rows.extend(dataframe.to_dict("records"))
+        return [PredictedSegment(label="EA", score=0.9, start_index=0, end_index=1)]
+
     monkeypatch.setattr(
         racing_session, "get_segment_classifier",
-        lambda: SimpleNamespace(classify_ranges=lambda dataframe, ranges: (
-            classified_rows.extend(dataframe.to_dict("records")) or []
-        )),
+        lambda: SimpleNamespace(classify_ranges=classify),
     )
-    records = [{"Graphics_normalized_car_position": 0.12, "Physics_speed_kmh": 150.0}]
     context = {"game": "iracing_recorded"} if game_source == "request" else {}
     if game_source == "telemetry":
         records[0]["game_recorded_from"] = "iracing_recorded"
@@ -174,8 +172,9 @@ async def test_direct_analysis_selects_reference_for_game(
         )
 
     assert result["status"] == "success"
-    expected_speed = 100.0 if game_source == "legacy" else 200.0
-    assert classified_rows[0]["expert_optimal_speed"] == expected_speed
+    assert classified_rows == records
+    expected_gap = 250.0 if game_source == "legacy" else 150.0
+    assert result["segments"][0]["time_gap"]["start_ms"] == expected_gap
 
 
 @pytest.mark.asyncio

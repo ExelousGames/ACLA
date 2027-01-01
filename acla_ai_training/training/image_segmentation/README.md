@@ -130,10 +130,12 @@ Review the generated polygons with **Edit Shapes**; the normal auto-save setting
 also applies to generated annotations. A custom model's labels must be present
 in the editor's labels file (use `--labels` when needed). Legacy left/right curb,
 grass, fence, sand, forest, and buildings predictions use their merged label when
-the directional label is absent. Legacy `racing track white line` predictions and
-left/right variants of outfield asphalt road, racing track white line, and pit lane
-use `white line` in the default editor. Legacy `track`, `pit lane`, and
+the directional label is absent. The default editor maps legacy `dash line`
+and `racing track white line` predictions to `white line`. It also uses `white line`
+for left/right variants of outfield asphalt road, racing track white line, and
+pit lane. Legacy `track`, `pit lane`, and
 `Outfield asphalt road` predictions use `asphalt road`.
+The editor maps legacy `destoryable` predictions to `fence` by default.
 Backend or prediction errors leave the current annotations unchanged.
 
 For an open polyline, press **Ctrl+L**, click along the line, then double-click to
@@ -151,6 +153,14 @@ adjacent segment lengths, and the polygon is clipped to the image edges.
 Consecutive duplicate points are ignored. Choose the label as usual; the saved
 annotation is a polygon.
 
+To fix overlapping vertices, select one visible shape and choose **Separate
+Overlaps** on the left. Set **Overlap radius** on the top toolbar (default
+**30 image pixels**), then click or drag over the vertices. Each covered vertex
+inside another checked region moves just outside the nearest clear edge.
+Uncheck regions in the **Annotation List** to ignore them. The brush moves
+existing vertices only, so it leaves crossings between vertices alone.
+**Ctrl+Z** undoes one stroke. Press **Esc** or choose **Edit Shapes** to exit.
+
 LabelMe loads the [road-surface](label_layers/road-surface.json) and
 [driving-use](label_layers/driving-use.json) label definitions. Each JSON declares
 its `layer` name and ordered `labels` list. Each model assigns class IDs from zero
@@ -162,21 +172,21 @@ using its own layer's order.
 | --- | --- | --- |
 | 0 | asphalt road | Track surface, pit lanes, and outfield asphalt roads |
 | 1 | curb | Full curb regions, including reasonably inferred parts hidden by cars or car packs |
-| 2 | grass | Full grass regions, including reasonably inferred parts hidden by cars or car packs |
-| 3 | car | One polygon per visible car |
-| 4 | other | Other regions you explicitly want the model to identify |
-| 5 | fence | Full fence regions, including reasonably inferred parts hidden by cars or car packs |
-| 6 | car pack | Regions annotated as a pack of cars |
-| 7 | sand | Full sand regions, including reasonably inferred parts hidden by cars or car packs |
-| 8 | sky | Full sky regions, including reasonably inferred parts hidden by cars or car packs |
-| 9 | car interior | Visible car interior regions |
-| 10 | white line | Full white line markings, including reasonably inferred parts hidden by cars or car packs |
-| 11 | dash line | Dashed line markings |
-| 12 | forest | Visible forest regions |
-| 13 | buildings | Visible building regions |
-| 14 | overhead truss structure | Visible overhead truss structures |
-| 15 | back mirror | Back mirror regions |
-| 16 | destoryable | Destroyable objects |
+| 2 | runoff | Runoff areas |
+| 3 | grass | Full grass regions, including reasonably inferred parts hidden by cars or car packs |
+| 4 | car | One polygon per visible car |
+| 5 | other | Other regions you explicitly want the model to identify |
+| 6 | fence | Fences and destroyable objects, including reasonably inferred parts hidden by cars or car packs |
+| 7 | car pack | Regions annotated as a pack of cars |
+| 8 | dust | Visible dust |
+| 9 | sand | Full sand regions, including reasonably inferred parts hidden by cars or car packs |
+| 10 | sky | Full sky regions, including reasonably inferred parts hidden by cars or car packs |
+| 11 | car interior | Visible car interior regions |
+| 12 | white line | Solid and dashed white markings, including reasonably inferred parts hidden by cars or car packs |
+| 13 | forest | Visible forest regions |
+| 14 | buildings | Visible building regions |
+| 15 | overhead truss structure | Visible overhead truss structures |
+| 16 | back mirror | Back mirror regions |
 | 17 | wrong way sign | Wrong-way signs |
 
 ### Driving use
@@ -192,7 +202,7 @@ including an identical outline. Treat the two driving-use labels as distinct
 routes, with the boundary at the visible split or merge.
 
 Curb, grass, fence, sand, forest, and buildings use the same class on either side.
-Use `white line` for racing track white lines and the former left/right variants
+Use `white line` for solid and dashed white markings and the former left/right variants
 of outfield asphalt road and pit lane. Merging these labels changes later class
 IDs. Prepare a new dataset before training with the merged labels. Existing
 trained models retain their original class IDs.
@@ -911,9 +921,9 @@ Save `model-metadata.json` with the class names from the trained dataset's
   "name": "track-segments",
   "task": "segment",
   "classNames": [
-    "asphalt road", "curb", "grass", "car", "other", "fence", "car pack", "sand",
-    "sky", "car interior", "white line", "dash line", "forest", "buildings",
-    "overhead truss structure", "back mirror", "destoryable", "wrong way sign"
+    "asphalt road", "curb", "runoff", "grass", "car", "other", "fence", "car pack",
+    "dust", "sand", "sky", "car interior", "white line", "forest", "buildings",
+    "overhead truss structure", "back mirror", "wrong way sign"
   ],
   "metadata": {
     "artifactFormat": "onnx",

@@ -5,7 +5,7 @@ hyperparameters. They live in app/shared/ because they have no
 runtime behaviour beyond data definition; anyone in the codebase
 imports them, they import nothing from outside app/shared/.
 
-Shared by the top-lap reference model and downstream classifiers.
+Shared by the top-lap reference model and session analysis.
 """
 
 from dataclasses import asdict, dataclass

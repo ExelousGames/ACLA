@@ -16,6 +16,8 @@ MERGED_LABELS = {
     "Outfield asphalt road": "asphalt road",
     "outfield asphalt road": "asphalt road",
     "racing track white line": "white line",
+    "dash line": "white line",
+    "destoryable": "fence",
 } | {
     f"{label} {side}": label
     for label in ("curb", "grass", "fence", "sand", "forest", "buildings")

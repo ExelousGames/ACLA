@@ -9,14 +9,10 @@ import pandas as pd
 from app.shared.circuit_sections import get_circuit_sections, normalize_circuit_id
 from app.shared.labels import LABEL_CATEGORIES, LABEL_MAPPING
 from app.integrations.backend.client import backend_service
-from app.ml.model_hub import (
-    get_segment_classifier,
-    get_top_lap_reference_model,
-)
+from app.ml.model_hub import get_segment_classifier
 from app.shared.inference_preprocessing import (
     preprocess_inference_telemetry,
 )
-from app.top_laps.runtime import TopLapReferenceModelError
 from app.services.runtime_segment_splitter import (
     RuntimeSegmentSplitError,
     resolve_runtime_circuit,
@@ -245,15 +241,8 @@ async def _scan_session(
         track_id,
         str(session_meta.get("map") or track_id),
     )
-    enriched_rows = get_top_lap_reference_model().enrich(
-        rows,
-        track=session_meta.get("map") or track_id,
-        car=session_meta.get("car_name"),
-        game=session_meta.get("game_recorded_from"),
-    )
-    df = pd.DataFrame(enriched_rows)
     predicted_segments = get_segment_classifier().classify_ranges(
-        df,
+        dataframe,
         splitter_result["segments"],
     )
 
@@ -268,7 +257,7 @@ async def _scan_session(
         if end <= start:
             continue
 
-        segment_rows = enriched_rows[start:end]
+        segment_rows = rows[start:end]
         section = _section_for_rows(segment_rows, sections)
         if section is None:
             continue
@@ -280,9 +269,6 @@ async def _scan_session(
 
 
 async def analyze_user_sessions(user_id: str, session_limit: int = 10) -> Dict[str, Any]:
-    if not get_top_lap_reference_model().is_ready():
-        raise TopLapReferenceModelError("Top-lap reference model is unavailable")
-
     summary: Dict[str, Any] = {
         "version": 1,
         "generatedAt": datetime.now(timezone.utc).isoformat(),
@@ -328,8 +314,6 @@ async def analyze_user_sessions(user_id: str, session_limit: int = 10) -> Dict[s
             track_summary["totalTelemetryRows"] += session_row_count
             car_name = str(session_meta.get("car_name") or "unknown")
             track_summary["cars"][car_name] = track_summary["cars"].get(car_name, 0) + 1
-        except TopLapReferenceModelError:
-            raise
         except RuntimeSegmentSplitError:
             track_id = track_id or _track_id(session_meta.get("map")) or "unknown"
             track_summary = _ensure_track(

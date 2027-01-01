@@ -282,12 +282,14 @@ def test_model_label_mismatch_fails_before_inference(predictor):
     (("curb left", "curb right"), "curb"),
     (("grass left", "grass right"), "grass"),
     (("fence left", "fence right"), "fence"),
+    (("fence", "destoryable"), "fence"),
     (("sand left", "sand right"), "sand"),
     (("forest left", "forest right"), "forest"),
     (("buildings left", "buildings right"), "buildings"),
     (("outfield asphalt road left", "outfield asphalt road right"), "white line"),
     (("racing track white line left", "racing track white line right"), "white line"),
     (("racing track white line", "racing track white line left"), "white line"),
+    (("white line", "dash line"), "white line"),
     (("pit lane left", "pit lane right"), "white line"),
 ])
 def test_predictions_merge_legacy_labels(predictor, model_labels, merged_label):
