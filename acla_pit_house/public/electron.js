@@ -15,6 +15,7 @@ const { registerTrackVisionModels } = require('../electron/track-vision-models')
 const { registerVirtualController } = require('../electron/virtual-controller');
 const { registerDrivingModelFiles } = require('../electron/driving-model-files');
 const { registerPreparedDrivingSamples } = require('../electron/prepared-driving-samples');
+const { registerAcTraining } = require('../electron/ac-training/session');
 const { registerSegmentationCapture } = require('../electron/segmentation/capture');
 const { productName } = require('../package.json');
 const {
@@ -67,7 +68,7 @@ let recordingManager = null;
 const configureScreenCapture = registerScreenCapture({ ipcMain, desktopCapturer, getMainWindow: () => mainWindow });
 protocol.registerSchemesAsPrivileged([{ scheme: TRAINING_MEDIA_SCHEME,
   privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true, corsEnabled: true } }]);
-const serveTrainingMedia = registerSessionVideo({
+const { serveTrainingMedia, writeTrainingAnnotation } = registerSessionVideo({
   ipcMain,
   getMainWindow: () => mainWindow,
   getRecordingDirectory,
@@ -84,7 +85,11 @@ const serveTrainingMedia = registerSessionVideo({
 registerTrackVisionModels({ app, ipcMain, getMainWindow: () => mainWindow });
 registerVirtualController({ app, ipcMain, getMainWindow: () => mainWindow, getPythonExecutable });
 registerDrivingModelFiles({ app, ipcMain, dialog, getMainWindow: () => mainWindow });
-registerPreparedDrivingSamples({ ipcMain, getMainWindow: () => mainWindow });
+const requireWorkingFolder = registerPreparedDrivingSamples({ ipcMain, dialog, getMainWindow: () => mainWindow });
+registerAcTraining({
+  app, ipcMain, getMainWindow: () => mainWindow, requireWorkingFolder, writeTrainingAnnotation,
+  detectGame: async () => detectSupportedDesktopGame(await getWindowsTasklist()),
+});
 registerSegmentationCapture({
   app, ipcMain, dialog, nativeImage, getMainWindow: () => mainWindow,
   detectGame: async () => detectSupportedDesktopGame(await getWindowsTasklist()),
@@ -793,65 +798,6 @@ ipcMain.handle('stop-python-script', async (event, shellId, initiator = 'rendere
   }
 });
 
-// ── Floating AI-chat window ─────────────────────────────────────────────
-// A frameless, always-on-top window that loads the same React bundle under
-// #/floating-chat. Typed display snapshots arrive through the IPC broker.
-//
-// "Always on top" uses the highest Windows level ('screen-saver'). Note: a
-// true exclusive-fullscreen game will still cover this — users need to run
-// the game in borderless windowed mode for the overlay to show through.
-let floatingChatWindow = null;
-let overlayEnabled = false;
-let overlayRendererReady = false;
-let currentOverlayPresentation = null;
-let overlayPresentationSequence = 0;
-let lastOverlayPresentationSnapshot = null;
-const overlayPendingPresentations = new Map();
-const overlayPresentationQueue = [];
-const OVERLAY_ACK_TIMEOUT_MS = 15000;
-
-function isOverlayRendererSender(event) {
-  return Boolean(
-    floatingChatWindow
-    && !floatingChatWindow.isDestroyed()
-    && event.sender.id === floatingChatWindow.webContents.id
-  );
-}
-
-function isSerializableOverlayValue(value) {
-  try {
-    const seen = new Set();
-    const visit = (candidate) => {
-      if (candidate === null || typeof candidate === 'string' || typeof candidate === 'boolean') return true;
-      if (typeof candidate === 'number') return Number.isFinite(candidate);
-      if (Array.isArray(candidate)) {
-        if (seen.has(candidate)) return false;
-        seen.add(candidate);
-        const valid = candidate.every(visit);
-        seen.delete(candidate);
-        return valid;
-      }
-      if (typeof candidate !== 'object') return false;
-      const prototype = Object.getPrototypeOf(candidate);
-      if (prototype !== Object.prototype && prototype !== null) return false;
-      if (seen.has(candidate)) return false;
-      seen.add(candidate);
-      const valid = Object.values(candidate).every(visit);
-      seen.delete(candidate);
-      return valid;
-    };
-    if (!visit(value)) return false;
-    const json = JSON.stringify(value);
-    return typeof json === 'string' && json.length <= 5_000_000;
-  } catch {
-    return false;
-  }
-}
-
-function overlayPresentationKey(presentation) {
-  return `${presentation.presentationId}\u0000${presentation.presentationRevision}`;
-}
-
 function isMainWindowSender(event) {
   return Boolean(
     mainWindow
@@ -883,315 +829,6 @@ ipcMain.handle('window-control', (event, action) => {
   return { success: true, isMaximized: mainWindow?.isMaximized() || false };
 });
 
-function validateOverlayPresentationSnapshot(presentation) {
-  if (!presentation || typeof presentation !== 'object' || Array.isArray(presentation)) return 'Malformed overlay presentation.';
-  if (typeof presentation.presentationId !== 'string' || !presentation.presentationId.trim()) return 'Overlay presentationId is required.';
-  if (!Number.isInteger(presentation.presentationRevision) || presentation.presentationRevision < 1) return 'Overlay presentationRevision must be a positive integer.';
-  if (!presentation.session || presentation.session.presentationId !== presentation.presentationId) return 'Overlay session identity does not match.';
-  if (!Array.isArray(presentation.cards)) return 'Overlay cards must be an array.';
-  const names = new Set();
-  for (const card of presentation.cards) {
-    if (!card || typeof card !== 'object' || Array.isArray(card)) return 'Malformed overlay card.';
-    if (typeof card.componentName !== 'string' || !card.componentName.trim()) return 'Overlay card componentName is required.';
-    if (typeof card.componentType !== 'string' || !card.componentType.trim()) return 'Overlay card componentType is required.';
-    if (names.has(card.componentName)) return `Duplicate overlay componentName '${card.componentName}'.`;
-    names.add(card.componentName);
-    if (!Number.isInteger(card.revision) || card.revision < 1) return 'Overlay card revision must be a positive integer.';
-    if (!['expanded', 'folded', 'focus'].includes(card.status)) return 'Unknown overlay display status.';
-    if (!['pinned', 'flow'].includes(card.placement)) return 'Unknown overlay placement.';
-  }
-  if (!isSerializableOverlayValue(presentation)) return 'Overlay presentation must be JSON-safe.';
-  return null;
-}
-
-function validateOverlaySessionDescriptor(descriptor) {
-  if (!descriptor || typeof descriptor !== 'object' || Array.isArray(descriptor)) return 'Overlay session descriptor is required.';
-  if (typeof descriptor.aiSessionId !== 'string' || !descriptor.aiSessionId.trim()) return 'Overlay AI session ID is required.';
-  if (!['front_desk', 'live', 'recorded', 'user_summary', 'agent'].includes(descriptor.mode)) return 'Unknown overlay session mode.';
-  if (!descriptor.displayIdentity || typeof descriptor.displayIdentity !== 'object' || Array.isArray(descriptor.displayIdentity)) {
-    return 'Overlay display identity is required.';
-  }
-  if (!isSerializableOverlayValue(descriptor)) return 'Overlay session descriptor must be JSON-safe.';
-  return null;
-}
-
-function settleOverlayPresentation(key, acknowledgement) {
-  const pending = overlayPendingPresentations.get(key);
-  if (!pending) return;
-  overlayPendingPresentations.delete(key);
-  if (pending.timer) clearTimeout(pending.timer);
-  if (acknowledgement?.accepted
-    && pending.presentation.presentationId === currentOverlayPresentation?.presentationId
-    && (
-      lastOverlayPresentationSnapshot?.presentationId !== pending.presentation.presentationId
-      || pending.presentation.presentationRevision >= lastOverlayPresentationSnapshot.presentationRevision
-    )) {
-    lastOverlayPresentationSnapshot = pending.presentation;
-  }
-  pending.resolve(acknowledgement);
-}
-
-function rejectOverlayPresentations(error, presentationId = null) {
-  const retainedPresentations = presentationId
-    ? overlayPresentationQueue.filter((presentation) => presentation.presentationId !== presentationId)
-    : [];
-  overlayPresentationQueue.splice(0, overlayPresentationQueue.length, ...retainedPresentations);
-  Array.from(overlayPendingPresentations.entries()).forEach(([key, pending]) => {
-    if (presentationId && pending.presentationId !== presentationId) return;
-    if (pending.timer) clearTimeout(pending.timer);
-    pending.resolve({
-      presentationId: pending.presentationId,
-      presentationRevision: pending.presentationRevision,
-      accepted: false,
-      error,
-    });
-    overlayPendingPresentations.delete(key);
-  });
-}
-
-function forwardOverlayPresentation(presentation) {
-  const key = overlayPresentationKey(presentation);
-  const pending = overlayPendingPresentations.get(key);
-  if (!pending || !floatingChatWindow || floatingChatWindow.isDestroyed()) return;
-  if (presentation.presentationId !== currentOverlayPresentation?.presentationId) {
-    settleOverlayPresentation(key, {
-      presentationId: presentation.presentationId,
-      presentationRevision: presentation.presentationRevision,
-      accepted: false,
-      error: `Overlay presentation '${presentation.presentationId}' is no longer active.`,
-    });
-    return;
-  }
-  if (!pending.timer) {
-    pending.timer = setTimeout(() => {
-      settleOverlayPresentation(key, {
-        presentationId: presentation.presentationId,
-        presentationRevision: presentation.presentationRevision,
-        accepted: false,
-        error: 'Overlay acknowledgement timed out.',
-      });
-    }, OVERLAY_ACK_TIMEOUT_MS);
-  }
-  floatingChatWindow.webContents.send('overlay-presentation-snapshot', presentation);
-}
-
-function syncOverlayVisibility() {
-  if (!floatingChatWindow || floatingChatWindow.isDestroyed()) return;
-  if (overlayEnabled && overlayRendererReady) {
-    floatingChatWindow.showInactive();
-  } else {
-    floatingChatWindow.hide();
-  }
-}
-
-function flushOverlayPresentationQueue() {
-  if (!overlayRendererReady || !floatingChatWindow || floatingChatWindow.isDestroyed()) return;
-  while (overlayPresentationQueue.length > 0) {
-    forwardOverlayPresentation(overlayPresentationQueue.shift());
-  }
-}
-
-function createFloatingChatWindow() {
-  if (floatingChatWindow && !floatingChatWindow.isDestroyed()) {
-    return floatingChatWindow;
-  }
-
-  overlayRendererReady = false;
-
-  // Start hidden; once ready, the renderer reports the unified shell dimensions.
-  floatingChatWindow = new BrowserWindow({
-    title: productName,
-    width: 300,
-    height: 64,
-    frame: false,
-    // Without thickFrame:false, Windows still attaches the WS_THICKFRAME
-    // resize-handle chrome to frameless+transparent windows. When the
-    // window loses focus that chrome renders as a visible white border
-    // (the "inactive window" frame). Disabling it kills the white frame
-    // on defocus — also disables programmatic OS resize, which we don't
-    // want anyway since the pill is a fixed-size overlay.
-    thickFrame: false,
-    resizable: false,
-    transparent: true,
-    backgroundColor: '#00000000',
-    hasShadow: false,
-    roundedCorners: false,
-    alwaysOnTop: true,
-    skipTaskbar: true,
-    show: false,
-    useContentSize: true,
-    webPreferences: {
-      preload: sharedPreload,
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: false,
-    },
-  });
-
-  // Force a fully transparent background post-creation — on Windows the
-  // constructor `backgroundColor` is occasionally ignored, leaving the
-  // window's surface painted with the system theme color (white in light
-  // mode), which reads as a frame around the pill.
-  floatingChatWindow.setBackgroundColor('#00000000');
-
-  // 'screen-saver' is the highest level on Windows — required to float over
-  // borderless-windowed games. macOS uses the same enum.
-  floatingChatWindow.setAlwaysOnTop(true, 'screen-saver');
-  floatingChatWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-
-  floatingChatWindow.loadURL(`${rendererURL}#/floating-chat`);
-
-  floatingChatWindow.on('close', (event) => {
-    if (!isAppQuitting) event.preventDefault();
-  });
-
-  floatingChatWindow.on('closed', () => {
-    floatingChatWindow = null;
-    overlayRendererReady = false;
-    rejectOverlayPresentations('Overlay renderer shut down before acknowledging the presentation.');
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('floating-chat-closed');
-    }
-  });
-
-  return floatingChatWindow;
-}
-
-ipcMain.handle('overlay-session-create', (_event, descriptor) => {
-  const validationError = validateOverlaySessionDescriptor(descriptor);
-  if (validationError) return { success: false, error: validationError };
-  try {
-    createFloatingChatWindow();
-    const previousPresentationId = currentOverlayPresentation?.presentationId;
-    if (previousPresentationId) {
-      rejectOverlayPresentations('Overlay presentation was replaced.', previousPresentationId);
-    }
-    lastOverlayPresentationSnapshot = null;
-    currentOverlayPresentation = {
-      ...JSON.parse(JSON.stringify(descriptor)),
-      presentationId: `overlay-presentation-${Date.now().toString(36)}-${(++overlayPresentationSequence).toString(36)}`,
-    };
-    syncOverlayVisibility();
-    return { success: true, presentation: currentOverlayPresentation };
-  } catch (error) {
-    console.error('Failed to create overlay session:', error);
-    return { success: false, error: error?.message || 'Unknown overlay session error' };
-  }
-});
-
-ipcMain.handle('overlay-session-destroy', (_event, presentationId) => {
-  if (typeof presentationId !== 'string' || !presentationId.trim()) {
-    return { success: false, error: 'Overlay presentationId is required.' };
-  }
-  if (currentOverlayPresentation?.presentationId !== presentationId) {
-    return { success: true, ended: false };
-  }
-  rejectOverlayPresentations('Overlay presentation ended before acknowledging the presentation.', presentationId);
-  currentOverlayPresentation = null;
-  lastOverlayPresentationSnapshot = null;
-  return { success: true, ended: true };
-});
-
-ipcMain.handle('overlay-session-set-enabled', (_event, enabled) => {
-  overlayEnabled = Boolean(enabled);
-  if (overlayEnabled) createFloatingChatWindow();
-  syncOverlayVisibility();
-  return { success: true, enabled: overlayEnabled };
-});
-
-ipcMain.handle('overlay-session-is-enabled', () => overlayEnabled);
-
-ipcMain.handle('overlay-presentation-submit', (event, presentation) => {
-  const validationError = validateOverlayPresentationSnapshot(presentation);
-  if (validationError) {
-    return {
-      presentationId: presentation?.presentationId || 'unknown',
-      presentationRevision: presentation?.presentationRevision || 0,
-      accepted: false,
-      error: validationError,
-    };
-  }
-  if (presentation.presentationId !== currentOverlayPresentation?.presentationId) {
-    return {
-      presentationId: presentation.presentationId,
-      presentationRevision: presentation.presentationRevision,
-      accepted: false,
-      error: `Overlay presentation '${presentation.presentationId}' is no longer active.`,
-    };
-  }
-  if (!floatingChatWindow || floatingChatWindow.isDestroyed()) {
-    return { presentationId: presentation.presentationId, presentationRevision: presentation.presentationRevision, accepted: false, error: 'Overlay window is unavailable.' };
-  }
-  if (isOverlayRendererSender(event)) {
-    return { presentationId: presentation.presentationId, presentationRevision: presentation.presentationRevision, accepted: false, error: 'Overlay renderer cannot submit presentations.' };
-  }
-  const key = overlayPresentationKey(presentation);
-  if (overlayPendingPresentations.has(key)) {
-    return { presentationId: presentation.presentationId, presentationRevision: presentation.presentationRevision, accepted: false, error: 'Duplicate overlay presentation revision.' };
-  }
-  return new Promise((resolve) => {
-    overlayPendingPresentations.set(key, {
-      presentationId: presentation.presentationId,
-      presentationRevision: presentation.presentationRevision,
-      presentation: JSON.parse(JSON.stringify(presentation)),
-      resolve,
-      timer: null,
-    });
-    if (overlayRendererReady) {
-      forwardOverlayPresentation(presentation);
-    } else {
-      overlayPresentationQueue.push(presentation);
-    }
-  });
-});
-
-ipcMain.on('overlay-renderer-ready', (event) => {
-  if (!isOverlayRendererSender(event)) return;
-  overlayRendererReady = true;
-  if (overlayPresentationQueue.length === 0 && lastOverlayPresentationSnapshot) {
-    floatingChatWindow.webContents.send('overlay-presentation-snapshot', lastOverlayPresentationSnapshot);
-  }
-  flushOverlayPresentationQueue();
-  syncOverlayVisibility();
-});
-
-ipcMain.on('overlay-presentation-acknowledgement', (event, acknowledgement) => {
-  if (!isOverlayRendererSender(event)) return;
-  if (!acknowledgement || typeof acknowledgement.presentationId !== 'string'
-    || !Number.isInteger(acknowledgement.presentationRevision)) return;
-  const key = overlayPresentationKey(acknowledgement);
-  const pending = overlayPendingPresentations.get(key);
-  if (!pending || acknowledgement.presentationId !== pending.presentationId) return;
-  settleOverlayPresentation(key, acknowledgement);
-});
-
-ipcMain.on('overlay-renderer-event', (event, rendererEvent) => {
-  if (!isOverlayRendererSender(event) || !isSerializableOverlayValue(rendererEvent)) return;
-  if (typeof rendererEvent?.presentationId !== 'string'
-    || rendererEvent.presentationId !== currentOverlayPresentation?.presentationId
-    || typeof rendererEvent.componentName !== 'string'
-    || !rendererEvent.componentName.trim()
-    || !Number.isInteger(rendererEvent.revision)
-    || typeof rendererEvent.event !== 'string'
-    || !rendererEvent.event.trim()) return;
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('overlay-renderer-event', rendererEvent);
-  }
-});
-
-// Track the widest card and total stack height. Keep the dragged top-left
-// corner fixed so every card can only expand the window right and down.
-ipcMain.handle('resize-floating-chat', (event, payload) => {
-  if (!isOverlayRendererSender(event) || !floatingChatWindow || floatingChatWindow.isDestroyed()) {
-    return { success: false };
-  }
-  const width = Math.max(280, Math.round(Number(payload?.width) || 280));
-  const height = Math.max(58, Math.round(Number(payload?.height) || 58));
-  const bounds = floatingChatWindow.getBounds();
-  floatingChatWindow.setBounds({ x: bounds.x, y: bounds.y, width, height });
-  return { success: true };
-});
-
 app.on('ready', () => {
   protocol.handle(TRAINING_MEDIA_SCHEME, serveTrainingMedia);
   registerRecordingIpc();
@@ -1211,10 +848,6 @@ app.on('before-quit', (event) => {
   }
   isAppQuitting = true;
   for (const readId of Array.from(recordedFileReads.keys())) cleanupRecordedFileRead(readId);
-  rejectOverlayPresentations('Application is shutting down.');
-  if (floatingChatWindow && !floatingChatWindow.isDestroyed()) {
-    floatingChatWindow.close();
-  }
 });
 
 app.on('window-all-closed', () => {

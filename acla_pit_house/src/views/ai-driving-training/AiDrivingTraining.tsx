@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronDownIcon } from '@radix-ui/react-icons';
 import { isDesktopGame } from 'contexts/DesktopGameContext';
 import { useOptionalOperationComponentRefDirectory } from 'contexts/OperationComponentRefContext';
 import { getVisualizationComponentName } from 'views/session-shared/visualization/visualization-component-names';
@@ -27,6 +28,8 @@ import CenterlineObservation from './CenterlineObservation';
 import { DrivingPlanScorePanel, PlanScoringGuide } from './DrivingPlanScorePanel';
 import ManualDrivingControls, { ManualDrivingControlsHandle } from './ManualDrivingControls';
 import ObservationInputDelays, { type ObservationDelaySnapshot, type ObservationInputTiming } from './ObservationInputDelays';
+import AcSessionTraining from './AcSessionTraining';
+import type { TrainingAnnotation } from './RecordedTrainingRanges';
 import RecordedFrameViewer, { RecordedDrivingFrame, RecordedFrameViewerHandle, type RecordedExtractionPosition } from './RecordedFrameViewer';
 import RecordedClipEvaluationPanel from './RecordedClipEvaluationPanel';
 import RecordedLabelBalancePanel from './RecordedLabelBalancePanel';
@@ -53,6 +56,29 @@ import { loadRecordedDrivingMaps, type RecordedDrivingMaps, recordedTrackKey } f
 import { interpolateRecordedTrainingTargets, isConsecutiveRecordedObservation, recordedSampleWindows, trainRecordedEpochs,
     type RecordedEpochProgress } from './recorded-driving-replay';
 import './AiDrivingTraining.css';
+
+const TRAINING_PANELS = {
+    human: { title: 'Human control', description: 'Map your wheel, pedals or gamepad and take over from the AI.' },
+    ai: { title: 'AI control', description: 'Run a trained model or explore with the AI driver.' },
+    live: { title: 'Live Session', description: 'Monitor live telemetry, camera inputs, rewards and processing delays.' },
+    ac: { title: 'AC training', description: 'Repeat timed exploration and training in solo practice, or record a single drive.' },
+    recorded: { title: 'Recorded session', description: 'Review annotations, train from recorded clips and compare full plans against held-out driving.' },
+};
+type TrainingPanel = keyof typeof TRAINING_PANELS;
+function panelSource(panels: TrainingPanel[]) {
+    if (panels.includes('recorded')) return 'recorded';
+    return panels.length ? 'live' : null;
+}
+
+const VJOY_DEVICE_KEY = 'acla.self-driving.vjoy-device';
+const vJoyDevices = Array.from({ length: 16 }, (_, index) => index + 1);
+function loadVJoyDevice() {
+    try {
+        const saved = Number(localStorage.getItem(VJOY_DEVICE_KEY));
+        if (vJoyDevices.includes(saved)) return saved;
+    } catch { /* App preferences may be unavailable. */ }
+    return 1;
+}
 
 const TEST_CONTROLS = [
     { key: 'throttle', label: 'throttle', value: 0.25 },
@@ -245,7 +271,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     const startGeneration = useRef(0);
     const testTimer = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
     const testMode = useRef<'hold' | 'timed' | null>(null);
-    const [deviceId, setDeviceId] = useState(1);
+    const [deviceId, setDeviceId] = useState(loadVJoyDevice);
     const [steeringTest, setSteeringTest] = useState(1);
     const [testStatus, setTestStatus] = useState('');
     const [connected, setConnected] = useState(false);
@@ -287,8 +313,14 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     const [recordedSeed, setRecordedSeed] = useState(loadRecordedTrainingSeed);
     const [recordedSeedDraft, setRecordedSeedDraft] = useState<number | ''>();
     const [testAction, setTestAction] = useState<ControllerAction>(NEUTRAL);
-    const [inputSource, setInputSource] = useState<'live' | 'recorded'>('recorded');
+    const [panels, setPanels] = useState<TrainingPanel[]>(['recorded']);
+    const inputSource = panelSource(panels);
     const inputSourceRef = useRef(inputSource);
+    const [acRecording, setAcRecording] = useState(false);
+    const [acCycle, setAcCycle] = useState(0);
+    const acBusy = acRecording || acCycle > 0;
+    const acRun = useRef<AbortController | null>(null);
+    const acPlanReady = useRef<(() => void) | null>(null);
     const [liveVision] = useState(() => new LiveDrivingVisionReader());
     const recordedViewer = useRef<RecordedFrameViewerHandle>(null);
     const [trainingPickerContainer, setTrainingPickerContainer] = useState<HTMLDivElement | null>(null);
@@ -331,10 +363,17 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         setRecordedManeuvers(null);
         setRecordedEvaluation(null);
     }, [resetProgress]);
-    const recordedRun = useRef<Promise<void> | null>(null);
+    const recordedRun = useRef<Promise<boolean | void> | null>(null);
+    const cancelRuns = useCallback(() => {
+        startGeneration.current++;
+        acRun.current?.abort();
+        acPlanReady.current?.();
+        replayAbort.current?.abort();
+    }, []);
     const running = state.mode !== 'idle';
     const aiActive = state.mode === 'evaluation' || state.mode === 'exploration';
-    const liveSettingsDisabled = !filePath || !documentReady.current || fileBusy || initializingGpu || running || replaying || viewerBusy;
+    const modelLocked = fileBusy || initializingGpu || replaying || viewerBusy || acCycle > 0;
+    const liveSettingsDisabled = !filePath || !documentReady.current || modelLocked || running;
 
     const save = (checkpoint?: Promise<DrivingTrainingDocument>): Promise<boolean> => {
         const destination = modelPath.current;
@@ -396,6 +435,9 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         const historicalObservations = frame?.vision && frame.telemetry
             ? liveVision.readHistory(circuitMap, aggression, config) : [];
         const result = readDrivingObservation(live, frame, circuitMap, aggression, checkedAt, config);
+        if (acRun.current && result.observation && result.observation.context.game !== 'ac') {
+            return { error: 'Automatic training requires live Assetto Corsa inputs.' };
+        }
         if (started !== undefined) {
             const observationMs = performance.now() - started;
             sampledInputTiming.current = {
@@ -414,13 +456,15 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     };
     const read = (): ObservationResult => {
         // The consumer and the panel share the same sampled observation.
-        const result = inputSourceRef.current === 'recorded' ? readRecorded(recordedFrame.current) : readLive();
+        const result = inputSourceRef.current === 'live' ? readLive() : readRecorded(recordedFrame.current);
         sampledInputs.current = result;
         return result;
     };
     const refreshInputs = () => {
+        if (!inputSourceRef.current) return;
         const mode = loop.current?.state.mode;
-        const consuming = replayAbort.current || mode === 'evaluation' || mode === 'exploration';
+        // Keep Track Vision supplying fresh depth and history while an AC drive trains offline.
+        const consuming = (replayAbort.current && inputSourceRef.current === 'recorded') || mode === 'evaluation' || mode === 'exploration';
         // Preview while idle; active runs own sampling, even while awaiting work.
         setInputs(consuming ? sampledInputs.current : read());
         if (profilingEnabledRef.current && inputSourceRef.current === 'live') {
@@ -593,7 +637,16 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 connect: (options) => api.connect(options), disconnect: () => api.disconnect(),
                 apply: async (action) => {
                     try { await api.apply(action); }
-                    catch (reason) { if (mounted.current) setConnected(false); throw reason; }
+                    catch (reason) {
+                        if (mounted.current) {
+                            setConnected(false);
+                            if (acRun.current) {
+                                acRun.current.abort();
+                                setError(errorMessage(reason));
+                            }
+                        }
+                        throw reason;
+                    }
                 },
             };
             controlOutput.current = new DrivingControlOutput(controller.current);
@@ -603,6 +656,11 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     temporaryDriver.current = null;
                 }
                 if (!mounted.current) return;
+                if (acRun.current && next.source === 'manual' && !acRun.current.signal.aborted) {
+                    acRun.current.abort();
+                    setError('Human takeover stopped automatic training.');
+                }
+                if (next.source !== 'ai' || loop.current?.drivingAC) acPlanReady.current?.();
                 setState(next);
                 setModelSteps(policy.current?.steps ?? null);
             }, Date.now, (owner) => manualControls.current?.read(owner) ?? Promise.resolve(null),
@@ -617,8 +675,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             if (mounted.current) { setTestAction(NEUTRAL); setTestStatus(''); }
         };
         const emergencyStop = () => {
-            startGeneration.current++;
-            replayAbort.current?.abort();
+            cancelRuns();
             releaseTest();
             if (inputSourceRef.current === 'live') void loop.current?.stop('Emergency stop. Controller released.');
         };
@@ -634,16 +691,13 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         window.addEventListener('beforeunload', onUnload);
         return () => {
             cancelled = true;
-            replayAbort.current?.abort();
+            cancelRuns();
             unsubscribeImpact();
             liveVision.reset();
             mounted.current = false;
             // This ref is a cancellation counter, not a DOM node.
             // eslint-disable-next-line react-hooks/exhaustive-deps
             connectingGeneration.current++;
-            // This ref is also a cancellation counter, not a DOM node.
-            // eslint-disable-next-line react-hooks/exhaustive-deps
-            startGeneration.current++;
             releaseTest();
             clearInterval(timer);
             window.removeEventListener('keydown', onKey);
@@ -665,7 +719,11 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         try {
             if (!controller.current) throw new Error('Virtual control requires the Windows desktop app.');
             await controller.current.connect({ deviceId });
-            if (mounted.current && generation === connectingGeneration.current) setConnected(true);
+            if (mounted.current && generation === connectingGeneration.current) {
+                setConnected(true);
+                try { localStorage.setItem(VJOY_DEVICE_KEY, String(deviceId)); }
+                catch { /* Keep the wheel connected if preferences cannot be saved. */ }
+            }
         } catch (reason) { if (mounted.current) setError(errorMessage(reason)); }
         finally { if (mounted.current && generation === connectingGeneration.current) setConnecting(false); }
     };
@@ -685,7 +743,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         void controlOutput.current?.release().catch((reason) => { if (mounted.current) setError(errorMessage(reason)); });
     };
     const disconnect = async () => {
-        startGeneration.current++;
+        cancelRuns();
         setConnected(false); setDisconnecting(true);
         stopTest();
         try {
@@ -728,6 +786,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 temporaryDriver.current = temporary;
                 temporary = undefined;
             }
+            return true;
         } catch (reason) { if (mounted.current) setError(errorMessage(reason)); }
         finally {
             temporary?.dispose();
@@ -757,7 +816,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 const pair = { ...frame, vision: decoded };
                 const historyOnly = frame.replayRole === 'history';
                 const visual = readRecorded(pair, maps);
-                if (!historyOnly) { sampledInputs.current = visual; setInputs(visual); }
+                if (!historyOnly && inputSourceRef.current === 'recorded') { sampledInputs.current = visual; setInputs(visual); }
                 const metadata = !historyOnly && !visual.observation ? readRecorded(pair, maps, false) : undefined;
                 let observation = metadata?.observation;
                 let history: PreparedRecordedFrame['history'];
@@ -862,7 +921,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         new Set(timeline.flatMap(frame => frame.consecutive ? [frame.sampleIndex] : []));
 
     const withRecordedRun = async (mode: RecordedRunMode, status: string, failureStatus: () => string,
-        run: (signal: AbortSignal, active: () => boolean) => Promise<void>) => {
+        run: (signal: AbortSignal, active: () => boolean) => Promise<boolean | void>) => {
         const abort = new AbortController();
         replayAbort.current = abort;
         const active = () => mounted.current && !abort.signal.aborted;
@@ -871,7 +930,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         setError('');
         setReplayStatus(status);
         try {
-            await run(abort.signal, active);
+            return await run(abort.signal, active);
         } catch (reason) {
             if (reason instanceof Error && reason.name === 'AbortError') abort.abort();
             else if (active()) {
@@ -892,16 +951,16 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
     };
 
     const prepareRecordedSamples = async (viewer: RecordedFrameViewerHandle, folder: string, signal: AbortSignal,
-        active: () => boolean, rebuildSplit = false) => {
+        active: () => boolean, rebuildSplit = false, exported?: TrainingAnnotation) => {
         setLabelBalance(null);
         const checking = 'Checking for saved sessions…';
         setReplayStatus(checking);
         stages.update('extract', checking);
-        const summary = await prepareRecordedClips(folder, viewer.extractionSelection(), (openWriter, missing) => {
+        const summary = await prepareRecordedClips(folder, viewer.extractionSelection(exported), (openWriter, missing) => {
             setReplayStatus('Extracting frames, telemetry, segmentation and depth from recordings…');
             return viewer.extract(openWriter, signal, (position) => {
                 if (active()) stages.update('extract', extractionPositionText(position), position.fraction, position.workers);
-            }, extractionWorkers, missing);
+            }, extractionWorkers, missing, exported);
         }, recordedTrainingRandom(recordedSeed, 'split'), active, configuration.current, {
             rebuildSplit,
             onPrepare(extracted, reused, splitting) {
@@ -956,14 +1015,14 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         return { samples, consecutive };
     };
 
-    const startRecorded = async (evaluate = false) => {
+    const startRecorded = async (evaluate = false, drive?: { folder: string; annotation: TrainingAnnotation }) => {
         const destination = modelPath.current;
-        const folder = workingFolder;
+        const folder = drive?.folder ?? workingFolder;
         const viewer = recordedViewer.current;
-        if (inputSourceRef.current !== 'recorded' || replayAbort.current || !destination || !folder
-            || !viewer || (evaluate ? evaluationDisabled : trainingDisabled)) return;
+        if (replayAbort.current || !destination || !folder || !viewer) return;
+        if (!drive && (inputSourceRef.current !== 'recorded' || (evaluate ? evaluationDisabled : trainingDisabled))) return;
         let failureStatus = evaluate ? 'Clip evaluation failed.' : 'Recorded training failed.';
-        await withRecordedRun(evaluate ? 'evaluate' : 'train', 'Opening model…', () => failureStatus,
+        return withRecordedRun(evaluate ? 'evaluate' : 'train', 'Opening model…', () => failureStatus,
             async (signal, active) => {
                 setRecordedEvaluation(null);
                 if (!evaluate) {
@@ -985,7 +1044,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 const mapsByTrackSet = new Map<string, RecordedDrivingMaps>();
                 if (!evaluate) {
                     failureStatus = 'Training sample preparation failed.';
-                    await prepareRecordedSamples(viewer, folder, signal, active);
+                    await prepareRecordedSamples(viewer, folder, signal, active, false, drive?.annotation);
                     if (!active()) return;
                     stages.update('prepare', 'Opening prepared training samples…');
                     setReplayStatus('Opening prepared training samples…');
@@ -1013,11 +1072,14 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 if (!evaluate && !validation.samples.samples.some(sample => sample.partition === 'validation')) {
                     stages.finish('evaluate', 'No held-out plans available', 'skipped');
                     setReplayStatus(`${recordedCheckpointStatus} ${noHeldOutPlans}`);
-                    return;
+                    return true;
                 }
                 setReplayStatus('Evaluating held-out clips…');
                 const result = await evaluateRecordedClips(validation.samples, destination, evaluate ? document.algorithm : trainingMethod, active);
-                if (result && active()) setReplayStatus(evaluate ? result : `${recordedCheckpointStatus} ${result}`);
+                if (result && active()) {
+                    setReplayStatus(evaluate ? result : `${recordedCheckpointStatus} ${result}`);
+                    return true;
+                }
             });
     };
 
@@ -1032,7 +1094,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             throw new Error(`${method.name} needs positive actor and critic learning rates.`);
         }
         if (!maneuvers.length) {
-            throw new Error('Recorded training needs a plan window with consecutive aligned human controls.');
+            throw new Error('Recorded training needs a full plan with consecutive, aligned driving inputs.');
         }
         const selected = eligibleRecordedSamples(maneuvers, config);
         setLabelBalance(recordedLabelBalance(maneuvers, selected, config));
@@ -1158,25 +1220,69 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         }
     };
 
-    const runRecorded = (operation: () => Promise<void>) => {
+    const runRecorded = (operation: () => Promise<boolean | void>) => {
         if (recordedRun.current) return;
         const task = operation();
         recordedRun.current = task;
         void task.finally(() => { if (recordedRun.current === task) recordedRun.current = null; });
+        return task;
     };
     const stopRecorded = () => { replayAbort.current?.abort(); };
-    const changeInputSource = (source: 'live' | 'recorded') => {
-        if (running || replayAbort.current || viewerBusy || initializingGpu || testTimer.current) return;
+    const stopLive = () => {
+        cancelRuns();
+        stopTest();
+        void loop.current?.stop();
+    };
+    const startAutomatic = async (folder: string, capture: (signal: AbortSignal) => Promise<TrainingAnnotation | undefined>) => {
+        const driver = loop.current;
+        if (!driver || acRun.current || automaticBlocker || inputSourceRef.current !== 'live') return;
+        const controller = new AbortController();
+        acRun.current = controller;
+        const { signal } = controller;
+        try {
+            for (let cycle = 1; !signal.aborted; cycle++) {
+                setAcCycle(cycle);
+                // startLive reopens the saved checkpoint, including after each recorded run.
+                if (!await startLive('random') || signal.aborted) break;
+                if (driver.state.source === 'ai' && !driver.drivingAC) {
+                    await new Promise<void>(resolve => { acPlanReady.current = resolve; });
+                    acPlanReady.current = null;
+                }
+                if (signal.aborted) break;
+                if (!driver.drivingAC) {
+                    setError(driver.state.status);
+                    break;
+                }
+                const annotation = await capture(signal);
+                if (signal.aborted || !annotation) break;
+                // Only a completed checkpoint and evaluation (or no holdout) may restart driving.
+                const completed = await runRecorded(() => startRecorded(false, { folder, annotation }));
+                if (!completed) break;
+            }
+        } finally {
+            if (driver.state.source === 'ai') await driver.stop();
+            acRun.current = null;
+            if (mounted.current) setAcCycle(0);
+        }
+    };
+    const sessionLocked = running || replaying || viewerBusy || initializingGpu || connecting || disconnecting
+        || Boolean(testTimer.current) || acBusy;
+    const selectPanels = (next: TrainingPanel[]) => {
+        const source = panelSource(next);
+        if (inputSource === source) {
+            setPanels(next);
+            return;
+        }
+        if (replayAbort.current || testTimer.current) return;
         inputSourceRef.current = source;
-        if (source === 'recorded') {
+        if (inputSource === 'live') {
             liveVision.reset();
             sampledInputTiming.current = undefined;
             setInputDelays(undefined);
-        } else {
-            setWorkingFolder(null);
         }
         clearReplaySelectionResults();
-        setInputSource(source); setError(''); setInputs(read());
+        setPanels(next); setError('');
+        if (source === 'live' || source === 'recorded') setInputs(read());
     };
     const changeSource = (source: ControlSource) => {
         setError('');
@@ -1187,7 +1293,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         } catch (reason) { setError(errorMessage(reason)); }
     };
     const chooseModel = async (mode: 'new' | 'open') => {
-        if (running || replaying || viewerBusy || initializingGpu || fileBusy) return;
+        if (running || modelLocked) return;
         setFileBusy(true); setError('');
         try {
             await saveTask.current;
@@ -1268,6 +1374,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         : !filePath ? 'Create or open a model file.'
         : initializingGpu ? 'Preparing the model and checking live inputs.'
         : policy.current?.requiresRecordedPlanRetraining ? RECORDED_PLAN_RETRAINING_REQUIRED
+        : acBusy ? 'Finish the AC training session first.'
         : aiActive ? 'AI is already running. Stop it before starting another run.'
         : testTimer.current ? 'Stop the controller calibration test.'
         : !connected ? 'Connect the virtual wheel.'
@@ -1287,8 +1394,15 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
         || !workingFolder || !window.preparedDrivingSamples;
     const preparationDisabled = recordedWorkspaceBusy || !replayReady || recordedSeedDraft !== undefined;
     const recordedRunUnavailable = recordedWorkspaceBusy || !filePath || !documentReady.current || saving;
-    const trainingDisabled = recordedRunUnavailable || (!replayReady && !hasSavedSamples)
-        || recordedSeedDraft !== undefined || recordedTrainingSettingsChanged || samplingWeightsChanged;
+    const unsavedTrainingSettings = recordedSeedDraft !== undefined || recordedTrainingSettingsChanged || samplingWeightsChanged;
+    const trainingDisabled = recordedRunUnavailable || (!replayReady && !hasSavedSamples) || unsavedTrainingSettings;
+    const automaticBlocker = liveStartBlocker
+        || (running ? 'Stop human driving before starting automatic training.'
+            : !window.preparedDrivingSamples ? 'Recorded training requires the Windows desktop app.'
+            : unsavedTrainingSettings ? 'Save your changes in Recorded session before starting automatic training.'
+            : saving || viewerBusy || replaying || disconnecting || installingPreset ? 'Wait for the current operation to finish.'
+            : observation?.context.game !== 'ac' ? 'Start live telemetry in Assetto Corsa.'
+            : null);
     const requiresRecordedPlanRetraining = policy.current?.requiresRecordedPlanRetraining;
     const evaluationDisabled = recordedRunUnavailable || !policy.current || requiresRecordedPlanRetraining;
     const keepRecordedDrafts = { weights: samplingWeightsChanged, training: recordedTrainingSettingsChanged, method: true };
@@ -1304,28 +1418,15 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 }} />
             <span aria-hidden="true">×</span>
         </label>;
-    return <section className="driving-training" aria-label="AI Self-Driving Training">
-        <header className="driving-training-header">
-            <div><span className="driving-eyebrow">SIMULATOR LAB</span><h1>AI Self-Driving Training</h1>
-                <p>{inputSource === 'live' ? 'Drive manually, evaluate a trained model or explore while recording. Learning stays off during live driving.'
-                    : 'Train from recorded clips with imitation learning, QR-SAC or IQL. Compare complete plans against held-out driving.'}</p></div>
-            <button onClick={onOpenLiveSession}>Open Live Session</button>
-        </header>
-        <section className="driving-card driving-source-picker" aria-label="Observation input source">
-            <label htmlFor="driving-input-source">AI observation input source</label>
-            <select id="driving-input-source" value={inputSource}
-                disabled={running || replaying || viewerBusy || initializingGpu || connecting || disconnecting || Boolean(testTimer.current)}
-                onChange={(event) => changeInputSource(event.target.value as 'live' | 'recorded')}>
-                <option value="live">Live Session</option>
-                <option value="recorded">Recorded session</option>
-            </select>
-            <p>{inputSource === 'live' ? 'Use live telemetry and frames from the shared game screen.'
-                : 'Choose a working folder to find annotated recordings, or create an annotation from a video and telemetry.'}</p>
-        </section>
-        <div className="driving-status" role="status"><span data-active={running || replaying} />{inputSource === 'live'
+    const humanOpen = panels.includes('human');
+    const aiOpen = panels.includes('ai');
+    const controlsOpen = humanOpen || aiOpen;
+    const aiReady = Boolean(observation && !mismatched && !state.backgroundError);
+    const sessionStatus = <>
+        <div className="driving-status" role="status"><span data-active={running || replaying} />{inputSource === 'live' && !replaying
             ? state.status : replayStatus || 'Select recorded clips for training or evaluation.'}</div>
         {error && <p className="driving-error" role="alert">{error}</p>}
-        {inputSource === 'live' && <section className="driving-routing" aria-label="Shared control system">
+        {controlsOpen && <section className="driving-routing" aria-label="Shared control system">
             <div className="driving-route-source" data-active={state.source === 'manual'}>
                 <span className="driving-eyebrow">HUMAN INPUT</span><strong>Human takeover</strong>
                 <span>Wheel, pedals or gamepad</span>
@@ -1335,8 +1436,10 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 <span className="driving-eyebrow">CONTROL OWNER</span>
                 <strong aria-label="Current control owner">{testMode.current ? 'Calibration test' : state.source === 'manual' ? 'Human' : state.source === 'ai' ? 'AI' : 'No driver'}</strong>
                 <span>{connected ? `vJoy ${deviceId} → Simulator` : 'Connect vJoy to drive'}</span>
-                <button className="driving-stop" disabled={!running && !testTimer.current && !initializingGpu}
-                    onClick={() => { startGeneration.current++; stopTest(); void loop.current?.stop(); }}>Stop</button>
+                {!humanOpen && state.source === 'manual' && aiActive && <button className="driving-primary"
+                    disabled={!connected || !aiReady} onClick={() => changeSource('ai')}>Return to AI</button>}
+                <button className="driving-stop" disabled={!running && !testTimer.current && !initializingGpu && !acCycle}
+                    onClick={stopLive}>Stop</button>
             </div>
             <span className="driving-route-arrow" aria-hidden="true">←</span>
             <div className="driving-route-source" data-active={state.source === 'ai'}>
@@ -1346,15 +1449,8 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             </div>
             <p>During takeover, only you control steering, pedals and shifts. The AI keeps planning in the background. Choose Return to AI to resume at the current plan step. Stop releases every input.</p>
         </section>}
-        <div className="driving-grid">
-            {inputSource === 'recorded' && <RecordedFrameViewer ref={recordedViewer} configuration={config}
-                disabled={replaying || initializingGpu || fileBusy} trainingPickerContainer={trainingPickerContainer}
-                onFrame={updateRecordedFrame} onBusyChange={setViewerBusy} onReplayReadyChange={setReplayReady}
-                onAnnotationSaved={clearReplaySelectionResults}
-                onReplaySelectionChange={clearReplaySelectionResults} onWorkingFolderChange={setWorkingFolder} />}
-            {inputSource === 'live' && <ManualDrivingControls ref={manualControls} connected={connected} running={running} source={state.source}
-                testing={Boolean(testMode.current)} aiActive={aiActive}
-                aiReady={Boolean(observation && !mismatched && !state.backgroundError)} onSourceChange={changeSource} />}
+    </>;
+    const modelCards = <>
             <section className="driving-card driving-ai-input" aria-labelledby="driving-ai-title">
                 <div className="driving-card-title"><h2 id="driving-ai-title">{inputSource === 'recorded' ? 'Training' : 'AI driver'}</h2><span>{inputSource === 'recorded'
                     ? stages.activeTitle ?? 'Offline'
@@ -1382,7 +1478,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 {inputSource === 'live' && state.planScore && <DrivingPlanScorePanel score={state.planScore} />}
                 <div className="driving-metrics"><div><strong>{modelSteps ?? 0}</strong><span>Learning steps</span></div>
                     {inputSource === 'live' && <div><strong>{state.episodeReward}</strong><span>Episode reward</span></div>}</div>
-                <button disabled={!policy.current || measuringUpdate || initializingGpu || fileBusy || replaying}
+                <button disabled={!policy.current || measuringUpdate || initializingGpu || fileBusy || replaying || !!acCycle}
                     onClick={() => { void measureUpdate(); }}>{measuringUpdate ? 'Measuring update…' : 'Measure last update'}</button>
                 {updateDiagnostics && <div aria-label="Last training update">
                     <dl className="driving-details">
@@ -1428,7 +1524,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     <p id="driving-random-usage" className="driving-note">
                         {modelSteps ? 'Each step samples pedal and steering independently around the trained model’s predictions.'
                             : 'Before training, each step samples pedal and steering independently and uniformly across the full range, from full brake to full throttle and from full left to full right.'}
-                        {' '}Exploration holds each command for one plan step (100 ms by default). Start recording separately in Live Session to collect clips.
+                        {' '}Exploration holds each command for one plan step (100 ms by default). Start recording separately in Live Session or AC training to collect clips.
                     </p>
                     <RandomExplorationSettings key={filePath} exploration={exploration} disabled={liveSettingsDisabled} changeExploration={changeExploration} />
                 </> : <>
@@ -1572,9 +1668,9 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 {inputSource === 'recorded' && labelBalance && <RecordedLabelBalancePanel balance={labelBalance} />}
                 <p className="driving-model-path"><strong>Model file</strong><br />{filePath || 'Choose New model to select a save location, or Open model to continue training a saved file.'}</p>
                 <div className="driving-buttons">
-                    <button disabled={running || replaying || viewerBusy || initializingGpu || fileBusy} onClick={() => { void chooseModel('new'); }}>New model</button>
-                    <button disabled={running || replaying || viewerBusy || initializingGpu || fileBusy} onClick={() => { void chooseModel('open'); }}>Open model</button>
-                    <button disabled={!filePath || fileBusy || replaying || viewerBusy || initializingGpu || saving || !documentReady.current} onClick={() => { setError(''); void save(); }}>Save model</button>
+                    <button disabled={running || modelLocked} onClick={() => { void chooseModel('new'); }}>New model</button>
+                    <button disabled={running || modelLocked} onClick={() => { void chooseModel('open'); }}>Open model</button>
+                    <button disabled={!filePath || modelLocked || saving || !documentReady.current} onClick={() => { setError(''); void save(); }}>Save model</button>
                 </div>
                 <p className="driving-note" role="status">{saving ? 'Saving model…' : saved ? 'Model saved to file.' : 'Model not saved.'}{' '}
                     {inputSource === 'live' ? 'Live driving leaves model weights unchanged.'
@@ -1585,20 +1681,22 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     </p>}
             </section>
             {inputSource === 'recorded' && recordedEvaluation && <RecordedClipEvaluationPanel evaluation={recordedEvaluation} />}
-            {inputSource === 'live' && <section className="driving-card driving-shared-output" aria-label="Shared vJoy output">
+    </>;
+    const sharedOutput = <section className="driving-card driving-shared-output" aria-label="Shared vJoy output">
                 <div className="driving-card-title"><h2>Steering wheel (vJoy)</h2><span>{connected ? 'Connected' : 'Disconnected'}</span></div>
                 <p>Shared output for human and AI driving. Steering, pedals and shifts use one set of simulator bindings.</p>
                 <div className="driving-output-options">
                     <label htmlFor="driving-device">vJoy device</label>
                     <select id="driving-device" value={deviceId} disabled={connected || connecting || disconnecting || installingPreset}
                         onChange={(event) => { setDeviceId(Number(event.target.value)); setAccPreset(null); }}>
-                        {Array.from({ length: 16 }, (_, index) => <option key={index + 1} value={index + 1}>{index + 1}</option>)}
+                        {vJoyDevices.map((id) => <option key={id} value={id}>{id}</option>)}
                     </select>
                 </div>
-                <p>Works independently of your physical wheel brand. Bind vJoy X → steering, Y → throttle, Z → brake, button 1 → shift up, and button 2 → shift down in the simulator.</p>
+                <p>Bind vJoy X → steering, Y → throttle, Z → brake, button 1 → shift up, and button 2 → shift down in the simulator.</p>
+                <p className="driving-note">In Assetto Corsa, select Wheel. If several devices say “vJoy Device”, use the timed tests below to bind all five controls to vJoy {deviceId}. AC’s controller numbers can differ from vJoy IDs. Save the setup and restart the session.</p>
                 <p className="driving-note">vJoy is included with the Windows installer. Restart Windows if setup requests it, then enable X, Y, Z and at least 2 buttons on the selected device in Configure vJoy. In iRacing, use Configure Controls or Settings → Driving → Input Calibration.</p>
                 <div className="driving-buttons"><button onClick={() => { void installAccPreset(); }}
-                    disabled={installingPreset || connecting || disconnecting || running || Boolean(testTimer.current)}>
+                    disabled={installingPreset || connecting || disconnecting || running || !!acCycle || Boolean(testTimer.current)}>
                     {installingPreset ? 'Installing ACC preset…' : 'Install ACC preset'}</button></div>
                 <p className="driving-note">For ACC, save your current controls, install the training preset, then load it in Options → Controls → Wheel. This automatically maps steering, throttle, brake, shift up (button 1), and shift down (button 2) on the selected vJoy device. If the preset is missing, restart ACC. Keep this preset loaded for controller takeover during live driving.</p>
                 {accPreset && <p role="status">Installed “{accPreset.name}”. In ACC, open Options → Controls → Wheel and load this preset, then check all three input meters and both shift buttons with the timed tests.</p>}
@@ -1616,7 +1714,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                     <button onClick={() => { void disconnect().catch((reason) => setError(errorMessage(reason))); }} disabled={!connected}>{disconnecting ? 'Disconnecting…' : 'Disconnect'}</button></div>
                 <p className="driving-note">Hold tests release when this app loses focus. To test shifting in ACC, use “Test shift up in 5 seconds” or “Test shift down in 5 seconds” below, then switch to ACC during the countdown. Check that both shift bindings use the same vJoy device as steering and pedals.</p>
                 <div className="driving-buttons" aria-label="Test controller controls">
-                    {TEST_CONTROLS.map(({ key, label, value }) => <button key={key} disabled={!connected || running || testMode.current === 'timed'}
+                    {TEST_CONTROLS.map(({ key, label, value }) => <button key={key} disabled={!connected || running || !!acCycle || testMode.current === 'timed'}
                         aria-pressed={typeof value === 'boolean' ? Boolean(output[key]) : undefined}
                         onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); test({ ...NEUTRAL, [key]: value }); }}
                         onPointerUp={() => { if (testMode.current === 'hold') stopTest(); }}
@@ -1638,12 +1736,13 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 </div>
                 <div className="driving-buttons" aria-label="Timed controller tests">
                     {TEST_CONTROLS.map((control) => <button key={control.key}
-                        disabled={!connected || running || Boolean(testTimer.current)} onClick={() => timedTest(control)}>Test {control.label} in 5 seconds</button>)}
+                        disabled={!connected || running || !!acCycle || Boolean(testTimer.current)} onClick={() => timedTest(control)}>Test {control.label} in 5 seconds</button>)}
                 </div>
                 <p className="driving-note">Use timed tests in the simulator’s controls setup: switch windows during the 5-second countdown. Axes stay active for 10 seconds; shift buttons press once for 0.3 seconds, then release. Pedal tests use the full range. For iRacing steering calibration, test full left, full right, then center; use 20% left for its 90° step with a 900° range.</p>
                 {testStatus && <p role="status">{testStatus}</p>}
                 <p className="driving-note">Verify the simulator’s input meters before driving. Stop or Escape in this app cancels tests. When driving, the AI follows the current plan while Track Vision processes the next frame. Missing or invalid inputs return AI controls to neutral until inputs recover. Human driving stays available during input interruptions.</p>
-            </section>}
+            </section>;
+    const observationCards = <>
             <section className="driving-card driving-live-inputs" aria-label="AI observation inputs">
                 <h2>AI observation inputs</h2>
                 <p>{inputSource === 'live' ? 'Start live telemetry and check that Live Map shows the circuit centerline. Then select Share game screen in the Live Session recording bar.'
@@ -1653,7 +1752,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                 <div className="driving-input-status" data-ready={Boolean(observation)}>{observation ? 'Current frame ready' : inputs.error}</div>
                 <div className="driving-aggression">
                     <div><label htmlFor="driving-aggression">Driving caution</label><output htmlFor="driving-aggression">{aggression}%</output></div>
-                    <input id="driving-aggression" type="range" min="0" max="100" step="1" value={aggression} disabled={fileBusy || initializingGpu || replaying || viewerBusy}
+                    <input id="driving-aggression" type="range" min="0" max="100" step="1" value={aggression} disabled={modelLocked}
                         aria-describedby="driving-aggression-meaning" onChange={(event) => changeAggression(Number(event.target.value))} />
                     <div className="driving-aggression-scale"><span>0% · Aggressive</span><span>50% · Balanced</span><span>100% · Cautious</span></div>
                     <p id="driving-aggression-meaning">{aggression === 0
@@ -1661,7 +1760,7 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
                         : `Braking or applying throttle while steering incurs ${aggression}% of the maximum penalty.`}
                         {inputSource === 'recorded' && ' This penalty affects sample ranks for every training method.'}
                         {inputSource === 'recorded' && !usesRewards && ' Imitation learning copies recorded controls without this penalty in its loss.'}</p>
-                    <button disabled={fileBusy || initializingGpu || replaying || viewerBusy} onClick={() => changeAggression(50)}>Reset to 50%</button>
+                    <button disabled={modelLocked} onClick={() => changeAggression(50)}>Reset to 50%</button>
                 </div>
                 <dl className="driving-details">
                     <dt>Game / car</dt><dd>{observation ? `${observation.context.game} / ${observation.context.car}` : 'Waiting'}</dd>
@@ -1730,6 +1829,65 @@ export default function AiDrivingTraining({ onOpenLiveSession }: { onOpenLiveSes
             </section>}
             {inputSource === 'live' && <ObservationInputDelays enabled={profilingEnabled} onEnabledChange={changeProfiling}
                 snapshot={inputDelays} />}
-        </div>
+    </>;
+    const panel = (id: TrainingPanel, content: React.ReactNode) => {
+        const { title, description } = TRAINING_PANELS[id];
+        const expanded = panels.includes(id);
+        const live = inputSource === 'live' && id !== 'recorded';
+        const lastControl = expanded && (id === 'ai' || id === 'human') && !(humanOpen && aiOpen);
+        const locked = sessionLocked && (!live || lastControl || (id === 'ac' && acBusy));
+        const region = `driving-session-${id}`;
+        return <div className="driving-session">
+            <h2><button type="button" className="driving-session-toggle" disabled={locked}
+                aria-expanded={expanded} aria-controls={region} aria-labelledby={region + '-title'} aria-describedby={region + '-description'}
+                onClick={() => selectPanels(expanded ? panels.filter(item => item !== id) : live ? [...panels, id] : [id])}>
+                <span id={region + '-title'}>{title}</span>
+                <span id={region + '-description'}>{description}</span>
+                <ChevronDownIcon aria-hidden="true" />
+            </button></h2>
+            <div id={region} role="region" aria-labelledby={region + '-title'} hidden={!expanded}>{content}</div>
+        </div>;
+    };
+    return <section className="driving-training" aria-label="AI Self-Driving Training">
+        <header className="driving-training-header">
+            <div><span className="driving-eyebrow">SIMULATOR LAB</span><h1>AI Self-Driving Training</h1></div>
+        </header>
+        {controlsOpen && sessionStatus}
+        {/* Keep the physical controller reader mounted for takeover while the AI drives. */}
+        {panel('human', (controlsOpen || !!acCycle || running) && <ManualDrivingControls ref={manualControls} connected={connected} running={running}
+            source={state.source} testing={Boolean(testMode.current) || (!!acCycle && !running)}
+            aiActive={aiActive} aiReady={aiReady} onSourceChange={changeSource} />)}
+        {panel('ai', aiOpen && modelCards)}
+        {controlsOpen && sharedOutput}
+        {panel('live', panels.includes('live') && <>
+            {!controlsOpen && sessionStatus}
+            <button className="driving-open-live" onClick={onOpenLiveSession}>Open Live Session</button>
+            <div className="driving-grid">{observationCards}</div>
+        </>)}
+        {panel('ac', <>
+            {panels.length === 1 && panels.includes('ac') && error && <p className="driving-error" role="alert">{error}</p>}
+            <AcSessionTraining workingFolder={workingFolder} driver={loop.current} liveVision={liveVision} onBusyChange={setAcRecording}
+                automatic={{ blocker: automaticBlocker, cycle: acCycle, start: startAutomatic, stop: stopLive,
+                    stopping: Boolean(acRun.current?.signal.aborted),
+                    status: replaying ? replayStatus : initializingGpu ? 'Loading model…' : state.status }}
+                onExport={(folder, annotation) => {
+                    recordedViewer.current?.openExport(folder, annotation);
+                    selectPanels(['recorded']);
+                }} />
+            {!!acCycle && replaying && <RecordedTrainingProgress progress={stages.progress} />}
+        </>)}
+        {panel('recorded', <>
+            {inputSource === 'recorded' && sessionStatus}
+            <div className="driving-grid">
+                <RecordedFrameViewer ref={recordedViewer} configuration={config}
+                    active={inputSource === 'recorded'} workingFolderPath={workingFolder}
+                    disabled={replaying || initializingGpu || fileBusy} trainingPickerContainer={trainingPickerContainer}
+                    onFrame={updateRecordedFrame} onBusyChange={setViewerBusy} onReplayReadyChange={setReplayReady}
+                    onAnnotationSaved={clearReplaySelectionResults}
+                    onReplaySelectionChange={clearReplaySelectionResults} onWorkingFolderChange={setWorkingFolder} />
+                {inputSource === 'recorded' && modelCards}
+                {inputSource === 'recorded' && observationCards}
+            </div>
+        </>)}
     </section>;
 }

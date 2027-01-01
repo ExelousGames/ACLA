@@ -26,17 +26,21 @@ def emit(message):
 
 def serve(controller, commands, emit_message=emit, physical=None):
     try:
-        if controller is not None:
+        refresh_neutral = controller is not None
+        if refresh_neutral:
             controller.reset()
         emit_message({"type": "ready"})
         while True:
             pump_physical = controller is None and physical is not None
             try:
-                command = commands.get(timeout=0.005 if pump_physical else 0.05)
+                command = commands.get(timeout=0.005 if pump_physical else 0.25)
             except queue.Empty:
                 if pump_physical:
                     # Collect short presses between IPC reads without delaying vJoy output.
                     physical.pump()
+                elif refresh_neutral:
+                    # AC sees centered pedals until it receives a report after opening the device.
+                    controller.reset()
                 continue
             if command is None:
                 break
@@ -51,6 +55,7 @@ def serve(controller, commands, emit_message=emit, physical=None):
             if not valid_action(action):
                 raise ValueError("Invalid controller action. Inputs released.")
             controller.apply(action)
+            refresh_neutral = not any(action.values())
             emit_message({"type": "applied", "id": command.get("id")})
     finally:
         try:

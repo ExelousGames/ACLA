@@ -1,5 +1,4 @@
 import {
-    OPERATION_COMPONENT_NAMES,
     awaitNamedComponentHandle,
     resolveNamedComponentHandle,
     type OperationComponentRefDirectory,
@@ -8,7 +7,7 @@ import type { SegmentClassificationResult } from 'views/session-shared/segment-c
 import type { VisualizationManagerHandle } from './VisualizationPanelManager';
 import type { AnalysisResultsChartHandle } from './charts/AnalysisResultsChart';
 import type { AnalysisResultElement } from './charts/analysisResultsModel';
-import { getSegmentTrackSectionText } from './charts/segmentClassificationDisplay';
+import { getSegmentLabelText, getSegmentTrackSectionText, type SegmentLabelResolver } from './charts/segmentClassificationDisplay';
 import { resolveAnalysisResultsComparison } from './charts/analysisResultsComparisonAdapter';
 import { getSingletonVisualizationComponentName } from './visualization-component-names';
 
@@ -28,7 +27,7 @@ const getNormalizedPosition = (
 const buildAnalysisElements = (
     result: SegmentClassificationResult,
     records: Record<string, any>[],
-    getLabelName: (labelId: string) => string | undefined,
+    getLabelName: SegmentLabelResolver,
 ): AnalysisResultElement[] => result.segments.map((segment, index) => {
     const start = records.length ? getNormalizedPosition(records, segment.start_index) : null;
     const end = records.length ? getNormalizedPosition(records, segment.end_index) : null;
@@ -41,7 +40,7 @@ const buildAnalysisElements = (
         id: segment.id || `${result.session_id}:segment:${index}`,
         labels: segment.labels.map((label) => ({
             ...label,
-            label_name: getLabelName(label.label_name) || label.label_name,
+            label_name: getSegmentLabelText(label.label_name, getLabelName),
         })),
         ...(segment.track_section ? {
             section: getSegmentTrackSectionText(segment),
@@ -71,21 +70,19 @@ const buildAnalysisElements = (
 export const openAnalysisResultsVisualization = async ({
     directory,
     managerName,
+    getLabelName,
     result,
     records,
 }: {
     directory: OperationComponentRefDirectory;
     managerName: string;
+    getLabelName: SegmentLabelResolver;
     result: SegmentClassificationResult;
     records: Record<string, any>[];
 }) => {
     const name = getSingletonVisualizationComponentName('analysis-results');
     const manager = resolveNamedComponentHandle<VisualizationManagerHandle>(directory, managerName);
-    const elements = buildAnalysisElements(
-        result,
-        records,
-        (labelId) => resolveAnalysisLabel(directory, labelId),
-    );
+    const elements = buildAnalysisElements(result, records, getLabelName);
     const existing = directory.findComponentRef<AnalysisResultsChartHandle>(name)?.current;
 
     if (existing) {
@@ -114,11 +111,3 @@ export const openAnalysisResultsVisualization = async ({
         component_name: mountedName,
     };
 };
-
-export const resolveAnalysisLabel = (
-    directory: OperationComponentRefDirectory | null,
-    labelId: string,
-): string | undefined => directory?.findComponentRef<{
-    getComponentName(): string;
-    getLabelName(id: string): string | undefined;
-}>(OPERATION_COMPONENT_NAMES.DASHBOARD_ASSISTANT)?.current?.getLabelName(labelId);

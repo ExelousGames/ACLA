@@ -491,6 +491,21 @@ it('extracts only new sessions and splits cached and overlapping new footage tog
     expect(await readPartitions()).toEqual(combined);
 });
 
+it('trains each automatic cycle on its own export and retains earlier sessions for manual training', async () => {
+    const { api, files } = mockArchive();
+    for (const key of ['first', 'second']) {
+        await prepareArchive(folder, { ...selection(key), onlySelected: true },
+            open => writeSession(open, 0, clip(key, 0, 1)), seed(), active);
+        expect(Array.from((await readPartitions()).keys())).toEqual([key]);
+    }
+    expect(api.listSessions).not.toHaveBeenCalled();
+    expect(files.has('first')).toBe(true);
+    const extract = jest.fn();
+    await prepareArchive(folder, selection('first', 'second'), extract, seed(), active);
+    expect(new Set((await readPartitions()).keys())).toEqual(new Set(['first', 'second']));
+    expect(extract).not.toHaveBeenCalled();
+});
+
 it('omits explicitly excluded sessions without deleting their cached footage', async () => {
     const { files } = mockArchive();
     await prepareArchive(folder, selection('a', 'b'), async open => {

@@ -2,6 +2,8 @@ import { mockDrivingGpu } from './driving-gpu-test-model';
 import React from 'react';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import AiDrivingTraining from './AiDrivingTraining';
+import type { AcTrainingProgress } from './ac-training';
+import type { TrainingAnnotation } from './RecordedTrainingRanges';
 import { DrivingPlanScorePanel } from './DrivingPlanScorePanel';
 import { readDrivingTelemetry, type ObservationResult } from './driving-observation';
 import { circuitMapFixture, trainingFixture, withFixtureVision } from './training-fixtures';
@@ -40,7 +42,9 @@ const files = new Map<string, string>();
 let selectedFile: string | null;
 const renderTraining = async (onOpenLiveSession = () => undefined) => {
     const view = render(<AiDrivingTraining onOpenLiveSession={onOpenLiveSession} />);
-    fireEvent.change(screen.getByLabelText('AI observation input source'), { target: { value: 'live' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Human control' }));
+    fireEvent.click(screen.getByRole('button', { name: 'AI control' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Live Session' }));
     await flush();
     return view;
 };
@@ -1013,7 +1017,7 @@ it('omits the AI driver overview while keeping the recorded-session guidance', a
     const overview = /Start AI training or evaluation|CNN–GRU soft actor–critic|observation history covers|Live training learns|One action plan predicts|When running a trained model|Each model JSON contains|Use the same model across games/;
     expect(aiDriver.queryByText(overview)).not.toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText('AI observation input source'), { target: { value: 'recorded' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Recorded session' }));
     await flush();
     const training = within(screen.getByRole('region', { name: 'Training' }));
     expect(screen.queryByRole('checkbox', { name: 'Enable profiling' })).not.toBeInTheDocument();
@@ -1457,6 +1461,23 @@ it('offers only wheel output and reconnects to the selected vJoy device', async 
     fireEvent.change(screen.getByRole('combobox', { name: 'vJoy device' }), { target: { value: '4' } });
     fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
     expect(window.virtualController!.connect).toHaveBeenLastCalledWith({ deviceId: 4 });
+});
+
+it('keeps the working vJoy device when reopening training with the same AC bindings', async () => {
+    const view = await renderTraining();
+    fireEvent.change(screen.getByRole('combobox', { name: 'vJoy device' }), { target: { value: '2' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Disconnect' })); await flush();
+    fireEvent.change(screen.getByRole('combobox', { name: 'vJoy device' }), { target: { value: '3' } });
+    (window.virtualController!.connect as jest.Mock).mockRejectedValueOnce(new Error('Device unavailable'));
+    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
+    view.unmount();
+
+    await renderTraining();
+    expect(screen.getByRole('combobox', { name: 'vJoy device' })).toHaveValue('2');
+    expect(window.virtualController!.connect).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Connect wheel' })); await flush();
+    expect(window.virtualController!.connect).toHaveBeenLastCalledWith({ deviceId: 2 });
 });
 
 it('keeps a timed binding test alive in the simulator and releases automatically', async () => {
@@ -2085,16 +2106,150 @@ it('honors Stop while reading the model before starting', async () => {
 it('defaults to recorded training and keeps live evaluation and exploration separate from learning', async () => {
     render(<AiDrivingTraining onOpenLiveSession={() => undefined} />);
     await flush();
-    const source = screen.getByLabelText('AI observation input source');
-    expect(source).toHaveValue('recorded');
+    const sessions = screen.getAllByRole('button', { name: /^(Human control|AI control|Live Session|AC training|Recorded session)$/ });
+    expect(sessions.map(button => button.getAttribute('aria-expanded'))).toEqual(['false', 'false', 'false', 'false', 'true']);
+    expect(sessions[0]).toHaveAccessibleName('Human control');
+    expect(sessions[1]).toHaveAccessibleName('AI control');
+    expect(sessions[2]).toHaveAccessibleName('Live Session');
+    expect(sessions[3]).toHaveAccessibleName('AC training');
+    expect(sessions[4]).toHaveAccessibleName('Recorded session');
     expect(screen.getByRole('group', { name: 'Recorded training settings' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Run with random exploration' })).not.toBeInTheDocument();
-    fireEvent.change(source, { target: { value: 'live' } });
+    fireEvent.click(sessions[4]);
+    expect(sessions[4]).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('group', { name: 'Recorded training settings' })).not.toBeInTheDocument();
+    fireEvent.click(sessions[2]);
+    const live = within(screen.getByRole('region', { name: 'Live Session' }));
+    expect(live.getByRole('button', { name: 'Open Live Session' })).toBeVisible();
+    expect(live.getByRole('region', { name: 'AI observation inputs' })).toBeVisible();
+    expect(screen.queryByRole('region', { name: 'Shared vJoy output' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Run trained model' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Start human driving' })).not.toBeInTheDocument();
+    fireEvent.click(sessions[1]);
     await flush();
     expect(screen.getByRole('button', { name: 'Run trained model' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Start training|Train dynamics only/i })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Run with random exploration' })).toBeInTheDocument();
     expect(screen.queryByRole('group', { name: 'Recorded training settings' })).not.toBeInTheDocument();
+});
+
+it('opens controls independently of Live Session and keeps takeover available with AI driving', async () => {
+    mockInput = { observation: trainingFixture(Date.now()).observation };
+    const device = { id: 'wheel', name: 'Test wheel', axes: { axis0: 0.5, axis1: 0, axis2: 0 }, buttons: [] };
+    window.virtualController!.readPhysicalControls = jest.fn().mockResolvedValue([device]);
+    localStorage.setItem('acla.self-driving.manual-mapping.v1', JSON.stringify({
+        steering: { deviceId: 'wheel', axis: 'axis0', inverted: false },
+        throttle: { deviceId: 'wheel', axis: 'axis1', inverted: false },
+        brake: { deviceId: 'wheel', axis: 'axis2', inverted: false },
+    }));
+    render(<AiDrivingTraining onOpenLiveSession={jest.fn()} />);
+    const button = (name: string) => screen.getByRole('button', { name });
+    fireEvent.click(button('Human control')); await flush();
+    expect(button('Start human driving')).toBeVisible();
+    expect(button('AI control')).toHaveAttribute('aria-expanded', 'false');
+    expect(button('Live Session')).toHaveAttribute('aria-expanded', 'false');
+    expect(button('Recorded session')).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(button('Connect wheel')); await flush();
+    fireEvent.click(button('AI control'));
+    fireEvent.click(button('Human control'));
+    fireEvent.click(button('Run trained model')); await flush();
+    const owner = screen.getByLabelText('Current control owner');
+    expect(owner).toHaveTextContent('AI');
+    fireEvent.click(button('AC training'));
+    expect(button('Record Kestrel drive')).toBeDisabled();
+    expect(button('Recorded session')).toBeDisabled();
+    fireEvent.click(button('Live Session'));
+    expect(button('Open Live Session')).toBeVisible();
+    fireEvent.click(button('Live Session'));
+    expect(owner).toHaveTextContent('AI');
+    device.axes.axis2 = 0.8;
+    act(() => { jest.advanceTimersByTime(20); }); await flush();
+    expect(owner).toHaveTextContent('Human');
+    fireEvent.click(button('Return to AI')); await flush();
+    expect(owner).toHaveTextContent('AI');
+    fireEvent.click(button('Stop')); await flush();
+    fireEvent.click(button('AC training'));
+    expect(screen.getByRole('region', { name: 'Shared vJoy output' })).toBeVisible();
+    expect(button('AI control')).toHaveAttribute('aria-expanded', 'true');
+});
+
+it('records Kestrel, waits for fresh plans across CSP resets and opens both exported runs for training', async () => {
+    const originalFetch = window.fetch;
+    const folder = 'D:/AC recordings';
+    const button = (name: string) => screen.getByRole('button', { name });
+    const annotation: TrainingAnnotation = {
+        id: '1', name: 'run.mp4.training-ranges.json', videoUrl: 'acla-training-media://recording/run.mp4',
+        telemetryUrl: 'acla-training-media://recording/run.jsonl',
+        selection: { version: 2, videoFileName: 'run.mp4', telemetryFileName: 'run.jsonl', game: 'ac',
+            ranges: [{ start: 0, end: 10, labels: { cornerType: 'Straight' } }] },
+    };
+    let complete!: (item: TrainingAnnotation) => void;
+    let update!: (data: AcTrainingProgress) => void;
+    const api = window.acSessionTraining = {
+        chooseFolder: jest.fn(async () => folder), install: jest.fn(async () => 'D:/AC'),
+        start: jest.fn(() => new Promise<TrainingAnnotation>(resolve => { complete = resolve; })),
+        finish: jest.fn(async () => undefined), cancel: jest.fn(async () => undefined), acknowledge: jest.fn(async () => undefined),
+        onProgress: (listener: typeof update) => { update = listener; return jest.fn(); },
+    };
+    window.recordedTrainingRanges = { read: jest.fn(), write: jest.fn(), open: jest.fn(), scan: jest.fn(), update: jest.fn() };
+    window.fetch = jest.fn(async () => {
+        const value = new TextEncoder().encode('{"Graphics_analyst_session_time":0}\n{"Graphics_analyst_session_time":10}');
+        const read = jest.fn().mockResolvedValueOnce({ value }).mockResolvedValue({ done: true });
+        return { ok: true, body: { getReader: () => ({ read, releaseLock: jest.fn(), cancel: async () => undefined }) } };
+    }) as jest.Mock;
+    try {
+        const observation = trainingFixture(Date.now()).observation;
+        observation.context.game = 'ac';
+        mockInput = { observation };
+        const decide = jest.spyOn(DrivingPolicy.prototype, 'decideAsync');
+        render(<AiDrivingTraining onOpenLiveSession={jest.fn()} />);
+        fireEvent.click(button('AC training')); await flush();
+        fireEvent.click(button('Choose folder')); await flush();
+        expect(button('Record Kestrel drive')).toBeDisabled();
+        fireEvent.click(button('AI control'));
+        fireEvent.click(button('Connect wheel')); await flush();
+        fireEvent.click(button('Run trained model')); await flush();
+        expect(decide).toHaveBeenCalled();
+        fireEvent.click(button('Record Kestrel drive'));
+        expect(api.start).toHaveBeenCalledWith(folder);
+        expect(button('Human control')).toBeEnabled();
+        expect(button('Recorded session')).toBeDisabled();
+        expect(button('Change folder')).toBeDisabled();
+        expect(button('Finish driving and export')).toBeDisabled();
+        act(() => update({ phase: 'reset', episode: 2, frames: 90, message: 'Reset' })); await flush();
+        expect(window.virtualController!.apply).toHaveBeenLastCalledWith({ throttle: 0, brake: 0, steering: 0 });
+        expect(api.acknowledge).toHaveBeenCalledWith('reset', 2);
+        act(() => update({ phase: 'placed', episode: 2, frames: 90, message: 'Placed' }));
+        act(() => { jest.advanceTimersByTime(100); }); await flush();
+        expect(api.acknowledge).toHaveBeenCalledTimes(1);
+        mockInput = { observation: { ...observation, capturedAt: Date.now(), measuredAt: Date.now(), normalizedPosition: 0.85 } };
+        act(() => { jest.advanceTimersByTime(20); }); await flush();
+        expect(api.acknowledge).toHaveBeenLastCalledWith('placed', 2);
+        expect(decide).toHaveBeenCalledTimes(2);
+        act(() => update({ phase: 'driving', episode: 2, canFinish: true, frames: 280, message: 'Driving' }));
+        fireEvent.click(button('Finish driving and export'));
+        expect(api.finish).toHaveBeenCalledTimes(1);
+        act(() => update({ phase: 'exporting', frames: 282, message: 'Encoding' })); await flush();
+        expect(screen.getByLabelText('Current control owner')).toHaveTextContent('No driver');
+        expect(window.virtualController!.apply).toHaveBeenLastCalledWith({ throttle: 0, brake: 0, steering: 0 });
+        await act(async () => complete(annotation));
+        const recorded = within(screen.getByRole('region', { name: 'Recorded session' }));
+        expect(recorded.getByLabelText('Original recorded video')).toHaveAttribute('src', annotation.videoUrl);
+        expect(recorded.getByText('ac · 2 samples · 10.00 seconds')).toBeVisible();
+        expect(recorded.getByRole('checkbox', { name: /run.mp4.training-ranges.json/ })).toBeChecked();
+        fireEvent.click(button('AC training')); fireEvent.click(button('AI control')); await flush();
+        fireEvent.click(button('Run with random exploration')); await flush();
+        expect(decide.mock.calls.at(-1)?.[1]).toBe('random');
+        fireEvent.click(button('Record Kestrel drive'));
+        expect(api.start).toHaveBeenCalledTimes(2);
+        await act(async () => complete({ ...annotation, name: 'next.json', id: '2' }));
+        expect(recorded.getByRole('group', { name: 'Annotations for training (2 selected)' })).toBeVisible();
+        expect(button('Edit next.json')).toHaveAttribute('aria-pressed', 'true');
+    } finally {
+        window.fetch = originalFetch;
+        delete window.acSessionTraining;
+        delete window.recordedTrainingRanges;
+    }
 });
 
 it.each([

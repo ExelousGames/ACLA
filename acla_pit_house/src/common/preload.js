@@ -384,36 +384,4 @@ contextBridge.exposeInMainWorld('electronAPI', {
     //This function allows the renderer to send messages to the main process via the ipcRenderer.send API.
     //The main process would then need to listen for these messages using ipcMain.on.
     sendMessageToPython: (shellId, message) => ipcRenderer.invoke('send-message-to-python', shellId, message),
-
-    // Session-scoped floating overlay and typed display broker.
-    createOverlaySession: (descriptor) => ipcRenderer.invoke('overlay-session-create', descriptor),
-    destroyOverlaySession: (presentationId) => ipcRenderer.invoke('overlay-session-destroy', presentationId),
-    setOverlayEnabled: (enabled) => ipcRenderer.invoke('overlay-session-set-enabled', Boolean(enabled)),
-    isOverlayEnabled: () => ipcRenderer.invoke('overlay-session-is-enabled'),
-    sendOverlayPresentation: (presentation) => (
-        ipcRenderer.invoke('overlay-presentation-submit', presentation)
-    ),
-    onOverlayRendererEvent: (callback) => {
-        const subscription = (_event, rendererEvent) => callback(rendererEvent);
-        ipcRenderer.on('overlay-renderer-event', subscription);
-        return () => ipcRenderer.off('overlay-renderer-event', subscription);
-    },
-    onOverlayPresentation: (callback) => {
-        const subscription = (_event, presentation) => callback(presentation);
-        ipcRenderer.on('overlay-presentation-snapshot', subscription);
-        return () => ipcRenderer.off('overlay-presentation-snapshot', subscription);
-    },
-    acknowledgeOverlayPresentation: (acknowledgement) => (
-        ipcRenderer.send('overlay-presentation-acknowledgement', acknowledgement)
-    ),
-    emitOverlayRendererEvent: (event) => ipcRenderer.send('overlay-renderer-event', event),
-    reportOverlayReady: () => ipcRenderer.send('overlay-renderer-ready'),
-    resizeFloatingChat: (width, height) => ipcRenderer.invoke('resize-floating-chat', { width, height }),
-    onFloatingChatClosed: (callback) => {
-        const subscription = () => callback();
-        ipcRenderer.on('floating-chat-closed', subscription);
-        return () => {
-            ipcRenderer.off('floating-chat-closed', subscription);
-        };
-    },
 });

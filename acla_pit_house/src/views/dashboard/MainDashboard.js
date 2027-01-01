@@ -4,7 +4,6 @@ import SideMainMenu from 'views/side-main-menu/side-main-menu';
 import HeaderMenu from 'views/header-menu/header-menu';
 import { DASHBOARD_TABS } from './dashboard-navigation';
 import { OperationComponentRefProvider } from 'contexts/OperationComponentRefContext';
-import DashboardAssistant from './DashboardAssistant';
 
 const MainDashboard = () => {
     const [mainMenuTab, setMainMenuTab] = useState(DASHBOARD_TABS.LIVE_SESSION);
@@ -16,10 +15,7 @@ const MainDashboard = () => {
                 </div>
 
                 <div className="main-dashboard-content">
-                    <div className="main-dashboard-primary">
-                        <SideMainMenu activeTab={mainMenuTab} onTabChange={setMainMenuTab} />
-                    </div>
-                    <DashboardAssistant activeDashboardTab={mainMenuTab} />
+                    <SideMainMenu activeTab={mainMenuTab} onTabChange={setMainMenuTab} />
                 </div>
             </div>
         </OperationComponentRefProvider>

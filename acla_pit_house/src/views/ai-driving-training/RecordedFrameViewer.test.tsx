@@ -1589,6 +1589,25 @@ it('reports selected sessions and extracts only missing ones with stable recordi
     });
 });
 
+it('extracts the current AC export without opening the editor or changing the manual queue', async () => {
+    const viewer = await selectExtractionJobs();
+    const drive = savedAnnotation('drive.json', 'drive.mp4', 'drive.jsonl', [{ start: 0, end: 0.25 }]);
+    drive.sessionKey = 'ac-drive';
+    drive.selection.game = 'ac';
+    const open = setupExtraction();
+    parse.mockResolvedValue({ ...recording, game: 'ac', rows: extractionRows() });
+    const selected = viewer.extractionSelection(drive);
+    expect(selected).toEqual({ sessions: ['ac-drive'], excluded: [], onlySelected: true,
+        annotations: new Map([['ac-drive', drive.selection.ranges]]) });
+    await act(async () => viewer.extract(open, new AbortController().signal, undefined, 2, new Set(selected.sessions), drive));
+    expect(open.mock.calls).toEqual([[0]]);
+    expect(window.fetch).toHaveBeenCalledWith(drive.telemetryUrl);
+    const output = await open.mock.results[0].value;
+    expect(output.append.mock.calls[0][0][0]).toMatchObject({ recordingId: 'ac-drive', session: { game: 'ac' } });
+    expect(screen.getByRole('group', { name: 'Annotations for training (3 selected)' })).toBeVisible();
+    expect(screen.queryByLabelText('Original recorded video')).not.toBeInTheDocument();
+});
+
 it('tracks extraction across clips and recordings even when a range has no video', async () => {
     const annotations = [
         savedAnnotation('first.json', 'first.mp4', 'first.jsonl', [

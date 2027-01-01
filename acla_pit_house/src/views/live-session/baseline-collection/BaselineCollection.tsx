@@ -6,6 +6,7 @@ import React, {
     useRef,
     useState,
 } from 'react';
+import { useAiLabels } from 'contexts/AiLabelsContext';
 import {
     OPERATION_COMPONENT_NAMES,
     OperationComponentRefDirectory,
@@ -25,7 +26,6 @@ import {
     RecordedAnalysisFailedError,
 } from 'contexts/OperationComponentError';
 import apiService from 'services/api.service';
-import type { AiChatHandle } from 'views/ai-chat/ai-chat';
 import {
     detectLiveSessionType,
     getTelemetryCar,
@@ -41,7 +41,12 @@ import type { VisualizationManagerHandle } from 'views/session-shared/visualizat
 import type { AnalysisResultsChartHandle } from 'views/session-shared/visualization/charts/AnalysisResultsChart';
 import type { AnalysisResultElement } from 'views/session-shared/visualization/charts/analysisResultsModel';
 import { resolveAnalysisResultsComparison } from 'views/session-shared/visualization/charts/analysisResultsComparisonAdapter';
-import { getSegmentTrackSectionText, type SegmentClassificationLabel } from 'views/session-shared/visualization/charts/segmentClassificationDisplay';
+import {
+    getSegmentLabelText,
+    getSegmentTrackSectionText,
+    type SegmentClassificationLabel,
+    type SegmentLabelResolver,
+} from 'views/session-shared/visualization/charts/segmentClassificationDisplay';
 import { getSingletonVisualizationComponentName } from 'views/session-shared/visualization/visualization-component-names';
 import BaselineProgressDisplay from './BaselineProgressDisplay';
 import './baseline-collection.css';
@@ -476,14 +481,14 @@ const getAnalysisLimit = (value: unknown): number => {
     return Number.isFinite(parsed) && parsed > 0 ? Math.min(parsed, 50) : 8;
 };
 
-const compactSegment = (segment: any, chat: AiChatHandle) => ({
+const compactSegment = (segment: any, getLabelName: SegmentLabelResolver) => ({
     id: segment.id ?? null,
     start_index: segment.start_index,
     end_index: segment.end_index,
     track_section: segment.track_section ? getSegmentTrackSectionText(segment) : null,
     labels: segment.labels.map((label: SegmentClassificationLabel) => ({
         ...label,
-        label_name: chat.getLabelName(label.label_name) || label.label_name,
+        label_name: getSegmentLabelText(label.label_name, getLabelName),
     })),
     ...(segment.time_gap ? { time_gap: segment.time_gap } : {}),
 });
@@ -500,7 +505,7 @@ const getBaselinePosition = (records: Record<string, any>[], index: number): num
 
 const buildAnalysisElements = (
     result: SegmentClassificationResult,
-    chat: AiChatHandle,
+    getLabelName: SegmentLabelResolver,
     records: Record<string, any>[],
 ): AnalysisResultElement[] => result.segments.map((segment, index) => {
     const start = getBaselinePosition(records, segment.start_index);
@@ -514,7 +519,7 @@ const buildAnalysisElements = (
         id: segment.id || `${result.session_id}:segment:${index}`,
         labels: segment.labels.map((label) => ({
             ...label,
-            label_name: chat.getLabelName(label.label_name) || label.label_name,
+            label_name: getSegmentLabelText(label.label_name, getLabelName),
         })),
         ...(segment.track_section ? {
             section: getSegmentTrackSectionText(segment),
@@ -623,6 +628,7 @@ const BaselineCollection = ({ name }: { name: string }) => {
     const {
         appendAnalysisResultPage,
     } = useContext(LiveSessionContext);
+    const { getLabelName } = useAiLabels();
     const componentRefs = useOperationComponentRefDirectory();
     const currentTelemetryRef = useRef(liveTelemetryStore.getSnapshot().currentTelemetry);
 
@@ -894,11 +900,7 @@ const BaselineCollection = ({ name }: { name: string }) => {
                     );
                 }
 
-                const chat = resolveNamedComponentHandle<AiChatHandle>(
-                    componentRefs,
-                    OPERATION_COMPONENT_NAMES.DASHBOARD_ASSISTANT,
-                );
-                const elements = buildAnalysisElements(result, chat, baseline.records);
+                const elements = buildAnalysisElements(result, getLabelName, baseline.records);
                 let chart: Awaited<ReturnType<typeof ensureAnalysisResultsChart>>;
                 try {
                     chart = await ensureAnalysisResultsChart(componentRefs);
@@ -948,7 +950,7 @@ const BaselineCollection = ({ name }: { name: string }) => {
                         samples_analyzed: result.samples_analyzed,
                         segments: result.segments
                             .slice(0, getAnalysisLimit(options.limit))
-                            .map((segment) => compactSegment(segment, chat)),
+                            .map((segment) => compactSegment(segment, getLabelName)),
                     },
                     source: 'baseline_lap_record',
                     baseline: {
@@ -976,7 +978,7 @@ const BaselineCollection = ({ name }: { name: string }) => {
         })();
         analysisRequestRef.current = request;
         return request;
-    }, [appendAnalysisResultPage, componentRefs, name]);
+    }, [appendAnalysisResultPage, componentRefs, getLabelName, name]);
 
     const requestAnalysisFromButton = useCallback(() => {
         void requestAnalysis().catch(() => undefined);

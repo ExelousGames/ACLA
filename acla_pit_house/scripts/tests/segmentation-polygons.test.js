@@ -63,9 +63,11 @@ test('bridges a windshield opening without filling it or joining nested same-cla
     );
     assert.deepEqual(shapes, [
         { id: 1, points: [[0, 0], [10, 0], [10, 10], [0, 10], [0, 9],
-            [1, 9], [9, 9], [9, 1], [1, 1], [1, 9], [0, 9]] },
+            [1, 9], [9, 9], [9, 1], [1, 1], [1, 9], [0, 9]],
+            rings: [[[0, 0], [10, 0], [10, 10], [0, 10]], [[1, 9], [9, 9], [9, 1], [1, 1]]] },
         { id: 1, points: [[2, 2], [8, 2], [8, 8], [2, 8], [2, 7],
-            [3, 7], [7, 7], [7, 3], [3, 3], [3, 7], [2, 7]] },
+            [3, 7], [7, 7], [7, 3], [3, 3], [3, 7], [2, 7]],
+            rings: [[[2, 2], [8, 2], [8, 8], [2, 8]], [[3, 7], [7, 7], [7, 3], [3, 3]]] },
         { id: 2, points: [[4, 4], [6, 4], [6, 6], [4, 6]] },
     ]);
 });
@@ -99,6 +101,19 @@ test('keeps thin bent lane markings when simplifying would collapse the stroke',
         '10000000',
         '10000000',
     ), [{ id: 1, points: [[0, 0], [8, 0], [8, 1], [1, 1], [1, 5], [0, 5]] }]);
+});
+
+test('keeps tiny holes in diagonal paint without assigning discarded holes to a neighboring lane', () => {
+    // At this resolution a four-pixel ring is below the area threshold.
+    const width = 800, height = 750;
+    const ids = new Uint8Array(width * height);
+    ids[1] = ids[width] = ids[width + 2] = ids[2 * width + 1] = 11;
+    for (let y = 0; y < 5; y++) ids.fill(19, width * y + 5, width * y + 10);
+    ids[width + 7] = 11;
+    const shapes = maskPolygons(ids, width, height, false, new Set([11, 19]));
+    assert.deepEqual(shapes, [{ id: 19, points: [
+        [5, 0], [10, 0], [10, 5], [5, 5], [5, 2], [7, 2], [8, 2], [8, 1], [7, 1], [7, 2], [5, 2],
+    ], rings: [[[5, 0], [10, 0], [10, 5], [5, 5]], [[7, 2], [8, 2], [8, 1], [7, 1]]] }]);
 });
 
 test('reduces a staircase to an editable diagonal outline', () => {

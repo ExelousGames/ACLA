@@ -45,6 +45,9 @@ function joinHoles(holes) {
   holes.sort((a, b) => a.ring[0][0] - b.ring[0][0]);
   for (const { polygon, ring } of holes) {
     const { points } = polygon;
+    // The SVG preview can stroke each boundary without tracing Labelme's bridges.
+    polygon.rings ??= [points];
+    polygon.rings.push(ring);
     const [hx, hy] = ring[0];
     let edge = 0, hit = -Infinity, nearest = Infinity;
     for (let i = 0; i < points.length; i++) {
@@ -68,7 +71,7 @@ function joinHoles(holes) {
   }
 }
 
-function maskPolygons(ids, width, height, preserveHoles = false) {
+function maskPolygons(ids, width, height, preserveHoles = false, exactIds) {
   if (!(ids instanceof Uint8Array) || !Number.isInteger(width) || !Number.isInteger(height)
     || width <= 0 || height <= 0 || ids.length !== width * height) {
     throw new Error('Invalid segmentation mask dimensions.');
@@ -79,7 +82,7 @@ function maskPolygons(ids, width, height, preserveHoles = false) {
   // unusable training instances. Keep long, thin objects such as road lines.
   const minArea = Math.max(4, width * height / 60000);
   const pixels = new Uint8Array((height + 2) * stride);
-  const visitedTop = preserveHoles ? new Uint32Array(pixels.length) : new Uint8Array(pixels.length);
+  const visitedTop = preserveHoles || exactIds ? new Uint32Array(pixels.length) : new Uint8Array(pixels.length);
   const owners = [null], holes = [];
   for (let y = 0; y < height; y++) {
     pixels.set(ids.subarray(y * width, (y + 1) * width), (y + 1) * stride + 1);
@@ -94,13 +97,15 @@ function maskPolygons(ids, width, height, preserveHoles = false) {
       const start = offset + col;
       const id = pixels[start];
       if (!id || id === pixels[start - stride] || visitedTop[start]) continue;
-      if (id === pixels[start - 1]) {
+      const exact = exactIds?.has(id);
+      const keepHoles = preserveHoles || exact;
+      if (!exact && id === pixels[start - 1]) {
         // A left turn onto a top edge can start the bottom of a hole.
         if (!preserveHoles || id !== pixels[start - stride - 1]) continue;
-      } else if (id !== pixels[start + 1] && id !== pixels[start + stride]) continue;
+      } else if (!exact && id !== pixels[start + 1] && id !== pixels[start + stride]) continue;
 
-      // Keep the current pixel on the right. Turn right first at diagonal
-      // contacts so two objects touching at a single vertex stay separate.
+      // Turn right at diagonal contacts to separate objects. Exact contours
+      // can share a vertex to keep one-pixel diagonal markings continuous.
       corners.length = 0;
       let north = start;
       let x = col, y = row, pixel = start, direction = 0, previous = -1, area = 0;
@@ -114,11 +119,11 @@ function maskPolygons(ids, width, height, preserveHoles = false) {
         y += dy[direction];
         const ahead = pixel + step[direction];
         const left = (direction + 3) % 4;
-        if (pixels[ahead] !== id) {
-          direction = (direction + 1) % 4;
-        } else if (pixels[ahead + step[left]] === id) {
+        if ((exact || pixels[ahead] === id) && pixels[ahead + step[left]] === id) {
           pixel = ahead + step[left];
           direction = left;
+        } else if (pixels[ahead] !== id) {
+          direction = (direction + 1) % 4;
         } else {
           pixel = ahead;
         }
@@ -127,19 +132,25 @@ function maskPolygons(ids, width, height, preserveHoles = false) {
       // Above a hole, follow its solid pixels to an already traced edge of
       // the same component. This also works for islands nested inside holes.
       let owner;
-      if (preserveHoles && area < 0) {
+      if (area < 0) {
+        if (!keepHoles) continue;
         while (pixels[north - stride] === id) north -= stride;
         owner = owners[visitedTop[north]];
         owners.push(owner);
+        if (!owner || (!exact && -area < minArea)) continue;
+      } else if (area < minArea) {
+        // Reserve this index so a hole in discarded paint can't attach to the next lane.
+        if (keepHoles) owners.push(null);
+        continue;
       }
-      if (Math.abs(area) < minArea || (area < 0 && !preserveHoles)) continue;
       const points = [];
       for (let i = 0; i < corners.length; i += 2) points.push([corners[i], corners[i + 1]]);
-      const ring = simplify(points, area);
+      // Simplifying adjacent regions independently can move one edge across the other.
+      const ring = exact ? points : simplify(points, area);
       if (area > 0) {
         const polygon = { id, points: ring };
         polygons.push(polygon);
-        if (preserveHoles) owners.push(polygon);
+        if (keepHoles) owners.push(polygon);
       } else {
         let left = 0;
         for (let i = 1; i < ring.length; i++) if (ring[i][0] < ring[left][0]) left = i;

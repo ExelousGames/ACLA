@@ -4,13 +4,29 @@ package.path = app .. '?.lua;' .. package.path
 local labels = require('labels')
 for id, material in pairs({
   [0] = 'unidentified', [1] = 'asphalt_runoff', [2] = 'KERB', [3] = 'grass',
-  [4] = 'vehicles', [5] = 'billboard', [6] = 'walls2', [7] = 'car_pack', [8] = 'gravel',
+  [5] = 'billboard', [6] = 'walls2', [8] = 'gravel',
   [9] = 'skydome', [11] = 'Wh_line', [12] = 'dashed_line', [13] = 'tree8',
-  [14] = 'box_M', [15] = 'gantry', [17] = 'destroyable', [18] = 'wrong_way',
-  [19] = 'asph-pitlane', [20] = 'apsh-shader-norm'
+  [14] = 'box_M', [15] = 'gantry', [17] = 'destroyable', [18] = 'wrong_way'
 }) do
   assert(labels.track('Object001', material, 'ksPerPixel') == id, material)
 end
+for _, prop in ipairs({
+  { 'Excavator_01', 'yellow' }, { 'Gru_HI10', 'tractor' }, { 'Object001', 'AMBULANCE' },
+  { 'Amb_LOW_043', 'MB_Sprinter_2014' }, { 'Forest013', 'Vehicles' }, { 'veichle020_VMED', 'objects' },
+  { 'Car013', 'objects1' }, { 'cars_LOW_65', 'objects1' }, { 'Object001', 'car_pack' },
+  { 'ParkedCar02', '' }, { 'tow_truck', '' }, { 'Satellite_Van001', '' }, { 'Bus_lotus_LOW007', '' },
+  { 'sc002', 'Skoda_Octavia_Combi_2013' }, { 'OBJ116_SUB3', 'FordFalconFPV_GT' }
+}) do
+  assert(labels.track(prop[1], prop[2], 'ksPerPixel') == 14, table.concat(prop, ' / '))
+end
+assert(labels.track('06CARPET', 'Curb-Shader', '') == 2)
+assert(labels.track('1ROAD_carpark0', 'Cement001', '') == 1)
+assert(labels.track('1ROAD_car_park', 'asphalt', '') == 1)
+assert(labels.track('Object001', 'apsh-shader-norm', '') == 1)
+assert(labels.track('Object001', 'asph-pitlane', '') == 1)
+assert(labels.track('1PITS', 'Cement001', '') == 1)
+assert(labels.track('Bush01', '', '') == 13)
+assert(labels.track('ambulance_shadow', 'Vehicles', '') == nil)
 assert(labels.track('08ROAD007', 'Grass', '') == 3)
 assert(labels.track('1ROAD', 'physics', '') == nil)
 assert(not labels.gridLabel('Mesh029', 'starting_grid', 'paint.dds', 11))
@@ -24,12 +40,13 @@ local sim = {
 }
 local roots = {
   ['trackRoot:yes'] = {
-    '1ROAD', 'kerb', 'grass', 'whiteLine', 'trees', 'solid', 'collision', 'overlay',
-    'fence', 'barrier', 'gantry', 'building', 'Object910', 'Object911', 'wiremesh01', 'net01'
+    '1ROAD', 'kerb', 'grass', 'whiteLine', 'dashLine', 'trees', 'solid', 'collision', 'overlay',
+    'fence', 'barrier', 'gantry', 'building', 'Object910', 'Object911', 'wiremesh01', 'net01',
+    'excavator', 'ambulance011', 'CAR001'
   },
-  ['carRoot:0'] = { 'dash', 'mirror', 'glass', 'overlay', 'window_net', 'lowres' },
+  ['carRoot:0'] = { 'dash', 'mirror', 'glass', 'overlay', 'window_net', 'rim', 'blurred_rim', 'lowres' },
   ['carRoot:1'] = { 'body', 'grille' },
-  ['carRoot:2'] = { 'body2' }
+  ['carRoot:2'] = { 'CAR002' }
 }
 local gridIds = { fence = 6, gantry = 15, building = 14, Object910 = 6, Object911 = 6,
   wiremesh01 = 5, net01 = 5, window_net = 10, grille = 22 }
@@ -52,8 +69,8 @@ function io.save(path, response, atomic)
   local prefix = folder .. request
   assert(path:sub(1, #prefix) == prefix and not files[path])
   if path == prefix .. '.txt' then assert(atomic) end
-  if response == 'ready-grid' then
-    for _, suffix in ipairs({ '.png', '-surface.z', '-scene.z', '-grid.z' }) do
+  if response == 'ready-grid-jpg' then
+    for _, suffix in ipairs({ '.jpg', '-surface.z', '-scene.z', '-grid.z' }) do
       assert(files[prefix .. suffix], 'Missing output ' .. suffix)
     end
   end
@@ -62,9 +79,9 @@ function io.save(path, response, atomic)
 end
 
 script = {}
-ac = { FolderID = { ExtCfgState = 'state' }, ScreenshotFormat = { PNG = 3 }, CompressionType = { Zlib = 2 } }
+ac = { FolderID = { ExtCfgState = 'state' }, ScreenshotFormat = { JPG = 2 }, CompressionType = { Zlib = 2 } }
 function ac.makeSimpleScreenshot(format, callback)
-  assert(format == ac.ScreenshotFormat.PNG and not callbacks[request])
+  assert(format == ac.ScreenshotFormat.JPG and not callbacks[request])
   callbacks[request] = callback
 end
 function ac.compress(data, method)
@@ -73,6 +90,8 @@ function ac.compress(data, method)
 end
 function ac.getFolder(id) return id end
 function ac.getSim() return sim end
+function ac.onRelease() end
+function ac.onSessionStart() end
 function ac.getCar(i) return { isActive = true, isCameraOnBoard = i == sim.focusedCar } end
 function ac.emptySceneReference()
   return { append = function(self, ref) table.insert(self, ref.name) end }
@@ -84,12 +103,23 @@ function ac.findNodes(root)
     assert(filter == (root == 'trackRoot:yes' and '?' or 'lod:A'))
     return self
   end
-  function meshes:findNodes(name)
-    assert(name == 'COCKPIT_LR' and root == 'carRoot:' .. sim.focusedCar)
-    return { findMeshes = function(_, filter) assert(filter == '?') return 'lowres' end }
+  function meshes:findNodes(filter)
+    assert(filter == '?' and root == 'carRoot:' .. sim.focusedCar)
+    local parts = root == 'carRoot:0' and { 'COCKPIT_LR', 'RIM_LF', 'RIM_BLUR_LF' } or {}
+    local children = { COCKPIT_LR = 'lowres', RIM_LF = 'rim', RIM_BLUR_LF = 'blurred_rim' }
+    function parts:size() return #self end
+    function parts:name(i) return self[i] end
+    function parts:isActive(i)
+      if self[i] == 'RIM_BLUR_LF' then return sim.blurred end
+      return self[i] ~= 'RIM_LF' or not sim.blurred
+    end
+    function parts:at(i) return { findMeshes = function() return children[self[i]] end } end
+    return parts
   end
   function meshes:subtract(other)
-    if names[#names] == other then table.remove(names) end
+    for i, name in ipairs(names) do
+      if name == other then table.remove(names, i) break end
+    end
   end
   function meshes:size() return #names end
   function meshes:name(i) return names[i] end
@@ -173,8 +203,8 @@ local token = string.rep('b', 32)
 local prefix = poll(token)
 assert(not files[prefix .. '.txt'] and not files[prefix .. '-grid.z'] and shots == 3, files[prefix .. '.txt'])
 callbacks[token](nil, 'screenshot')
-assert(files[prefix .. '.txt'] == 'ready-grid', files[prefix .. '.txt'])
-assert(files[prefix .. '.png'] == 'screenshot')
+assert(files[prefix .. '.txt'] == 'ready-grid-jpg', files[prefix .. '.txt'])
+assert(files[prefix .. '.jpg'] == 'screenshot')
 local base, scene = files[prefix .. '-surface.z'].zlib, files[prefix .. '-scene.z'].zlib
 local grid = files[prefix .. '-grid.z'].zlib
 assert(base.clear == 9 and scene.clear == 9 and grid.clear == 0)
@@ -185,14 +215,24 @@ for _, name in ipairs({ '1ROAD', 'barrier', 'grass', 'trees', 'whiteLine', 'dash
   assert(grid[name] == 0, name)
 end
 for _, pass in ipairs({ base, scene }) do
-  assert(pass['1ROAD'] == '20/0' and pass.kerb == '2/0' and pass.barrier == '6/0')
+  assert(pass['1ROAD'] == '1/0' and pass.kerb == '2/0' and pass.barrier == '6/0')
+  assert(pass.whiteLine == '11/3')
   assert(pass.grass == '3/0')
+  assert(pass.excavator == '14/0' and pass.ambulance011 == '14/0' and pass.CAR001 == '14/0')
   assert(pass.trees == '13/0' and pass.solid == '0/0')
   assert(not pass.collision and not pass.glass and not pass.overlay and not pass.lowres)
 end
-assert(not base.whiteLine and not base.dash and not base.body)
-assert(scene.whiteLine == '11/3' and scene.dash == '10/3' and scene.mirror == '16/3')
-assert(scene.body == '22/3' and scene.body2 == '23/3')
+assert(not base.dashLine and not base.dash and not base.body)
+assert(scene.dashLine == '12/3' and scene.dash == '10/3' and scene.mirror == '16/3')
+assert(scene.body == '22/3' and scene.CAR002 == '23/3')
+-- Both rim meshes report visible even though only one parent node is active.
+assert(scene.rim == '10/3' and not scene.blurred_rim and not grid.blurred_rim)
+sim.blurred = true
+token = string.rep('f', 32)
+prefix = poll(token)
+callbacks[token](nil, 'moving')
+scene = files[prefix .. '-scene.z'].zlib
+assert(scene.blurred_rim == '10/3' and not scene.rim and not files[prefix .. '-grid.z'].zlib.rim)
 poll(token)
 assert(shots == 3 and disposed == 0)
 local stale = string.rep('d', 32)
@@ -201,16 +241,16 @@ sim.cameraFOV, sim.cameraLook, sim.focusedCar = 57, {}, 1
 token = string.rep('c', 32)
 prefix = poll(token)
 callbacks[stale](nil, 'old screenshot')
-assert(not files[oldPrefix .. '.txt'] and not files[oldPrefix .. '-grid.z'] and not files[prefix .. '.png'])
+assert(not files[oldPrefix .. '.txt'] and not files[oldPrefix .. '-grid.z'] and not files[prefix .. '.jpg'])
 callbacks[token](nil, 'new screenshot')
 scene = files[prefix .. '-scene.z'].zlib
-assert(files[prefix .. '.txt'] == 'ready-grid' and shots == 3 and disposed == 0)
+assert(files[prefix .. '.txt'] == 'ready-grid-jpg' and shots == 3 and disposed == 0)
 grid = files[prefix .. '-grid.z'].zlib
 assert(grid.token == token and grid.window_net == 21 and grid.grille == 10)
 assert(scene.body == '10/3' and scene.dash == '21/3')
 token = string.rep('e', 32)
 prefix = poll(token)
 callbacks[token]('Screenshot failed')
-assert(files[prefix .. '.txt'] == 'Screenshot failed' and not files[prefix .. '.png'])
+assert(files[prefix .. '.txt'] == 'Screenshot failed' and not files[prefix .. '.jpg'])
 poll(token, 6)
 assert(disposed == 3)

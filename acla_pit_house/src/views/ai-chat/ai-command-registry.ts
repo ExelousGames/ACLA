@@ -1,9 +1,5 @@
-import type { CircuitMapDto, CircuitMapGame } from 'views/circuit-maps/circuit-map-types';
-import { detectOvertakeTacticalState } from '../live-session/session-intelligence/overtake-agent-detector';
 import {
     InvalidOperationCallError,
-    NoLiveSessionError,
-    NoLiveTelemetryError,
     OperationExecutionError,
     OperationNotRegisteredError,
     createOperationFrom,
@@ -22,11 +18,6 @@ import {
     resolveNamedComponentHandle,
     type OperationComponentRefDirectory,
 } from 'contexts/OperationComponentRefContext';
-import {
-    NonLiveContextLiveOperationsUnavailableError,
-    RecordedSessionLiveOperationsUnavailableError,
-} from 'contexts/OperationComponentError';
-import { isLiveSessionAiAvailable, type RecordingState } from 'views/live-session/recording-state';
 import type {
     WorkflowDispatcher,
     OperationKind,
@@ -35,11 +26,7 @@ import type {
     ProcedurePlanHandle,
     OperationQueryResult,
 } from 'components/ai-operations';
-import type { BaselineCollectionHandle } from 'views/live-session/baseline-collection/BaselineCollection';
-import type { AiChatHandle } from './ai-chat';
 import type { LiveSessionHandle } from 'views/live-session/LiveSessionView';
-import type { LiveSessionSnapshot } from 'views/live-session/live-session-types';
-import type { AiMapDisplayPayload } from './AiMapToolDisplay';
 import type {
     AnalysisResultOverlayResult,
     AnalysisResultsChartHandle,
@@ -71,10 +58,6 @@ export type {
     QueryLapAnalysisResultOutput,
 } from 'views/session-shared/visualization/charts/analysisResultsQuery';
 
-export type AgentSessionMode = 'track_guide' | 'overtake' | 'live_performance_analyst';
-export type AgentSessionStatus = 'starting' | 'active' | 'stopping' | 'stopped' | 'error';
-export type AgentSessionRole = 'main' | 'agent';
-
 // The assistant protocol also supports optional tools from the Analyst dashboard.
 interface SessionAnalysisHandle {
     runRecordedAnalysisForAi(args: Record<string, unknown>): Operation<OperationNormalOutput>;
@@ -89,48 +72,12 @@ interface UserSummaryHandle {
     searchUserSummaryMapLevel(args: Record<string, unknown>): Operation<OperationNormalOutput>;
 }
 
-export interface AgentSessionInfo {
-    sessionRole: AgentSessionRole;
-    clientSessionId: string;
-    parentClientSessionId: string | null;
-    agentMode: AgentSessionMode;
-    status: AgentSessionStatus;
-}
-
-export type AgentSessionStartResult = {
-    status: 'started' | 'already_running';
-    conversation_role: 'agent';
-    agent_mode: AgentSessionMode;
-    agent_session_id?: string;
-    parent_client_session_id?: string | null;
-};
-
-export type AgentSessionStopResult = {
-    status: 'stopped' | 'not_running';
-    conversation_role: 'agent';
-    agent_mode?: AgentSessionMode;
-    agent_session_id?: string | null;
-};
-
 export interface FrontendAiCommandContext {
     workflowCaller?: WorkflowComponentBase<any>;
     componentRefs?: OperationComponentRefDirectory;
     sessionId?: string;
     sessionMode?: 'front_desk' | 'live' | 'recorded' | 'user_summary';
-    conversationRole?: AgentSessionRole;
-    agentMode?: AgentSessionMode;
     sessionGame?: DesktopGame | null;
-}
-
-export interface OpportunityAgentState {
-    intervalId: ReturnType<typeof setInterval> | null;
-    inFlight: boolean;
-    lastAlertKey: string | null;
-    lastAlertAt: number;
-}
-
-export interface LivePerformanceAnalystState {
-    enabled: boolean;
 }
 
 export interface DisplaySpecificResultInOverlayArguments {
@@ -139,163 +86,6 @@ export interface DisplaySpecificResultInOverlayArguments {
 }
 
 export type DisplaySpecificResultInOverlayResult = AnalysisResultOverlayResult;
-
-export interface AiCommandRegistryContext extends FrontendAiCommandContext {
-    recordingState?: RecordingState | null;
-    activeAgentSession?: AgentSessionInfo | null;
-    analysisContext?: any;
-    getLiveSessionSnapshot?: (() => LiveSessionSnapshot) | null;
-    opportunityAgentState: OpportunityAgentState;
-    livePerformanceAnalystState?: LivePerformanceAnalystState;
-    startTrackGuide: () => void;
-    setTrackGuideEnabled: (enabled: boolean) => void;
-    setLivePerformanceAnalystEnabled?: (enabled: boolean) => void;
-    setAgentTagActive?: (tag: string, active: boolean) => void;
-    startAgentSession?: (
-        agentMode: AgentSessionMode,
-        args?: Record<string, any>,
-    ) => AgentSessionStartResult | Promise<AgentSessionStartResult>;
-    stopAgentSession?: (
-        agentSessionId?: string | null,
-    ) => AgentSessionStopResult | Promise<AgentSessionStopResult>;
-    getOpportunityTelemetryRows: () => Record<string, any>[];
-    userSummary?: Record<string, any>;
-    userSummaryLoading?: boolean;
-    userSummaryError?: string;
-    getLabelName?: (labelId: string) => string | undefined;
-    getCategoryLabels?: (category: string) => string[];
-    getCircuitMapById?: (id: string) => Promise<CircuitMapDto | null>;
-    getCircuitMapByTrack?: (
-        game: CircuitMapGame,
-        sourceTrackKey: string | null | undefined,
-    ) => Promise<CircuitMapDto | null>;
-    displayMap?: (display: AiMapDisplayPayload) => void;
-}
-
-const DEFAULT_OVERTAKE_AGENT_INTERVAL_SECONDS = 5;
-const OVERTAKE_AGENT_REPEAT_ALERT_MS = 20000;
-
-const clampInterval = (value: unknown, fallback: number, min: number, max: number) => {
-    const parsed = Number(value);
-    const seconds = Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-    return Math.min(max, Math.max(min, seconds));
-};
-
-const isLiveSessionContext = (context: AiCommandRegistryContext): boolean =>
-    (!context.sessionMode || context.sessionMode === 'live')
-    && isLiveSessionAiAvailable(context.recordingState);
-
-const getLiveUnavailableError = (context: AiCommandRegistryContext) => (
-    context.sessionMode === 'recorded'
-        ? RecordedSessionLiveOperationsUnavailableError
-        : NonLiveContextLiveOperationsUnavailableError
-);
-
-const getBaselineReadiness = (context: AiCommandRegistryContext) => {
-    const baseline = context.componentRefs?.findComponentRef<BaselineCollectionHandle>(
-        OPERATION_COMPONENT_NAMES.BASELINE_COLLECTION,
-    )?.current;
-    const record = baseline?.getLapRecord() ?? null;
-    const tag = baseline?.getTag() ?? null;
-    return { record, tag, ready: Boolean(record?.records?.length) };
-};
-
-const buildLiveAnalystSnapshot = (context: AiCommandRegistryContext) => {
-    const snapshot = context.getLiveSessionSnapshot?.();
-    const { record, tag, ready } = getBaselineReadiness(context);
-    return {
-        ...(snapshot ?? {}),
-        baseline_ready: ready,
-        baseline_collection_started: ready || tag?.status === 'collecting',
-        baseline_progress_percent: ready ? 100 : tag?.progress_percent ?? 0,
-        baseline_lap_id: record?.lap_id ?? tag?.baseline_lap_id ?? null,
-        baseline_record_sample_count: record?.sample_count ?? 0,
-    };
-};
-
-export const startAgentRuntime = async (
-    agentMode: AgentSessionMode,
-    context: AiCommandRegistryContext,
-    args: Record<string, unknown>,
-    publishStatus: (data: Record<string, unknown>) => void = () => undefined,
-): Promise<OperationExecutionOutput> => {
-    if (!isLiveSessionContext(context)) {
-        const ErrorType = getLiveUnavailableError(context);
-        throw new ErrorType(
-            OPERATION_COMPONENT_NAMES.LIVE_SESSION,
-            'Agent runtime requires an active live recording.',
-        );
-    }
-    if (agentMode === 'track_guide') {
-        context.startTrackGuide();
-        context.setAgentTagActive?.('Track Guide', true);
-        return { status: 'started', agent_mode: agentMode, enabled: true };
-    }
-    if (agentMode === 'overtake') {
-        const rows = context.getOpportunityTelemetryRows();
-        if (rows.length === 0) {
-            throw new NoLiveTelemetryError('No live telemetry is available for overtake analysis.');
-        }
-        const state = context.opportunityAgentState;
-        if (state.intervalId) return { status: 'already_running', agent_mode: agentMode };
-        const intervalSeconds = clampInterval(
-            args.interval_seconds,
-            DEFAULT_OVERTAKE_AGENT_INTERVAL_SECONDS,
-            2,
-            15,
-        );
-        const runCycle = (notify: boolean) => {
-            if (state.inFlight) return { status: 'skipped_in_flight' };
-            state.inFlight = true;
-            try {
-                const telemetry = context.getOpportunityTelemetryRows();
-                const tactical = detectOvertakeTacticalState(telemetry);
-                if (notify && tactical.status === 'actionable') {
-                    const key = `${tactical.event}:${tactical.opponent_id ?? tactical.opponent_slot}:${tactical.projected_section ?? tactical.next_corner?.name}`;
-                    const now = Date.now();
-                    if (state.lastAlertKey !== key || now - state.lastAlertAt > OVERTAKE_AGENT_REPEAT_ALERT_MS) {
-                        state.lastAlertKey = key;
-                        state.lastAlertAt = now;
-                        publishStatus({ ...tactical, source: 'overtake_agent', agent_mode: agentMode });
-                    }
-                }
-                return { status: 'checked', tactical_state: tactical, telemetry_rows: telemetry.length };
-            } finally {
-                state.inFlight = false;
-            }
-        };
-        const initial = runCycle(false);
-        state.intervalId = setInterval(() => runCycle(true), intervalSeconds * 1000);
-        context.setAgentTagActive?.('Overtake', true);
-        return { status: 'started', agent_mode: agentMode, interval_seconds: intervalSeconds, initial };
-    }
-
-    if (!context.getLiveSessionSnapshot) {
-        throw new NoLiveSessionError('Live session snapshot is unavailable.');
-    }
-    const state = context.livePerformanceAnalystState ?? { enabled: false };
-    if (state.enabled) {
-        return {
-            status: 'already_running',
-            agent_mode: agentMode,
-            snapshot: buildLiveAnalystSnapshot(context),
-        };
-    }
-    state.enabled = true;
-    context.setLivePerformanceAnalystEnabled?.(true);
-    context.setAgentTagActive?.('Live Analyst', true);
-    publishStatus({
-        source: 'live_performance_analyst',
-        agent_mode: agentMode,
-        event: 'live_analysis_started',
-        snapshot: buildLiveAnalystSnapshot(context),
-    });
-    return {
-        status: 'started',
-        agent_mode: agentMode,
-        snapshot: buildLiveAnalystSnapshot(context),
-    };
-};
 
 export type FrontendOperationName = typeof definitionList[number]['name'];
 export type FrontendAiQueryName = Extract<FrontendOperationName, `query_${string}`>;
@@ -422,20 +212,6 @@ const displaySpecificResultInOverlay = (
 };
 
 const definitionList = Object.freeze([
-    {
-        name: 'start_agent_session',
-        kind: 'tool',
-        componentName: OPERATION_COMPONENT_NAMES.DASHBOARD_ASSISTANT,
-        execute: (context, args) => getComponent<AiChatHandle>(context, OPERATION_COMPONENT_NAMES.DASHBOARD_ASSISTANT)
-            .startAgentSession(args.agent_mode ?? args.agentMode, args),
-    },
-    {
-        name: 'stop_agent_session',
-        kind: 'tool',
-        componentName: OPERATION_COMPONENT_NAMES.DASHBOARD_ASSISTANT,
-        execute: (context, args) => getComponent<AiChatHandle>(context, OPERATION_COMPONENT_NAMES.DASHBOARD_ASSISTANT)
-            .stopAgentSession(args.agent_session_id ?? args.agentSessionId),
-    },
     {
         name: 'add_event_to_live_range_todo_list',
         kind: 'workflow',
@@ -621,13 +397,6 @@ const definitionList = Object.freeze([
         componentName: OPERATION_COMPONENT_NAMES.USER_SUMMARY,
         execute: (context, args) => getComponent<UserSummaryHandle>(context, OPERATION_COMPONENT_NAMES.USER_SUMMARY)
             .searchUserSummaryMapLevel(args),
-    },
-    {
-        name: 'show_map',
-        kind: 'tool',
-        componentName: OPERATION_COMPONENT_NAMES.DASHBOARD_ASSISTANT,
-        execute: (context, args) => getComponent<AiChatHandle>(context, OPERATION_COMPONENT_NAMES.DASHBOARD_ASSISTANT)
-            .showMap(args),
     },
     {
         name: 'run_recorded_ai_analysis',

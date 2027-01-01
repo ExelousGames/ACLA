@@ -188,7 +188,7 @@ async function discardWriter(owner, token, writer) {
   finally { await fs.unlink(writer.generation).catch((error) => { if (error.code !== 'ENOENT') throw error; }); }
 }
 
-function registerPreparedDrivingSamples({ ipcMain, getMainWindow }) {
+function registerPreparedDrivingSamples({ ipcMain, getMainWindow, dialog }) {
   const owners = new WeakMap();
   const pointerTasks = new Map();
   const generations = new Map();
@@ -243,6 +243,17 @@ function registerPreparedDrivingSamples({ ipcMain, getMainWindow }) {
     }
     const owner = owners.get(event.sender) ?? createOwner(event.sender);
     return operation(owner, ...args);
+  });
+
+  // AC capture can start with an empty working folder, before there is a file to select.
+  handle('choose-folder', async owner => {
+    const result = await dialog.showOpenDialog(getMainWindow(), {
+      title: 'Choose recorded session working folder', properties: ['openDirectory', 'createDirectory'],
+    });
+    if (result.canceled) return null;
+    const folder = await fs.realpath(result.filePaths[0]);
+    owner.folders.add(folder);
+    return folder;
   });
 
   handle('select-folder', async (owner, filePath, relativePath) => {
@@ -352,6 +363,12 @@ function registerPreparedDrivingSamples({ ipcMain, getMainWindow }) {
   handle('close', (owner, token) => owner.readers.has(token)
     ? enqueue(owner.readers, token, (reader) => closeReader(owner, token, reader))
     : undefined);
+
+  return async (sender, folder) => {
+    if (!owners.get(sender)?.folders.has(folder) || await fs.realpath(folder) !== folder) {
+      throw new Error('Choose the recorded session working folder again.');
+    }
+  };
 }
 
 module.exports = { registerPreparedDrivingSamples, openPreparedSamplesReader };

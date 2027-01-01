@@ -61,17 +61,21 @@ export interface RecordedReplayPosition {
 }
 export type { RecordedExtractionPosition } from './recorded-extraction-pool';
 export interface RecordedFrameViewerHandle {
+    openExport(folder: string, annotation: TrainingAnnotation): void;
     countTrainingClips(): number;
     trainingClipLabels(): string[];
-    extractionSelection(): PreparedClipSelection;
+    extractionSelection(exported?: TrainingAnnotation): PreparedClipSelection;
     replay(consume: (frame: RecordedDrivingFrame) => Promise<void>, signal: AbortSignal,
         onProgress?: (position: RecordedReplayPosition) => void): Promise<void>;
     extract(openWriter: OpenPreparedClipWriter, signal: AbortSignal,
-        onProgress?: (position: RecordedExtractionPosition) => void, workerLimit?: number, sessionKeys?: ReadonlySet<string>): Promise<void>;
+        onProgress?: (position: RecordedExtractionPosition) => void, workerLimit?: number, sessionKeys?: ReadonlySet<string>,
+        exported?: TrainingAnnotation): Promise<void>;
 }
 interface Props {
     configuration: DrivingModelConfig;
     disabled: boolean;
+    active?: boolean;
+    workingFolderPath?: string | null;
     trainingPickerContainer?: HTMLDivElement | null;
     onFrame: (frame: RecordedDrivingFrame | null) => void;
     onBusyChange?: (busy: boolean) => void;
@@ -217,6 +221,7 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
     const [pickedVideos, setPickedVideos] = useState<File[]>([]);
     const [pickedTelemetry, setPickedTelemetry] = useState<File[]>([]);
     const [workingFolder, setWorkingFolder] = useState<File[] | null>(null);
+    const folderLabel = props.workingFolderPath || workingFolder?.[0]?.webkitRelativePath?.split('/')[0];
     const [selectedVideo, setSelectedVideo] = useState<File | null>(null);
     const [telemetryOverrides, setTelemetryOverrides] = useState(new Map<File, File | null>());
     const [selections, setSelections] = useState(new Map<File | string, SelectionState>());
@@ -241,8 +246,8 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         const allowSinglePair = draft?.version !== 2 && videoFiles.length === 1 && folderVideoCount === folderVideos.length;
         return savedTelemetry ?? (allowSinglePair && telemetryFiles.length === 1 ? telemetryFiles[0] : null);
     })();
-    const previewVideo = annotation?.videoUrl ?? (adding ? selectedVideo : null);
-    const previewTelemetry = annotation?.telemetryUrl ?? selectedTelemetry;
+    const previewVideo = props.active === false ? null : annotation?.videoUrl ?? (adding ? selectedVideo : null);
+    const previewTelemetry = props.active === false ? null : annotation?.telemetryUrl ?? selectedTelemetry;
     const previewGame = draft?.game ?? inferRecordedGame(annotation?.selection.telemetryFileName ?? selectedTelemetry?.name);
     const [url, setUrl] = useState('');
     const [session, setSession] = useState<RecordedDrivingSession | null>(null);
@@ -439,8 +444,9 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
             }
         }
     };
-    const extract: RecordedFrameViewerHandle['extract'] = async (openWriter, signal, onProgress, workerLimit, sessionKeys) => {
-        const pending = sessionKeys ? queued.filter(item => sessionKeys.has(sessionKey(item))) : queued;
+    const extract: RecordedFrameViewerHandle['extract'] = async (openWriter, signal, onProgress, workerLimit, sessionKeys, exported) => {
+        const selected = exported ? [exported] : queued;
+        const pending = sessionKeys ? selected.filter(item => sessionKeys.has(sessionKey(item))) : selected;
         if (sessionKeys && !pending.length) return;
         const jobs = pending.map(item => ({ ...item, name: annotationLabel(item),
             game: item.selection.game ?? inferRecordedGame(item.selection.telemetryFileName) }));
@@ -582,14 +588,27 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
         }, signal);
     };
     useImperativeHandle(ref, () => ({
+        openExport(folder, item) {
+            const changedFolder = props.workingFolderPath !== folder;
+            if (changedFolder) {
+                setWorkingFolder(null);
+                setAnnotationErrors([]);
+                props.onWorkingFolderChange?.(folder);
+            }
+            rememberAnnotations([{ ...item, folderPath: item.name }], changedFolder ? 'folder' : 'merge');
+            openEditor({ annotationId: item.id });
+        },
         countTrainingClips,
         trainingClipLabels: () => Array.from(new Set(queued.flatMap(({ selection }) =>
             selection.ranges.flatMap(({ labels, label }) => recordedSamplingCategories(labels, label))))),
-        extractionSelection: () => ({
+        extractionSelection: exported => exported ? {
+            sessions: [sessionKey(exported)], annotations: new Map([[sessionKey(exported), exported.selection.ranges]]),
+            excluded: [], onlySelected: true,
+        } : {
             sessions: queued.map(sessionKey),
             annotations: new Map(queued.map(item => [sessionKey(item), item.selection.ranges])),
             excluded: annotations.filter(item => !included.includes(item.id)).map(sessionKey),
-        }),
+        },
         replay,
         extract,
     }));
@@ -812,8 +831,8 @@ const RecordedFrameViewer = forwardRef<RecordedFrameViewerHandle, Props>(functio
                     void chooseWorkingFolder(files);
                 }} />
         </label>
-        {workingFolder && window.recordedTrainingRanges && <p className="driving-note" role="status">
-            {workingFolder[0]?.webkitRelativePath && `${workingFolder[0].webkitRelativePath.split('/')[0]} · `}
+        {(workingFolder || props.workingFolderPath) && window.recordedTrainingRanges && <p className="driving-note" role="status">
+            {folderLabel && `${folderLabel} · `}
             {folderPairCount} annotated recording {folderPairCount === 1 ? 'pair' : 'pairs'} found
         </p>}
         <div className="driving-buttons">

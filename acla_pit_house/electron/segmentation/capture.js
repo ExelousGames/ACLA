@@ -49,10 +49,10 @@ function registerSegmentationCapture({ app, ipcMain, dialog, nativeImage, getMai
       const images = await requestFrame(app.getPath('documents'), controller.signal);
       if (!images || controller.signal.aborted) return null;
       const result = projectAnnotations(nativeImage, images);
-      const { frame, shapes, width, height } = result;
+      const { frame, previewShapes, width, height } = result;
       const preview = frame.resize({ width: Math.min(width, 960) }).toJPEG(88).toString('base64');
       const stem = await savePair(output, images[0], result);
-      return { stem, shapes, width, height, preview };
+      return { stem, shapes: previewShapes, width, height, preview };
     } catch (error) {
       if (controller.signal.aborted) return null;
       throw error;

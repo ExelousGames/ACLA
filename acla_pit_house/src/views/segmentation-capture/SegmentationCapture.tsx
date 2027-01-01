@@ -8,7 +8,7 @@ type SavedFrame = {
     width: number;
     height: number;
     preview: string;
-    shapes: { label: string; points: [number, number][] }[];
+    shapes: { label: string; rings: [number, number][][] }[];
 };
 
 declare global {
@@ -49,11 +49,11 @@ function Preview({ frame }: { frame: SavedFrame }) {
         </figcaption>
         <svg role="img" aria-label="Last saved Assetto Corsa frame" viewBox={`0 0 ${frame.width} ${frame.height}`}>
             <image href={`data:image/jpeg;base64,${frame.preview}`} width={frame.width} height={frame.height} preserveAspectRatio="none" />
-            {outlines && frame.shapes.map(({ label, points }, index) => (!filter || filter === label) &&
-                <polygon key={index} points={points.join(' ')} color={labelColors[label]}
-                    fill="currentColor" fillOpacity=".1" stroke="currentColor" strokeWidth="1.5" vectorEffect="non-scaling-stroke">
+            {outlines && frame.shapes.map(({ label, rings }, index) => (!filter || filter === label) &&
+                <path key={index} d={rings.map(ring => `M${ring.join(' ')}Z`).join(' ')} color={labelColors[label]}
+                    fill="currentColor" fillRule="evenodd" fillOpacity=".1" stroke="currentColor" strokeWidth="1.5" vectorEffect="non-scaling-stroke">
                     <title>{label}</title>
-                </polygon>)}
+                </path>)}
         </svg>
         {outlines && <div className="seg-legend" role="group" aria-label="Isolate a label">
             {labels.map(label => <button key={label} type="button" aria-pressed={label === filter}
@@ -167,7 +167,7 @@ export default function SegmentationCapture() {
             <div>
                 <strong>{count} {count === 1 ? 'pair' : 'pairs'} saved</strong>
                 {running && <span role="status">{waiting ? 'Waiting for driving view' : 'Capturing'}</span>}
-                <p>PNG + Labelme JSON · Up to 1 frame per second</p>
+                <p>JPG + Labelme JSON · Up to 1 frame per second</p>
             </div>
             {running ? <button type="button" className="seg-stop" onClick={() => setRunning(false)}>
                 <StopIcon />Stop capture

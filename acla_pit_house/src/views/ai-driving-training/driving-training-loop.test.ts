@@ -1715,6 +1715,49 @@ it.each(['stop', 'invalid', 'gap'] as const)('waits for consecutive history afte
     await run.loop.stop();
 });
 
+it('discards in-flight Kestrel plans and pre-placement history across a CSP reset', async () => {
+    const run = setup();
+    const { loop, policy, controller, fixture } = run;
+    const observation = { ...fixture.observation, context: { ...fixture.observation.context, game: 'ac' } };
+    run.input({ observation }, 1000);
+    await loop.start(policy, 'random'); await flush();
+    expect(loop.drivingAC).toBe(true);
+    let finish!: () => void;
+    const decide = policy.decideAsync.bind(policy);
+    const infer = jest.spyOn(policy, 'decideAsync').mockImplementationOnce(async (...args) => {
+        const decision = await decide(...args);
+        await new Promise<void>(resolve => { finish = resolve; });
+        return decision;
+    });
+    run.input({ observation: { ...observation, capturedAt: 1200 } }, 1200);
+    jest.advanceTimersByTime(100); await flush();
+    expect(infer).toHaveBeenCalledTimes(1);
+    // A paddle release due while neutral is pending must not reapply the old pedals.
+    loop.state.action = { ...NEUTRAL, throttle: 0.8, shiftUp: true };
+    let acknowledge!: () => void;
+    controller.apply.mockImplementationOnce(() => new Promise<void>(resolve => { acknowledge = resolve; }));
+    const neutral = loop.suspendForPlacement();
+    jest.advanceTimersByTime(100); await flush();
+    acknowledge();
+    expect(await neutral).toBe(true);
+    await flush();
+    expect(controller.apply).toHaveBeenLastCalledWith(NEUTRAL);
+    const writes = controller.apply.mock.calls.length;
+    finish(); await flush();
+    jest.advanceTimersByTime(100); await flush();
+    expect(controller.apply).toHaveBeenCalledTimes(writes);
+    expect(loop.state).toMatchObject({ plan: null, reward: null, mode: 'exploration', source: 'ai' });
+    loop.resumeAfterPlacement();
+    for (const capturedAt of [1220, 1320]) {
+        run.input({ observation: { ...observation, capturedAt, normalizedPosition: 0.85 } }, capturedAt);
+        jest.advanceTimersByTime(100); await flush();
+        expect(loop.drivingAC).toBe(capturedAt === 1320);
+    }
+    expect(infer).toHaveBeenCalledTimes(2);
+    expect(loop.state.plan).toHaveLength(policy.configuration.actions.planTimesSeconds.length);
+    await loop.stop();
+});
+
 it('finishes pending inference during physical takeover without sending its controls', async () => {
     const run = setup(true);
     run.loop.setProfilingEnabled(true);

@@ -8,7 +8,6 @@ import React, {
     useState,
     useSyncExternalStore,
 } from 'react';
-import AiOverlayManager from 'views/floating-chat/AiOverlayManager';
 import {
     OperationComponentRefError,
     ComponentMountTimeoutError,
@@ -26,10 +25,8 @@ export {
 export const OPERATION_COMPONENT_MOUNT_TIMEOUT_MS = 5000;
 
 export const OPERATION_COMPONENT_NAMES = Object.freeze({
-    DASHBOARD_ASSISTANT: 'dashboard-assistant',
     WORKFLOW_PANEL: 'workflow-panel',
     LIVE_SESSION: 'live-session',
-    LIVE_PHRASES: 'live-phrases',
     SESSION_ANALYSIS: 'session-analysis',
     USER_SUMMARY: 'user-summary',
     LIVE_VISUALIZATION_MANAGER: 'live-visualization-manager',
@@ -196,7 +193,6 @@ export const OperationComponentRefProvider = ({ children }: { children: React.Re
 
     return (
         <OperationComponentRefContext.Provider value={value}>
-            <AiOverlayManager directory={directoryRef.current} directoryRevision={revision} />
             {children}
         </OperationComponentRefContext.Provider>
     );
@@ -278,5 +274,3 @@ export const awaitNamedComponentHandle = async <THandle extends NamedOperationCo
     }
     return handle;
 };
-
-export type AiChatAssistantMode = 'front_desk' | 'live' | 'recorded' | 'user_summary';
