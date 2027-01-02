@@ -915,9 +915,8 @@ class FeatureProcessor:
 
         Returns a new DataFrame with Graphics_player_pos_{x,y,z} and
         Car_{1..MAX_CARS}_pos_{x,y,z} columns appended (empty slots = 0.0).
-        Also handles
-        Graphics_car_id (→ active-car count), time-string fields, and
-        boolean field coercion.
+        Also derives the active-car count from Graphics_car_id, parses
+        time strings, and normalizes known boolean fields.
 
         All ~183 car-coordinate columns are built as numpy arrays and
         added via a single pd.concat to avoid the PerformanceWarning that

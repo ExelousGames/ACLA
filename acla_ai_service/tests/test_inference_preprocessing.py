@@ -118,6 +118,8 @@ def test_preprocessing_preserves_adapter_axes_when_expanding_car_coordinates():
 
     assert [row["Graphics_current_time"] for row in result.records] == [0, 500, 1_000]
     for offset, row in enumerate(result.records):
+        assert "Graphics_car_coordinates" not in row
+        assert "Graphics_car_id" not in row
         assert row["Graphics_player_pos_x"] == 11.0
         assert row["Graphics_player_pos_y"] == pytest.approx(-20.0 + offset)
         assert row["Graphics_player_pos_z"] == 3.0
