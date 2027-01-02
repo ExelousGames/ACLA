@@ -11,6 +11,8 @@ from typing import Any, Dict, List, Optional
 
 from app.integrations.backend.client import backend_service as default_backend_service
 from training.model_publication import save_ai_model
+from training.pipelines.manifest.dataset_structure import training_records
+from training.pipelines.manifest.models import annotation_paths_overlap
 from training.pipelines.training.config import TrainingPipelineConfig
 from training.pipelines.training.pipeline.cleaning import print_section_divider
 from training.pipelines.training.transformer_trainer import (
@@ -39,21 +41,20 @@ async def run_transformer_guidance_training(
     try:
         print(f"[INFO] Filtering annotations from {annotation_cache_key}...")
         segments_cache_key = pipeline_config.training_segments_cache_key
-        if segments_cache_key == annotation_cache_key:
+        if annotation_paths_overlap(
+            telemetry_store.dataset_path(segments_cache_key), telemetry_store.dataset_path(annotation_cache_key),
+        ):
             raise RuntimeError("Filtered training segments require a separate output dataset")
         telemetry_store.clear_cache(segments_cache_key)
         total_filtered = 0
         total_segments_checked = 0
 
         for payload, session_id in telemetry_store.iter_documents(annotation_cache_key, include_ids=True):
-            if isinstance(payload, dict):
-                payload = [payload]
-            if not isinstance(payload, list):
-                continue
-            total_segments_checked += len(payload)
+            records = training_records(payload)
+            total_segments_checked += len(records)
             filtered_segments = [
-                segment for segment in payload
-                if any(label in ("EA", "RM") for label in segment.get("labels", []))
+                segment for segment in records
+                if isinstance(segment, dict) and any(label in ("EA", "RM") for label in segment.get("labels", []))
             ]
             if not filtered_segments:
                 continue

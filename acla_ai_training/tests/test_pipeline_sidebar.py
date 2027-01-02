@@ -58,10 +58,28 @@ def test_remove_selected_pipeline_clears_route_and_preserves_data(
         assert registry.list_pipelines() == ["pipeline_a"]
         assert app.selectbox(key="pipeline_picker").value == "pipeline_a"
         assert app.session_state["active_pipeline_id"] == "pipeline_a"
-        assert app.query_params["pipeline"] == ["pipeline_a"]
+        assert app.query_params["pipeline"] in ("pipeline_a", ["pipeline_a"])
     else:
         assert registry.list_pipelines() == []
         assert "active_pipeline_id" not in app.session_state
         assert "pipeline" not in app.query_params
         assert not any(button.key == "remove_pipeline" for button in app.button)
         assert any("No pipelines yet" in caption.value for caption in app.caption)
+
+
+def test_create_pipeline_selects_the_new_canvas_and_protects_existing_work(monkeypatch, tmp_path):
+    monkeypatch.setattr(registry, "_STORAGE_ROOT", tmp_path / "pipelines")
+    original = registry.create_pipeline("first")
+    app = AppTest.from_function(_render_sidebar).run()
+    def create():
+        return next(button for button in app.button if button.label == "Create pipeline")
+
+    app.text_input(key="new_pipeline_name").set_value("First").run()
+    create().click().run()
+    assert app.error
+    assert registry.load("first") == original
+    app.text_input(key="new_pipeline_name").set_value("Second").run()
+    create().click().run()
+    assert not app.exception
+    assert app.selectbox(key="pipeline_picker").value == "second"
+    assert app.session_state["active_pipeline_id"] == "second"

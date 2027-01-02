@@ -1,0 +1,58 @@
+/* These rules are mounted only while the workflow is on screen. */
+[data-testid="stHeader"], [data-testid="stSidebar"] { display:none }
+[data-testid="stMainBlockContainer"] { padding:0; max-width:none }
+[data-testid="stMain"] { background:#0e1014 radial-gradient(#292d36 1px, transparent 1px) 0 0 / 24px 24px; overflow:hidden }
+[data-testid="stMainBlockContainer"] > div { gap:0 }
+.st-key-flow_manager, .st-key-flow_tools {
+    position:fixed;
+    top:76px;
+    max-height:calc(100dvh - 92px);
+    width:min(540px, calc(100vw - 32px));
+    z-index:30;
+    padding:20px;
+    border:1px solid #363b45;
+    border-radius:14px;
+    overflow:auto;
+    box-shadow:0 16px 64px #0007;
+}
+.st-key-flow_manager { left:16px; max-width:370px }
+.st-key-flow_tools { right:16px }
+.st-key-flow_tools [data-testid="stHeading"] h3 { font-size:1.1rem; padding:0 }
+.st-key-flow_tools [data-testid="stHorizontalBlock"] { gap:.5rem }
+.st-key-flow_tools button p, .st-key-flow_manager button p { font-size:.9rem }
+.pipe-card { font-size:.9rem; overflow-wrap:anywhere }
+.pipe-card .title { font-weight:600; margin-bottom:.5rem }
+.pipe-card .sub, .pipe-card .meta { font-size:.83rem; line-height:1.65 }
+.pipe-chip { display:inline-block; font-weight:600; margin-bottom:.4rem }
+
+/* Scope the dark inspector to the editor so component pages keep their own theme. */
+.st-key-flow_manager, .st-key-flow_tools {
+    color:#e7eaf1;
+    background:#191c22;
+    scrollbar-color:#434957 transparent;
+    & :is(h2,h3,h4,p,label,button,summary,input,code,[data-baseweb="select"] *) { color:inherit }
+    & h2 { font-size:1.25rem; padding:0 }
+    & :is([data-testid="stCaptionContainer"],[data-testid="stWidgetLabel"],.pipe-card .sub) { color:#b5bbc6 }
+    & :is(details,hr,[data-testid="stForm"]) { border-color:#363b45 }
+    & :is([data-testid="stTextInputRootElement"],[data-testid="stNumberInputContainer"],
+           code,button[kind="secondary"],button[kind="primary"]:disabled) {
+        background:#22262e; border-color:#383e49;
+    }
+    & :is([data-testid="stSelectbox"],[data-testid="stNumberInput"]) div:has(input) {
+        background-color:#22262e; border-color:#383e49; color:#e7eaf1;
+    }
+    & :is([data-testid="stTooltipIcon"],[data-testid="stCaptionContainer"] p) { color:#a9b0bf }
+    & :is(pre,pre code,pre code *) { background:#101319; color:#e7eaf1 }
+    & [data-testid="stAlert"] code { background:transparent }
+    & input { -webkit-text-fill-color:currentColor }
+    & input::placeholder { color:#989eaa; -webkit-text-fill-color:#989eaa }
+    & :is(button[kind="secondary"]:hover,summary:hover,details[open]>summary) {
+        color:#f3f5f8; background:#282c35;
+    }
+    & button:disabled { opacity:.55 }
+    & button[kind="primary"]:enabled { background:#ff643d; color:#190b08; border-color:#ff643d }
+    & .pipe-chip.green { color:#7ad8b2 }
+    & .pipe-chip.amber { color:#f4bb75 }
+    & [data-testid="stAlert"] { background:#262b35; border-radius:8px }
+}
+.st-key-close_manager { position:absolute; top:12px; right:20px; z-index:1 }

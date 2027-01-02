@@ -12,7 +12,7 @@ the entry point used by ``scripts/open_pipeline_management.py``.
 ``run_transformer_guidance_training`` is re-exported here for convenience.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from app.integrations.backend.client import backend_service as default_backend_service
 from training.pipelines.training.config import TrainingPipelineConfig
@@ -48,7 +48,6 @@ async def prepare_training_data(
     config: Optional[TrainingPipelineConfig] = None,
     cache_config: Optional[TrainingPipelineConfig] = None,
     backend_service=None,
-    top_lap_reference_feature_names: List[str],
     stage: str = "all",
     max_workers: int = 4,
 ) -> Dict[str, Any]:
@@ -100,7 +99,6 @@ async def prepare_training_data(
                 await process_lap_sessions_efficiently(
                     session_data_cache_key=dataset_cache_key,
                     telemetry_store=telemetry_store,
-                    top_lap_reference_feature_names=top_lap_reference_feature_names,
                     telemetry_time_gap_ms=500,
                     processed_sessions_cache_key=processed_sessions_cache_key,
                     max_workers=max_workers,

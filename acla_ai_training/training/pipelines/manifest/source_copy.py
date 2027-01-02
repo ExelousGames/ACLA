@@ -1,4 +1,4 @@
-"""Refresh private annotation inputs while keeping rows marked by edits."""
+"""Refresh copied datasets while keeping rows marked by annotation edits."""
 
 from __future__ import annotations
 
@@ -8,7 +8,9 @@ from itertools import zip_longest
 import json
 from typing import Any, Mapping, Sequence
 
-from training.pipelines.manifest.source_row_policy import SourceRowPolicy
+from training.pipelines.manifest.source_row_policy import (
+    ANNOTATED_SEGMENT_ROWS, TELEMETRY_SAMPLE_ROWS, SourceRowPolicy,
+)
 
 
 SOURCE_COPY_SUFFIX = "__source_copy"
@@ -401,12 +403,23 @@ def mark_source_edit(store, copy_key, document_id, *, before, after, row_policy=
 
 
 def _merged_file_rows(source, existing, marked, policy):
+    # An independent copy can outlive its editors. Their saved markers identify
+    # samples by position and segments by ID, even after the editor is removed.
+    if policy is None or policy is TELEMETRY_SAMPLE_ROWS:
+        policy = TELEMETRY_SAMPLE_ROWS
+        if any(key.startswith("id:") for key in marked):
+            policy = ANNOTATED_SEGMENT_ROWS
+            marked.update(
+                policy.identity(row, i) for i, row in enumerate(policy.rows(existing))
+                if f"index:{i}" in marked
+            )
     old = {policy.identity(row, i): row for i, row in enumerate(policy.rows(existing))}
     incoming = {policy.identity(row, i): row for i, row in enumerate(policy.rows(source))}
-    preserved = marked & old.keys()
+    preserved = marked & (old.keys() | incoming.keys())
     updated = [
         old[identity] if identity in preserved else row
         for identity, row in incoming.items()
+        if identity not in preserved or identity in old
     ]
     updated.extend(row for identity, row in old.items() if identity in preserved and identity not in incoming)
     return policy.replace_rows(source, updated) if preserved else source, len(preserved)
@@ -503,8 +516,6 @@ def _sync_tracked_source_copy(store, source_key, copy_key, output_key, legacy, p
                 previous = store.get_document(copy_key, ident) if present else None
                 payload = source
                 if marker and is_file:
-                    if policy is None:
-                        raise ValueError("Single-file annotations need a component row policy.")
                     payload, preserved = _merged_file_rows(source, previous, set(marker), policy)
                     summary.rows_preserved += preserved
                 if present and payload == previous:

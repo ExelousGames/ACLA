@@ -16,6 +16,7 @@ from training.pipelines.manifest.models import (
     Pipeline,
 )
 from training.pipelines.manifest.source_copy import source_copy_key
+from training.shared.labels import LABEL_MAPPING
 from training.storage import JsonTelemetryStore
 
 
@@ -39,6 +40,7 @@ def annotation_app(monkeypatch, tmp_path):
     store = JsonTelemetryStore(tmp_path / "store")
     monkeypatch.setattr(registry, "_STORAGE_ROOT", tmp_path / "pipelines")
     monkeypatch.setattr(shared, "get_store", lambda: store)
+    shared.load_session_data.clear()
     calls = []
 
     def capture_route(annotation_key, session_key, available_sessions):
@@ -55,6 +57,7 @@ def annotation_app(monkeypatch, tmp_path):
     def make_app(pipeline):
         registry.save(pipeline)
         app = AppTest.from_file(str(ui / "segment_annotation_app.py"), default_timeout=20)
+        app.session_state["workflow_panel"] = "list"
         app.query_params["pipeline"] = pipeline.id
         return app
 
@@ -121,10 +124,10 @@ def test_detailed_requires_input_even_with_populated_former_output(annotation_ap
     assert not calls
 
 
-def test_lap_still_requires_its_input_copy_even_when_output_exists(annotation_app):
+def test_legacy_lap_still_requires_its_input_copy_even_when_output_exists(annotation_app):
     store, calls, make_app = annotation_app
     lap = AnnotationNode(id="lap", kind="lap", source_ref="raw", output_key="laps")
-    pipeline = Pipeline(id="lap_input", annotations=[lap])
+    pipeline = Pipeline(id="lap_input", version=1, annotations=[lap])
     store.save_document("raw", "original-session", [{"speed": 100}])
     store.save_document("laps", "output-session", [_segment()])
 
@@ -146,6 +149,17 @@ def test_lap_still_requires_its_input_copy_even_when_output_exists(annotation_ap
     assert (output_key, session_key, sessions) == ("laps", copy_key, ["input-session"])
     assert context.output_key == "laps"
     assert context.copy_key == copy_key
+
+
+def test_new_lap_can_read_a_direct_input_without_creating_a_copy(annotation_app):
+    store, calls, make_app = annotation_app
+    lap = AnnotationNode(id="lap", kind="lap", source_ref="raw", output_key="laps")
+    store.save_document("raw", "session", [{"speed": 100}])
+    app = make_app(Pipeline(id="direct", annotations=[lap])).run()
+    app.button(key="open_ann_lap").click().run()
+    assert not app.exception
+    assert calls[-1] == ("laps", "raw", ["session"], None)
+    assert not registry.load("direct").copies
 
 
 def test_detailed_can_use_lap_annotations_when_raw_telemetry_is_unavailable(annotation_app):
@@ -191,11 +205,9 @@ def test_switching_from_lap_to_detailed_uses_the_selected_input(annotation_app):
 
 
 @pytest.mark.parametrize(("kind", "module", "renderer"), [
-    ("batch_bulk_label", "batch", "render_batch_bulk_label"),
-    ("batch_rule_based", "batch", "render_batch_rule_based"),
+    ("batch_label_change", "batch", "render_batch_label_change"),
     ("batch_classifier", "batch", "render_batch_classifier"),
     ("batch_subseg", "batch_subsegment", "render_batch_subseg"),
-    ("parent_labels", "parent_labels", "render_parent_label_propagation"),
     ("batch_lap", "batch_lap", "render_batch_lap"),
 ])
 @pytest.mark.parametrize("direct_link", [False, True])
@@ -207,7 +219,9 @@ def test_batch_component_dataset_routing(annotation_app, monkeypatch, kind, modu
         id="batch_work", kind=kind, source_ref="lap" if edits_input else "raw",
         output_key="batch_results", mode=MODE_COWORKER if edits_input else MODE_SOURCE,
     )
-    store.save_document("raw", "raw-session", [{"speed": 100}])
+    store.save_document("raw", "raw-session", [{
+        "speed": 100, "Static_track": "silverstone", "Graphics_normalized_car_position": 0.5,
+    }])
     store.save_document(source_copy_key("laps"), "copy-session", [{"speed": 100}])
     store.save_document("laps", "lap-session", [_segment()])
 
@@ -233,17 +247,73 @@ def test_batch_component_dataset_routing(annotation_app, monkeypatch, kind, modu
     assert calls[-1] == expected
 
 
-def test_parent_labels_saves_to_the_selected_dataset(annotation_app):
+@pytest.mark.parametrize("legacy_kind", ["batch_bulk_label", "batch_rule_based", "parent_labels"])
+def test_legacy_label_nodes_and_links_open_the_merged_component(annotation_app, legacy_kind):
     store, _, make_app = annotation_app
-    parent = _segment()
-    child = {**parent, "id": "child", "parent_id": "parent", "labels": []}
+    store.save_document("segments", "session", [_segment()])
+    node = AnnotationNode(id="labels", kind=legacy_kind, source_ref="segments")
+    app = make_app(Pipeline(id="legacy", annotations=[node]))
+    app.query_params.update(view=legacy_kind, node=node.id)
+    app.run()
+
+    assert not app.exception
+    assert registry.load("legacy").annotation("labels").kind == "batch_label_change"
+    assert app.session_state["active_view"] == "batch_label_change"
+    assert app.radio(key="batch_label_action").value == legacy_kind
+
+
+def test_batch_label_change_without_telemetry_edits_only_selected_dataset(annotation_app):
+    store, _, make_app = annotation_app
+    parent = {**_segment(), "telemetry_data": []}
+    child = {**parent, "id": "child", "parent_id": "parent", "labels": ["MSP1"]}
     store.save_document("segments", "session", [parent, child])
     store.save_document("former_output", "session", [parent, child])
-    node = AnnotationNode(id="propagate", kind="parent_labels", source_ref="segments", output_key="former_output")
+    node = AnnotationNode(id="propagate", kind="batch_label_change", source_ref="segments", output_key="former_output")
     app = make_app(Pipeline(id="propagate", annotations=[node])).run()
+    for key in ("add_ann_kind", "ann_kind_propagate"):
+        options = app.selectbox(key=key).options
+        assert options.count("Batch Label Change") == 1
+        assert not {"Batch — Bulk Label Mgmt", "Batch — Rule-Based", "Parent Label Propagation"}.intersection(options)
     app.button(key="open_ann_propagate").click().run()
+    app.radio(key="batch_label_action").set_value("batch_rule_based").run()
+    assert any("telemetry" in warning.value for warning in app.warning)
+    app.radio(key="batch_label_action").set_value("parent_labels").run()
     app.button(key="parent_labels_apply_selected").click().run()
+    app.radio(key="batch_label_action").set_value("batch_bulk_label").run()
+    app.selectbox(key="bulk_remove_label_select").select(LABEL_MAPPING["MSP1"]).run()
+    app.button(key="bulk_remove_label_btn").click().run()
 
     assert not app.exception
     assert store.get_document("segments", "session")[1]["labels"] == ["MSP"]
     assert store.get_document("former_output", "session") == [parent, child]
+
+
+def test_batch_label_change_switches_operations_on_the_same_session(annotation_app):
+    store, _, make_app = annotation_app
+    parent = _segment()
+    child = {**parent, "id": "child", "parent_id": "parent", "labels": []}
+    unpositioned = {**parent, "id": "other", "start_index": None, "end_index": None, "telemetry_data": []}
+    for session in ("one", "two"):
+        store.save_document("segments", session, [parent, child, unpositioned])
+    node = AnnotationNode(id="labels", kind="batch_label_change", source_ref="segments")
+    app = make_app(Pipeline(id="changes", annotations=[node])).run()
+    app.button(key="open_ann_labels").click().run()
+    app.selectbox(key="batch_label_session").select("two").run()
+    app.radio(key="batch_label_action").set_value("batch_rule_based").run()
+    app.selectbox(key="rule_value_select").select_index(0).run()
+    app.selectbox(key="rule_label_select").select(LABEL_MAPPING["MSP1"]).run()
+    app.button(key="rule_apply_btn").click().run()
+    assert store.get_document("segments", "two")[1]["labels"] == ["MSP1"]
+    assert store.get_document("segments", "two")[2]["labels"] == ["MSP"]
+    app.button(key="rule_undo_btn").click().run()
+    assert store.get_document("segments", "two")[1]["labels"] == []
+    app.button(key="rule_apply_btn").click().run()
+
+    app.radio(key="batch_label_action").set_value("parent_labels").run()
+    assert app.selectbox(key="batch_label_session").value == "two"
+    app.button(key="parent_labels_apply_all").click().run()
+    app.radio(key="batch_label_action").set_value("batch_rule_based").run()
+    assert not app.exception
+    assert all(button.key != "rule_undo_btn" for button in app.button)
+    assert store.get_document("segments", "one")[1]["labels"] == ["MSP"]
+    assert set(store.get_document("segments", "two")[1]["labels"]) == {"MSP", "MSP1"}

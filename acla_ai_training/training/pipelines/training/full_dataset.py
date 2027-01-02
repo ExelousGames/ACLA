@@ -34,10 +34,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.compose import ColumnTransformer
 
 # Import your telemetry models
-from app.shared.telemetry import (
-    TelemetryFeatures,
-    _safe_float,
-)
+from app.shared.telemetry import _safe_float
 
 # Import backend service
 from app.integrations.backend.client import backend_service
@@ -83,17 +80,9 @@ class Full_dataset_TelemetryMLService:
         self.models_directory.mkdir(exist_ok=True)
         self.logger = logger or logging.getLogger(f"{__name__}.{self.__class__.__name__}")
         
-        self.telemetry_features = TelemetryFeatures()
         self.trained_models = {}
         self.scalers = {}
         self.label_encoders = {}
-        # Cache frequently used feature lists to avoid recreating TelemetryFeatures each prediction
-        try:
-            self._top_lap_reference_feature_names = (
-                self.telemetry_features.get_features_for_top_lap_reference()
-            )
-        except Exception:
-            self._top_lap_reference_feature_names = []
         
         # Backend service integration
         self.backend_service = backend_service

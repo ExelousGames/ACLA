@@ -44,9 +44,12 @@ def main() -> None:
     log_message(" Pipeline Management")
     log_message("=" * 50)
     log_message("Opening Streamlit pipeline management for data preparation, annotation, and training...")
-    log_message("Run the Data Preparation steps in the left-most Pipeline column:")
-    log_message("Data Cleanup -> Select Top Laps -> Add Expert Features.")
-    log_message("Then select the enriched telemetry as an annotation source.")
+    log_message("Select Data Cleanup, Select Top Laps, or Add Expert Features to run one stage.")
+    log_message("Select the Prepare data node to run all three stages.")
+    log_message("Use Add node -> Dataset to share a folder across multiple annotation outputs.")
+    log_message("Use Add node -> Dataset Copy to copy or update a dataset from its source.")
+    log_message("Drag from Output to Input. The editor checks the data against the receiving node's requirements.")
+    log_message("Select a node to configure or open it. Connections save automatically.")
     log_message("Close the Streamlit app (Ctrl+C in terminal) when finished.")
 
     app_path = Path(__file__).resolve().parents[1] / "ui" / "segment_annotation_app.py"

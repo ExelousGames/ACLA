@@ -224,7 +224,6 @@ async def test_session_metadata_game_survives_download_cleaning_and_top_lap_sele
     assert len(session_files) == 2
     assert store.list_document_ids("sessions") == ["session-acc", "session-iracing"]
     top_laps = {}
-    features = [name for name in source[0] if name != "game_recorded_from"]
     for session in metadata:
         session_id = session["sessionId"]
         records = store.get_document("sessions", session_id)
@@ -233,7 +232,7 @@ async def test_session_metadata_game_survives_download_cleaning_and_top_lap_sele
         stored_metadata = json.loads(session_file.read_text())["metadata"]
         assert stored_metadata["game_recorded_from"] == session["game_recorded_from"]
         assert all(row["game_recorded_from"] == session["game_recorded_from"] for row in records)
-        cleaned, error, _ = process_single_session(records, session_id, features, 500)
+        cleaned, error, _ = process_single_session(records, session_id, 500)
         assert error is None
         assert store.save_document("cleaned", session_id, cleaned)
         candidates = list(_iter_lap_candidates(cleaned, session_id))

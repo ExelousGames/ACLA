@@ -1,4 +1,4 @@
-"""Reusable annotation input structure check for the pipeline cards."""
+"""Reusable input structure check for the pipeline cards."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def render_input_compatibility(
             "Dataset to check",
             [key, source_key],
             format_func=lambda dataset: (
-                f"Private input: {dataset}" if dataset != source_key else f"Original source: {dataset}"
+                f"Saved copy: {dataset}" if dataset != source_key else f"Original source: {dataset}"
             ),
             key=f"input_compatibility_dataset_{key_prefix}",
         )

@@ -51,7 +51,47 @@ def test_detailed_annotation_uses_saved_segments():
     assert lap.output_fields == detailed.output_fields
 
 
-@pytest.mark.parametrize("kind", ["detailed", "batch_subseg", "parent_labels"])
+@pytest.mark.parametrize("kind", ["classifier", "transformer", "opportunity_forecaster"])
+def test_training_checks_each_document_for_annotated_telemetry(store, kind):
+    for i, payload in enumerate(([segment()], {"data": [segment()]}, segment(), {"payload": segment()})):
+        store.save_document("any_name", str(i), payload)
+    spec = get(kind)
+    assert check_input_dataset(store, "any_name", spec).status == "compatible"
+    store.save_document("any_name", "raw", [{"speed": 100}])
+    result = check_input_dataset(store, "any_name", spec)
+    assert result.status == "incompatible"
+    assert list(result.issues) == ["raw"]
+
+
+def test_trainers_only_require_the_fields_they_read(store):
+    store.save_document("input", "one", [{"labels": ["EA"], "telemetry_data": [{"speed": 100}]}])
+    assert check_input_dataset(store, "input", get("transformer")).status == "compatible"
+    assert check_input_dataset(store, "input", get("classifier")).status == "incompatible"
+    store.save_document("input", "one", [{"labels": ["O"], "forecast_telemetry_data": [{"speed": 100}]}])
+    assert check_input_dataset(store, "input", get("opportunity_forecaster")).status == "compatible"
+    assert check_input_dataset(store, "input", get("transformer")).status == "incompatible"
+
+
+def test_classifier_uses_parent_telemetry_for_child_ranges(store):
+    child = segment(id="child", parent_id="parent", telemetry_data=[])
+    store.save_document("input", "one", [segment(), child])
+    assert check_input_dataset(store, "input", get("classifier")).status == "compatible"
+    store.save_document("input", "one", [segment(telemetry_data=[]), child])
+    assert check_input_dataset(store, "input", get("classifier")).status == "incompatible"
+
+
+def test_cropper_expects_a_complete_session_in_each_document(store):
+    spec = get("segment_cropper")
+    store.save_document("input", "one", {"telemetry_data": [{"speed": 100}], "annotations": []})
+    assert check_input_dataset(store, "input", spec).status == "compatible"
+    store.save_document("input", "two", [segment()])
+    store.save_document("input", "three", {"telemetry_data": []})
+    result = check_input_dataset(store, "input", spec)
+    assert result.status == "incompatible"
+    assert set(result.issues) == {"two", "three"}
+
+
+@pytest.mark.parametrize("kind", ["detailed", "batch_subseg", "batch_label_change"])
 def test_segment_components_reject_raw_telemetry(store, kind):
     store.save_document("input", "raw", [{"speed": 100}])
     result = check_input_dataset(store, "input", get(kind))
@@ -59,7 +99,7 @@ def test_segment_components_reject_raw_telemetry(store, kind):
     assert "expected a segment" in result.issues["raw"]
 
 
-@pytest.mark.parametrize("kind", ["lap", "detailed", "batch_bulk_label", "batch_rule_based", "batch_classifier"])
+@pytest.mark.parametrize("kind", ["lap", "detailed", "batch_label_change", "batch_classifier"])
 def test_telemetry_components_accept_segment_backed_telemetry(store, kind):
     store.save_document("input", "annotated", [segment()])
     assert check_input_dataset(store, "input", get(kind)).status == "compatible"
@@ -70,7 +110,7 @@ def test_nested_telemetry_is_required_only_for_components_that_use_it(store):
         segment(telemetry_data=[]),
         segment(id="child", parent_id="parent", telemetry_data=[]),
     ])
-    assert check_input_dataset(store, "input", get("parent_labels")).status == "compatible"
+    assert check_input_dataset(store, "input", get("batch_label_change")).status == "compatible"
     for kind in ("lap", "detailed", "batch_subseg"):
         result = check_input_dataset(store, "input", get(kind))
         assert result.status == "incompatible"
@@ -143,6 +183,7 @@ def test_annotation_card_checks_selected_component_and_dataset(monkeypatch, tmp_
     pipeline = Pipeline(id="compatibility", annotations=[node])
     registry.save(pipeline)
     app = AppTest.from_file(str(ui / "segment_annotation_app.py"), default_timeout=20)
+    app.session_state["workflow_panel"] = "list"
     app.query_params["pipeline"] = pipeline.id
     app.run()
     check_key = "input_compatibility_check_compatibility_annotator"
@@ -152,8 +193,7 @@ def test_annotation_card_checks_selected_component_and_dataset(monkeypatch, tmp_
     assert not app.exception
     assert any("compatible with Lap Annotation" in item.value for item in app.success)
 
-    app.button(key="source_copy_annotator").click().run()
-    assert not app.exception
+    assert all(button.label != "Copy from source" for button in app.button)
     store.save_document("source", "session", [segment()])
     app.run()
 
@@ -197,6 +237,7 @@ def test_detailed_card_checks_the_referenced_annotation_dataset(monkeypatch, tmp
     ])
     registry.save(pipeline)
     app = AppTest.from_file(str(ui / "segment_annotation_app.py"), default_timeout=20)
+    app.session_state["workflow_panel"] = "list"
     app.query_params["pipeline"] = pipeline.id
     app.run()
     assert not app.exception

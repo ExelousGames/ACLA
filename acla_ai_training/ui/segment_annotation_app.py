@@ -1,11 +1,4 @@
-"""Streamlit shell for the segment annotation + training pipeline.
-
-The top-level navigation lives entirely in the Pipeline graph view: each
-annotation node card has a *kind* dropdown and one Open button that
-routes to the tab whose ``ui_route`` matches that kind. There is no
-top-level view radio — opened pages render in place with a "← Back to
-Pipeline" button to return.
-"""
+"""Streamlit shell for the visual pipeline editor and its linked component pages."""
 
 import torch
 
@@ -50,26 +43,22 @@ from segment_tabs.shared import (
 )
 from segment_tabs.manual import render_manual_annotation
 from segment_tabs.detailed import render_detailed_labeling
-from segment_tabs.batch import (
-    render_batch_bulk_label, render_batch_rule_based, render_batch_classifier,
-)
+from segment_tabs.batch import render_batch_label_change, render_batch_classifier
 from segment_tabs.batch_subsegment import render_batch_subseg
 from segment_tabs.batch_lap import render_batch_lap
-from segment_tabs.parent_labels import render_parent_label_propagation
 from segment_tabs.training_components import (
     TRAINING_ROUTES,
     TrainingComponentContext,
     get_training_component,
 )
-from segment_tabs.pipeline_view import render_pipeline_view
+from segment_tabs.pipeline_view import close_panel, render_pipeline_view
+from segment_tabs.components.workflow_connections import check_compatibility
+from ui.custom_components.workflow import SHELL_CSS
 from segment_tabs.pipeline_sidebar import render_pipeline_sidebar
 from training.pipelines.manifest import node_kinds
-from training.pipelines.manifest.models import (
-    annotation_paths_overlap,
-    register_annotation_copies,
-    register_annotation_outputs,
-)
-from training.pipelines.manifest.registry import list_pipelines, load as load_pipeline
+from training.pipelines.manifest.models import annotation_paths_overlap
+from training.pipelines.manifest.registry import list_pipelines, register_pipeline_locations
+from training.pipelines.manifest.source_row_policy import IN_PLACE_SEGMENT_ROWS
 from training.storage.backup import (
     create_telemetry_backup,
     list_telemetry_backups,
@@ -82,12 +71,10 @@ from training.storage.backup import (
 _SESSION_GATED_ROUTES = {
     "lap":                render_manual_annotation,
     "detailed":           render_detailed_labeling,
-    "batch_bulk_label":   render_batch_bulk_label,
-    "batch_rule_based":   render_batch_rule_based,
+    "batch_label_change": render_batch_label_change,
     "batch_classifier":   render_batch_classifier,
     "batch_subseg":       render_batch_subseg,
     "batch_lap":          render_batch_lap,
-    "parent_labels":      render_parent_label_propagation,
 }
 _TRAINING_ROUTES = set(TRAINING_ROUTES)
 
@@ -120,9 +107,14 @@ def _go_back_to_pipeline() -> None:
 
 
 def _restore_route_from_query(pipeline) -> None:
-    view = _query_param("view")
+    requested_view = _query_param("view") or ""
+    view = node_kinds.canonicalize(requested_view)
     if view not in _ALL_ROUTES:
         return
+    if view != requested_view:
+        if view == "batch_label_change":
+            st.session_state["batch_label_action"] = requested_view
+        st.query_params["view"] = view
 
     node_id = _query_param("node")
     st.session_state["active_view"] = view
@@ -167,6 +159,20 @@ def _restore_route_from_query(pipeline) -> None:
     )
 
 
+def _check_input_on_open(store, node, key: str) -> bool:
+    # A connection may predate its data. Scan once on entry, not on every widget change.
+    signature = (node.id, node.kind, key)
+    if st.session_state.get("checked_pipeline_input") == signature:
+        return True
+    try:
+        check_compatibility(store, key, node)
+    except ValueError as exc:
+        st.error(str(exc))
+        return False
+    st.session_state["checked_pipeline_input"] = signature
+    return True
+
+
 def _open_training_component(pipeline, route: str) -> None:
     node_id = st.session_state.pop("pipeline_training_node", None)
     node = None
@@ -178,20 +184,11 @@ def _open_training_component(pipeline, route: str) -> None:
             st.warning("The selected training component no longer exists.")
         else:
             input_key = pipeline.resolve_source_key(node.input_ref) or None
+            if input_key and not _check_input_on_open(get_store(), node, input_key):
+                return
 
     component = get_training_component(route)
     component.open(TrainingComponentContext(node=node, input_key=input_key))
-
-
-def _sync_pipeline_locations(store) -> None:
-    pipelines = [load_pipeline(pipeline_id) for pipeline_id in list_pipelines()]
-    with store.annotation_lock:
-        for pipeline in pipelines:
-            if pipeline is not None:
-                register_annotation_outputs(pipeline, store)
-        for pipeline in pipelines:
-            if pipeline is not None:
-                register_annotation_copies(pipeline, store)
 
 
 def _format_backup_label(item: dict) -> str:
@@ -310,24 +307,28 @@ def _render_dataset_backup_section(store) -> None:
 def main() -> None:
     store = get_store()
 
-    # ── Sidebar: pipeline picker + git-style snapshot view ────────────
-    with st.sidebar:
-        if st.button("Finish & Exit", type="primary",
-                     help="Close the app"):
-            st.success("Exiting...")
-            time.sleep(0.5)
-            os._exit(0)
-        st.markdown("---")
+    # The editor opens these controls from its pipeline menu. Component
+    # pages retain the regular Streamlit sidebar.
+    route = _query_param("view") or st.session_state.get("active_view") or ""
+    in_editor = node_kinds.canonicalize(route) not in _ALL_ROUTES
+    manager = st.container(key="flow_manager") if in_editor else st.sidebar
+    with manager:
+        if in_editor and list_pipelines():
+            st.button("Close", key="close_manager", on_click=close_panel, icon=":material/close:")
         pipeline = render_pipeline_sidebar(store)
-        _sync_pipeline_locations(store)
-        st.markdown("---")
-        _render_dataset_backup_section(store)
-
-    st.title("Telemetry Annotation Pipeline")
+        register_pipeline_locations(store)
+        if not in_editor or not pipeline or st.session_state.get("workflow_panel") == "manager":
+            st.divider()
+            _render_dataset_backup_section(store)
+            if st.button("Finish & Exit", help="Close the app"):
+                st.success("Exiting...")
+                time.sleep(0.5)
+                os._exit(0)
 
     if pipeline is None:
-        st.info("👈 Create a pipeline in the sidebar to begin. "
-                "Then add annotation/training components in the graph view.")
+        if in_editor:
+            st.html(SHELL_CSS)
+            st.html("<style>.st-key-flow_manager { max-width:440px; left:50%; transform:translateX(-50%) }</style>")
         return
 
     _restore_route_from_query(pipeline)
@@ -344,10 +345,12 @@ def main() -> None:
 
     # ── Default: pipeline graph view ────────────────────────────────────
     if active_view is None:
+        st.session_state.pop("checked_pipeline_input", None)
         render_pipeline_view(pipeline, store)
         return
 
     # ── Back navigation in place of the old top radio ───────────────────
+    st.title("Telemetry Annotation Pipeline")
     if st.button("← Back to Pipeline", key="back_to_pipeline"):
         _go_back_to_pipeline()
         st.rerun()
@@ -383,6 +386,10 @@ def main() -> None:
             st.warning("Configure the output dataset on the pipeline card before opening this component.")
         return
 
+    if active_node is not None and not active_node.source_ref:
+        st.warning("Connect an input dataset on the canvas before opening this component.")
+        return
+
     if edits_input:
         if Path(annotation_key).is_absolute():
             st.warning("Choose a writable input dataset on the pipeline card. Direct source paths are read-only.")
@@ -395,20 +402,18 @@ def main() -> None:
     if not session_key:
         st.error("Pipeline node has no input dataset — pick a source from the Pipeline view.")
         return
+    copy = pipeline.input_copy(active_node) if active_node else None
     if not store.has_cached_data(session_key):
-        if active_node is not None and active_node.dataset_workflow == "copy":
-            st.warning(
-                "This annotation reads from a private source copy, but that "
-                "copy has not been created yet."
-            )
-            st.caption("Return to the Pipeline view and create the source copy there.")
+        if copy:
+            st.warning(f"Run **Copy from source** on the Dataset Copy node **{copy.name or copy.id}** first.")
             return
         st.error(f"Input dataset `{session_key}` not found in the store. "
                  "It may have been deleted — re-pick the source.")
         return
 
-    copy_owner = pipeline.source_copy_owner(active_node) if active_node else None
-    original_key = pipeline.resolve_source_key(copy_owner.source_ref) if copy_owner else None
+    if active_node and not _check_input_on_open(store, active_node, session_key):
+        return
+    original_key = pipeline.effective_input_key(copy) if copy else None
     if not edits_input:
         output_path = store.dataset_path(annotation_key)
         if any(
@@ -417,11 +422,11 @@ def main() -> None:
         ):
             st.error("Choose a different output location on the pipeline card. It overlaps the input dataset.")
             return
-    if copy_owner is not None:
+    if copy:
         st.session_state["annotation_source_edit"] = SourceEditContext(
             output_key=annotation_key,
             copy_key=session_key,
-            row_policy=node_kinds.get(copy_owner.kind).source_row_policy,
+            row_policy=IN_PLACE_SEGMENT_ROWS if edits_input else node_kinds.get(active_node.kind).source_row_policy,
         )
 
     if not edits_input:

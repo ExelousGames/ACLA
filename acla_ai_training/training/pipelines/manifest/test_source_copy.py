@@ -6,8 +6,11 @@ from training.pipelines.manifest.models import AnnotationNode
 from training.pipelines.manifest.source_copy import (
     CHUNK_ID_PATH,
     DICTIONARY_KEY_PATH,
+    mark_source_edit,
     sync_source_copy,
 )
+from training.pipelines.manifest.source_row_policy import TELEMETRY_SAMPLE_ROWS
+from training.storage import JsonTelemetryStore
 
 
 PROTECTION_REF = {
@@ -52,6 +55,45 @@ def test_folder_copy_does_not_require_a_protection_reference() -> None:
 
     assert summary.chunks_copied == 1
     assert store.get_document("copy", "chunk-1") == payload
+
+
+@pytest.mark.parametrize("file_key", ["source", "copy"])
+def test_copy_between_file_and_folder_preserves_destination_edits(tmp_path, file_key) -> None:
+    store = JsonTelemetryStore(tmp_path)
+    store.register_path(file_key, tmp_path / f"{file_key}.json")
+    rows = [{"speed": 100}, {"speed": 110}]
+    updated = [{"speed": 120}, {"speed": 130}]
+    for session in ("edited", "untouched"):
+        store.save_document("source", session, rows)
+
+    summary = sync_source_copy(store, source_key="source", copy_key="copy")
+    assert summary.chunks_copied == 2
+    assert store.list_document_ids("copy") == ["edited", "untouched"]
+    assert sync_source_copy(store, source_key="source", copy_key="copy").chunks_skipped_unchanged == 2
+
+    mark_source_edit(
+        store, "copy", "edited", before=[], after=[{"start_index": 0, "end_index": 1}],
+        row_policy=TELEMETRY_SAMPLE_ROWS,
+    )
+    for session in ("edited", "untouched"):
+        store.save_document("source", session, updated)
+    summary = sync_source_copy(store, source_key="source", copy_key="copy")
+    assert summary.rows_preserved == 1
+    assert store.get_document("copy", "untouched") == updated
+    expected = [rows[0], updated[1]] if file_key == "copy" else rows
+    assert store.get_document("copy", "edited") == expected
+
+
+def test_copy_to_renamed_file_keeps_plain_json_document_id(tmp_path) -> None:
+    store = JsonTelemetryStore(tmp_path)
+    source = tmp_path / "drive.json"
+    source.write_text('[{"speed":100}]')
+    store.register_path("copy", tmp_path / "practice.json")
+
+    sync_source_copy(store, source_key=str(source), copy_key="copy")
+
+    assert store.list_document_ids("copy") == ["drive"]
+    assert store.get_document("copy", "drive") == [{"speed": 100}]
 
 
 def test_source_copy_copies_missing_chunks_with_configured_protection() -> None:

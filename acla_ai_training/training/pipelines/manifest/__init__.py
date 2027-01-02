@@ -13,6 +13,8 @@ Public surface used by the UI:
 from training.pipelines.manifest.models import (
     MODE_SOURCE,
     AnnotationNode,
+    DatasetCopyNode,
+    DatasetNode,
     Pipeline,
     TrainingNode,
 )
@@ -30,6 +32,8 @@ from training.pipelines.manifest import node_kinds, registry
 __all__ = [
     "MODE_SOURCE",
     "AnnotationNode",
+    "DatasetCopyNode",
+    "DatasetNode",
     "Pipeline",
     "TrainingNode",
     "collect_protected_session_ids",

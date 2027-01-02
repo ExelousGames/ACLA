@@ -29,9 +29,9 @@ def prepared_pipeline(tmp_path):
         "labels": ["MSP"],
         "telemetry_data": [{"speed": 100}],
     }])
-    pipeline = Pipeline(id="safety", annotations=[
-        AnnotationNode(id="lap", name="Lap", kind="lap", source_ref="raw", output_key="laps"),
-    ])
+    pipeline = Pipeline.from_dict({"id": "safety", "version": 1, "annotations": [
+        {"id": "lap", "name": "Lap", "kind": "lap", "source_ref": "raw", "output_key": "laps"},
+    ]})
     return pipeline, store
 
 
@@ -222,6 +222,7 @@ def test_create_annotation_checks_input_before_saving(monkeypatch, tmp_path, pre
     monkeypatch.setattr(shared, "get_store", lambda: store)
     registry.save(pipeline)
     app = AppTest.from_file(str(ui / "segment_annotation_app.py"), default_timeout=20)
+    app.session_state["workflow_panel"] = "list"
     app.query_params["pipeline"] = pipeline.id
     app.run()
     assert not app.exception

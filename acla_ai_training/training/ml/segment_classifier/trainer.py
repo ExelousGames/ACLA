@@ -7,6 +7,7 @@ import hashlib
 import logging
 import math
 from collections import defaultdict
+from pathlib import Path
 from typing import Any, Collection, Optional, Sequence
 
 import numpy as np
@@ -315,8 +316,12 @@ class SegmentClassifierTrainer:
             raise ValueError("An explicit annotation dataset key is required.")
         self._configure_training_backend()
 
-        train_key = f"{annotation_cache_key}_train"
-        val_key = f"{annotation_cache_key}_val"
+        split_key = annotation_cache_key
+        if Path(split_key).is_absolute():
+            # Direct source paths are read-only. Keep each source's splits in the store.
+            split_key = f"classifier_{hashlib.sha256(split_key.encode()).hexdigest()}"
+        train_key = f"{split_key}_train"
+        val_key = f"{split_key}_val"
         await self.prepare_training_data(
             annotation_cache_key,
             train_key,

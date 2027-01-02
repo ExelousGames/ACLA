@@ -426,22 +426,60 @@ session or selected top lap, with data and metadata in the same file. Custom
 absolute dataset paths in pipeline manifests must point to locations available
 to the training process.
 
-On the Telemetry Annotation Pipeline page, set each annotation component's
-input and output on its card before opening it. Either location can be a
-folder of JSON files or a single JSON file. In Docker, use paths visible
-inside the training container.
+Open **Pipelines** to create or switch pipelines. Each canvas includes
+**Data Cleanup**, **Select Top Laps** and **Add Expert Features**. Select a
+node to run that stage alone, or select **Prepare data** and choose **Run all
+stages** to rebuild the three datasets in order. All four nodes use the same
+workspace. The lines into **Prepare data** stay connected.
 
-Expand **Dataset structure** on an annotation card and click **Check input
+**Prepare data** and **Add Expert Features** share the output on **Prepare
+data**. **Data Cleanup** and **Select Top Laps** each have their own output.
+Changing the workspace leaves existing connections pointing to their original
+datasets.
+
+Use **Add node → Dataset** to share a folder. Name the dataset and choose an
+existing or new folder, or leave the path blank to use the default. Connect
+the **Output** of one or more Lap Annotation or Batch Lap nodes to the
+dataset's **Input**. You can also select **Dataset node** in **Configure output**.
+Each writer keeps its own input. Saving the same session ID updates the same
+file. Connect the dataset's **Output** to a reader or an in-place editor.
+Changing the folder or removing the node leaves the files where they are.
+
+Use **Add node** to add a dataset copy, annotation or training step. Choose
+**Connect on canvas** to place a copy or annotation without an input. Drag
+from **Output** to **Input**, or select the two ports in turn. Only a Dataset
+node accepts multiple inputs. Other inputs replace their previous connection.
+Select a wire and choose **Disconnect** to
+remove it. Connections save in the
+pipeline manifest, while node positions and zoom stay in this browser.
+
+The editor checks the data structure against the receiving component's
+requirements. For example, classifier training can read annotated segments
+directly from a dataset, a copy or another node. The segment cropper expects
+one complete session per document with `telemetry_data` and `annotations`.
+You can connect outputs before they contain data. The editor checks the
+saved input again when you open the component.
+
+Select a node to configure or open it. The **Node list and settings** tool
+also provides form controls for editing inputs. Annotation inputs and outputs
+can be folders of JSON files or single JSON files. In Docker, use paths
+visible inside the training container.
+
+Expand **Dataset structure** on an annotation or training card and click **Check input
 structure** to compare its input with the selected component's requirements.
 The read-only check inspects every JSON document and reports incompatible,
-empty, or unreadable files. In source-copy mode, you can check the original
-source or the private input copy once it exists.
+empty, or unreadable files. If the input is a copy, you can check either
+the saved copy or its original source.
 
-**Copy from source** creates a private copy of the entire input. Saved
-annotation edits mark the affected files in folder inputs, or the rows defined
-by the annotation component in single-file inputs. **Update from source**
-refreshes untouched rows and keeps marked rows, including after annotations
-are deleted. The pipeline card displays the number of marked rows.
+To keep a working copy, choose **Add node → Dataset Copy**, select a source
+and run **Copy from source**. Connect the copy's output to one or more
+annotations. Lap Annotation can also read a source directly. Existing private
+copies appear as connected nodes and keep their saved locations and edits.
+
+Run **Update from source** on the copy node to refresh untouched data.
+Saved annotation edits protect the affected files in a folder or the affected
+rows in a single JSON file. The copy node shows the number of marked entries.
+Removing a copy node disconnects its consumers and leaves the saved data on disk.
 
 To remove track and named-section labels from an older annotation dataset:
 

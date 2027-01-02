@@ -17,6 +17,7 @@ from training.pipelines.manifest.registry import (
     delete as delete_pipeline,
     list_pipelines,
     load as load_pipeline,
+    slugify,
 )
 
 
@@ -106,22 +107,21 @@ def render_pipeline_sidebar(store: Any) -> Optional[Pipeline]:
         st.caption("No pipelines yet — create one below.")
 
     # ── Create new ──────────────────────────────────────────────────────
-    with st.expander("➕ New pipeline", expanded=not pipelines):
+    with st.expander("New pipeline", expanded=not pipelines, icon=":material/add:"):
         new_name = st.text_input(
             "Name", placeholder="e.g. exp_2026_05_21_a", key="new_pipeline_name",
         )
-        st.caption(
-            "Pipeline starts empty. You'll pick a source dataset for each "
-            "annotation component in the graph view."
-        )
+        st.caption("Start with a blank canvas and connect your datasets, copies, annotations and training nodes.")
         if st.button("Create pipeline", type="primary",
-                     width="stretch", disabled=not new_name):
+                     width="stretch", disabled=not new_name.strip()):
+            if slugify(new_name) in pipelines:
+                st.error("That pipeline already exists. Choose a different name.")
+                return load_pipeline(active_id) if active_id else None
             try:
                 pipeline = create_pipeline(name=new_name)
-                set_active_pipeline_id(pipeline.id)
+                # Let the query restore both the new selection and picker widget.
                 st.query_params["pipeline"] = pipeline.id
                 _clear_route_query()
-                st.success(f"Created pipeline `{new_name}`.")
                 st.rerun()
             except Exception as exc:
                 st.error(f"Failed to create pipeline: {exc}")

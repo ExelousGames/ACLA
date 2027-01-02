@@ -36,9 +36,10 @@ def collect_protected_session_ids(store: Any) -> Set[str]:
         if pipeline is not None:
             pipelines.append(pipeline)
 
+    shared_keys = {d.output_key for p in pipelines for d in p.datasets}
     for pipeline in pipelines:
         try:
-            register_annotation_outputs(pipeline, store)
+            register_annotation_outputs(pipeline, store, shared_keys=shared_keys)
         except OSError as exc:
             print(f"[WARNING] Failed to register annotation outputs for {pipeline.id!r}: {exc}")
 

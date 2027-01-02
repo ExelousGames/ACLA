@@ -89,8 +89,7 @@ async def test_preparation_selects_persisted_cleaned_laps_before_enrichment(monk
     for stage in stages:
         result = await pipeline.prepare_training_data(
             telemetry_store=store, config=cfg, backend_service=backend,
-            top_lap_reference_feature_names=list(source["fast"][0]), stage=stage,
-            max_workers=workers,
+            stage=stage, max_workers=workers,
         )
         assert result["success"]
         if stage == "cleanup":
@@ -129,7 +128,6 @@ async def test_cleanup_does_not_require_full_laps_and_invalidates_later_stages(m
     result = await pipeline.prepare_training_data(
         telemetry_store=store, config=cfg, stage="cleanup",
         backend_service=SimpleNamespace(get_all_racing_sessions_streaming=AsyncMock(return_value={"success": True})),
-        top_lap_reference_feature_names=list(partial_lap[0]),
     )
     assert result["success"]
     assert store.caches[cfg.processed_session_data_cache_key] == {"partial": partial_lap}
@@ -155,7 +153,7 @@ async def test_selection_reads_only_cleaned_sessions_and_invalidates_enrichment(
     backend = SimpleNamespace(get_all_racing_sessions_streaming=AsyncMock())
     result = await pipeline.prepare_training_data(
         telemetry_store=store, config=cfg, stage="top_laps",
-        backend_service=backend, top_lap_reference_feature_names=[],
+        backend_service=backend,
     )
     assert result["success"]
     backend.get_all_racing_sessions_streaming.assert_not_awaited()
@@ -184,7 +182,7 @@ async def test_preparation_requires_prior_stages(monkeypatch, stage, has_cleaned
     monkeypatch.setattr(pipeline, "enriched_contextual_data", enrich)
     result = await pipeline.prepare_training_data(
         telemetry_store=store, config=cfg, backend_service=backend,
-        top_lap_reference_feature_names=[], stage=stage,
+        stage=stage,
     )
     assert not result["success"]
     assert message in result["error"]
@@ -297,7 +295,7 @@ async def test_preparation_rejects_invalid_workers_before_clearing_caches(worker
     with pytest.raises(ValueError, match="Workers must be at least 1"):
         await pipeline.prepare_training_data(
             telemetry_store=store, config=cfg, backend_service=backend,
-            top_lap_reference_feature_names=[], max_workers=workers,
+            max_workers=workers,
         )
     assert store.caches == caches
     backend.get_all_racing_sessions_streaming.assert_not_awaited()
@@ -391,7 +389,18 @@ async def test_cleanup_reuses_or_downloads_workspace_telemetry(monkeypatch, tmp_
 
     cfg = TrainingPipelineConfig(session_cleanup=False)
     store = JsonTelemetryStore(tmp_path / "workspace")
-    raw = lap()
+    raw = [
+        {
+            **row,
+            "Physics_fuel": 40 - i / 10,
+            "Static_ac_version": "1.10.3",
+            "session_conditions": {"weather": "dry"},
+            "Graphics_car_id": [7],
+            "Graphics_player_car_id": 7,
+            "Graphics_car_coordinates": [{"x": i, "y": 1, "z": 2}],
+        }
+        for i, row in enumerate(lap())
+    ]
     if has_raw:
         assert store.save_document(cfg.session_data_cache_key, "session", raw)
 
@@ -409,7 +418,6 @@ async def test_cleanup_reuses_or_downloads_workspace_telemetry(monkeypatch, tmp_
 
     result = await pipeline.prepare_training_data(
         telemetry_store=store, config=cfg, backend_service=backend, stage="cleanup",
-        top_lap_reference_feature_names=list(raw[0]),
     )
 
     assert result["success"]
@@ -419,4 +427,9 @@ async def test_cleanup_reuses_or_downloads_workspace_telemetry(monkeypatch, tmp_
     else:
         backend.get_all_racing_sessions_streaming.assert_awaited_once()
     assert store.get_document(cfg.session_data_cache_key, "session") == raw
-    assert len(store.get_document(cfg.processed_session_data_cache_key, "session")) == len(raw)
+    cleaned = store.get_document(cfg.processed_session_data_cache_key, "session")
+    assert len(cleaned) == len(raw)
+    for source, row in zip(raw, cleaned):
+        assert list(row)[:len(source)] == list(source)
+        assert {key: row[key] for key in source} == source
+        assert row["Graphics_player_pos_x"] == source["Graphics_car_coordinates"][0]["x"]

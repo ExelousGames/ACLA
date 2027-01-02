@@ -1,3 +1,4 @@
+import math
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -24,13 +25,12 @@ def test_cleaning_ignores_unavailable_frames_before_resampling():
         }
         for i in range(3)
     ]
-    features = list(records[0])
     records[1]["available"] = True
     unavailable = {"available": False, "game_recorded_from": "acc"}
     mixed_records = [unavailable, records[0], unavailable, *records[1:], unavailable]
 
-    expected, expected_error, _ = process_single_session(records, "session-1", features, 500)
-    cleaned, error, session_id = process_single_session(mixed_records, "session-1", features, 500)
+    expected, expected_error, _ = process_single_session(records, "session-1", 500)
+    cleaned, error, session_id = process_single_session(mixed_records, "session-1", 500)
 
     assert expected_error is None
     assert len(expected) == 3
@@ -39,10 +39,22 @@ def test_cleaning_ignores_unavailable_frames_before_resampling():
     assert cleaned == expected
 
 
+def test_cleaning_preserves_classifier_yaw_and_interpolates_across_wraparound():
+    records = [
+        {"Graphics_current_time": 0, "Physics_heading": 3.1},
+        {"Graphics_current_time": 1000, "Physics_heading": -3.0},
+    ]
+
+    cleaned, error, _ = process_single_session(records, "session-1", 500)
+
+    assert error is None
+    assert [row["Physics_heading"] for row in cleaned] == pytest.approx([3.1, 0.05 - math.pi, -3.0])
+
+
 def test_cleaning_skips_entirely_unavailable_session():
     records = [{"available": False, "game_recorded_from": "acc"}]
 
-    assert process_single_session(records, "session-1", ["Static_track"], 500) == ([], None, "session-1")
+    assert process_single_session(records, "session-1", 500) == ([], None, "session-1")
 
 
 @pytest.mark.asyncio
@@ -83,7 +95,7 @@ async def test_cli_passes_worker_count_to_preparation(monkeypatch, workers, stag
 
     service = SimpleNamespace(
         telemetry_store=object(), pipeline_config=TrainingPipelineConfig(),
-        backend_service=object(), _top_lap_reference_feature_names=[],
+        backend_service=object(),
     )
     prepare = AsyncMock(return_value={"success": True})
     monkeypatch.setattr(cli, "Full_dataset_TelemetryMLService", lambda **kwargs: service)
@@ -92,7 +104,7 @@ async def test_cli_passes_worker_count_to_preparation(monkeypatch, workers, stag
     assert await cli.main() == 0
     prepare.assert_awaited_once_with(
         telemetry_store=service.telemetry_store, config=service.pipeline_config,
-        backend_service=service.backend_service, top_lap_reference_feature_names=[],
+        backend_service=service.backend_service,
         stage=stage, max_workers=workers,
     )
 
@@ -109,7 +121,7 @@ async def test_cli_uses_selected_workspace_for_each_stage(monkeypatch, tmp_path,
     def make_service(*, pipeline_config, **kwargs):
         return SimpleNamespace(
             telemetry_store=default_store, pipeline_config=pipeline_config,
-            backend_service=backend, _top_lap_reference_feature_names=[],
+            backend_service=backend,
         )
 
     prepare = AsyncMock(return_value={"success": True})

@@ -1,6 +1,10 @@
+import json
+from unittest.mock import AsyncMock
+
 import pytest
 
 from training.ml.segment_classifier.trainer import SegmentClassifierTrainer
+from training.storage import JsonTelemetryStore
 
 
 class _Store:
@@ -46,6 +50,25 @@ def _saved_session_ids(store, *keys):
         for key in keys
         for session_id in store.saved.get(key, {})
     }
+
+
+@pytest.mark.asyncio
+async def test_external_dataset_splits_are_written_to_the_managed_store(tmp_path):
+    source = tmp_path / "segments.json"
+    original = json.dumps([_segment(1), _segment(2)])
+    source.write_text(original)
+    store = JsonTelemetryStore(tmp_path / "store")
+    trainer = _trainer(store)
+    trainer._configure_training_backend = lambda: None
+    trainer.fit_preprocessors = AsyncMock(side_effect=RuntimeError("stop after split"))
+
+    with pytest.raises(RuntimeError, match="stop after split"):
+        await trainer.train_model(annotation_cache_key=str(source))
+
+    train_key, val_key = store.list_cache_keys()
+    assert train_key.endswith("_train") and val_key.endswith("_val")
+    assert all(len(store.get_document(key, "segments")) == 1 for key in (train_key, val_key))
+    assert source.read_text() == original
 
 
 @pytest.mark.asyncio

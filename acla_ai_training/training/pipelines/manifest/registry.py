@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
-from training.pipelines.manifest.models import Pipeline
+from training.pipelines.manifest.models import Pipeline, register_annotation_copies, register_annotation_outputs
 
 
 _STORAGE_ROOT = Path(os.environ.get(
@@ -53,6 +53,20 @@ def load(pipeline_id: str) -> Optional[Pipeline]:
         return Pipeline.from_dict(json.load(fh))
 
 
+def register_pipeline_locations(store) -> None:
+    """Resolve all output paths before deriving file or folder locations for copies."""
+    pipelines = [load(pipeline_id) for pipeline_id in list_pipelines()]
+    # An annotation in another pipeline can also have selected this dataset by key.
+    shared_keys = {d.output_key for p in pipelines if p for d in p.datasets}
+    with store.annotation_lock:
+        for pipeline in pipelines:
+            if pipeline is not None:
+                register_annotation_outputs(pipeline, store, shared_keys=shared_keys)
+        for pipeline in pipelines:
+            if pipeline is not None:
+                register_annotation_copies(pipeline, store)
+
+
 def save(pipeline: Pipeline) -> None:
     path = _path(pipeline.id)
     with path.open("w") as fh:
@@ -75,7 +89,7 @@ def create_pipeline(name: str) -> Pipeline:
     kind from the dropdown.
     """
     pid = slugify(name)
-    pipeline = Pipeline(id=pid, version=1, annotations=[], trainings=[])
+    pipeline = Pipeline(id=pid)
     save(pipeline)
     return pipeline
 
@@ -86,6 +100,6 @@ def derive_output_key(annotation_prefix: str, pipeline_id: str, node_id: str) ->
 
 
 __all__ = [
-    "list_pipelines", "load", "save", "delete",
+    "list_pipelines", "load", "save", "delete", "register_pipeline_locations",
     "create_pipeline", "slugify", "derive_output_key",
 ]

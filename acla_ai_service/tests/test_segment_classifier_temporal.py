@@ -94,6 +94,7 @@ def test_classifier_selects_feature_order_and_derives_changes(tmp_path):
         {feature: value for feature in reversed(SEGMENT_CLASSIFIER_FEATURES)}
         for value in (1.0, 3.0)
     ])
+    dataframe["Physics_heading"] = [np.pi - 0.1, -np.pi + 0.1]
     dataframe["expert_time_difference"] = [99, 100]
     dataframe["Graphics_track_grip_status"] = [1, 2]
     dataframe["Physics_tyre_core_temp_front_left"] = [80, 85]
@@ -102,13 +103,15 @@ def test_classifier_selects_feature_order_and_derives_changes(tmp_path):
 
     numeric = service._prepare_numeric_features(dataframe)
 
-    assert numeric.shape == (2, 36)
+    assert numeric.shape == (2, 38)
     assert list(numeric.columns) == [
         *SEGMENT_CLASSIFIER_FEATURES,
         *(f"{feature}_diff" for feature in SEGMENT_CLASSIFIER_FEATURES),
     ]
     assert numeric["Physics_speed_kmh"].tolist() == [1.0, 3.0]
     assert numeric["Physics_speed_kmh_diff"].tolist() == [0.0, 2.0]
+    assert numeric["Physics_heading"].tolist() == dataframe["Physics_heading"].tolist()
+    assert numeric["Physics_heading_diff"].tolist() == pytest.approx([0.0, 0.2])
 
 
 def test_temporal_model_preserves_the_entire_sequence_length():
@@ -271,15 +274,16 @@ def test_detection_thresholds_corrected_parent_and_child_probabilities():
     assert detections[0].subsegments == []
 
 
-def test_classifier_rejects_artifacts_with_old_feature_count(tmp_path):
+@pytest.mark.parametrize("old_feature_count", [36, 86])
+def test_classifier_rejects_artifacts_with_old_feature_count(tmp_path, old_feature_count):
     source = SegmentClassifierService(str(tmp_path))
     source.label_weights = {"MSP": 1.0}
-    source.scaler = StandardScaler().fit(np.zeros((1, 86)))
-    source.model = TemporalDetectionModel(input_dim=86, output_dim=1)
+    source.scaler = StandardScaler().fit(np.zeros((1, old_feature_count)))
+    source.model = TemporalDetectionModel(input_dim=old_feature_count, output_dim=1)
     source._save_artifacts()
     target = SegmentClassifierService(str(tmp_path))
 
-    with pytest.raises(ValueError, match="86.*36"):
+    with pytest.raises(ValueError, match=f"{old_feature_count}.*38"):
         target.load_model()
 
     assert target.model is None

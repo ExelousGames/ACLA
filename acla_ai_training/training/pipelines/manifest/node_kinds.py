@@ -29,8 +29,8 @@ from training.pipelines.manifest.source_row_policy import (
 
 
 Category = Literal["annotation", "training"]
-InputDatasetShape = Literal["records", "segments"]
-DatasetWorkflow = Literal["copy", "in_place", "separate"]
+InputDatasetShape = Literal["records", "segments", "complete_session", "labeled_telemetry", "forecast_telemetry"]
+DatasetWorkflow = Literal["in_place", "separate"]
 
 
 @dataclass(frozen=True)
@@ -62,6 +62,9 @@ _ALIASES: Dict[str, str] = {
     "parent": "lap",
     "children": "detailed",
     "batch": "batch_subseg",
+    "batch_bulk_label": "batch_label_change",
+    "batch_rule_based": "batch_label_change",
+    "parent_labels": "batch_label_change",
 }
 
 
@@ -137,7 +140,7 @@ register(annotation_spec(
     display="Lap Annotation",
     description="Annotate laps into segments with main labels.",
     ui_route="lap",
-    dataset_workflow="copy",
+    dataset_workflow="separate",
 ))
 register(annotation_spec(
     kind="detailed",
@@ -148,18 +151,13 @@ register(annotation_spec(
     dataset_workflow="in_place",
 ))
 register(annotation_spec(
-    kind="batch_bulk_label",
-    display="Batch — Bulk Label Mgmt",
-    description="Remove a label from every segment in one click.",
-    ui_route="batch_bulk_label",
+    kind="batch_label_change",
+    display="Batch Label Change",
+    description="Remove a label, apply a telemetry rule, or propagate parent labels to child segments.",
+    ui_route="batch_label_change",
     dataset_workflow="in_place",
-))
-register(annotation_spec(
-    kind="batch_rule_based",
-    display="Batch — Rule-Based",
-    description="Apply a label to segments where a feature matches a value.",
-    ui_route="batch_rule_based",
-    dataset_workflow="in_place",
+    input_dataset_shape="segments",
+    requires_telemetry=False,
 ))
 register(annotation_spec(
     kind="batch_classifier",
@@ -184,15 +182,6 @@ register(annotation_spec(
     dataset_workflow="separate",
     required_telemetry_fields=("Static_track", "Graphics_normalized_car_position"),
 ))
-register(annotation_spec(
-    kind="parent_labels",
-    display="Parent Label Propagation",
-    description="Append missing parent labels to child sub-segments.",
-    ui_route="parent_labels",
-    dataset_workflow="in_place",
-    input_dataset_shape="segments",
-    requires_telemetry=False,
-))
 # ── Training kinds ────────────────────────────────────────────────────────
 register(NodeKindSpec(
     kind="classifier",
@@ -200,6 +189,7 @@ register(NodeKindSpec(
     display="Classifier Training",
     description="Temporal behavior segment detector.",
     ui_route="classifier",
+    input_dataset_shape="segments",
 ))
 register(NodeKindSpec(
     kind="segment_cropper",
@@ -207,6 +197,7 @@ register(NodeKindSpec(
     display="Segment Cropper Training",
     description="Class-agnostic complete-session boundary detector.",
     ui_route="segment_cropper",
+    input_dataset_shape="complete_session",
 ))
 register(NodeKindSpec(
     kind="transformer",
@@ -214,6 +205,7 @@ register(NodeKindSpec(
     display="Transformer Training",
     description="Transformer guidance head.",
     ui_route="transformer",
+    input_dataset_shape="labeled_telemetry",
 ))
 register(NodeKindSpec(
     kind="opportunity_forecaster",
@@ -221,6 +213,7 @@ register(NodeKindSpec(
     display="Opportunity Forecaster Training",
     description="Future successful overtake / defense probability model.",
     ui_route="opportunity_forecaster",
+    input_dataset_shape="forecast_telemetry",
 ))
 
 

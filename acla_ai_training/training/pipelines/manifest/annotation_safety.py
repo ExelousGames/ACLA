@@ -35,7 +35,7 @@ class AnnotationCreationSafetyCheck:
         self.pipeline = pipeline
         self.store = store
 
-    def check(self, node: AnnotationNode) -> AnnotationCreationSafetyResult:
+    def check(self, node: AnnotationNode, *, allow_disconnected: bool = False) -> AnnotationCreationSafetyResult:
         errors: list[str] = []
         if not node.id or not (node.name or "").strip():
             errors.append("An annotation name and id are required.")
@@ -45,7 +45,7 @@ class AnnotationCreationSafetyCheck:
                 existing.name and node.name
                 and existing.name.strip().casefold() == node.name.strip().casefold()
             )
-            for existing in [*self.pipeline.annotations, *self.pipeline.trainings]
+            for existing in [*self.pipeline.dataset_nodes, *self.pipeline.trainings]
         ):
             errors.append(f"A node named `{node.name}` (id `{node.id}`) already exists.")
         try:
@@ -56,18 +56,18 @@ class AnnotationCreationSafetyCheck:
             errors.append("Choose a registered annotation Kind.")
         if node.mode not in (MODE_SOURCE, MODE_SECONDARY_WORKER, MODE_COWORKER):
             errors.append("Choose a valid annotation mode.")
-        if not node.source_ref:
+        if not node.source_ref and not (allow_disconnected and node.mode == MODE_SOURCE):
             errors.append("Choose an input dataset.")
         # Node IDs take precedence over dataset keys when resolving references.
         # Adding one must not redirect any existing or pending input.
         refs = [
             node.source_ref,
-            *(n.source_ref for n in self.pipeline.annotations),
+            *(n.source_ref for n in self.pipeline.dataset_nodes),
             *(n.input_ref for n in self.pipeline.trainings),
         ]
         if node.id and any(ref in (node.id, f"{node.id}.output") for ref in refs):
             errors.append("Choose a different name: this node id conflicts with an input dataset reference.")
-        if errors or spec is None:
+        if errors or spec is None or not node.source_ref:
             return AnnotationCreationSafetyResult(tuple(errors))
 
         if node.shares_legacy_output and self.pipeline._resolve_target(node) is None:
@@ -81,6 +81,14 @@ class AnnotationCreationSafetyCheck:
         if node.shares_legacy_output:
             self._check_shared_output(node, input_key, errors)
 
+        copy = self.pipeline.input_copy(node)
+        if copy and not self.store.has_cached_data(input_key):
+            input_key = self.pipeline.effective_input_key(copy)
+            if not input_key and allow_disconnected:
+                return AnnotationCreationSafetyResult(tuple(errors))
+        if allow_disconnected and any(d.output_key == input_key for d in self.pipeline.datasets):
+            if not self.store.has_cached_data(input_key):
+                return AnnotationCreationSafetyResult(tuple(errors))
         compatibility = check_input_dataset(self.store, input_key, spec)
         if compatibility.status == "incompatible":
             errors.append(f"Input structure is incompatible with {spec.display}.")
@@ -97,8 +105,8 @@ class AnnotationCreationSafetyCheck:
             return
         # A coworker must not write over either the effective input or the
         # original source of its target's private input copy.
-        copy_owner = self.pipeline.source_copy_owner(node)
-        original_key = self.pipeline.resolve_source_key(copy_owner.source_ref) if copy_owner else None
+        copy = self.pipeline.input_copy(node)
+        original_key = self.pipeline.effective_input_key(copy) if copy else None
         try:
             output_path = self.store.dataset_path(output_key)
             if any(

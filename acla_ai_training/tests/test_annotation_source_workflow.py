@@ -11,13 +11,14 @@ from training.pipelines.manifest.models import (
 )
 from training.pipelines.manifest.node_kinds import get
 from training.pipelines.manifest.source_copy import count_source_edits, sync_source_copy
-from training.pipelines.manifest.source_row_policy import ANNOTATED_SEGMENT_ROWS
+from training.pipelines.manifest.source_row_policy import ANNOTATED_SEGMENT_ROWS, IN_PLACE_SEGMENT_ROWS
 from training.storage import JsonTelemetryStore
 from ui.segment_tabs import shared
 
 
 def configure(monkeypatch, store, node, *, row_policy=None):
-    pipeline = Pipeline.from_dict(Pipeline(id="test", annotations=[node]).to_dict())
+    pipeline = Pipeline.from_dict({"id": "test", "version": 1, "annotations": [node.to_dict()]})
+    pipeline = Pipeline.from_dict(pipeline.to_dict())
     register_annotation_outputs(pipeline, store)
     register_annotation_copies(pipeline, store)
     copy_key = pipeline.effective_input_key(pipeline.annotation(node.id))
@@ -34,7 +35,6 @@ def refresh(store, node, context):
         source_key=node.source_ref,
         copy_key=context.copy_key,
         output_key=node.output_key,
-        row_policy=context.row_policy,
     )
 
 
@@ -129,6 +129,36 @@ def test_single_telemetry_file_protects_only_samples_in_edited_ranges(monkeypatc
     ]
 
 
+def test_copy_refresh_keeps_in_place_additions_and_deletions(monkeypatch, tmp_path):
+    def segment(identity, start):
+        return shared.AnnotatedSegment(
+            id=identity, labels=["MSP"], segment_length=1, start_index=start, end_index=start + 1,
+            chunk_index="source", telemetry_data=[{"speed": 100}],
+        )
+
+    source = tmp_path / "source.json"
+    left, right, added = segment("left", 0), segment("right", 1), segment("added", 2)
+    source.write_text(json.dumps([left.to_dict(), right.to_dict()]))
+    store = JsonTelemetryStore(tmp_path / "store")
+    store.register_path("copy", tmp_path / "copy" / source.name)
+    args = dict(source_key=str(source), copy_key="copy")
+    sync_source_copy(store, **args)
+    context = shared.SourceEditContext("copy", "copy", IN_PLACE_SEGMENT_ROWS)
+    monkeypatch.setattr(shared, "get_store", lambda: store)
+    monkeypatch.setattr(shared, "st", SimpleNamespace(session_state={"annotation_source_edit": context}))
+    shared.save_annotations("source", [right, added], "copy", silent=True)
+
+    right.notes = "Updated upstream"
+    source.write_text(json.dumps([left.to_dict(), right.to_dict()]))
+    sync_source_copy(store, **args)
+    rows = store.get_document("copy", "source")
+    assert [row["id"] for row in rows] == ["right", "added"]
+    assert rows[0]["notes"] == "Updated upstream"
+    shared.save_annotations("source", [], "copy", silent=True)
+    sync_source_copy(store, **args)
+    assert store.get_document("copy", "source") == []
+
+
 def test_component_can_define_rows_for_another_json_shape(tmp_path):
     from training.pipelines.manifest.source_copy import mark_source_edit
     from training.pipelines.manifest.source_row_policy import SourceRowPolicy
@@ -172,6 +202,7 @@ def test_output_configuration_is_on_pipeline_card(monkeypatch, tmp_path):
     registry.save(pipeline)
 
     app = AppTest.from_file(str(ui / "segment_annotation_app.py"), default_timeout=20)
+    app.session_state["workflow_panel"] = "list"
     app.query_params["pipeline"] = pipeline.id
     app.run()
     assert not app.exception

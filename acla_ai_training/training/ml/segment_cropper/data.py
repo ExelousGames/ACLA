@@ -10,6 +10,7 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 from app.ml.segment_cropper.data import prepare_feature_frame
+from training.pipelines.manifest.dataset_structure import complete_session_data
 
 
 @dataclass(frozen=True)
@@ -28,18 +29,7 @@ class CropperSequence:
 
 def parse_session_document(document: Any, session_id: Any) -> CropperSession:
     """Validate the cropper's single-dataset, complete-session contract."""
-    if not isinstance(document, dict):
-        raise ValueError("segment_cropper session document must be an object")
-    telemetry = document.get("telemetry_data")
-    annotations = document.get("annotations")
-    if not isinstance(telemetry, list) or not all(
-        isinstance(row, dict) for row in telemetry
-    ):
-        raise ValueError("segment_cropper session telemetry_data must be a list of rows")
-    if not telemetry:
-        raise ValueError("segment_cropper session telemetry_data must not be empty")
-    if not isinstance(annotations, list):
-        raise ValueError("segment_cropper session annotations must be a list")
+    telemetry, annotations = complete_session_data(document)
 
     valid_ranges: list[tuple[int, int]] = []
     for annotation in annotations:
