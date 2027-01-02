@@ -1,0 +1,46 @@
+<div class="editor">
+  <header>
+    <div class="brand" aria-label="ACLA">
+      <svg viewBox="0 0 40 28" fill="currentColor"><path d="M0 25 13 3h7L7 25zm11 0L24 3h7l9 22h-8L26.8 12 19 25z"/></svg>
+      <b>ACLA</b>
+    </div>
+    <span class="divider"></span>
+    <button id="pipelines" title="Manage pipelines and backups" data-panel="manager">
+      <span class="crumb">Pipelines</span><i class="crumb" data-icon="right"></i>
+      <strong id="name"></strong><i data-icon="down"></i>
+    </button>
+    <span class="spacer"></span>
+    <span class="saved" role="status"><i data-icon="cloud"></i><span>Autosave</span></span>
+    <span class="divider secondary"></span>
+    <button id="add" aria-expanded="false"><i data-icon="plus"></i>Add node</button>
+    <div class="popup" id="addMenu" hidden>
+      <button data-panel="dataset"><i data-icon="database"></i>Dataset</button>
+      <button data-panel="copy"><i data-icon="copy"></i>Dataset Copy</button>
+      <button data-panel="annotation"><i data-icon="pen"></i>Annotation</button>
+      <button data-panel="training"><i data-icon="cpu"></i>Training</button>
+    </div>
+  </header>
+  <main tabindex="0" aria-label="Workflow canvas">
+    <div id="world">
+      <svg id="wires" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"></svg>
+      <div id="cards"></div>
+    </div>
+    <div class="controls tools">
+      <button id="select" title="Select and move nodes" aria-pressed="true"><i data-icon="cursor"></i></button>
+      <button id="hand" title="Pan canvas" aria-pressed="false"><i data-icon="hand"></i></button>
+      <span class="divider"></span>
+      <button id="arrange" title="Auto-arrange nodes"><i data-icon="arrange"></i></button>
+      <button data-panel="list" title="Node list and settings"><i data-icon="list"></i></button>
+    </div>
+    <div class="controls zoom">
+      <button id="minus" title="Zoom out"><i data-icon="minus"></i></button>
+      <button id="scale" title="Reset to 100%">100%</button>
+      <button id="plus" title="Zoom in"><i data-icon="plus"></i></button>
+      <span class="divider"></span>
+      <button id="fit" title="Fit workflow to screen"><i data-icon="fit"></i></button>
+    </div>
+    <div id="hint" role="status"></div>
+    <button id="disconnect" hidden><i data-icon="unlink"></i>Disconnect</button>
+    <svg id="map" viewBox="0 0 180 106" aria-label="Workflow minimap"></svg>
+  </main>
+</div>

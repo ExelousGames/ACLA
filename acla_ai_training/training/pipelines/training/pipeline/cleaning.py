@@ -212,7 +212,6 @@ async def process_lap_sessions_efficiently(
     session_data_cache_key: str,
     *,
     telemetry_store,
-    top_lap_reference_feature_names: List[str],
     processed_sessions_cache_key: str,
     telemetry_time_gap_ms: int = 100,
     protected_session_ids: Optional[Iterable[Any]] = None,
@@ -252,7 +251,6 @@ async def process_lap_sessions_efficiently(
                 process_single_session,
                 records,
                 session_id,
-                top_lap_reference_feature_names,
                 telemetry_time_gap_ms,
             )))
             if len(pending) >= max_workers:
@@ -276,10 +274,9 @@ async def process_lap_sessions_efficiently(
 def process_single_session(
     records: List[Dict[str, Any]],
     session_id: str,
-    features: List[str],
     telemetry_time_gap_ms: int,
 ) -> Tuple[List[Dict[str, Any]], Optional[Exception], str]:
-    """Clean a session in a worker without selecting or enriching laps."""
+    """Clean and resample all telemetry columns, leaving feature selection to training."""
     print(f"[DEBUG] Cleaning session {session_id} ({len(records)} records)")
 
     try:
@@ -292,7 +289,7 @@ def process_single_session(
 
         game = _resolve_game(None, telemetry_df.iloc[0].to_dict())
         processor = FeatureProcessor(telemetry_df)
-        processed_df = processor.general_cleaning_for_analysis()
+        processed_df = processor.general_cleaning_for_analysis(keep_car_arrays=True)
         processed_df = _clean_position_anomalies(
             processed_df,
             context=f"session {session_id}",
@@ -311,14 +308,8 @@ def process_single_session(
         if stripped_session_df.empty:
             return [], None, session_id
 
-        filtered_session_df = processor.filter_features_by_list(stripped_session_df, features)
-        filtered_session_df = filtered_session_df.reset_index(drop=True)
-
-        if filtered_session_df.empty:
-            return [], None, session_id
-
-        filtered_session_df["game_recorded_from"] = game
-        return filtered_session_df.to_dict("records"), None, session_id
+        stripped_session_df["game_recorded_from"] = game
+        return stripped_session_df.to_dict("records"), None, session_id
 
     except Exception as e:
         return [], e, session_id

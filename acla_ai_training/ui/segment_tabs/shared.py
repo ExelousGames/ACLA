@@ -316,7 +316,9 @@ def save_annotations(session_id: str, annotations: List[AnnotatedSegment], annot
                 store, context.copy_key, session_id, before=before, after=_json_value(data_to_save),
                 row_policy=context.row_policy,
             )
-            _write_annotations(store, annotation_key, session_id, data_to_save)
+            # An empty in-place edit must remain distinguishable from a copy that hasn't run.
+            _write_annotations(store, annotation_key, session_id, data_to_save,
+                               keep_empty=annotation_key == context.copy_key)
     else:
         _write_annotations(store, annotation_key, session_id, data_to_save)
 
@@ -327,8 +329,8 @@ def save_annotations(session_id: str, annotations: List[AnnotatedSegment], annot
             st.success(f"All annotations deleted for session {session_id}.")
 
 
-def _write_annotations(store, annotation_key, session_id, data) -> None:
-    if data:
+def _write_annotations(store, annotation_key, session_id, data, *, keep_empty=False) -> None:
+    if data or keep_empty:
         if not store.save_document(annotation_key, session_id, data):
             raise OSError(f"Could not save annotations for {session_id!r}")
     elif not store.delete_document(annotation_key, session_id):

@@ -12,10 +12,10 @@ import argparse
 from dataclasses import dataclass, field
 from typing import Any
 
+from training.pipelines.manifest.models import register_annotation_copies, register_annotation_outputs
 from training.pipelines.manifest.registry import list_pipelines, load
 from training.pipelines.manifest.source_copy import (
     SourceCopySummary,
-    source_copy_key,
     sync_source_copy,
 )
 from training.storage import get_shared_telemetry_store
@@ -54,11 +54,11 @@ def migrate_source_copies(store: Any, *, dry_run: bool = False) -> MigrationSumm
         pipeline = load(pipeline_id)
         if pipeline is None:
             continue
-        for node in pipeline.annotations:
-            if not node.output_key or pipeline.source_copy_owner(node) is not node:
-                continue
+        register_annotation_outputs(pipeline, store)
+        register_annotation_copies(pipeline, store)
+        for node in pipeline.copies:
             source_key = pipeline.resolve_source_key(node.source_ref)
-            copy_key = source_copy_key(node.output_key)
+            copy_key = node.output_key
             item = MigratedNode(
                 pipeline_id=pipeline.id,
                 node_id=node.id,
@@ -69,9 +69,6 @@ def migrate_source_copies(store: Any, *, dry_run: bool = False) -> MigrationSumm
             if not source_key:
                 item.skipped_reason = "source does not resolve"
                 continue
-            if hasattr(store, "register_directory"):
-                store.register_directory(node.output_key, node.output_dir)
-                store.register_directory(copy_key, node.output_dir)
             if not store.has_cached_data(source_key):
                 item.skipped_reason = "source has no cached data"
                 continue
@@ -85,7 +82,7 @@ def migrate_source_copies(store: Any, *, dry_run: bool = False) -> MigrationSumm
                 store,
                 source_key=source_key,
                 copy_key=copy_key,
-                output_key=pipeline.effective_output_key(node),
+                output_key=node.legacy_output_key,
                 protection_reference=node.protection_reference,
             )
     return summary

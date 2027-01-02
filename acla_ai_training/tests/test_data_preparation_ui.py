@@ -44,9 +44,9 @@ def preparation_app(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("available,disabled", [
-    ([], [False, True, True]),
-    (["cleaned"], [False, False, True]),
-    (["cleaned", "top"], [False, False, False]),
+    ([], [False, True, True, False]),
+    (["cleaned"], [False, False, True, False]),
+    (["cleaned", "top"], [False, False, False, False]),
 ])
 def test_preparation_cards_follow_cache_prerequisites(preparation_app, available, disabled):
     cfg = TrainingPipelineConfig()
@@ -55,7 +55,7 @@ def test_preparation_cards_follow_cache_prerequisites(preparation_app, available
     preparation_app.run()
     assert not preparation_app.exception
     assert [heading.value for heading in preparation_app.subheader] == [
-        "1. Data Cleanup", "2. Select Top Laps", "3. Add Expert Features",
+        "1. Data Cleanup", "2. Select Top Laps", "3. Add Expert Features", "Prepare data",
     ]
     assert [button.disabled for button in preparation_app.button] == disabled
     assert sum("ready · 2 files" in caption.value for caption in preparation_app.caption) == len(available)
@@ -65,6 +65,7 @@ def test_preparation_cards_follow_cache_prerequisites(preparation_app, available
     (0, "prepare_data", "cleanup"),
     (1, "select_top_laps", "top_laps"),
     (2, "add_expert_features", "enrich"),
+    (3, "prepare_all", "all"),
 ])
 @pytest.mark.parametrize("workers", [1, 3])
 def test_preparation_buttons_run_only_the_selected_stage(
@@ -86,12 +87,13 @@ def test_preparation_buttons_run_only_the_selected_stage(
     ])
 
 
-def test_running_stage_disables_other_preparation_actions(monkeypatch, preparation_app):
+@pytest.mark.parametrize("running", ["select_top_laps", "prepare_all"])
+def test_running_stage_disables_other_preparation_actions(monkeypatch, preparation_app, running):
     cfg = TrainingPipelineConfig()
     _populate_workspace(
         preparation_app.session_state["store_dir"], (cfg.processed_session_data_cache_key, cfg.top_laps_cache_key),
     )
-    monkeypatch.setattr(pipeline_view, "read_marker", lambda job: {"pid": 123} if job == "select_top_laps" else None)
+    monkeypatch.setattr(pipeline_view, "read_marker", lambda job: {"pid": 123} if job == running else None)
     monkeypatch.setattr(pipeline_view, "pid_alive", lambda pid: True)
     preparation_app.run()
     assert not preparation_app.exception
@@ -118,18 +120,18 @@ def test_workspace_selection_uses_only_its_datasets(preparation_app, tmp_path):
         preparation_app.session_state["store_dir"], (cfg.processed_session_data_cache_key, cfg.top_laps_cache_key),
     )
     preparation_app.run()
-    assert [button.disabled for button in preparation_app.button] == [False, False, False]
+    assert [button.disabled for button in preparation_app.button] == [False, False, False, False]
 
     workspace = tmp_path / "my workspace"
     preparation_app.text_input[0].set_value(str(workspace)).run()
     assert not preparation_app.exception
     assert preparation_app.text_input[0].label == "Workspace folder"
     assert not preparation_app.radio
-    assert [button.disabled for button in preparation_app.button] == [False, True, True]
+    assert [button.disabled for button in preparation_app.button] == [False, True, True, False]
 
     _populate_workspace(workspace, (cfg.processed_session_data_cache_key, cfg.enriched_sessions_cache_key))
     preparation_app.run()
-    assert [button.disabled for button in preparation_app.button] == [False, False, True]
+    assert [button.disabled for button in preparation_app.button] == [False, False, True, False]
     assert preparation_app.session_state["workspace_sources"] == [
         str(workspace / cfg.processed_session_data_cache_key),
         str(workspace / cfg.enriched_sessions_cache_key),

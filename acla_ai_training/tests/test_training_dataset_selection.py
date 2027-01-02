@@ -96,3 +96,25 @@ def test_pipeline_creation_does_not_require_a_default_dataset(monkeypatch, tmp_p
     assert pipeline.annotations == []
     assert pipeline.trainings == []
     assert registry.load(pipeline.id).to_dict() == pipeline.to_dict()
+
+
+@pytest.mark.asyncio
+async def test_transformer_reads_wrapped_segment_data_without_overwriting_the_source(tmp_path, monkeypatch):
+    from training.pipelines.training.config import TrainingPipelineConfig
+    from training.pipelines.training.pipeline import training
+    from training.storage import JsonTelemetryStore
+
+    cfg = TrainingPipelineConfig()
+    store = JsonTelemetryStore(tmp_path)
+    segment = {"labels": ["EA"], "telemetry_data": [{"speed": 100}]}
+    store.save_document("source", "drive", {"data": [segment]})
+    train = AsyncMock(return_value={"success": False, "error": "stop after filtering"})
+    monkeypatch.setattr(training, "prepare_and_train_coach_transformer_model", train)
+    await training.run_transformer_guidance_training("source", telemetry_store=store, config=cfg)
+    train.assert_awaited_once()
+    assert store.get_document(cfg.training_segments_cache_key, "drive") == [segment]
+
+    source_path = store.document_path(cfg.training_segments_cache_key, "drive")
+    result = await training.run_transformer_guidance_training(str(source_path), telemetry_store=store, config=cfg)
+    assert "separate output" in result["error"]
+    assert store.get_document(cfg.training_segments_cache_key, "drive") == [segment]

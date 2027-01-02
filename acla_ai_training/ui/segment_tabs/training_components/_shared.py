@@ -32,5 +32,5 @@ def show_input_location(label: str, value: str | None) -> None:
     else:
         st.warning(
             f"No {label.lower()} configured — set it from the Pipeline view "
-            "by picking an annotation output on this training node."
+            "by connecting a compatible dataset to this training node."
         )

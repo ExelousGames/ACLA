@@ -58,9 +58,6 @@ async def main() -> int:
             telemetry_store=telemetry_store,
             config=service.pipeline_config,
             backend_service=service.backend_service,
-            top_lap_reference_feature_names=(
-                service._top_lap_reference_feature_names
-            ),
             stage=args.stage,
             max_workers=args.workers,
         )

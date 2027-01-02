@@ -1,8 +1,10 @@
 import streamlit as st
 import time
 import pandas as pd
-import copy
 
+from .parent_labels import (
+    format_parent_session, parent_label_summaries, render_parent_label_propagation,
+)
 from .shared import (
     load_session_data, load_annotations, save_annotations,
     get_available_sessions, load_session_segments,
@@ -10,25 +12,56 @@ from .shared import (
     LABEL_CATEGORIES
 )
 
-def render_rule_based_annotation(df, selected_annotation_key):
-    """
-    Renders the Rule-Based Annotation section.
-    Allows user to select a feature, a value, and a label.
-    If any point in the segment matches the feature value, the label is applied.
-    """
-    st.header("Rule-Based Annotation")
-    st.write("Automatically apply a label to segments where a selected feature matches a specific value.")
-    
-    # Ensure annotations exist
-    if not st.session_state.get("current_annotations"):
-        st.info("No segments available to process.")
+
+def render_batch_label_change(_annotation_key, dataset_key, available_sessions):
+    """Edit saved segment labels in the selected input dataset."""
+    # Other batch pages must reload their cached annotations after in-place edits.
+    st.session_state.pop("last_annotation_key", None)
+    st.session_state.pop("batch_subseg_loaded_state_key", None)
+    st.header("Batch Label Change")
+    actions = {
+        "batch_bulk_label": "Remove label",
+        "batch_rule_based": "Apply rule",
+        "parent_labels": "Propagate parent labels",
+    }
+    action = st.radio(
+        "Operation", list(actions), format_func=actions.get,
+        horizontal=True, key="batch_label_action",
+    )
+    summaries = (
+        parent_label_summaries(dataset_key, available_sessions)
+        if action == "parent_labels" else {}
+    )
+    session_id = st.selectbox(
+        "Session", available_sessions, key="batch_label_session",
+        format_func=lambda value: format_parent_session(summaries[value]) if value in summaries else value,
+    )
+    snapshot = st.session_state.get("last_rule_snapshot")
+    if action != "batch_rule_based" or (snapshot and snapshot[0] != (dataset_key, session_id)):
+        st.session_state.pop("last_rule_snapshot", None)
+
+    annotations = load_session_segments(dataset_key, session_id)
+    if not annotations:
+        st.warning("Choose a session with saved segments to change labels.")
         return
 
+    if action == "parent_labels":
+        render_parent_label_propagation(dataset_key, session_id, annotations, summaries)
+    elif action == "batch_bulk_label":
+        render_bulk_label_utils(annotations, dataset_key, session_id)
+    else:
+        df = load_session_data(dataset_key, session_id)
+        if df.empty:
+            st.warning("Applying a rule requires telemetry data in the selected session.")
+            return
+        render_rule_based_annotation(df, annotations, dataset_key, session_id)
+        _render_rule_session_data_table(df, session_id, dataset_key, available_sessions)
+
+
+def render_rule_based_annotation(df, annotations, dataset_key, session_id):
+    st.caption("Apply a label to every segment where a feature matches the selected value.")
+
     # 1. Select Feature
-    if df.empty:
-        st.warning("Dataframe is empty.")
-        return
-        
     features = sorted(df.columns.tolist())
     selected_feature = st.selectbox("Select Feature", features, key="rule_feature_select")
     
@@ -97,22 +130,15 @@ def render_rule_based_annotation(df, selected_annotation_key):
         apply_clicked = st.button("Apply Rule", key="rule_apply_btn")
     
     with col_rule_2:
-        if st.session_state.get("last_rule_snapshot"):
-            if st.button("Undo Last Change", key="rule_undo_btn"):
-                st.session_state.current_annotations = st.session_state.last_rule_snapshot
-                st.session_state.last_rule_snapshot = None # Clear after undo
-                st.success("Reverted last rule application.")
-                
-                # Persist reversion
-                if "last_session_id" in st.session_state and "last_annotation_key" in st.session_state:
-                    save_annotations(
-                        st.session_state.last_session_id,
-                        st.session_state.current_annotations,
-                        st.session_state.last_annotation_key,
-                        silent=False
-                    )
-                time.sleep(1)
-                st.rerun()
+        snapshot = st.session_state.get("last_rule_snapshot")
+        if snapshot and st.button("Undo Last Change", key="rule_undo_btn"):
+            _, label_id, updated_ids = snapshot
+            for ann in annotations:
+                if ann.id in updated_ids and label_id in ann.labels:
+                    ann.labels.remove(label_id)
+            save_annotations(session_id, annotations, dataset_key)
+            del st.session_state.last_rule_snapshot
+            st.rerun()
 
     if apply_clicked:
         if target_value_str == "":
@@ -135,20 +161,15 @@ def render_rule_based_annotation(df, selected_annotation_key):
 
         selected_label_id = LABEL_NAME_TO_ID[selected_label_name]
         
-        # Save snapshot for undo
-        st.session_state.last_rule_snapshot = copy.deepcopy(st.session_state.current_annotations)
-        
-        count_updated = 0
+        updated_ids = set()
         count_matching_value = 0
-        total_segments = len(st.session_state.current_annotations)
+        total_segments = len(annotations)
         progress_bar = st.progress(0)
         
-        for i, ann in enumerate(st.session_state.current_annotations):
+        for i, ann in enumerate(annotations):
             # Check bounds
-            start = ann.start_index if ann.start_index is not None else 0
-            end = ann.end_index if ann.end_index is not None else len(df)
-            
-            if start < 0 or end > len(df) or start >= end:
+            start, end = ann.start_index, ann.end_index
+            if start is None or end is None or start < 0 or end > len(df) or start >= end:
                 continue
                 
             segment_data = df.iloc[start:end]
@@ -167,122 +188,22 @@ def render_rule_based_annotation(df, selected_annotation_key):
                     current_labels = set(ann.labels)
                     if selected_label_id not in current_labels:
                         ann.labels.append(selected_label_id)
-                        count_updated += 1
+                        updated_ids.add(ann.id)
             except Exception:
                 continue
             
             progress_bar.progress((i + 1) / total_segments)
             
-        if count_updated > 0:
-            st.success(f"Updated {count_updated} segments with label '{selected_label_name}'.")
-            # Save functionality
-            if "last_session_id" in st.session_state and "last_annotation_key" in st.session_state:
-                save_annotations(
-                    st.session_state.last_session_id,
-                    st.session_state.current_annotations,
-                    st.session_state.last_annotation_key,
-                    silent=False
-                )
-                time.sleep(1) # Give time for user to see success
-                st.rerun()
+        if updated_ids:
+            st.success(f"Updated {len(updated_ids)} segments with label '{selected_label_name}'.")
+            save_annotations(session_id, annotations, dataset_key)
+            st.session_state.last_rule_snapshot = ((dataset_key, session_id), selected_label_id, updated_ids)
+            time.sleep(1)
+            st.rerun()
         elif count_matching_value > 0:
             st.warning(f"Found {count_matching_value} matching segments, but they already have the label '{selected_label_name}'.")
         else:
             st.info(f"No segments matched the value '{target_value_str}' for feature '{selected_feature}'.")
-
-    _render_parent_label_propagation(selected_annotation_key)
-
-
-def _render_parent_label_propagation(selected_annotation_key):
-    """Add each parent's labels to its direct children using ``parent_id``."""
-    st.markdown("---")
-    st.subheader("Add Parent Labels to Children")
-    st.caption("Matches each child segment to its parent by parent_id and appends any missing parent labels.")
-
-    annotations = st.session_state.get("current_annotations") or []
-    if not annotations:
-        st.info("No segments available.")
-        return
-
-    parents_by_id = {
-        getattr(ann, "id", None): ann
-        for ann in annotations
-        if getattr(ann, "id", None)
-    }
-    children_with_parent = [
-        ann for ann in annotations
-        if getattr(ann, "parent_id", None)
-    ]
-    eligible_children = [
-        child for child in children_with_parent
-        if getattr(child, "parent_id", None) in parents_by_id
-        and _missing_parent_labels(child, parents_by_id)
-    ]
-    missing_parents = sum(
-        1 for child in children_with_parent
-        if getattr(child, "parent_id", None) not in parents_by_id
-    )
-
-    st.caption(
-        f"{len(children_with_parent)} child segment(s), "
-        f"{len(eligible_children)} need parent labels."
-    )
-    if missing_parents:
-        st.caption(f"{missing_parents} child segment(s) reference a missing parent.")
-
-    apply_clicked = st.button(
-        "Add Parent Labels to Children",
-        key="rule_parent_labels_apply_btn",
-        disabled=not eligible_children,
-    )
-    if not apply_clicked:
-        return
-
-    st.session_state.last_rule_snapshot = copy.deepcopy(annotations)
-
-    children_updated = 0
-    labels_added = 0
-    for child in children_with_parent:
-        added_for_child = _missing_parent_labels(child, parents_by_id)
-        if not added_for_child:
-            continue
-
-        child.labels = list(getattr(child, "labels", []) or []) + added_for_child
-        children_updated += 1
-        labels_added += len(added_for_child)
-
-    if children_updated == 0:
-        st.info("All children already include their parent labels.")
-        return
-
-    st.success(
-        f"Added {labels_added} parent label(s) to {children_updated} child segment(s)."
-    )
-    if "last_session_id" in st.session_state and "last_annotation_key" in st.session_state:
-        save_annotations(
-            st.session_state.last_session_id,
-            st.session_state.current_annotations,
-            selected_annotation_key,
-            silent=False,
-        )
-        time.sleep(1)
-        st.rerun()
-
-
-def _missing_parent_labels(child, parents_by_id):
-    parent = parents_by_id.get(getattr(child, "parent_id", None))
-    if parent is None:
-        return []
-
-    child_labels = list(getattr(child, "labels", []) or [])
-    child_label_set = set(child_labels)
-    missing_labels = []
-    for label in getattr(parent, "labels", []) or []:
-        if label in child_label_set:
-            continue
-        missing_labels.append(label)
-        child_label_set.add(label)
-    return missing_labels
 
 
 def _render_rule_session_data_table(
@@ -329,19 +250,7 @@ def _render_rule_session_data_table(
     st.dataframe(table_df, hide_index=False, width="stretch", height=420)
 
 
-def render_bulk_label_utils(selected_annotation_key):
-    """
-    Renders bulk utilities like removing a specific label from all segments.
-    """
-    st.header("Bulk Label Management")
-    st.write("Perform operations on all segments in the current session.")
-    
-    # Ensure current annotations exist
-    if not st.session_state.get("current_annotations"):
-        st.info("No segments available.")
-        return
-
-    # --- Remove Specific Label ---
+def render_bulk_label_utils(annotations, dataset_key, session_id):
     st.subheader("Remove Label from All Segments")
     st.caption("Select a label to remove from every segment where it exists.")
     
@@ -359,7 +268,7 @@ def render_bulk_label_utils(selected_annotation_key):
         selected_label_id = LABEL_NAME_TO_ID[selected_label_name]
         count_removed = 0
         
-        for ann in st.session_state.current_annotations:
+        for ann in annotations:
             if selected_label_id in ann.labels:
                 # Remove all instances of the label (just in case of duplicates)
                 ann.labels = [lid for lid in ann.labels if lid != selected_label_id]
@@ -367,16 +276,9 @@ def render_bulk_label_utils(selected_annotation_key):
         
         if count_removed > 0:
             st.success(f"Removed label '{selected_label_name}' from {count_removed} segments.")
-            # Save functionality
-            if "last_session_id" in st.session_state and "last_annotation_key" in st.session_state:
-                save_annotations(
-                    st.session_state.last_session_id,
-                    st.session_state.current_annotations,
-                    st.session_state.last_annotation_key,
-                    silent=False
-                )
-                time.sleep(1) # Give time for user to see success
-                st.rerun()
+            save_annotations(session_id, annotations, dataset_key)
+            time.sleep(1)
+            st.rerun()
         else:
             st.info(f"Label '{selected_label_name}' was not found in any segment.")
 
@@ -501,10 +403,8 @@ def _load_batch_session(
     selected_annotation_key,
     selected_session_key,
     available_sessions,
-    *,
-    seed_from_source_segments=False,
 ):
-    """Shared session selector + dataframe load for every batch page.
+    """Shared session selector + dataframe load for classifier and lap annotation.
 
     Returns ``(df, session_id)`` or ``(None, None)`` if the page should
     short-circuit (no data / nothing selected).
@@ -539,12 +439,7 @@ def _load_batch_session(
             st.session_state.last_session_id != session_id or
             "last_annotation_key" not in st.session_state or
             st.session_state.last_annotation_key != selected_annotation_key):
-            saved_annotations = load_annotations(session_id, selected_annotation_key)
-            if seed_from_source_segments and not saved_annotations:
-                source_segments = load_session_segments(selected_session_key, session_id)
-                st.session_state.current_annotations = copy.deepcopy(source_segments)
-            else:
-                st.session_state.current_annotations = saved_annotations
+            st.session_state.current_annotations = load_annotations(session_id, selected_annotation_key)
             st.session_state.last_session_id = session_id
             st.session_state.last_annotation_key = selected_annotation_key
 
@@ -557,28 +452,6 @@ def _load_batch_session(
         st.markdown(f"**Track:** {track_name}")
 
     return df, session_id
-
-
-def render_batch_bulk_label(selected_annotation_key, selected_session_key, available_sessions):
-    df, session_id = _load_batch_session(
-        selected_annotation_key, selected_session_key, available_sessions,
-    )
-    if df is None:
-        return
-    render_bulk_label_utils(selected_annotation_key)
-
-
-def render_batch_rule_based(selected_annotation_key, selected_session_key, available_sessions):
-    df, session_id = _load_batch_session(
-        selected_annotation_key, selected_session_key, available_sessions,
-        seed_from_source_segments=True,
-    )
-    if df is None:
-        return
-    render_rule_based_annotation(df, selected_annotation_key)
-    _render_rule_session_data_table(
-        df, session_id, selected_session_key, available_sessions,
-    )
 
 
 def render_batch_classifier(selected_annotation_key, selected_session_key, available_sessions):

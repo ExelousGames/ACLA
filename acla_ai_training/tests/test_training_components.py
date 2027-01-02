@@ -138,8 +138,15 @@ def test_unknown_pipeline_training_node_can_be_deleted(monkeypatch):
     streamlit.rerun.assert_called_once_with()
 
 
-def test_pipeline_training_dispatch_passes_node_and_resolved_input(monkeypatch):
+def test_pipeline_training_dispatch_passes_node_and_resolved_input(monkeypatch, tmp_path):
     import segment_annotation_app as shell
+    from training.storage import JsonTelemetryStore
+
+    store = JsonTelemetryStore(tmp_path)
+    store.save_document("resolved-labels", "session", [{
+        "labels": ["MSP"], "start_index": 0, "end_index": 1, "telemetry_data": [{"speed": 100}],
+    }])
+    monkeypatch.setattr(shell, "get_store", lambda: store)
 
     node = TrainingNode(
         id="classifier-round-1",
@@ -165,8 +172,13 @@ def test_pipeline_training_dispatch_passes_node_and_resolved_input(monkeypatch):
     )
 
 
-def test_deep_link_and_view_only_training_dispatch(monkeypatch):
+def test_deep_link_and_view_only_training_dispatch(monkeypatch, tmp_path):
     import segment_annotation_app as shell
+    from training.storage import JsonTelemetryStore
+
+    store = JsonTelemetryStore(tmp_path)
+    store.save_document("resolved-laps", "session", {"telemetry_data": [{"speed": 100}], "annotations": []})
+    monkeypatch.setattr(shell, "get_store", lambda: store)
 
     node = TrainingNode(id="cropper", kind="segment_cropper", input_ref="laps")
     pipeline = SimpleNamespace(

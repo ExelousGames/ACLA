@@ -21,7 +21,7 @@ from app.ml.segment_cropper.decoding import (
     decode_probabilities,
 )
 from app.ml.segment_cropper.model import BoundaryTCN
-from app.shared.segment_classifier_features import SEGMENT_CLASSIFIER_FEATURES
+from app.shared.segment_classifier_features import SEGMENT_CROPPER_FEATURES
 
 
 LOGGER = logging.getLogger(__name__)
@@ -48,7 +48,7 @@ class SegmentCropperService:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.model: Optional[BoundaryTCN] = None
         self.scaler: Optional[StandardScaler] = None
-        self.feature_names = list(SEGMENT_CLASSIFIER_FEATURES)
+        self.feature_names = list(SEGMENT_CROPPER_FEATURES)
         self.hidden_dim = DEFAULT_HIDDEN_DIM
         self.dilations = DEFAULT_DILATIONS
         self.dropout = DEFAULT_DROPOUT
@@ -85,7 +85,7 @@ class SegmentCropperService:
     def _validate_contract(self, contract: Any) -> None:
         if not isinstance(contract, dict) or contract.get("format") != MODEL_FORMAT:
             raise ValueError(f"segment_cropper contract must use {MODEL_FORMAT}")
-        expected_features = list(SEGMENT_CLASSIFIER_FEATURES)
+        expected_features = list(SEGMENT_CROPPER_FEATURES)
         if contract.get("raw_features") != expected_features:
             raise ValueError("segment_cropper raw feature contract does not match runtime features")
         expected_derived = [

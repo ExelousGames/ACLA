@@ -319,12 +319,8 @@ class JsonTelemetryStore:
 
 @lru_cache(maxsize=1)
 def get_shared_telemetry_store() -> JsonTelemetryStore:
-    from training.pipelines.manifest import registry
-    from training.pipelines.manifest.models import register_annotation_outputs
+    from training.pipelines.manifest.registry import register_pipeline_locations
 
     store = JsonTelemetryStore()
-    for pipeline_id in registry.list_pipelines():
-        pipeline = registry.load(pipeline_id)
-        if pipeline is not None:
-            register_annotation_outputs(pipeline, store)
+    register_pipeline_locations(store)
     return store

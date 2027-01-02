@@ -231,6 +231,7 @@ def test_calibration_prioritizes_precision_at_target_recall_and_falls_back(monke
 def test_artifact_round_trip_and_feature_contract_validation(tmp_path):
     service = SegmentCropperService(tmp_path / "source")
     feature_count = len(service.derived_feature_names)
+    assert feature_count == 36
     service.model = BoundaryTCN(feature_count)
     service.scaler = StandardScaler().fit(np.zeros((2, feature_count)))
     service.class_weights = {"start": 2.0, "end": 2.0, "inside": 1.5}

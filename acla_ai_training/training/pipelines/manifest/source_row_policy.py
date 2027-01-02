@@ -96,5 +96,13 @@ def _segment_effects(source_rows, before, after):
     return changed
 
 
+def _in_place_effects(_source_rows, before, after):
+    # New and removed segments also need markers when the editor writes to the copy itself.
+    old = {_segment_id(row, i): row for i, row in enumerate(before)}
+    new = {_segment_id(row, i): row for i, row in enumerate(after)}
+    return {key for key in old.keys() | new.keys() if old.get(key) != new.get(key)}
+
+
 TELEMETRY_SAMPLE_ROWS = SourceRowPolicy(_rows, _with_rows, _position, _sample_effects)
 ANNOTATED_SEGMENT_ROWS = SourceRowPolicy(_rows, _with_rows, _segment_id, _segment_effects, True)
+IN_PLACE_SEGMENT_ROWS = SourceRowPolicy(_rows, _with_rows, _segment_id, _in_place_effects)

@@ -823,8 +823,8 @@ class FeatureProcessor:
             }
         }
     
-    def general_cleaning_for_analysis(self) -> pd.DataFrame:
-        """Prepare the DataFrame for AI analysis by cleaning and preprocessing"""
+    def general_cleaning_for_analysis(self, *, keep_car_arrays: bool = False) -> pd.DataFrame:
+        """Clean telemetry, optionally keeping raw car arrays alongside derived positions."""
         
         processed_df = self.df.copy()
         
@@ -834,24 +834,13 @@ class FeatureProcessor:
         
         # Handle complex nested structures from AC Competizione telemetry
         processed_df = self._handle_complex_fields(processed_df)
+        if not keep_car_arrays:
+            processed_df.drop(columns=['Graphics_car_coordinates', 'Graphics_car_id'], errors='ignore', inplace=True)
 
         # Handle missing values
         pd.set_option('future.no_silent_downcasting', True)
         numeric_columns = processed_df.select_dtypes(include=['number']).columns
         processed_df[numeric_columns] = processed_df[numeric_columns].fillna(0).infer_objects(copy=False)
-
-        # Convert string boolean values to actual booleans
-        boolean_features = [col for col in processed_df.columns if
-                          isinstance(col, str) and any(keyword in col.lower() for keyword in ['on', 'enabled', 'valid', 'running', 'controlled'])]
-
-        pd.set_option('future.no_silent_downcasting', True)
-        for col in boolean_features:
-            if col in processed_df.columns:
-                if processed_df[col].dtype == 'object':
-                    processed_df[col] = processed_df[col].map({
-                        'True': True, 'False': False, 'true': True, 'false': False,
-                        '1': True, '0': False, 1: True, 0: False
-                    }).fillna(False).infer_objects(copy=False)
 
         # Round float columns to six decimal places
         float_columns = processed_df.select_dtypes(include=['float']).columns
@@ -925,8 +914,8 @@ class FeatureProcessor:
         """Flatten Graphics_car_coordinates and clean other complex fields.
 
         Returns a new DataFrame with Graphics_player_pos_{x,y,z} and
-        Car_{1..MAX_CARS}_pos_{x,y,z} columns appended (empty slots = 0.0)
-        and the raw Graphics_car_coordinates column removed. Also handles
+        Car_{1..MAX_CARS}_pos_{x,y,z} columns appended (empty slots = 0.0).
+        Also handles
         Graphics_car_id (→ active-car count), time-string fields, and
         boolean field coercion.
 
@@ -938,9 +927,7 @@ class FeatureProcessor:
         # columns + Graphics_player_pos_{x,y,z}. Build as numpy arrays and concat once.
         if 'Graphics_car_coordinates' in df.columns:
             n = len(df)
-            if n == 0:
-                df = df.drop(columns=['Graphics_car_coordinates'])
-            else:
+            if n:
                 try:
                     player_x = np.zeros(n, dtype=float)
                     player_y = np.zeros(n, dtype=float)
@@ -1010,13 +997,11 @@ class FeatureProcessor:
                         new_cols[f"Car_{slot + 1}_pos_z"] = car_z[:, slot]
 
                     new_df = pd.DataFrame(new_cols, index=df.index)
-                    cols_to_drop = ['Graphics_car_coordinates'] + [c for c in new_cols if c in df.columns]
+                    cols_to_drop = [c for c in new_cols if c in df.columns]
                     df = pd.concat([df.drop(columns=cols_to_drop), new_df], axis=1)
 
                 except Exception as e:
                     print(f"[DEBUG] Error processing Graphics_car_coordinates: {str(e)}")
-                    if 'Graphics_car_coordinates' in df.columns:
-                        df = df.drop(columns=['Graphics_car_coordinates'])
 
         # Handle Graphics_car_id array - convert to count of active cars
         if 'Graphics_car_id' in df.columns:
@@ -1027,15 +1012,8 @@ class FeatureProcessor:
                         # Count non-zero car IDs
                         active_cars = sum(1 for car_id in car_ids if car_id != 0)
                         df.loc[idx, 'Graphics_active_cars_count'] = active_cars
-                
-                # Remove the complex column after extraction
-                df.drop('Graphics_car_id', axis=1, inplace=True)
-
-                
             except Exception as e:
                 print(f"[DEBUG] Error processing Graphics_car_id: {str(e)}")
-                if 'Graphics_car_id' in df.columns:
-                    df.drop('Graphics_car_id', axis=1, inplace=True)
         
         # Handle string time fields - convert to numeric milliseconds
         time_string_fields = [
@@ -1280,11 +1258,16 @@ class FeatureProcessor:
                     ).to_numpy(dtype=float)
                     finite_values = np.isfinite(numeric_values)
                     if finite_values.any():
-                        sampled_columns[col] = np.interp(
+                        values = numeric_values[finite_values]
+                        # Interpolate yaw across ±π along the shorter arc.
+                        sampled = np.interp(
                             sample_times,
                             unique_times[finite_values],
-                            numeric_values[finite_values],
+                            np.unwrap(values) if col == 'Physics_heading' else values,
                         )
+                        if col == 'Physics_heading':
+                            sampled = (sampled + math.pi) % math.tau - math.pi
+                        sampled_columns[col] = sampled
                     else:
                         sampled_columns[col] = np.full(
                             len(sample_times),
