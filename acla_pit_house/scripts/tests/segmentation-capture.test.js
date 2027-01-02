@@ -35,19 +35,92 @@ function rowsMask(rows) {
     header.writeUInt32LE(data.length, 1);
     return Buffer.concat([header, deflateSync(data)]);
 }
-const nativeImage = {
-    createFromBuffer: () => ({
-        getSize: () => ({ width: 8, height: 4 }),
+
+function cameraFrame(width, height, brightness) {
+    const bitmap = Buffer.alloc(width * height * 4, 255);
+    if (brightness) {
+        for (let i = 0; i < width * height; i++) {
+            bitmap.fill(brightness(i % width, Math.floor(i / width)), i * 4, i * 4 + 3);
+        }
+    }
+    return { createFromBuffer: () => ({
+        getSize: () => ({ width, height }),
+        toBitmap: () => bitmap,
         toJPEG: () => converted,
         resize: () => ({ toJPEG: () => Buffer.from('preview') }),
-    }),
-};
+    }) };
+}
+
 const jpg = Buffer.from('ffd8ffe00001ffd9', 'hex');
 const converted = Buffer.from('ffd8ffe00002ffd9', 'hex');
+const nativeImage = cameraFrame(8, 4);
 const surface = mask([20, 20, 20, 20, 20, 20, 19, 19]);
 const visible = mask([10, 10, 21, 21, 22, 22, 11, 11]);
 const empty = mask(Array(8).fill(0));
 const grids = mask([0, 0, 6, 6, 6, 6, 15, 15]);
+
+test('clips the preview and saved labels to the lit part of each mask', async t => {
+    const camera = cameraFrame(8, 4, x => x >= 1 && x < 5 ? 24 : 4);
+    const result = projectAnnotations(camera, [jpg, surface, visible, grids]);
+    const output = await temporaryDirectory(t);
+    const stem = await savePair(output, jpg, result);
+    const { shapes } = JSON.parse(await fs.readFile(path.join(output, stem + '.json'), 'utf8'));
+    assert.deepEqual(shapes.map(({ label, points }) => [label, points[0][0], points[1][0]]), [
+        ['asphalt road', 2, 5], ['directly drivable', 2, 5], ['car interior', 1, 2],
+        ['car', 2, 4], ['car', 4, 5], ['fence', 2, 5],
+    ]);
+    assert.deepEqual(result.previewShapes, shapes.map(({ label, points }) => ({ label, rings: [points] })));
+});
+
+test('leaves dark openings in the lit scenery and follows the same lane across a dark gap', () => {
+    const camera = cameraFrame(12, 8, (x, y) => y === 4 || (y >= 1 && y <= 2 && x >= 1 && x <= 3) ? 0 : 60);
+    const track = mask([13, 13, 13, 13, 13, 11, 1, 1, 1, 1, 1, 1], 8);
+    const { shapes, previewShapes } = projectAnnotations(camera, [jpg, track, track, mask(Array(12).fill(0), 8)]);
+    const forest = shapes.find(s => s.label === 'forest');
+    assert.ok(!covers(forest.points, 2.5, 1.5));
+    assert.equal(previewShapes.find(s => s.label === 'forest').rings.length, 2);
+    assert.ok(shapes.every(s => !covers(s.points, 6.5, 4.5)));
+    assert.equal(shapes.filter(s => s.label === 'directly drivable').length, 2);
+    assert.ok(!shapes.some(s => s.label === 'alternative road'));
+});
+
+test('a dark frame with valid projected geometry has no visible annotations', () => {
+    const { shapes, previewShapes } = projectAnnotations(cameraFrame(8, 4, () => 0), [jpg, surface, visible, grids]);
+    assert.deepEqual(shapes, []);
+    assert.deepEqual(previewShapes, []);
+});
+
+test('keeps a lit one-pixel stripe without spreading its light and smooths a single dark texel', () => {
+    const camera = cameraFrame(16, 720, (x, y) => {
+        if (x === 3) return 240;
+        if (x < 8 || (x === 12 && y === 500)) return 0;
+        return 18;
+    });
+    const road = mask([1, 1, 1, 11, ...Array(12).fill(1)], 720);
+    const { shapes } = projectAnnotations(camera, [jpg, road, road, mask(Array(16).fill(0), 720)]);
+    assert.deepEqual(shapes.map(s => s.label), ['white line', 'asphalt road', 'directly drivable']);
+    assert.deepEqual(shapes[1].points, [[8, 0], [16, 0], [16, 720], [8, 720]]);
+});
+
+test('finishes classifying the lane before clipping a dark patch beside a short stripe', () => {
+    const camera = cameraFrame(12, 7, (x, y) => y === 2 && x >= 8 ? 0 : 100);
+    const rows = Array.from({ length: 7 }, () => Array(12).fill(1));
+    rows[3].fill(11, 6, 8);
+    const road = rowsMask(rows);
+    const { shapes } = projectAnnotations(camera, [jpg, road, road, mask(Array(12).fill(0), 7)]);
+    assert.ok(!shapes.some(s => s.label === 'alternative road'));
+});
+
+test('continues only the road across a dark car between lit stretches of asphalt', () => {
+    const camera = cameraFrame(12, 8, (x, y) => (x >= 3 && x < 7 && y >= 4) || x >= 10 ? 0 : 60);
+    const track = rowsMask([...Array(4).fill(Array(12).fill(3)), ...Array(4).fill(Array(12).fill(1))]);
+    const cars = mask([0, 0, 0, 21, 21, 21, 21, 0, 0, 0, 22, 22], 8);
+    const { shapes } = projectAnnotations(camera, [jpg, track, cars, mask(Array(12).fill(0), 8)]);
+    const at = (x, y) => shapes.filter(s => covers(s.points, x + 0.5, y + 0.5)).map(s => s.label);
+    assert.deepEqual(at(4, 2), ['car']);
+    assert.deepEqual(at(4, 6), ['asphalt road', 'directly drivable']);
+    assert.deepEqual(at(10, 6), []);
+});
 
 test('retains road under adjacent cars but excludes the cockpit and white line', () => {
     const { shapes } = projectAnnotations(nativeImage, [jpg, surface, visible, empty]);
@@ -146,7 +219,7 @@ function covers(points, x, y) {
 // K is curb, S is asphalt shoulder, . is unlabeled and * is a speck too small to export.
 function checkLanes(rows) {
     const width = rows[0].length, height = rows.length;
-    const camera = { createFromBuffer: () => ({ getSize: () => ({ width, height }) }) };
+    const camera = cameraFrame(width, height);
     const surface = c => c === 'W' ? 11 : c === 'K' ? 2 : c === '.' ? 0 : 1;
     const road = rowsMask(rows.map(row => Array.from(row, surface)));
     const scene = rowsMask(rows.map(row => Array.from(row, c => c === 'C' ? 10 : c === 'a' || c === 'd' ? 12 : surface(c))));
@@ -362,7 +435,7 @@ test('keeps the dashed divider when a stray paint pixel joins the neighboring so
 
 test('restores both lanes and dashed paint under detached cockpit patches without opening the dashboard', () => {
     const width = 20, height = 14;
-    const camera = { createFromBuffer: () => ({ getSize: () => ({ width, height }) }) };
+    const camera = cameraFrame(width, height);
     const road = Array.from({ length: height }, () => Array(width).fill(1));
     for (const y of [1, 2, 5, 6]) road[y].fill(11, 7, 9);
     const scene = road.map((row, y) => row.slice().fill(10, 0, y >= 9 ? width : 2));
@@ -542,7 +615,7 @@ test('keeps an enclosed white stripe out of the asphalt and driving-use polygons
 
 test('previews one alternative lane with separate openings and keeps the bridges only in Labelme', async t => {
     const width = 24, height = 8;
-    const camera = { createFromBuffer: () => ({ getSize: () => ({ width, height }) }) };
+    const camera = cameraFrame(width, height);
     const rows = Array.from({ length: height }, () => Array(width).fill(1));
     for (const row of rows) row[10] = 11;
     rows[1][7] = rows[3][8] = rows[5][7] = 0;
@@ -565,12 +638,12 @@ test('previews one alternative lane with separate openings and keeps the bridges
     assert.ok(!covers(lane.points, 8.5, 3.5));
 });
 
-test('keeps the full white divider under a car and labels the car separately', () => {
+test('keeps the lane split but omits the white divider hidden by a car', () => {
     const road = mask([1, 1, 1, 1, 1, 11, 1, 1]);
     const scene = mask([1, 1, 1, 1, 21, 21, 21, 1]);
     const { shapes } = projectAnnotations(nativeImage, [jpg, road, scene, empty]);
     const points = label => shapes.find(shape => shape.label === label).points;
-    assert.deepEqual(points('white line'), [[5, 0], [6, 0], [6, 4], [5, 4]]);
+    assert.ok(!shapes.some(s => s.label === 'white line'));
     assert.deepEqual(points('directly drivable'), [[0, 0], [5, 0], [5, 4], [0, 4]]);
     assert.deepEqual(points('alternative road'), [[6, 0], [8, 0], [8, 4], [6, 4]]);
     assert.deepEqual(points('car'), [[4, 0], [7, 0], [7, 4], [4, 4]]);

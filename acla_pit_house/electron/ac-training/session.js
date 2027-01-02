@@ -5,9 +5,9 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { AcAdapter } = require('../recording/readers/ac/ac-adapter');
-const { checkFfmpeg, exportDrive, trainingRanges } = require('./export');
+const { checkFfmpeg, exportDrive, startFrameWriter, trainingRanges } = require('./export');
 
-async function readFrame(source, output, adapter) {
+async function readFrame(source, adapter) {
   const bytes = await fs.readFile(source);
   const separator = bytes.indexOf(10);
   if (separator < 1 || bytes[separator + 1] !== 0xff || bytes[separator + 2] !== 0xd8) {
@@ -20,9 +20,7 @@ async function readFrame(source, output, adapter) {
       || !sample.Static_track || !sample.Static_car_model || sample.Graphics_normalized_car_position === undefined) {
     throw new Error('CSP did not supply a live Kestrel driving sample. Turn off Assetto Corsa autopilot.');
   }
-  await fs.writeFile(output, bytes.subarray(separator + 1), { flag: 'wx' });
-  await fs.unlink(source);
-  return { timeUs, episode, sample };
+  return { frame: { timeUs, episode, sample }, jpeg: bytes.subarray(separator + 1) };
 }
 
 async function captureDrive(documents, folder, session, progress, detectGame) {
@@ -33,7 +31,7 @@ async function captureDrive(documents, folder, session, progress, detectGame) {
   const command = path.join(root, 'kestrel.txt');
   const adapter = new AcAdapter();
   const frames = [];
-  let journal;
+  let journal, writer;
   await fs.mkdir(exchange, { recursive: true });
   try {
     let nextRequest = 0, lastTick, lastResponse = Date.now(), lastCommand;
@@ -73,9 +71,12 @@ async function captureDrive(documents, folder, session, progress, detectGame) {
         }
         while (frames.length < count) {
           signal.throwIfAborted();
-          const number = String(frames.length + 1);
-          const frame = await readFrame(path.join(exchange, number), path.join(folder, 'frames', number + '.jpg'), adapter);
+          const source = path.join(exchange, String(frames.length + 1));
+          const { frame, jpeg } = await readFrame(source, adapter);
+          writer ??= startFrameWriter(folder, session.controller);
+          await writer.write(jpeg);
           await journal.writeFile(JSON.stringify(frame) + '\n');
+          await fs.unlink(source);
           // The CSP clock can include time spent waiting for placement and a fresh plan.
           const previous = frames.at(-1);
           if (previous?.episode === frame.episode) elapsedUs += frame.timeUs - previous.timeUs;
@@ -115,10 +116,14 @@ async function captureDrive(documents, folder, session, progress, detectGame) {
       await delay(200, undefined, { signal });
     }
   } finally {
-    const request = await fs.readFile(command, 'utf8').catch(() => '');
-    if (request.startsWith(token + ' ')) await fs.unlink(command);
-    await journal?.close();
-    await fs.rm(exchange, { recursive: true, force: true, maxRetries: 3 });
+    try {
+      const request = await fs.readFile(command, 'utf8').catch(() => '');
+      if (request.startsWith(token + ' ')) await fs.unlink(command);
+      await fs.rm(exchange, { recursive: true, force: true, maxRetries: 3 });
+    } finally {
+      // Flush accepted frames even on cancellation, before releasing the drive.
+      await Promise.all([writer?.close(), journal?.close()]);
+    }
   }
 }
 

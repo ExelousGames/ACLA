@@ -38,7 +38,10 @@ it('waits for Electron to grant the selected source before capturing without aud
     grantSource();
     await capture;
     expect(getDisplayMedia).toHaveBeenCalledTimes(1);
-    expect(getDisplayMedia).toHaveBeenCalledWith(expect.objectContaining({ audio: false }));
+    expect(getDisplayMedia).toHaveBeenCalledWith({
+        audio: false,
+        video: { frameRate: { ideal: 30, max: 30 }, width: { ideal: 1280 }, height: { ideal: 720 } },
+    });
 });
 
 it('does not request display capture when Electron rejects the selected source', async () => {

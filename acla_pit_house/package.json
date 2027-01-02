@@ -94,6 +94,7 @@
       "public/electron.js",
       "public/desktop-game-detection.js",
       "src/common/preload.js",
+      "src/data/live-session-frame-size.json",
       "src/data/live-telemetry-dataset.js",
       "src/data/recorded-training-labels.json",
       "electron/**/*",

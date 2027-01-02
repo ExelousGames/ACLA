@@ -108,10 +108,11 @@ Allow at least six seconds between resets. Each training window needs three
 previous frames and the entire action plan from one attempt.
 
 Each drive has its own `ac_…` subfolder. The `frames` directory preserves
-numbered JPEGs and their capture-time telemetry in `session.ndjson`. This
-source capture uses about 1.5 GB per minute at 1440p and is independent of
-AC's native replay buffer. After driving ends, Pit House encodes the MP4,
-checks every video timestamp against the telemetry, and writes the JSONL
+numbered JPEGs and their capture-time telemetry in `session.ndjson`. AC training
+saves both the JPEGs and the MP4 at 1280×720, the size requested by Live Session.
+Pit House adds padding when needed to preserve the full camera view. Capture
+is independent of AC's native replay buffer. After driving ends, Pit House
+encodes the MP4, checks every timestamp against the telemetry, and writes the JSONL
 and editable `.mp4.training-ranges.json` beside it. Keep those three files
 together. Cancelling leaves any captured source files in place.
 
@@ -153,8 +154,13 @@ The companion projects track surfaces, cars and markings, and see-through
 grids into separate masks using the same camera. Wire fences, nets and grilles
 get whole outlines that overlap the objects visible through them. Solid walls
 and guardrails still block the view. The companion uses transparency settings
-and mesh, material and texture names to identify grids. Road regions stay
-continuous behind traffic while excluding the cockpit.
+and mesh, material and texture names to identify grids.
+
+Pit House uses the lighting in the full-resolution camera image to clip
+both the preview outlines and the saved polygons. Near-black areas stay
+unlabeled. Only asphalt and its driving-use labels can continue behind
+traffic, including across a dark car with lit road on both sides. Paint
+and scenery stop at the car. The cockpit still blocks the road.
 
 The exporter labels the lane closest to the bottom center of the camera
 view `directly drivable`, including in the pits. If only one road remains

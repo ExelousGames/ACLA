@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import frameSize from 'data/live-session-frame-size.json';
 import type { AcTrainingProgress } from './ac-training';
 import type { DrivingTrainingLoop } from './driving-training-loop';
 import type { LiveDrivingVisionReader } from './live-driving-vision';
@@ -188,8 +189,8 @@ export default function AcSessionTraining({ workingFolder, driver, liveVision, o
                 </button>
                 <span>{folder || 'Choose where to save each session.'}</span>
             </div>
-            <p>Drive for at least six seconds between resets for a full plan. Each drive keeps its raw frames in a new subfolder.
-                At 1440p, these frames can use about 1.5 GB per minute.</p>
+            <p>Drive for at least six seconds between resets for a full plan. Pit House saves each drive in a new subfolder.
+                The JPEG frames and exported video are both {frameSize.width}×{frameSize.height}.</p>
             {!api && <p>AC training requires the Windows desktop app.</p>}
             {automatic && <fieldset className="driving-settings">
                 <legend>Automatic training</legend>
