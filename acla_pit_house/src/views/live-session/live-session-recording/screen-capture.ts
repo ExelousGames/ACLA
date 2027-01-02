@@ -1,3 +1,5 @@
+import frameSize from 'data/live-session-frame-size.json';
+
 export interface ScreenCaptureSource { id: string; name: string }
 
 declare global {
@@ -19,6 +21,6 @@ export async function captureGameScreen(sourceId: string): Promise<MediaStream> 
     await capture.selectSource(sourceId);
     return navigator.mediaDevices.getDisplayMedia({
         audio: false,
-        video: { frameRate: { ideal: 30, max: 30 }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        video: { frameRate: { ideal: 30, max: 30 }, width: { ideal: frameSize.width }, height: { ideal: frameSize.height } },
     });
 }

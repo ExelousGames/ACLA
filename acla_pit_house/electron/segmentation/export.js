@@ -17,6 +17,7 @@ const SECOND_ALTERNATIVE = 21; // Temporary surface ID for tracing adjacent lane
 const laneIds = new Set([WHITE_LINE, ALTERNATIVE, DIRECT]);
 const exactSurfaceIds = new Set([ASPHALT, ...laneIds, SECOND_ALTERNATIVE]);
 const roadEdges = new Set([2, 3, 8]); // Curb, grass, sand.
+const isAsphalt = id => id === ASPHALT || id === ALTERNATIVE || id === DIRECT;
 
 function readMask(bytes, width, height) {
   // CSP wraps zlib with a type and a little-endian length. GeometryShot
@@ -32,6 +33,70 @@ function readMask(bytes, width, height) {
     throw new Error('Invalid CSP mask. Check the Kestrel Segmentation app version.');
   }
   return dds.subarray(148);
+}
+
+// The geometry passes have no lighting. Use the Windows camera bitmap (BGRA)
+// to find the parts of each mask that can be seen in the captured image.
+function cameraVisibility(frame, width, height) {
+  const pixels = frame.toBitmap();
+  const visible = new Uint8Array(width * height);
+  const threshold = 10;
+  const radius = Math.round(height / 240); // 3 pixels at 720p, 6 at 1440p.
+  const stride = width + 1;
+  const sums = new Uint32Array(stride * (height + 1));
+  for (let y = 0; y < height; y++) {
+    let row = 0;
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x, p = i * 4;
+      const luma = Math.round(0.114 * pixels[p] + 0.587 * pixels[p + 1] + 0.299 * pixels[p + 2]);
+      // Keep thin bright markings, but cap their contribution to neighboring pixels.
+      visible[i] = luma >= 2 * threshold;
+      row += Math.min(luma, 2 * threshold);
+      sums[(y + 1) * stride + x + 1] = sums[y * stride + x + 1] + row;
+    }
+  }
+  // Average a small neighborhood to avoid tracing individual JPEG artifacts.
+  for (let y = 0; y < height; y++) {
+    const top = Math.max(0, y - radius), bottom = Math.min(height, y + radius + 1);
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x;
+      if (visible[i]) continue;
+      const left = Math.max(0, x - radius), right = Math.min(width, x + radius + 1);
+      const sum = sums[bottom * stride + right] - sums[top * stride + right]
+        - sums[bottom * stride + left] + sums[top * stride + left];
+      visible[i] = sum >= threshold * (bottom - top) * (right - left);
+    }
+  }
+  return visible;
+}
+
+// A dark car can interrupt a lit road. Bridge only the asphalt between
+// visible road pixels on either side, never paint or scenery behind the car.
+function clipToVisibility(track, objects, overlay, visible, width) {
+  const litRoad = i => visible[i] && isAsphalt(track[i]);
+  let hiddenGeometry = false;
+  for (let row = 0; row < track.length; row += width) {
+    const end = row + width;
+    let carEnd = row, bridge = false;
+    for (let i = row; i < end; i++) {
+      const car = objects[i] > 20;
+      if (car && i >= carEnd) {
+        carEnd = i + 1;
+        while (carEnd < end && objects[carEnd] > 20) carEnd++;
+        bridge = i > row && carEnd < end && litRoad(i - 1) && litRoad(carEnd);
+      }
+      const keepSurface = car ? isAsphalt(track[i]) && (visible[i] || bridge) : visible[i];
+      if (!keepSurface) {
+        if (track[i] && track[i] !== 9 && track[i] !== WHITE_LINE) hiddenGeometry = true;
+        track[i] = 0;
+      }
+      if (!visible[i]) {
+        if (overlay[i]) hiddenGeometry = true;
+        objects[i] = overlay[i] = 0;
+      }
+    }
+  }
+  return hiddenGeometry;
 }
 
 // Use the surface pass to restore road and paint under small, isolated cockpit
@@ -384,7 +449,7 @@ function traceRoads(track, cuts, width, height) {
       if (second) ids.fill(SECOND_ALTERNATIVE, row + run.left, row + run.right);
     }
   }
-  const regions = maskPolygons(ids, width, height, false, exactSurfaceIds);
+  const regions = maskPolygons(ids, width, height, true, exactSurfaceIds);
   for (const region of regions) if (region.id === SECOND_ALTERNATIVE) region.id = ALTERNATIVE;
   return regions;
 }
@@ -434,6 +499,7 @@ function projectAnnotations(nativeImage, [image, surface, scene, grids]) {
   const track = readMask(surface, width, height);
   const objects = readMask(scene, width, height);
   const overlay = readMask(grids, width, height);
+  const visible = cameraVisibility(frame, width, height);
   cleanCockpit(track, objects, width, height);
   for (let i = 0; i < track.length; i++) {
     if (track[i] > 20) throw new Error('Unexpected track label ID.');
@@ -442,7 +508,7 @@ function projectAnnotations(nativeImage, [image, surface, scene, grids]) {
     if (objects[i] === WHITE_LINE || overlay[i] === WHITE_LINE) {
       track[i] = WHITE_LINE;
       if (overlay[i] === WHITE_LINE) overlay[i] = 0;
-    } else if (track[i] === ASPHALT || track[i] === ALTERNATIVE || track[i] === DIRECT) {
+    } else if (isAsphalt(track[i])) {
       track[i] = ALTERNATIVE;
     }
   }
@@ -451,7 +517,7 @@ function projectAnnotations(nativeImage, [image, surface, scene, grids]) {
   for (let i = 0; i < track.length; i++) {
     const id = objects[i];
     const cockpit = id === INTERIOR || id === 16;
-    if (track[i] === ALTERNATIVE && !cockpit && overlay[i] !== FENCE) {
+    if (visible[i] && track[i] === ALTERNATIVE && !cockpit && overlay[i] !== FENCE) {
       const x = i % width + 0.5, y = Math.floor(i / width) + 0.5;
       const distance = (x - width / 2) ** 2 + (height - y) ** 2;
       if (distance < nearest) {
@@ -471,9 +537,11 @@ function projectAnnotations(nativeImage, [image, surface, scene, grids]) {
       track[i] = DIRECT;
     }
   }
+  const hiddenGeometry = clipToVisibility(track, objects, overlay, visible, width);
   const background = roadPolygons(track, dividers, width, height);
   const gridRegions = maskPolygons(overlay, width, height, true);
-  if (!gridRegions.length && !background.some(region => region.id !== 9 && region.id !== WHITE_LINE)) {
+  // A valid night capture can lose every track polygon to darkness.
+  if (!hiddenGeometry && !gridRegions.length && !background.some(region => region.id !== 9 && region.id !== WHITE_LINE)) {
     throw new Error('No labeled track geometry in this view. Check the track materials and camera.');
   }
   for (const region of background) {

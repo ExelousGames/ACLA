@@ -4,16 +4,18 @@ const { spawn } = require('node:child_process');
 const { existsSync } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const frameSize = require('../../src/data/live-session-frame-size.json');
 const { verifyVideoPairs } = require('../recording/verify-video-pairs');
 
-function ffmpeg(args, signal, cwd) {
+function startFfmpeg(args, { signal, cwd, pipeInput = false } = {}) {
   signal?.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const child = spawn('ffmpeg', ['-nostdin', '-hide_banner', '-v', 'error', '-xerror', '-n', ...args],
-      { cwd, signal, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+  const child = spawn('ffmpeg', ['-nostdin', '-hide_banner', '-v', 'error', '-xerror', '-n', ...args],
+    { cwd, signal, windowsHide: true, stdio: [pipeInput ? 'pipe' : 'ignore', 'ignore', 'pipe'] });
+  const done = new Promise((resolve, reject) => {
     let failure, details = '';
     child.stderr.on('data', data => { details = (details + data).slice(-1024); });
     child.once('error', error => { failure = error; });
+    child.stdin?.on('error', error => { failure = error; });
     // Wait for FFmpeg to release the file, including on cancellation.
     child.once('close', code => {
       if (signal?.aborted) reject(signal.reason);
@@ -22,10 +24,31 @@ function ffmpeg(args, signal, cwd) {
       else resolve();
     });
   });
+  return { stdin: child.stdin, done };
 }
 
 function checkFfmpeg() {
-  return ffmpeg(['-f', 'lavfi', '-i', 'color=s=16x16', '-frames:v', '1', '-c:v', 'libx264', '-f', 'null', '-']);
+  return startFfmpeg(['-f', 'lavfi', '-i', 'color=s=16x16', '-frames:v', '1', '-c:v', 'libx264', '-f', 'null', '-']).done;
+}
+
+function startFrameWriter(folder, controller) {
+  // Keep the camera aspect ratio and one numbered JPEG per CSP sample. The
+  // original capture clock is applied only when assembling the MP4.
+  const size = frameSize.width + ':' + frameSize.height;
+  const { stdin, done } = startFfmpeg(['-f', 'mjpeg', '-probesize', '32', '-i', 'pipe:0',
+    '-vf', `scale=${size}:force_original_aspect_ratio=decrease,pad=${size}:(ow-iw)/2:(oh-ih)/2,setsar=1`,
+    '-pix_fmt', 'yuvj420p', '-fps_mode', 'passthrough', '-q:v', '2', '-start_number', '1', 'frames/%d.jpg'],
+    { cwd: folder, pipeInput: true });
+  done.catch(error => controller.abort(error));
+  return {
+    write(jpeg) {
+      return new Promise((resolve, reject) => stdin.write(jpeg, error => error ? reject(error) : resolve()));
+    },
+    close() {
+      stdin.end();
+      return done;
+    },
+  };
 }
 
 function trainingRanges(frames) {
@@ -109,10 +132,10 @@ async function exportDrive(folder, frames, signal) {
 
   await fs.writeFile(listPath, manifest, { flag: 'wx' });
   try {
-    await ffmpeg(['-f', 'concat', '-safe', '0', '-i', path.basename(listPath), '-c:v', 'libx264', '-preset', 'veryfast',
+    await startFfmpeg(['-f', 'concat', '-safe', '0', '-i', path.basename(listPath), '-c:v', 'libx264', '-preset', 'veryfast',
       '-crf', '18', '-pix_fmt', 'yuv420p', '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', '-bf', '0',
       '-fps_mode', 'passthrough', '-enc_time_base', '1:1000000', '-video_track_timescale', '1000000',
-      '-bsf:v', 'setts=duration=33333', '-movflags', '+faststart', '-f', 'mp4', draftPath], signal, folder);
+      '-bsf:v', 'setts=duration=33333', '-movflags', '+faststart', '-f', 'mp4', draftPath], { signal, cwd: folder }).done;
     await verifyVideoPairs(draftPath, frames.map(frame => frame.timeUs / 1e6));
     signal?.throwIfAborted();
     const telemetry = await fs.open(telemetryPath, 'wx');
@@ -131,4 +154,4 @@ async function exportDrive(folder, frames, signal) {
   }
 }
 
-module.exports = { checkFfmpeg, exportDrive, trainingRanges };
+module.exports = { checkFfmpeg, exportDrive, startFrameWriter, trainingRanges };

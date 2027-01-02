@@ -10,6 +10,11 @@ const { registerAcTraining } = require('../../electron/ac-training/session');
 const { registerPreparedDrivingSamples } = require('../../electron/prepared-driving-samples');
 const { registerSessionVideo } = require('../../electron/session-video');
 
+function resolution(file) {
+    const output = execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-frames:v', '1', '-f', 'framecrc', '-'], { encoding: 'utf8' });
+    return output.match(/#dimensions 0: (\d+x\d+)/)[1];
+}
+
 async function setup(t) {
     const documents = await fs.mkdtemp(path.join(os.tmpdir(), 'pit-house-ac-'));
     t.after(() => fs.rm(documents, { recursive: true, force: true }));
@@ -100,6 +105,35 @@ test('a cancelled Kestrel drive clears its own lease without activating legacy C
     assert.deepEqual(await fs.readdir(root), []);
 });
 
+test('cancelling flushes the captured JPEG at the live resolution with its matching telemetry', ffmpeg, async t => {
+    const { call, state, root, owner } = await setup(t);
+    const jpeg = execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=2560x1440',
+        '-frames:v', '1', '-c:v', 'mjpeg', '-f', 'image2pipe', '-']);
+    const run = call('ac-training-start', root);
+    const exchange = await waitForCommand(state, 'drive 1');
+    await saveFrame(exchange, frame(0, 1), jpeg);
+    const progress = once(owner, 'ac-training-progress');
+    await report(exchange, 'driving', 1, 1);
+    await progress;
+    await call('ac-training-cancel');
+    await assert.rejects(run, { name: 'AbortError' });
+    const [drive] = await fs.readdir(root);
+    const frames = path.join(root, drive, 'frames');
+    assert.equal(resolution(path.join(frames, '1.jpg')), '1280x720');
+    assert.equal(JSON.parse(await fs.readFile(path.join(frames, 'session.ndjson'), 'utf8')).timeUs, 0);
+    assert.deepEqual(await fs.readdir(state), []);
+});
+
+test('a failed JPEG conversion stops capture and releases the CSP lease', ffmpeg, async t => {
+    const { call, state, root } = await setup(t);
+    const run = call('ac-training-start', root);
+    const exchange = await waitForCommand(state, 'drive 1');
+    await saveFrame(exchange, frame(0, 1), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+    await report(exchange, 'done', 1, 1);
+    await assert.rejects(run, /AC video export failed/);
+    assert.deepEqual(await fs.readdir(state), []);
+});
+
 for (const [name, change] of [
     ['AC autopilot', header => { header.Physics.isAIControlled = 1; }],
     ['missing control ownership', header => { delete header.Physics.isAIControlled; }],
@@ -137,6 +171,9 @@ test('AC retains the drive, waits for finish, then opens its verified pair in Re
     assert.equal(await waitForCommand(state, 'finish 1'), exchange);
     await report(exchange, 'done', 1, frames);
     const result = await run;
+    assert.equal(resolution(path.join(folder, 'frames', '1.jpg')), '1280x720');
+    assert.equal(resolution(path.join(folder, 'frames', '63.jpg')), '1280x720');
+    assert.equal(resolution(path.join(folder, subfolder + '.mp4')), '1280x720');
     const [reopened] = await call('session-video-training-scan', [path.join(folder, result.name)]);
     assert.deepEqual(reopened, result);
     assert.equal(result.selection.game, 'ac');
@@ -169,6 +206,8 @@ test('timed AC exploration automatically finishes and exports once the drive rea
     assert.equal(await waitForCommand(state, 'finish 1'), exchange);
     await report(exchange, 'done', 1, 71);
     const result = await run;
+    const [drive] = await fs.readdir(root);
+    assert.equal(resolution(path.join(root, drive, drive + '.mp4')), '1280x720');
     assert.deepEqual(result.selection.ranges, [{ start: 0, end: 7, labels: { cornerType: 'Sweeper' } }]);
     assert.deepEqual(await fs.readdir(state), []);
 });
@@ -177,7 +216,8 @@ test('timed AC exploration excludes placement delays and fails when no episode c
     const { call, state, root, owner } = await setup(t);
     const run = call('ac-training-start', root, 6);
     const exchange = await waitForCommand(state, 'drive 1');
-    const jpeg = Buffer.from([0xff, 0xd8]);
+    const jpeg = execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=64x48',
+        '-frames:v', '1', '-c:v', 'mjpeg', '-f', 'image2pipe', '-']);
     for (let i = 0; i <= 61; i++) {
         const header = frame(i, i <= 30 ? 1 : 2);
         if (i > 30) header.timeUs += 10000000;
